@@ -1,4 +1,5 @@
 import { t } from '../../core/i18n';
+import {titleFrom} from '../../core/card';
 import {LIBRARY_SCHEMA_VERSION} from '../../core/library-schema';
 import {migrateMemoryPrerequisites} from './migrate-memory-prerequisites';
 import type {Repository} from '../database';
@@ -80,13 +81,9 @@ export function migrateLibrary(repository:Repository):void{
   if(version<5)repository.transaction(()=>migrateAnki(repository));
   if(version<6)repository.transaction(()=>migrateWorkflow(repository));
   if(version<7)repository.transaction(()=>{
-    // 阅读点。字符偏移，0 表示没有记录；切换/评价时由渲染层写回。
     repository.db.exec('ALTER TABLE reading_state ADD COLUMN reading_position INTEGER NOT NULL DEFAULT 0;PRAGMA user_version=7;');
   });
   if(version<8)repository.transaction(()=>{
-    // 垃圾桶。删除=软删除（nodes.deleted_at）+ 这里记一条回收站条目，
-    // 供「撤销删除 / 垃圾桶列表 / 阶段式清理」使用。parent_id 与 kind 是删除时的快照，
-    // 恢复时用来把卡片放回原处并还原复习/待办状态。
     repository.db.exec(`
       CREATE TABLE IF NOT EXISTS trash(
         node_id TEXT PRIMARY KEY,
@@ -102,10 +99,7 @@ export function migrateLibrary(repository:Repository):void{
       PRAGMA user_version=8;
     `);
   });
-  // 注意：迁移必须按版本升序执行（每个迁移都会把 user_version 写成自己的版本号），
-  // 之前的顺序放反会导致升到 9 之后又被 8 覆盖回 8。
   if(version<9)repository.transaction(()=>{
-    // 记录上次自动延后时间。auto-postpone 每天最多作用一次，避免反复进入待办把同一批材料越推越远。
     repository.db.exec('ALTER TABLE reading_state ADD COLUMN postponed_at INTEGER NOT NULL DEFAULT 0;PRAGMA user_version=9;');
   });
   if(version<10)repository.transaction(()=>repository.db.exec(`
@@ -146,11 +140,6 @@ export function migrateLibrary(repository:Repository):void{
       PRAGMA user_version=14;
     `);
   });
-  // 旧版（2026-11-19）：搁置改成「队列状态」而不是改到期日；同时给跨日学习与
-  // 学习步序留出真正的列，避免继续靠 stage + due_at 反推。
-  //   buried_until = 0 表示未搁置；>0 表示搁置到该时间戳（下一个日切点），过期自然失效。
-  //   learning_step = 当前学习步序号（0 表示第 1 步）。
-  //   day_learning = 1 表示这张卡是跨日学习（对应 Anki 的 DayLearn）。
   if(version<15)repository.transaction(()=>{
     const columns=new Set(repository.query('PRAGMA table_info(review_cards)').all().map(row=>String(row.name)));
     if(!columns.has('buried_until'))repository.db.exec('ALTER TABLE review_cards ADD COLUMN buried_until INTEGER NOT NULL DEFAULT 0');
@@ -161,7 +150,6 @@ export function migrateLibrary(repository:Repository):void{
       PRAGMA user_version=15;
     `);
   });
-  // 旧版（2026-11-19）：待办卡也要能「搁置而不改到期日」，与 review_cards 对齐。
   if(version<16)repository.transaction(()=>{
     const columns=new Set(repository.query('PRAGMA table_info(reading_state)').all().map(row=>String(row.name)));
     if(!columns.has('buried_until'))repository.db.exec('ALTER TABLE reading_state ADD COLUMN buried_until INTEGER NOT NULL DEFAULT 0');
@@ -170,10 +158,6 @@ export function migrateLibrary(repository:Repository):void{
       PRAGMA user_version=16;
     `);
   });
-  // 旧版（2026-11-19）：回填 day_learning 与 learning_step。
-  //   - learning_step 直接从 state JSON 的 learningStep 抄过来（ts-fsrs 6 的状态是驼峰命名）；
-  //   - day_learning 用「默认 4 点日切」判断：到期在明天日切之后的，视为跨日学习。
-  //     用户自定义日切小时的情况会在下次评价时被重新写准，这里只做一次性近似回填。
   if(version<17)repository.transaction(()=>{
     const now=new Date(),boundary=new Date(now);
     boundary.setHours(4,0,0,0);
@@ -183,13 +167,10 @@ export function migrateLibrary(repository:Repository):void{
     repository.query('UPDATE review_cards SET day_learning=CASE WHEN stage IN(1,3) AND due_at>=? THEN 1 ELSE 0 END').run(boundary.getTime());
     repository.db.exec('PRAGMA user_version=17;');
   });
-  // 旧版（2026-11-19）：17 版回填把字段名写成了 learning_steps（那是调度器入参名），
-  // 真实状态 JSON 用的是驼峰 learningStep，所以已经迁到 17 的库要按正确字段重扫一次。
   if(version<18)repository.transaction(()=>{
     repository.query('UPDATE review_cards SET learning_step=COALESCE(json_extract(state,\'$.learningStep\'),0)').run();
     repository.db.exec('PRAGMA user_version=18;');
   });
-  // 全局默认设置的同步元数据；牌组覆盖和界面状态不进入此表。
   if(version<19)repository.transaction(()=>repository.db.exec(`
     CREATE TABLE IF NOT EXISTS settings_meta(
       key TEXT PRIMARY KEY,
@@ -200,7 +181,101 @@ export function migrateLibrary(repository:Repository):void{
     );
     PRAGMA user_version=19;
   `));
-  // 兼容早期未发布 schema 19 骨架（缺少 ancestors 列时补齐）。
+  if(version<20)repository.transaction(()=>{
+    const stored=repository.getSetting('shortcuts');
+    if(stored&&typeof stored==='object'){
+      const current=stored as Record<string,string>;
+      if(current.extract==='Alt+A'&&current.blank==='Alt+D'){
+        repository.setSetting('shortcuts',{...current,extract:'Alt+D',blank:'Alt+A'});
+      }
+    }
+    repository.db.exec('PRAGMA user_version=20;');
+  });
+  if(version<21)repository.transaction(()=>{
+    const versionColumns=new Set(repository.query('PRAGMA table_info(sync_content_versions)').all().map(row=>String(row.name)));
+    if(!versionColumns.has('seq'))repository.db.exec('ALTER TABLE sync_content_versions ADD COLUMN seq INTEGER');
+    repository.db.exec(`
+      UPDATE sync_content_versions SET seq=rowid WHERE seq IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS sync_content_seq ON sync_content_versions(seq);
+      CREATE TABLE IF NOT EXISTS sync_content_peer_seq(
+        device_id TEXT PRIMARY KEY,index_id TEXT NOT NULL,seq INTEGER NOT NULL
+      );
+      PRAGMA user_version=21;
+    `);
+  });
+  if(version<22)repository.transaction(()=>{
+    const columns=new Set(repository.query('PRAGMA table_info(card_relations)').all().map(row=>String(row.name)));
+    if(!columns.has('source_id'))repository.db.exec('ALTER TABLE card_relations ADD COLUMN source_id TEXT REFERENCES nodes(id) ON DELETE CASCADE');
+    if(!columns.has('anchor'))repository.db.exec('ALTER TABLE card_relations ADD COLUMN anchor TEXT');
+    const defaults=[...new Set(['未命名主题',t('未命名主题')])];
+    const topics=repository.query(`SELECT id,content FROM nodes WHERE kind='topic' AND deleted_at IS NULL AND title IN (${defaults.map(()=>'?').join(',')})`)
+      .all(...defaults) as Array<{id:string;content:string}>;
+    for(const topic of topics){
+      const plain=topic.content.replace(/!\[[^\]]*\]\([^)]*\)/g,' ').replace(/\[[^\]]*asset:[^\]]*\]/g,' ');
+      const title=titleFrom(plain);
+      if(!title||title===t('未命名')||defaults.includes(title))continue;
+      repository.query("UPDATE nodes SET title=?,updated_at=? WHERE id=? AND kind='topic' AND deleted_at IS NULL")
+        .run(title,new Date().toISOString(),topic.id);
+    }
+    repository.db.exec('PRAGMA user_version=22;');
+  });
+  if(version<23)repository.transaction(()=>{
+    const rows=repository.query(`SELECT id,kind,title,content,answer FROM nodes
+      WHERE deleted_at IS NULL AND kind IN ('topic','material','cloze')`)
+      .all() as Array<{id:string;kind:string;title:string;content:string;answer:string}>;
+    const stripAttachments=(text:string)=>text.replace(/!\[[^\]]*\]\([^)]*\)/g,' ').replace(/\[[^\]]*asset:[^\]]*\]/g,' ');
+    const now=new Date().toISOString();
+    for(const row of rows){
+      let before:string,after:string;
+      if(row.kind==='cloze'){
+        if(!row.answer.trim())continue;
+        before=t('检测 · {0}',titleFrom(row.answer,100));after=t('检测 · {0}',titleFrom(row.answer,20));
+      }else{
+        before=titleFrom(stripAttachments(row.content),100);after=titleFrom(stripAttachments(row.content),20);
+      }
+      if(!before||row.title!==before||after===row.title)continue;
+      repository.query('UPDATE nodes SET title=?,updated_at=? WHERE id=?').run(after,now,row.id);
+    }
+    repository.db.exec('PRAGMA user_version=23;');
+  });
+  if(version<24)repository.transaction(()=>{
+    const rows=repository.query(`SELECT id,kind,title,content,answer FROM nodes
+      WHERE deleted_at IS NULL AND kind IN ('topic','material','cloze')`)
+      .all() as Array<{id:string;kind:string;title:string;content:string;answer:string}>;
+    const norm=(text:string)=>text.replace(/!\[[^\]]*\]\([^)]*\)/g,' ').replace(/\[[^\]]*asset:[^\]]*\]/g,' ').replace(/\s+/gu,' ').trim();
+    const now=new Date().toISOString();
+    for(const row of rows){
+      const chars=Array.from(row.title);
+      if(chars.length<=20)continue;
+      const stem=chars.slice(0,20).join('');
+      const bodies=row.kind==='cloze'?[norm(row.answer),norm(row.content)]:[norm(row.content)];
+      if(!bodies.some(body=>body.startsWith(stem)))continue;
+      repository.query('UPDATE nodes SET title=?,updated_at=? WHERE id=?').run(stem,now,row.id);
+    }
+    repository.db.exec('PRAGMA user_version=24;');
+  });
+  if(version<25)repository.transaction(()=>{
+    const rows=repository.query(`SELECT id,kind,title,content,answer FROM nodes
+      WHERE deleted_at IS NULL AND kind IN ('topic','material','cloze')`)
+      .all() as Array<{id:string;kind:string;title:string;content:string;answer:string}>;
+    const norm=(text:string)=>text.replace(/!\[[^\]]*\]\([^)]*\)/g,' ').replace(/\[[^\]]*asset:[^\]]*\]/g,' ').replace(/\s+/gu,' ').trim();
+    const label=t('检测 · {0}','');
+    const now=new Date().toISOString();
+    for(const row of rows){
+      const prefix=row.kind==='cloze'&&row.title.startsWith(label)?label:'';
+      const core=prefix?row.title.slice(prefix.length):row.title;
+      const body=row.kind==='cloze'?norm(row.answer||row.content):norm(row.content);
+      if(!body)continue;
+      const chars=Array.from(body);
+      const auto=body.startsWith(core)||core.startsWith(chars.slice(0,40).join(''))
+        ||Array.from(core).slice(0,20).join('')===chars.slice(0,20).join('');
+      if(!auto)continue;
+      const next=prefix+chars.slice(0,40).join('');
+      if(next===row.title)continue;
+      repository.query('UPDATE nodes SET title=?,updated_at=? WHERE id=?').run(next,now,row.id);
+    }
+    repository.db.exec('PRAGMA user_version=25;');
+  });
   const metaColumns=new Set(repository.query('PRAGMA table_info(settings_meta)').all().map(row=>String(row.name)));
   if(metaColumns.size>0&&!metaColumns.has('ancestors'))
     repository.db.exec("ALTER TABLE settings_meta ADD COLUMN ancestors TEXT NOT NULL DEFAULT '[]'");

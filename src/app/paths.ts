@@ -20,7 +20,7 @@ export function migrateStateFiles(dataDir:string,stateDir:string):void{
   for(const name of ['window-profile','sync-device-id']){
     const source=join(dataDir,name),target=join(stateDir,name);
     if(!existsSync(target)&&existsSync(source)){
-      try{renameSync(source,target);}catch{/* The existing state can still be opened on the next start. */}
+      try{renameSync(source,target);}catch{}
     }
   }
 }
@@ -32,7 +32,7 @@ export function migrateLibraryFolder(dataDir:string,libraryDir:string):void{
   for(const name of ['library.sqlite','library.sqlite-wal','library.sqlite-shm','assets','cache']){
     const source=join(dataDir,name);
     if(existsSync(source)){
-      try{renameSync(source,join(libraryDir,name));}catch{/* Preserve the original on a failed move. */}
+      try{renameSync(source,join(libraryDir,name));}catch{}
     }
   }
 }

@@ -23,12 +23,12 @@ export class CardRelationsPanel {
   private sort:TreeSort='position';
   private displayed=new Map<string,MemoryTreeCard>();
   private cards=new Map<string,MemoryTreeCard>();
-  /** 忽略当前卡的路径标识，只比较已经显示的树结构和内容。 */
   private signature='';
-  // 内容默认展开；这里只记用户手动收起的节点，跨卡片保持并持久化。
   private readonly collapsed=new Set<string>();
   private readonly input:HTMLInputElement;
   private readonly results:HTMLElement;
+  private readonly confirm:HTMLButtonElement;
+  private candidates:CardRelationCandidate[]=[];
   private searchTimer:ReturnType<typeof setTimeout>|undefined;
   private searchVersion=0;
   private activeResult=-1;
@@ -38,6 +38,13 @@ export class CardRelationsPanel {
     private readonly actions:Actions){
     this.tree=host.querySelector('#memory-tree')!;
     this.listViewport=host.querySelector('.relation-panel')!;
+    host.querySelector<HTMLElement>('.tree-heading-space')!.onclick=event=>{
+      event.preventDefault();
+      this.clearSelection();
+    };
+    this.listViewport.addEventListener('click',event=>{
+      if(!(event.target as Element).closest('.tree-row'))this.clearSelection();
+    });
     this.expandButton=host.querySelector('#memory-toggle-all')!;
     this.filters=host.querySelector('#memory-filters')!;
     this.expandButton.onclick=event=>{
@@ -83,12 +90,38 @@ export class CardRelationsPanel {
     };
     this.input=picker.querySelector('input')!;
     this.results=picker.querySelector('.relation-results')!;
-    // 记忆树空白处右键不做任何事（建子卡片要右键某张卡片作为父级）。
+    this.confirm=picker.querySelector('.relation-confirm')!;
     try{const saved=JSON.parse(localStorage.getItem('ir.memoryTree.collapsed')||'[]');if(Array.isArray(saved))for(const value of saved)if(typeof value==='string')this.collapsed.add(value);}catch{}
     this.tree.addEventListener('contextmenu',event=>{
       if((event.target as HTMLElement).closest('.tree-row'))return;
       event.preventDefault();
     });
+  }
+
+  clearSelection():void{
+    this.selection.select(null);
+    this.markSelection();
+  }
+
+  focusCard(id:string):void{
+    if(!this.cards.has(id))return;
+    this.host.open=true;
+    const chain:string[]=[];
+    const walk=(from:string,path:string[]):boolean=>{
+      if(from===id){chain.push(...path);return true;}
+      const card=this.cards.get(from);
+      if(!card)return false;
+      const next=[...card.children,...card.related.map(target=>target.id)];
+      return next.some(child=>walk(child,[...path,from]));
+    };
+    for(const root of this.roots)if(walk(root,[]))break;
+    let changed=false;
+    for(const ancestor of chain)if(this.collapsed.delete(ancestor))changed=true;
+    if(changed){this.saveCollapsed();this.renderTree();}
+    const row=this.tree.querySelector<HTMLElement>(`[data-card-id="${CSS.escape(id)}"]`);
+    if(!row)return;
+    row.click();
+    row.scrollIntoView({block:'nearest'});
   }
 
   async show(id:string|null):Promise<void>{
@@ -110,7 +143,6 @@ export class CardRelationsPanel {
       return;
     }
     this.signature=signature;
-    // 内容默认全部展开，只记住用户手动收起的节点；切卡/刷新不改状态。
     this.roots=roots;
     this.cards=new Map(cards.map(card=>[card.id,card]));
     this.renderTree();
@@ -123,6 +155,8 @@ export class CardRelationsPanel {
     const next=document.createDocumentFragment();
     const roots=this.roots.flatMap(id=>this.displayed.get(id)??[]);
     for(const card of sortTreeRows(roots,this.sort))this.appendCard(next,card.id);
+    const focus=this.cardId?this.displayed.get(this.cardId):undefined;
+    if(focus)for(const target of [...focus.related].sort((left,right)=>left.title.localeCompare(right.title,'zh')))this.appendRelated(next,focus,target);
     this.tree.replaceChildren(next);
     this.markSelection();
     this.updateExpandButton();
@@ -147,7 +181,7 @@ export class CardRelationsPanel {
   private hasExpandedBranches():boolean{
     return this.roots.some(id=>{
       const card=this.displayed.get(id);
-      return !!card&&!!(card.children.length||card.related.length)&&!this.collapsed.has(id);
+      return !!card&&!!card.children.length&&!this.collapsed.has(id);
     });
   }
 
@@ -158,7 +192,7 @@ export class CardRelationsPanel {
   private setAllExpanded(expanded:boolean){
     const scrollTop=this.listViewport.scrollTop;
     for(const card of this.cards.values()){
-      if(!card.children.length&&!card.related.length)continue;
+      if(!card.children.length)continue;
       if(expanded)this.collapsed.delete(card.id);
       else this.collapsed.add(card.id);
     }
@@ -184,21 +218,18 @@ export class CardRelationsPanel {
   private appendCard(list:HTMLUListElement|DocumentFragment,id:string,parentId?:string){
     const card=this.displayed.get(id)!;
     const {item,row,toggle}=this.makeRow(card.title,card.kind);
-    const manual=parentId&&this.displayed.get(parentId)?.memoryChildren.includes(id);
-    const relation:CardRelationKey|null=parentId&&manual?{parentId,childId:id,kind:'memory'}:null;
+    const parent=parentId?this.displayed.get(parentId):undefined;
+    const manual=!!parent&&parent.memoryChildren.includes(id);
+    const related=!!parent&&parent.related.some(target=>target.id===id);
+    const relation:CardRelationKey|null=!parent?null:manual?{parentId:parent.id,childId:id,kind:'memory'}
+      :related?{parentId:parent.id,childId:id,kind:'related'}:null;
     item.dataset.memoryId=id;
     this.bindCard(row,id,card.kind,relation);
     list.append(item);
-    if(card.children.length||card.related.length){
+    if(card.children.length){
       this.branch(item,toggle,card.title,this.collapsed,id,children=>{
-        const rows=[
-          ...card.children.map(child=>({card:this.displayed.get(child)!,related:false})),
-          ...card.related.map(target=>({card:target,related:true})),
-        ].map(entry=>({...entry,title:entry.card.title,kind:entry.card.kind}));
-        for(const {card:child,related} of sortTreeRows(rows,this.sort)){
-          if(related)this.appendRelated(children,card,child);
-          else this.appendCard(children,child.id,id);
-        }
+        const rows=card.children.map(child=>this.displayed.get(child)!).filter(Boolean);
+        for(const child of sortTreeRows(rows,this.sort))this.appendCard(children,child.id,id);
       });
     }
   }
@@ -206,7 +237,6 @@ export class CardRelationsPanel {
   private appendRelated(list:HTMLUListElement|DocumentFragment,card:MemoryTreeCard,target:MemoryTreeLink){
     const {item,row,label}=this.makeRow(target.title,target.kind);
     item.classList.add('memory-related');
-    // 关联卡片保留目录树同款 L/T 图标，再加一个 ↗ 表示只是关联、不是子级。
     const badge=label.querySelector<HTMLElement>('.tree-type');
     if(badge){
       const arrow=document.createElement('span');arrow.className='relation-link-badge';arrow.textContent='↗';arrow.title=t('关联卡片（只用于跳转）');arrow.setAttribute('aria-hidden','true');
@@ -284,11 +314,20 @@ export class CardRelationsPanel {
     else if(row.bottom>bounds.bottom)this.listViewport.scrollTop+=row.bottom-bounds.bottom;
   }
 
-  openPicker(id:string,kind:'related'|'memory'='related'){
-    this.picker.setAttribute('aria-label',t(kind==='memory'?'关联检测子卡片':'关联卡片'));
-    this.input.value='';this.results.replaceChildren();
+  openPicker(id:string,kind:'related'|'memory'='related',onPick?:(targetId:string)=>void){
+    this.picker.setAttribute('aria-label',t(kind==='memory'?'先修检测子卡片':'关联卡片'));
+    this.input.value='';
+    this.confirm.onclick=()=>{
+      const candidate=this.candidates[this.activeResult];
+      if(!candidate)return;
+      this.picker.close();
+      if(onPick)onPick(candidate.id);else this.actions.add(id,candidate.id,kind);
+    };
     const search=()=>{
       clearTimeout(this.searchTimer);
+      this.results.replaceChildren();
+      this.candidates=[];
+      this.selectResult(-1);
       const version=++this.searchVersion;
       this.searchTimer=setTimeout(()=>void this.search(id,version,kind),120);
     };
@@ -297,14 +336,19 @@ export class CardRelationsPanel {
       if(event.isComposing)return;
       const rows=[...this.results.querySelectorAll<HTMLButtonElement>('button')];
       if(!rows.length)return;
-      if(event.key==='Enter'){event.preventDefault();rows[this.activeResult]?.click();return;}
+      if(event.key==='Enter'){event.preventDefault();return;}
       if(!['ArrowUp','ArrowDown'].includes(event.key))return;
       event.preventDefault();
-      this.activeResult=Math.max(0,Math.min(rows.length-1,this.activeResult+(event.key==='ArrowDown'?1:-1)));
-      rows.forEach((row,index)=>row.classList.toggle('is-active',index===this.activeResult));
+      this.selectResult(Math.max(0,Math.min(rows.length-1,this.activeResult+(event.key==='ArrowDown'?1:-1))));
       rows[this.activeResult].scrollIntoView({block:'nearest'});
     };
     this.picker.showModal();this.input.focus();search();
+  }
+
+  private selectResult(index:number){
+    this.activeResult=index;
+    this.confirm.disabled=index<0;
+    [...this.results.querySelectorAll('button')].forEach((row,i)=>row.classList.toggle('is-active',i===index));
   }
 
   private async search(id:string,version:number,kind:'related'|'memory'){
@@ -312,13 +356,14 @@ export class CardRelationsPanel {
       const cards=await window.reading.request<CardRelationCandidate[]>(kind==='memory'?'searchPrerequisites':'searchRelatedCards',{id,query:this.input.value});
       if(!this.picker.open||version!==this.searchVersion)return;
       this.results.replaceChildren();
-      this.activeResult=cards.length?0:-1;
+      this.candidates=cards;
       for(const [index,card] of cards.entries()){
         const row=document.createElement('button');row.type='button';row.textContent=card.path;
-        row.classList.toggle('is-active',index===0);
-        row.onclick=()=>{this.picker.close();this.actions.add(id,card.id,kind);};
+        row.onclick=()=>this.selectResult(index);
+        row.ondblclick=()=>this.actions.open(card.id);
         this.results.append(row);
       }
+      this.selectResult(cards.length?0:-1);
       if(!cards.length)this.results.textContent=t('没有匹配的卡片');
     }catch(error){
       if(this.picker.open&&version===this.searchVersion)this.actions.error(String(error));

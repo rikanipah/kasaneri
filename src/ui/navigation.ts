@@ -1,4 +1,3 @@
-// 界面导航历史（Ctrl+Alt+←/→ 在打开过的卡片之间前后跳，不猜测下一张）。
 export interface NavigationHistory {
   record(id: string, currentId: string | null | undefined): void;
   back(openCard: (id: string) => Promise<void>): Promise<boolean>;

@@ -10,12 +10,6 @@ export function normalizePeers(input:unknown):SyncPeer[]{
     .filter(peer=>peer.address);
 }
 
-/**
- * 列出本机可用于同步的地址。
- * - 局域网 IPv4（192.168/10/172.16）；
- * - Tailscale 地址（100.64.0.0/10，跨网络时用它）；
- * - 回环地址不列（对方连不上）。
- */
 export function localAddresses():Array<{address:string;kind:string}>{
   const result:Array<{address:string;kind:string}>=[];const interfaces=networkInterfaces();
   for(const [name,entries] of Object.entries(interfaces)){
@@ -29,22 +23,27 @@ export function localAddresses():Array<{address:string;kind:string}>{
 }
 
 export function syncPeerPost(base:string, passphrase:string){
-  const origin=/^https?:\/\//i.test(base)?base.replace(/\/+$/,''):'http://'+base.replace(/\/+$/,'');
+  const origin=/^https?:\/\//.test(base)?base.replace(/\/+$/,''):'http://'+base.replace(/\/+$/,'');
   let protocol:'current'|'legacy'|undefined;
   return async(path:string,body:unknown,signal?:AbortSignal)=>{
     const text=JSON.stringify(body);
-    const deadline=signal??AbortSignal.timeout(path==='/sync/ping'?5000:30000);
+    const deadline=signal??AbortSignal.timeout(path==='/sync/ping'?10000:45000);
     const send=(headers:Record<string,string>)=>fetch(origin+path,{method:'POST',
       headers:{'content-type':'application/json',...headers},body:text,signal:deadline,redirect:'error'});
     const legacyHeaders:Record<string,string>=passphrase?{'x-sync-token':syncToken(passphrase,'POST',path,text)}:{};
-    let response=await send(protocol==='legacy'?legacyHeaders:signedSyncHeaders(passphrase,'POST',path,text));
+    let response:Response;
+    try{
+      response=await send(protocol==='legacy'?legacyHeaders:signedSyncHeaders(passphrase,'POST',path,text));
+    }catch(error){
+      throw Object.assign(error instanceof Error?error:Error(String(error)),{path});
+    }
     if(response.headers.get(SYNC_PROTOCOL_HEADER)==='2')protocol='current';
     if(protocol===undefined&&response.status===401){
       await response.body?.cancel();
       response=await send(legacyHeaders);
       if(response.ok)protocol='legacy';
     }
-    if(!response.ok)throw Object.assign(Error(path+' → HTTP '+response.status),{status:response.status});
+    if(!response.ok)throw Object.assign(Error(path+' → HTTP '+response.status),{status:response.status,path});
     return response.json();
   };
 }

@@ -19,7 +19,6 @@ export type ContentVersion={
   nodeId:string;
   parents:string[];
   value:CardContent|null;
-  /** 版本首次入库时间（毫秒）。不参与版本编号，只用于合并时挑选较新的版本。 */
   createdAt?:number;
 };
 
@@ -45,26 +44,55 @@ export function validateContentVersion(version:ContentVersion):void{
   if(anchor!==null&&(!anchor||![anchor.quote,anchor.prefix,anchor.suffix].every(text=>typeof text==='string')||
       (anchor.start!==undefined&&!Number.isSafeInteger(anchor.start))||
       (anchor.section!==undefined&&!['question','answer'].includes(anchor.section))||
-      (anchor.highlight!==undefined&&!['extract','cloze','topic'].includes(anchor.highlight)))){
-    throw Error(t('收到无效的摘录锚点。'));
+      (anchor.highlight!==undefined&&!['extract','cloze','topic'].includes(anchor.highlight))||
+      (anchor.stamp!==undefined&&typeof anchor.stamp!=='string')||
+      (anchor.ranges!==undefined&&(!Array.isArray(anchor.ranges)||anchor.ranges.some(range=>
+        !range||!Number.isSafeInteger(range.start)||!Number.isSafeInteger(range.end)||range.start<0||range.end<range.start))))){
+    throw Error(t('收到无效的提取锚点。'));
   }
 }
 
-function normalizeContent(value:CardContent|null):CardContent|null{
+function sanitizeContent(value:CardContent|null):CardContent|null{
   if(!value)return null;
   const anchor=value.anchor;
   return {
     kind:value.kind,parentId:value.parentId,sourceId:value.sourceId,title:value.title,content:value.content,
     answer:value.answer,position:value.position,priority:value.priority,
     anchor:anchor?{quote:anchor.quote,prefix:anchor.prefix,suffix:anchor.suffix,
-      start:anchor.start,section:anchor.section,highlight:anchor.highlight}:null,
+      start:anchor.start,section:anchor.section,highlight:anchor.highlight,
+      ...(Array.isArray(anchor.ranges)&&anchor.ranges.length?{ranges:anchor.ranges.map(range=>({start:range.start,end:range.end}))}:{}),
+      ...(typeof anchor.stamp==='string'&&anchor.stamp?{stamp:anchor.stamp}:{}),
+    }:null,
   };
+}
+
+function normalizeContent(value:CardContent|null,withRanges=true):CardContent|null{
+  const content=sanitizeContent(value);
+  if(!content)return null;
+  const anchor=content.anchor;
+  if(!anchor)return content;
+  const core={quote:anchor.quote,prefix:anchor.prefix,suffix:anchor.suffix,
+    start:anchor.start,section:anchor.section,highlight:anchor.highlight};
+  const ranges=withRanges&&Array.isArray(anchor.ranges)&&anchor.ranges.length
+    ?anchor.ranges.map(range=>({start:range.start,end:range.end})):null;
+  return {...content,anchor:ranges?{...core,ranges}:core};
+}
+
+function versionId(nodeId:string,orderedParents:readonly string[],value:CardContent|null,withRanges:boolean):string{
+  return createHash('sha256')
+    .update(JSON.stringify(['ir-card-content-v1',nodeId,orderedParents,normalizeContent(value,withRanges)]))
+    .digest('hex');
+}
+
+export function contentVersionCandidates(nodeId:string,parents:readonly string[],value:CardContent|null):string[]{
+  const orderedParents=[...new Set(parents)].sort();
+  return [...new Set([versionId(nodeId,orderedParents,value,true),versionId(nodeId,orderedParents,value,false)])];
 }
 
 export function makeContentVersion(nodeId:string,parents:readonly string[],value:CardContent|null,createdAt?:number):ContentVersion{
   const orderedParents=[...new Set(parents)].sort();
-  const content=normalizeContent(value);
-  const id=createHash('sha256').update(JSON.stringify(['ir-card-content-v1',nodeId,orderedParents,content])).digest('hex');
+  const content=sanitizeContent(value);
+  const id=versionId(nodeId,orderedParents,value,true);
   return createdAt===undefined?{id,nodeId,parents:orderedParents,value:content}:{id,nodeId,parents:orderedParents,value:content,createdAt};
 }
 
@@ -73,8 +101,9 @@ export function inspectContentVersions(nodeId:string,versions:readonly ContentVe
   const superseded=new Set<string>();
   for(const version of versions){
     const expected=makeContentVersion(nodeId,version.parents,version.value,version.createdAt);
-    if(version.nodeId!==nodeId||version.id!==expected.id)throw Error(t('卡片版本与校验值不一致。'));
-    known.set(version.id,expected);
+    if(version.nodeId!==nodeId||!contentVersionCandidates(nodeId,version.parents,version.value).includes(version.id))
+      throw Error(t('卡片版本与校验值不一致。'));
+    known.set(version.id,expected.id===version.id?expected:{...expected,id:version.id});
     for(const parent of expected.parents)superseded.add(parent);
   }
   const missing=[...superseded].filter(id=>!known.has(id)).sort();
@@ -82,8 +111,6 @@ export function inspectContentVersions(nodeId:string,versions:readonly ContentVe
   return {missing,heads};
 }
 
-// Anki 式自动合并。本机没有未推送改动、远端却送来分叉版本时，取较新的那一版（createdAt 大者，
-// 相同则版本号大者），把分叉头一起记为父版本。两边都用同一规则，得到同一个合并版本，下一轮自然收敛。
 export function mergeContentVersions(nodeId:string,heads:readonly ContentVersion[]):ContentVersion{
   if(heads.length<2)throw Error(t('合并至少需要两个卡片版本。'));
   const newest=[...heads].sort((a,b)=>(b.createdAt??0)-(a.createdAt??0)||b.id.localeCompare(a.id))[0];

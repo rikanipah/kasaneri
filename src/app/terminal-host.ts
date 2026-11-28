@@ -22,7 +22,6 @@ function terminalCommand(choice:unknown):string{
   const systemRoot=process.env.SystemRoot||'C:\\Windows';
   if(shell==='powershell')return join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
   if(shell==='pwsh'||shell==='bash')return 'pwsh.exe';
-  // ConPTY needs an absolute cmd.exe path when the application starts with a different working directory.
   return process.env.ComSpec||join(systemRoot,'System32','cmd.exe');
 }
 

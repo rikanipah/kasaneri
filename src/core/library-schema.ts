@@ -1,1 +1,1 @@
-export const LIBRARY_SCHEMA_VERSION = 19;
+export const LIBRARY_SCHEMA_VERSION = 25;

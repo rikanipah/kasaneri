@@ -126,11 +126,6 @@ export function applySyncDecisions(repository:Repository,values:unknown):{applie
   return {applied,errors:[...new Set(errors)]};
 }
 
-/**
- * 2026-11-21：排程冲突只有在「本机当前排程仍是双方之一」时才能应用。
- * 卡片在那之后又复习/改过（两边都已过期）时，记录永远不可能生效，属于陈旧记录：
- * 保留在列表里只会让人点了报错，应当在同步时归档到 conflicts/resolved/。
- */
 export function isObsoleteConflict(repository:Repository,conflict:SyncConflict):boolean{
   const incoming=conflict?.incoming,local=conflict?.local;
   if(!incoming||!local||incoming.kind!==local.kind)return false;
@@ -138,7 +133,6 @@ export function isObsoleteConflict(repository:Repository,conflict:SyncConflict):
   if(!nodeId)return false;
   const at=Number(conflict.opAt||(conflict as unknown as {at?:number}).at||0);
 
-  // ① 排程冲突：本机还停在某一侧就仍然可用，否则看卡片是否在冲突之后又更新过。
   if(incoming.kind==='schedule'){
     const current=readSchedule(repository,nodeId);
     if(!current)return false;
@@ -148,7 +142,6 @@ export function isObsoleteConflict(repository:Repository,conflict:SyncConflict):
     return latestCardActivity(repository,nodeId)>at;
   }
 
-  // ② 评分冲突：只有本机当前状态正好是某一边时才能覆盖（和 applySelection 的判定一致）。
   if(incoming.kind==='fsrs'){
     const row=repository.query('SELECT state,due_at,stage FROM review_cards WHERE node_id=?').get(nodeId);
     if(!row)return false;
@@ -161,7 +154,6 @@ export function isObsoleteConflict(repository:Repository,conflict:SyncConflict):
     return latestCardActivity(repository,nodeId)>at;
   }
 
-  // ③ 阅读冲突：同上，按 reading_state 的五个字段比对。
   if(incoming.kind==='reading'){
     const row=repository.query('SELECT due_at,interval_ms,reps,last_read_at,enabled FROM reading_state WHERE node_id=?').get(nodeId);
     if(!row)return false;
@@ -176,7 +168,6 @@ export function isObsoleteConflict(repository:Repository,conflict:SyncConflict):
   return false;
 }
 
-/** 这张卡最近一次复习/阅读的时间；用来判断冲突记录是否已被后续操作覆盖。 */
 function latestCardActivity(repository:Repository,nodeId:string):number{
   let review=0,reading=0;
   try{

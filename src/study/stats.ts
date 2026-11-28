@@ -4,7 +4,7 @@ import type {Repository} from '../data/database';
 import type {DeckProfiles} from '../folders/decks';
 import type {StudySettings,ReviewSettings} from '../core/settings';
 import type {DailySlots} from './quota';
-import {dayStartMs,deckChain} from './quota';
+import {dayStartMs} from './quota';
 import {deckScope,inDeck,unlocked} from './queue';
 import {validRecall} from './optimizer';
 import {profileKey} from '../folders/decks';
@@ -14,24 +14,17 @@ import {parseSchedule,studyChangeSession,type Schedule} from '../sync/study-chan
 type Row=Record<string,any>;
 type Scheduler=Awaited<ReturnType<typeof DefaultScheduler>>;
 
-/** 计数与统计要用的 service 依赖（不带会话，纯读）。 */
 export interface StatsContext{
   repository:Repository;
   profiles:DeckProfiles;
   settings:StudySettings;
   now():number;
-  /** 学习提前限制（毫秒），红色计数要用。 */
   learnAheadMs():number;
-  /** 先修锁定的卡片 id json 数组。 */
   blockedJson():string;
-  /** review_cards 一行 → 调度器卡片（卡片信息/遗忘曲线要用）。 */
   card(row:Row):any;
   schedulerForDeck(folderId:string|null):{chrono:{difference(a:Date,b:Date):number};model:{forgettingCurve(card:any,elapsed:number):number}};
-  /** 先修关系（卡片信息面板）。 */
   prerequisites(id:string):PrerequisiteState;
-  /** 累计重来次数。 */
   leechLapses(id:string):number;
-  /** 按指定复习参数现造调度器（工作量模拟要按 0.85/0.9/0.95 各造一次）。 */
   schedulerFor(settings:ReviewSettings):Promise<Scheduler>;
 }
 
@@ -41,10 +34,6 @@ export interface CountsSnapshot{
   direct:Map<string,DailySlots>;
 }
 
-/**
- * 各牌组的 red/green 计数（含父牌组汇总）＋全局总数＋每个牌组的直接计数。
- * 结果不缓存，缓存（15 秒）留在 service 里，因为它还要跟 invalidate() 联动。
- */
 export function computeCounts(context:StatsContext):CountsSnapshot{
   const {repository,profiles}=context;
   const now=context.now();
@@ -72,14 +61,13 @@ export function computeCounts(context:StatsContext):CountsSnapshot{
   return {value:result,total,direct};
 }
 
-/**
- * 这个牌组今天还能出多少（把子牌组也算进来，再被额度与祖先牌组额度夹住）。
- * `direct` 来自 computeCounts()，所以调用前要先跑过 counts()。
- */
-export function availableToday(context:StatsContext,slots:Map<string|null,DailySlots>,
-  direct:Map<string,DailySlots>,folderId:string|null):DailySlots{
+export function availableByFolder(context:StatsContext,slots:Map<string|null,DailySlots>,
+  direct:Map<string,DailySlots>):Map<string|null,DailySlots>{
   const profiles=context.profiles,children=new Map<string|null,string[]>();
-  if(!slots.has(folderId))return {new:0,review:0,reading:0};
+  const available=new Map<string|null,DailySlots>();
+  const cap=(count:DailySlots,limit:DailySlots):DailySlots=>({
+    new:Math.min(count.new,limit.new),review:Math.min(count.review,limit.review),reading:Math.min(count.reading,limit.reading),
+  });
   for(const folder of profiles.folders.values()){
     const parent=folder.parentId&&profiles.folders.has(folder.parentId)?folder.parentId:null;
     const siblings=children.get(parent)||[];
@@ -91,15 +79,21 @@ export function availableToday(context:StatsContext,slots:Map<string|null,DailyS
     for(const child of children.get(id)||[]){
       const count=collect(child);fresh+=count.new;review+=count.review;reading+=count.reading;
     }
-    const remaining=slots.get(id)!;
-    return {new:Math.min(fresh,remaining.new),review:Math.min(review,remaining.review),reading:Math.min(reading,remaining.reading)};
+    const count=cap({new:fresh,review,reading},slots.get(id)!);
+    available.set(id,count);
+    return count;
   };
-  const total=collect(folderId);
-  for(const ancestor of deckChain(profiles,folderId).slice(1)){
-    const remaining=slots.get(ancestor)!;
-    total.new=Math.min(total.new,remaining.new);total.review=Math.min(total.review,remaining.review);total.reading=Math.min(total.reading,remaining.reading);
-  }
-  return total;
+  const applyAncestorLimits=(id:string|null,limit?:DailySlots)=>{
+    for(const child of children.get(id)||[]){
+      const count=available.get(child)!;
+      const bounded=limit?cap(count,limit):count;
+      available.set(child,bounded);
+      applyAncestorLimits(child,bounded);
+    }
+  };
+  collect(null);
+  applyAncestorLimits(null);
+  return available;
 }
 
 export function scheduleEventLabel(before:Schedule,after:Schedule,details:{action?:string},everReviewed:boolean):string{
@@ -111,7 +105,6 @@ if(details?.action==='tags'){
 const reviewBefore=Number(before.review?.enabled||0),reviewAfter=Number(after.review?.enabled||0);
 const readBefore=Number(before.reading.enabled||0),readAfter=Number(after.reading.enabled||0);
 if(reviewBefore&&!reviewAfter&&readAfter)return t('待办暂停');
-// 卡片加入复习后会被重置成新卡（state 里 reps 归零），所以用「这张卡有没有复习记录」判断
 if(!reviewBefore&&reviewAfter)return everReviewed?t('返回复习'):t('加入复习');
 if(readBefore&&!readAfter)return t('暂停待办');
 if(!readBefore&&readAfter)return t('恢复待办');
@@ -123,8 +116,6 @@ export function cardInfo(context:StatsContext,input:{id:string;offset?:number;ho
   const r=context.repository.query('SELECT * FROM review_cards WHERE node_id=?').get(node.id) as Row|undefined;
   const push=context.repository.query('SELECT * FROM reading_state WHERE node_id=?').get(node.id),profile=context.profiles.resolve(node.folderId),now=context.now();
   const offset=Math.max(0,Math.floor(Number(input.offset)||0)),horizon=Math.max(1,Math.min(36500,Number(input.horizon)||180));
-  // 复习记录里也带上排程事件（待办暂停 / 返回复习 / 搁置 / 留存判定这些），
-  // 它们没有评价，评价列留空；真正的复习记录仍然来自 review_log。
   const eventFilter=`node_id=? AND session_id=? AND kind='schedule'
     AND json_extract(json_extract(after_state,'$.details'),'$.action') IN ('queue','tags')`;
   const total=Number(context.repository.query(`SELECT
@@ -144,14 +135,13 @@ export function cardInfo(context:StatsContext,input:{id:string;offset?:number;ho
     if(String(row.source)==='event'){
       let label=t('排程变更');
       try{label=scheduleEventLabel(parseSchedule(String(row.before_state)),parseSchedule(String(row.after_state)),
-        JSON.parse(String(row.details||'{}')),everReviewed);}catch{/* 老数据格式不对就退回默认文字 */}
+        JSON.parse(String(row.details||'{}')),everReviewed);}catch{}
       return {id:String(row.id),at:Number(row.at),kind:'event' as const,label,rating:null,intervalDays:null,type:null,
         stability:null,difficulty:null,elapsedDays:null,seconds:null,undone:!!row.undone_at};
     }
     const details=JSON.parse(String(row.details)),after=JSON.parse(String(row.after_state)),before=JSON.parse(String(row.before_state));
     const original=details.anki,ivl=original?.ivl;
-    return {id:String(row.id),at:Number(row.reviewed_at),kind:'review' as const,label:null,rating:Number(row.rating),intervalDays:original?(ivl<0?-ivl/86400:ivl):(after?.scheduledDays??null),
-      // 复习类型（0 新卡 / 1 学习 / 2 复习 / 3 重新学习），供 Anki 式历史表显示
+    return {id:String(row.id),at:Number(row.at),kind:'review' as const,label:null,rating:Number(row.rating),intervalDays:original?(ivl<0?-ivl/86400:ivl):(after?.scheduledDays??null),
 type:typeof before?.state==='number'?before.state:(typeof original?.type==='number'?original.type:null),
 stability:after?.stability??null,difficulty:after?.difficulty??null,elapsedDays:after?.lastReviewAt&&before?.lastReviewAt?(new Date(after.lastReviewAt).getTime()-new Date(before.lastReviewAt).getTime())/86400000:null,
       seconds:original?Number(original.time||0)/1000:details.durationMs===undefined?null:details.durationMs/1000,undone:!!row.undone_at};
@@ -163,8 +153,6 @@ stability:after?.stability??null,difficulty:after?.difficulty??null,elapsedDays:
       const probability=Math.max(0,Math.min(1,scheduler.model.forgettingCurve(card,elapsed)));curve.push({days,probability});}
     retrievability=curve[0].probability;
   }
-  // 参照 Anki「卡片信息」补齐字段——有效复习次数、首次/最近复习、当前间隔、
-  // 总用时与平均用时（Anki 的 total/average time），供卡片信息面板复现。
   const aggregate=context.repository.query(`SELECT MIN(CASE WHEN undone_at IS NULL THEN reviewed_at END) AS firstReview,
       MAX(CASE WHEN undone_at IS NULL THEN reviewed_at END) AS lastReview,
       SUM(CASE WHEN undone_at IS NULL THEN 1 ELSE 0 END) AS live
@@ -183,6 +171,8 @@ stability:after?.stability??null,difficulty:after?.difficulty??null,elapsedDays:
     tags:context.repository.query('SELECT tag FROM node_tags WHERE node_id=? ORDER BY tag').all(node.id).map(row=>String(row.tag)),
     leechCount:context.leechLapses(node.id),
     settings:profile,reviewEnabled:node.kind==='cloze'&&!!r?.enabled,pushEnabled:!!push?.enabled,dueAt:r?.due_at??null,pushDueAt:push?.due_at??null,
+    priority:node.priority??null,pushReps:push?.reps??null,pushIntervalMs:push?.interval_ms??null,
+    pushLastReadAt:push?.last_read_at??null,
     state,createdAt:context.repository.query('SELECT created_at FROM nodes WHERE id=?').get(node.id)?.created_at,
     updatedAt:context.repository.query('SELECT updated_at FROM nodes WHERE id=?').get(node.id)?.updated_at,
     reviewCount:liveCount,firstReviewAt:aggregate.firstReview?Number(aggregate.firstReview):null,
@@ -207,14 +197,8 @@ export function statistics(context:StatsContext,input:{folderId?:string;days?:nu
   const daily=context.repository.query(`SELECT date(l.reviewed_at/1000,'unixepoch','localtime') day,count(*) answers,SUM(CASE WHEN l.rating=1 THEN 1 ELSE 0 END) forgot
     FROM review_log l JOIN nodes n ON n.id=l.node_id WHERE ${scope} AND l.undone_at IS NULL AND l.reviewed_at>=? GROUP BY day ORDER BY day`).all(...args,from);
   const ratings=context.repository.query(`SELECT l.rating,count(*) count FROM review_log l JOIN nodes n ON n.id=l.node_id WHERE ${scope} AND l.undone_at IS NULL AND l.reviewed_at>=? GROUP BY rating`).all(...args,from);
-  // 2026-11-19：到期预测只算复习卡（stage=2），与 Anki 的 Future Due 图口径一致；
-  // 学习中的卡（含跨日学习）不在这张图里，它们属于「今日」的红色计数。
   const forecast=context.repository.query(`SELECT date(MAX(r.due_at,?)/1000,'unixepoch','localtime') day,count(*) count FROM review_cards r JOIN nodes n ON n.id=r.node_id
     WHERE ${scope} AND n.kind='cloze' AND n.study_ready=1 AND r.enabled=1 AND r.stage=2 AND r.due_at<=? GROUP BY day ORDER BY day`).all(now,...args,now+3650*86400000);
-  //   · 复习间隔分布 / 记忆稳定期分布 / 难度分布（来自卡片当前 FSRS 状态）
-  //   · 回答按钮分布、逐小时分析（来自 review_log）
-  //   · 每日新增卡片（nodes.created_at）
-  // 日历热力图、日程表这类依赖 Anki 专有概念的图不做（用户确认它们在我们语义下没有意义）。
   const bucketsOf=(value:number,edges:number[])=>edges.findIndex(edge=>value<edge);
   const intervalEdges=[1,3,7,14,30,90,180,365,Infinity];
   const intervalLabels=[t('<1 天'),t('1–3 天'),t('3–7 天'),t('7–14 天'),t('14–30 天'),t('30–90 天'),t('90–180 天'),t('180–365 天'),t('>365 天')];
@@ -243,8 +227,6 @@ export function statistics(context:StatsContext,input:{folderId?:string;days?:nu
   const addedRows=context.repository.query(`SELECT date(n.created_at/1000,'unixepoch','localtime') day,count(*) count
     FROM nodes n WHERE ${scope} AND n.created_at>=? GROUP BY day ORDER BY day`).all(...args,from) as Array<{day:string;count:number}>;
   const studiedDays=new Set((daily as Array<{day:string}>).map(row=>String(row.day))).size;
-  // 2026-11-19：今日复习量按 Anki 的口径分开——复习卡（答题前 state=2）算「复习」，
-  // 新卡/学习/重学（state=0/1/3）算「学习」，两者不混在一起。
   const todayStart=dayStartMs(now,context.settings.dayStartHour);
   const todayRows=context.repository.query(`SELECT json_extract(l.before_state,'$.state') stage,count(*) count
     FROM review_log l JOIN nodes n ON n.id=l.node_id WHERE ${scope} AND l.undone_at IS NULL AND l.reviewed_at>=?
@@ -321,7 +303,6 @@ export async function simulateWorkload(context:StatsContext,folderId:string|null
       const local=countsByFolder.get(deckId);
       const ratings=local&&total(local)>=50?local:overall;
       const ratingCount=total(ratings);
-      // Reuse each card's deterministic sequence in all retention scenarios.
       let seed=2166136261;
       for(const char of String(row.id))seed=Math.imul(seed^char.charCodeAt(0),16777619);
       while(at<now+days*day){

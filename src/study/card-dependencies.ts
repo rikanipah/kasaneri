@@ -2,27 +2,14 @@ import { t } from '../core/i18n';
 import type {Repository} from '../data/database';
 import type {DependencyOverride} from '../core/model';
 
-interface Rule {prerequisiteId:string;dependentId:string;inherited:number;mode:DependencyOverride}
+interface Rule {prerequisiteId:string;dependentId:string;mode:DependencyOverride}
 
-const rulesSql=`
-  SELECT r.child_id AS prerequisiteId,r.parent_id AS dependentId,1 AS inherited,o.mode
-  FROM card_relations r LEFT JOIN card_dependency_overrides o
-    ON o.prerequisite_id=r.child_id AND o.dependent_id=r.parent_id
-  WHERE r.kind='memory'
-  UNION ALL
-  SELECT o.prerequisite_id,o.dependent_id,0,o.mode FROM card_dependency_overrides o
-  WHERE o.mode='require' AND NOT EXISTS(
-    SELECT 1 FROM card_relations r WHERE r.child_id=o.prerequisite_id AND r.parent_id=o.dependent_id AND r.kind='memory'
-  )`;
-const activeCards=`
-  FROM rules
-  JOIN nodes prerequisite ON prerequisite.id=rules.prerequisiteId AND prerequisite.kind='cloze' AND prerequisite.deleted_at IS NULL
-  JOIN nodes dependent ON dependent.id=rules.dependentId AND dependent.kind='cloze' AND dependent.deleted_at IS NULL`;
+const liveCloze=(alias:string)=>`EXISTS(SELECT 1 FROM nodes ${alias} WHERE ${alias}.id=o.${alias==='p'?'prerequisite_id':'dependent_id'}
+  AND ${alias}.kind='cloze' AND ${alias}.deleted_at IS NULL)`;
 
 export class CardDependencies {
   private readonly masteryReps:(id:string)=>number;
   constructor(private readonly repository:Repository,masteryReps?:(id:string)=>number){
-    // 没传就按全局设置（测试/独立使用）；StudyService 会按卡片所属牌组解析。
     this.masteryReps=masteryReps??(()=>{
       const settings=repository.getSetting('studySettings') as {masteryReps?:unknown}|null;
       const value=Number(settings?.masteryReps);
@@ -30,22 +17,25 @@ export class CardDependencies {
     });
   }
 
-  memoryPrerequisites(id:string):string[]{
+  prerequisites(id:string):string[]{
     return this.repository.query(`
-      WITH rules AS (${rulesSql})
-      SELECT prerequisiteId ${activeCards} WHERE dependent.id=? AND inherited=1 AND mode IS NOT 'ignore'
+      SELECT o.prerequisite_id AS prerequisiteId
+      FROM card_dependency_overrides o
+      WHERE o.mode='require' AND o.dependent_id=? AND ${liveCloze('p')} AND ${liveCloze('d')}
     `).all(id).map(row=>String(row.prerequisiteId));
   }
 
   list(id:string){
     const rows=this.repository.query(`
-      WITH rules AS (${rulesSql})
-      SELECT rules.*,prerequisite.title ${activeCards}
-      WHERE dependent.id=? ORDER BY prerequisite.title COLLATE NOCASE,prerequisite.id
+      SELECT o.prerequisite_id AS prerequisiteId,o.dependent_id AS dependentId,o.mode,prerequisite.title
+      FROM card_dependency_overrides o
+      JOIN nodes prerequisite ON prerequisite.id=o.prerequisite_id
+      WHERE o.mode='require' AND o.dependent_id=? AND ${liveCloze('p')} AND ${liveCloze('d')}
+      ORDER BY prerequisite.title COLLATE NOCASE,o.prerequisite_id
     `).all(id) as unknown as Array<Rule&{title:string}>;
-    return rows.map(({prerequisiteId,title,inherited,mode})=>{
+    return rows.map(({prerequisiteId,title,mode})=>{
       const rating=this.effectiveRating(prerequisiteId);
-      return {id:prerequisiteId,title,inherited:!!inherited,mode,mastered:this.mastered(prerequisiteId),rating};
+      return {id:prerequisiteId,title,mode,mastered:this.mastered(prerequisiteId),rating};
     });
   }
 
@@ -57,13 +47,10 @@ export class CardDependencies {
       const endpoints=this.repository.query("SELECT count(*) AS n FROM nodes WHERE id IN (?,?) AND kind='cloze' AND deleted_at IS NULL")
         .get(dependentId,prerequisiteId);
       if(endpoints?.n!==2)throw Error(t('先修关系只适用于检测卡片。'));
-      if(expected!==undefined||mode==='ignore'){
-        const rule=this.repository.query(`
-          WITH rules AS (${rulesSql})
-          SELECT mode,inherited FROM rules WHERE prerequisiteId=? AND dependentId=?
-        `).get(prerequisiteId,dependentId);
-        if((mode==='ignore'&&!rule?.inherited)||(expected!==undefined&&(rule?.mode??null)!==expected))
-          throw Error(t('先修设置已变化，请重新打开卡片信息。'));
+      if(expected!==undefined){
+        const rule=this.repository.query('SELECT mode FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=?')
+          .get(prerequisiteId,dependentId);
+        if((rule?.mode??null)!==expected)throw Error(t('先修设置已变化，请重新打开卡片信息。'));
       }
       if(mode===null){
         this.repository.query('DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=?')
@@ -80,11 +67,12 @@ export class CardDependencies {
 
   private formsCycle(prerequisiteId:string,dependentId:string):boolean{
     return !!this.repository.query(`
-      WITH RECURSIVE rules AS (${rulesSql}), descendants(id) AS (
-        SELECT dependentId FROM rules WHERE prerequisiteId=? AND dependentId=? AND mode IS NOT 'ignore'
+      WITH RECURSIVE edges(prerequisiteId,dependentId) AS (
+        SELECT prerequisite_id,dependent_id FROM card_dependency_overrides WHERE mode='require'
+      ), descendants(id) AS (
+        SELECT dependentId FROM edges WHERE prerequisiteId=? AND dependentId=?
         UNION
-        SELECT r.dependentId FROM rules r JOIN descendants d ON d.id=r.prerequisiteId
-        WHERE r.mode IS NOT 'ignore'
+        SELECT e.dependentId FROM edges e JOIN descendants d ON d.id=e.prerequisiteId
       )
       SELECT 1 FROM descendants WHERE id=? LIMIT 1
     `).get(prerequisiteId,dependentId,prerequisiteId);
@@ -92,8 +80,9 @@ export class CardDependencies {
 
   blocked():Set<string>{
     const edges=this.repository.query(`
-      WITH rules AS (${rulesSql})
-      SELECT prerequisiteId,dependentId ${activeCards} WHERE mode IS NOT 'ignore'
+      SELECT o.prerequisite_id AS prerequisiteId,o.dependent_id AS dependentId
+      FROM card_dependency_overrides o
+      WHERE o.mode='require' AND ${liveCloze('p')} AND ${liveCloze('d')}
     `).all() as unknown as Array<Pick<Rule,'prerequisiteId'|'dependentId'>>;
     const downstream=new Map<string,string[]>();
     for(const edge of edges){
@@ -104,12 +93,10 @@ export class CardDependencies {
     for(const [id,children] of downstream){
       if(!this.mastered(id))for(const child of children)blocked.add(child);
     }
-    // 已锁的先修仍会阻塞它的后续卡，即使它自己最近评价为良好。
     for(const id of blocked)for(const child of downstream.get(id)??[])blocked.add(child);
     return blocked;
   }
 
-  // 先修卡要连续 N 次（N=masteryReps）有效评价都达到「良好/简单」才算掌握。
   private mastered(id:string):boolean{
     const need=Math.max(1,Math.min(9,Math.round(this.masteryReps(id))));
     const latest=this.effective(id);
@@ -133,7 +120,6 @@ export class CardDependencies {
     `).get(id,card.state) as {rating:number;reviewed_at:number}|undefined;
     if(active)return {rating:Number(active.rating),at:Number(active.reviewed_at)};
 
-    // Anki 导入只保留历史评价，历史行没有排程快照；匹配导入排程的最近复习秒。
     const last=Date.parse(JSON.parse(card.state)?.lastReviewAt??'');
     if(!Number.isFinite(last))return null;
     const second=Math.floor(last/1000)*1000;

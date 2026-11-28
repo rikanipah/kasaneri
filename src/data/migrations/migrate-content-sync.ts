@@ -1,8 +1,5 @@
 import type {Repository} from '../database';
 
-// 卡片内容同步表原先在 ContentJournal 构造器里临时建，这里搬进正式迁移（schema 12）。
-// sync_content_versions.created_at 记录版本首次入库时间（毫秒）；Anki 式合并按它挑较新的版本，
-// 两边算出的赢家一致，合并结果才会收敛。
 export function migrateContentSync(repository:Repository):void{
   const db=repository.db;
   db.exec(`
@@ -36,14 +33,11 @@ export function migrateContentSync(repository:Repository):void{
       INSERT INTO sync_content_dirty SELECT old.id WHERE NOT EXISTS(SELECT 1 FROM sync_content_dirty WHERE node_id=old.id);
     END;
   `);
-  // 旧库（schema ≤11）的表已经由 ContentJournal 建过，只缺 created_at；按「现在」补齐，视为同一条基线。
   const versionColumns=repository.query('PRAGMA table_info(sync_content_versions)').all().map(row=>String(row.name));
   if(!versionColumns.includes('created_at')){
     db.exec(`ALTER TABLE sync_content_versions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
       UPDATE sync_content_versions SET created_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE created_at=0;`);
   }
-  // Anki 式合并要区分「本机版本」和「对端已确认的版本」。旧库没有这一列，补上并把当前内容视为已确认；
-  // 已经积压了分歧（多个 head）的节点保持 NULL，让它们继续作为冲突等用户选择，不静默合并掉。
   const localColumns=repository.query('PRAGMA table_info(sync_content_local)').all().map(row=>String(row.name));
   if(!localColumns.includes('applied_version_id')){
     db.exec(`ALTER TABLE sync_content_local ADD COLUMN applied_version_id TEXT REFERENCES sync_content_versions(version_id);

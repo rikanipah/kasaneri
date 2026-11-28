@@ -1,9 +1,16 @@
 import type { Anchor } from '../core/model';
 
-/**
- * 锚点：从正文里的一段文字，到「能不能在被编辑后找回它」的全部逻辑。
- * 2026-11-19 结构性收拢：从 core/card.ts 搬出来，和卡片正文渲染/管道分层无关的代码分家。
- */
+
+export type AnchorRange = { start: number; end: number };
+
+export function documentStamp(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return text.length.toString(36) + ':' + hash.toString(36);
+}
 
 export function makeAnchor(text: string, from: number, to: number, section?: Anchor['section']): Anchor {
   return {
@@ -11,47 +18,172 @@ export function makeAnchor(text: string, from: number, to: number, section?: Anc
     prefix: text.slice(Math.max(0, from - 40), from),
     suffix: text.slice(to, to + 40),
     start: from,
+    ranges: [{ start: from, end: to }],
+    stamp: documentStamp(text),
     ...(section ? { section } : {}),
   };
 }
 
-/**
- * 2026-11-19：正文被编辑后，把锚点区间按「改动的位置」搬到新文本上。
- * 规则：区间内删字就收缩、紧贴区间两端加字就扩张、整体被替换就覆盖新内容；
- * 区间被删光则返回 null（调用方据此把锚点丢掉）。
- */
-export function remapAnchor(oldText: string, newText: string, anchor: Anchor): Anchor | null {
-  if (!anchor.quote) return null;
-  if (oldText === newText) return anchor;
-  const start = anchor.start !== undefined && anchor.start >= 0 ? anchor.start : oldText.indexOf(anchor.quote);
-  if (start < 0 || start > oldText.length) return anchor;
-  const end = start + anchor.quote.length;
+export function anchorRanges(anchor: Anchor): AnchorRange[] {
+  const stored = anchor.ranges?.length
+    ? anchor.ranges
+    : [{ start: anchor.start ?? 0, end: (anchor.start ?? 0) + (anchor.quote?.length ?? 0) }];
+  const result: AnchorRange[] = [];
+  for (const range of stored) {
+    if (!Number.isFinite(range.start) || !Number.isFinite(range.end)) continue;
+    const start = Math.max(0, Math.floor(range.start));
+    const end = Math.max(start, Math.floor(range.end));
+    if (end > start) result.push({ start, end });
+  }
+  return result;
+}
+
+function splitLines(text: string): Array<{ start: number; text: string }> {
+  const lines: Array<{ start: number; text: string }> = [];
+  let start = 0;
+  for (let index = 0; index <= text.length; index++) {
+    if (index === text.length || text[index] === '\n') {
+      lines.push({ start, text: text.slice(start, index) });
+      start = index + 1;
+    }
+  }
+  return lines;
+}
+
+function buildCharMap(oldText: string, newText: string): Int32Array {
+  const map = new Int32Array(oldText.length).fill(-1);
+  if (oldText === newText) {
+    for (let index = 0; index < oldText.length; index++) map[index] = index;
+    return map;
+  }
+  const oldLines = splitLines(oldText), newLines = splitLines(newText);
+  if (oldLines.length > 400 || newLines.length > 400) {
+    mapBlock(map, oldText, 0, oldText.length, newText, 0, newText.length);
+    return map;
+  }
+  const rows = oldLines.length, columns = newLines.length;
+  const table = new Uint16Array((rows + 1) * (columns + 1));
+  for (let i = rows - 1; i >= 0; i--) {
+    for (let j = columns - 1; j >= 0; j--) {
+      table[i * (columns + 1) + j] = oldLines[i].text === newLines[j].text
+        ? table[(i + 1) * (columns + 1) + j + 1] + 1
+        : Math.max(table[(i + 1) * (columns + 1) + j], table[i * (columns + 1) + j + 1]);
+    }
+  }
+  let i = 0, j = 0;
+  let blockOldStart = 0, blockNewStart = 0;
+  const flushBlock = (oldLineIndex: number, newLineIndex: number) => {
+    const oldFrom = oldLines[blockOldStart]?.start ?? oldText.length;
+    const oldTo = oldLineIndex < oldLines.length ? oldLines[oldLineIndex].start : oldText.length;
+    const newFrom = newLines[blockNewStart]?.start ?? newText.length;
+    const newTo = newLineIndex < newLines.length ? newLines[newLineIndex].start : newText.length;
+    if (oldFrom !== oldTo || newFrom !== newTo) mapBlock(map, oldText, oldFrom, oldTo, newText, newFrom, newTo);
+  };
+  while (i < rows && j < columns) {
+    if (oldLines[i].text === newLines[j].text) {
+      flushBlock(i, j);
+      const from = oldLines[i].start, to = newLines[j].start;
+      for (let offset = 0; offset < oldLines[i].text.length; offset++) map[from + offset] = to + offset;
+      if (oldText[from + oldLines[i].text.length] === '\n' && newText[to + newLines[j].text.length] === '\n')
+        map[from + oldLines[i].text.length] = to + newLines[j].text.length;
+      i++; j++;
+      blockOldStart = i; blockNewStart = j;
+      continue;
+    }
+    if (table[(i + 1) * (columns + 1) + j] >= table[i * (columns + 1) + j + 1]) i++;
+    else j++;
+  }
+  flushBlock(rows, columns);
+  return map;
+}
+
+function mapBlock(map: Int32Array, oldText: string, oldFrom: number, oldTo: number, newText: string, newFrom: number, newTo: number): void {
+  const oldBlock = oldText.slice(oldFrom, oldTo), newBlock = newText.slice(newFrom, newTo);
+  const limit = Math.min(oldBlock.length, newBlock.length);
   let prefix = 0;
-  const maxPrefix = Math.min(oldText.length, newText.length);
-  while (prefix < maxPrefix && oldText[prefix] === newText[prefix]) prefix++;
+  while (prefix < limit && oldBlock[prefix] === newBlock[prefix]) prefix++;
   let suffix = 0;
-  const maxSuffix = Math.min(oldText.length - prefix, newText.length - prefix);
-  while (suffix < maxSuffix && oldText[oldText.length - 1 - suffix] === newText[newText.length - 1 - suffix]) suffix++;
-  const changeStart = prefix, changeEnd = oldText.length - suffix, delta = newText.length - oldText.length;
-  // 2026-11-20：改成「边界由用户拖棍决定」之后的规则——
-  //   起点：改动整体落在起点之前（含贴着起点插入）→ 跟着右移，新字算区间外；
-  //   终点：改动整体落在终点之前 → 跟着移；正好插在终点 → **不扩**（新字算区间外）；
-  //         跨过终点（把尾巴删了）→ 收到改动起点。
-  // 也就是说：只有删字会缩，插入永远不主动扩，扩缩由拖棍决定。
-  const nextStart = start >= changeEnd ? start + delta : (start >= changeStart ? changeStart : start);
-  let nextEnd: number;
-  if (changeStart >= end) nextEnd = end;
-  else if (changeEnd <= end) nextEnd = end + delta;
-  else nextEnd = changeStart;
-  const boundedStart = Math.max(0, Math.min(newText.length, nextStart));
-  const boundedEnd = Math.max(0, Math.min(newText.length, nextEnd));
-  if (boundedEnd <= boundedStart) return null;
-  const quote = newText.slice(boundedStart, boundedEnd);
+  while (suffix < limit - prefix && oldBlock[oldBlock.length - 1 - suffix] === newBlock[newBlock.length - 1 - suffix]) suffix++;
+  const unchanged = prefix + suffix;
+  const worthLcs = oldBlock.length + newBlock.length - 2 * unchanged > 0
+    && oldBlock.length * newBlock.length <= 4_000_000
+    && (unchanged === 0 || oldBlock.length > 2000 || newBlock.length > 2000);
+  if (worthLcs) {
+    const rows = oldBlock.length, columns = newBlock.length;
+    const table = new Uint32Array((rows + 1) * (columns + 1));
+    for (let i = rows - 1; i >= 0; i--)
+      for (let j = columns - 1; j >= 0; j--)
+        table[i * (columns + 1) + j] = oldBlock[i] === newBlock[j]
+          ? table[(i + 1) * (columns + 1) + j + 1] + 1
+          : Math.max(table[(i + 1) * (columns + 1) + j], table[i * (columns + 1) + j + 1]);
+    let i = 0, j = 0;
+    while (i < rows && j < columns) {
+      if (oldBlock[i] === newBlock[j]) { map[oldFrom + i] = newFrom + j; i++; j++; }
+      else if (table[(i + 1) * (columns + 1) + j] >= table[i * (columns + 1) + j + 1]) i++;
+      else j++;
+    }
+    return;
+  }
+  for (let offset = 0; offset < prefix; offset++) map[oldFrom + offset] = newFrom + offset;
+  for (let offset = 0; offset < suffix; offset++)
+    map[oldTo - suffix + offset] = newTo - suffix + offset;
+}
+
+export function remapAnchor(oldText: string, newText: string, anchor: Anchor): Anchor | null {
+  const ranges = anchorRanges(anchor);
+  if (!ranges.length) return null;
+  if (oldText === newText) return { ...anchor, ranges };
+  const map = buildCharMap(oldText, newText);
+  const segments: AnchorRange[] = [];
+  for (const range of ranges) {
+    let current: AnchorRange | null = null;
+    for (let at = range.start; at < range.end && at < map.length; at++) {
+      const target = map[at];
+      if (target < 0) { current = null; continue; }
+      if (current && target === current.end) current.end = target + 1;
+      else {
+        current = { start: target, end: target + 1 };
+        segments.push(current);
+      }
+    }
+  }
+  if (!segments.length) return null;
+  segments.sort((left, right) => left.start - right.start);
+  const merged: AnchorRange[] = [];
+  for (const segment of segments) {
+    const last = merged[merged.length - 1];
+    if (last && segment.start <= last.end) last.end = Math.max(last.end, segment.end);
+    else merged.push({ ...segment });
+  }
+  const first = merged[0], last = merged[merged.length - 1];
+  const quote = merged.map(segment => newText.slice(segment.start, segment.end)).join('');
+  if (merged.length === 1 && quote === anchor.quote) {
+    const intact = newText.slice(0, first.start).endsWith(anchor.prefix)
+      && newText.startsWith(anchor.suffix, first.end);
+    if (!intact) {
+      const at = locateAnchor(newText, anchor);
+      if (at < 0) return null;
+      if (at !== first.start) {
+        const end = Math.min(newText.length, at + anchor.quote.length);
+        return {
+          ...anchor,
+          ranges: [{ start: at, end }],
+          start: at,
+          stamp: documentStamp(newText),
+          prefix: newText.slice(Math.max(0, at - 40), at),
+          suffix: newText.slice(end, end + 40),
+        };
+      }
+    }
+  }
   return {
-    ...anchor, quote,
-    prefix: newText.slice(Math.max(0, boundedStart - 40), boundedStart),
-    suffix: newText.slice(boundedEnd, boundedEnd + 40),
-    start: boundedStart,
+    ...anchor,
+    ranges: merged,
+    quote,
+    stamp: documentStamp(newText),
+    prefix: newText.slice(Math.max(0, first.start - 40), first.start),
+    suffix: newText.slice(last.end, last.end + 40),
+    start: first.start,
   };
 }
 
@@ -64,4 +196,68 @@ export function locateAnchor(text: string, anchor: Anchor): number {
     text.slice(0, at).endsWith(anchor.prefix) && text.startsWith(anchor.suffix, at + anchor.quote.length));
   if (contextual.length === 1) return contextual[0];
   return anchor.start !== undefined && contextual.includes(anchor.start) ? anchor.start : -1;
+}
+
+export function resolveRanges(text: string, anchor: Anchor): AnchorRange[] {
+  const ranges = anchorRanges(anchor);
+  const intact = ranges.length > 0
+    && ranges.every(range => range.end <= text.length)
+    && ranges.map(range => text.slice(range.start, range.end)).join('') === anchor.quote;
+  if (intact) return ranges;
+  const at = locateAnchor(text, anchor);
+  if (at < 0) {
+    if (anchor.stamp) return [];
+    return ranges.filter(range => range.end <= text.length);
+  }
+  return [{ start: at, end: Math.min(text.length, at + anchor.quote.length) }];
+}
+
+export function anchorSpans(text: string, anchor: Anchor): AnchorRange[] {
+  const ranges = resolveRanges(text, anchor);
+  if (!ranges.length) return [];
+  const visible = ranges.filter(range => range.start < text.length && range.end <= text.length && range.end > range.start);
+  if (visible.length) return visible;
+  const at = locateAnchor(text, anchor);
+  return at < 0 ? [] : [{ start: at, end: Math.min(text.length, at + anchor.quote.length) }];
+}
+
+export type DocumentChange = { fromA: number; toA: number; fromB: number; toB: number };
+
+export function transformRanges(ranges: readonly AnchorRange[], changes: readonly DocumentChange[]): AnchorRange[] {
+  if (!changes.length) return ranges.map(range => ({ ...range }));
+  let segments = ranges.map(range => ({ ...range }));
+  for (const change of changes) {
+    const next: AnchorRange[] = [];
+    for (const segment of segments) {
+      if (change.toA <= segment.start || change.fromA >= segment.end) { next.push(segment); continue; }
+      if (segment.start < change.fromA) next.push({ start: segment.start, end: change.fromA });
+      if (change.toA < segment.end) next.push({ start: Math.max(change.toA, segment.start), end: segment.end });
+    }
+    segments = next;
+  }
+  if (!segments.length) return [];
+  const mapPoint = (point: number, rightSticky: boolean): number => {
+    let delta = 0;
+    for (const change of changes) {
+      const lengthA = change.toA - change.fromA, lengthB = change.toB - change.fromB;
+      if (point < change.fromA) return point + delta;
+      if (point > change.toA) { delta += lengthB - lengthA; continue; }
+      if (point === change.toA) return (rightSticky ? change.toB : change.fromB) + delta;
+      return (rightSticky ? change.toB : change.fromB) + delta;
+    }
+    return point + delta;
+  };
+  const mapped: AnchorRange[] = [];
+  for (const segment of segments) {
+    const start = mapPoint(segment.start, true), end = mapPoint(segment.end, false);
+    if (end > start) mapped.push({ start, end });
+  }
+  mapped.sort((left, right) => left.start - right.start);
+  const merged: AnchorRange[] = [];
+  for (const range of mapped) {
+    const last = merged[merged.length - 1];
+    if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+    else merged.push({ ...range });
+  }
+  return merged;
 }

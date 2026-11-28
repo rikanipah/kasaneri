@@ -1,22 +1,20 @@
 import { t } from '../core/i18n';
-import { ChangeSet, Compartment, countColumn, EditorSelection, EditorState, MapMode, StateEffect, StateField, Transaction, type ChangeDesc, type Range as DecorationRange } from '@codemirror/state';
+import { ChangeSet, Compartment, countColumn, EditorSelection, EditorState, StateEffect, StateField, Transaction, type Range as DecorationRange } from '@codemirror/state';
 import { Decoration, EditorView, WidgetType, dropCursor, keymap, type DecorationSet } from '@codemirror/view';
-import { defaultKeymap, history, historyField, historyKeymap, insertNewlineKeepIndent, invertedEffects, isolateHistory } from '@codemirror/commands';
+import { defaultKeymap, history, historyField, historyKeymap, insertNewlineKeepIndent, invertedEffects, isolateHistory, undoDepth } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { HighlightStyle, indentUnit, syntaxHighlighting, syntaxTree } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
-import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
-import katex from 'katex';
-// N12（1.87）：加载 mhchem 扩展，支持化学式 \ce{} 与单位 \pu{}（KaTeX 官方扩展，副作用导入即注册）
-import 'katex/contrib/mhchem';
-import { locateAnchor } from '../content/anchors';
+import { anchorSpans, transformRanges, type DocumentChange } from '../content/anchors';
 import { formatAssetEmbed,type AssetEmbed } from '../core/image-occlusion';
 import { attachmentCharacter,documentOffset,projectDocument,projectedOffset,readLegacyDocument,validAttachmentDocument,
   type AttachmentDocument,type AttachmentObject } from '../core/attachment-document';
-import type { Anchor, Asset } from '../core/model';
+import type { Anchor, Asset, HighlightVisibility } from '../core/model';
 import { positionBox } from './image-occlusion';
-import { setIcon } from './icons';
+import { externalUrl,decorateExternalLink,TaskCheckbox,CodeBlockCopy } from './editor-widgets';
+import { fileLink,renderer,renderFormula } from './editor-markdown';
+import { assetInfo,attachmentField,discardedWidgets,editorMedia,mapAttachments,resetAutoplay,setAttachmentObjects,startAutomaticPlayback } from './editor-attachments';
 
 export interface AttachmentTarget {
   token:string;
@@ -38,127 +36,44 @@ export interface EditorOptions {
   label:string;
   section:'question'|'answer';
   anchors:Anchor[];
-  highlights?:{extract:boolean;cloze:boolean;topic?:boolean};
+  highlights?:Partial<HighlightVisibility>;
   textOnlyCursor?:boolean;
   readOnly?:boolean;
   mode?:EditorMode;
   snapshot?:any;
   onChange:(value:string,typing:boolean,document:AttachmentDocument)=>void;
-  /** 音频/视频是否自动播放（全局开关，来自设置） */
   audioAutoplay?:boolean;
   onNavigate:(id:string)=>void;
-  /** 同一位置有多条锚点时，交给界面弹出选择框 */
-  onNavigateChoice?:(ids:string[],at:{x:number,y:number})=>void;
+  onNavigateChoice?:(ids:string[],at:{x:number,y:number},types:Record<string,string>)=>void;
   onInsertMenu:(event:MouseEvent,attachment:()=>void,fileLink:()=>void)=>void;
+  onAnchorContext?:(event:MouseEvent,ids:string[],section:EditorOptions['section'])=>void;
+  onSelectionContext?:(event:MouseEvent,section:EditorOptions['section'],from:number,to:number)=>void;
+  onCopyHighlight?:(nodeId:string)=>string;
+  onPasteHighlight?:(token:string,document:AttachmentDocument,expectedDocument:AttachmentDocument,from:number,to:number)=>boolean;
   onImageContext?:(event:MouseEvent,attachment:AttachmentTarget)=>void;
   onAttachments:(files:File[])=>Promise<Asset[]>;
   onError:(message:string)=>void;
-  /**
-   * 2026-11-20：拖动高亮棍改锚点边界。at 是来源正文里的字符位置（按行吸附后的行首/行尾）。
-   * 传 null 表示这次拖动取消了。
-   */
-  /** ids 是这次要一起挪的锚点（重叠时可能是多张卡）；at/origin 是来源正文里的字符位置，按 origin→at 的差值平移。 */
-}
-const renderer=new MarkdownIt({html:true,linkify:true,breaks:true}).disable('code');
-const fileLink=/^file:\/\//i;
-function renderFormula(formula:string,displayMode:boolean):string{
-  return katex.renderToString(formula,{displayMode,throwOnError:false,strict:false});
-}
-
-const inlineMath=/\\\([^\n]+?\\\)|\$(?!\$)[^\n$]+?\$(?!\$)/y;
-renderer.inline.ruler.before('escape','kasaneri_math',(state,silent)=>{
-  const from=state.pos;
-  if(state.src[from]==='$'&&state.src[from-1]==='$')return false;
-  inlineMath.lastIndex=from;
-  const match=inlineMath.exec(state.src);
-  if(!match||inlineMath.lastIndex>state.posMax)return false;
-  const fence=match[0][0]==='$'?1:2;
-  if(!silent)state.push('kasaneri_math','',0).content=match[0].slice(fence,-fence);
-  state.pos=inlineMath.lastIndex;
-  return true;
-});
-renderer.renderer.rules.kasaneri_math=(tokens,index)=>renderFormula(tokens[index].content,false);
-const validateWebLink=renderer.validateLink.bind(renderer);
-renderer.validateLink=url=>validateWebLink(url)||fileLink.test(url);
-renderer.renderer.rules.link_open=(tokens,index,options,_env,output)=>{
-  const href=tokens[index].attrGet('href');
-  // Preserve the target while DOMPurify strips file: hrefs from rendered Markdown.
-  if(typeof href==='string'&&fileLink.test(href))tokens[index].attrSet('data-file-link',href);
-  return output.renderToken(tokens,index,options);
-};
-
-function externalUrl(value:string):string|null{
-  if(!/^(?:https?|file):\/\//i.test(value))return null;
-  try{return new URL(value).href;}catch{return null;}
-}
-
-function decorateExternalLink(link:HTMLAnchorElement,url:string):void{
-  link.removeAttribute('href');
-  if(!link.title)link.title=url;
-  link.dataset.editorLink=url;
-  const marker=document.createElement('span');
-  marker.className='external-link-mark';
-  marker.textContent='↗';
-  marker.setAttribute('aria-hidden','true');
-  link.append(marker);
-
-}
-
-const assets=new Map<string,Promise<Asset>>();
-const discardedWidgets=new WeakSet<HTMLElement>();
-const editorMedia=new WeakMap<EditorView,Map<string,HTMLMediaElement>>();
-const autoplayStarted=new WeakSet<HTMLMediaElement>();
-function startAutomaticPlayback(media:HTMLMediaElement):void{
-  const visible=()=>media.isConnected&&!media.closest('.is-answer-hidden');
-  if(!visible()||autoplayStarted.has(media))return;
-  autoplayStarted.add(media);
-  void media.play().catch(()=>{
-    if(visible())media.addEventListener('canplay',()=>{if(visible())void media.play().catch(()=>{});},{once:true});
-  });
 }
 const redraw=StateEffect.define<void>();
 const focusChanged=StateEffect.define<boolean>();
 const focusedField=StateField.define<boolean>({create:()=>false,update:(value,tr)=>{for(const effect of tr.effects)if(effect.is(focusChanged))value=effect.value;return value;}});
 
-function mapAttachments(objects:AttachmentObject[],changes:ChangeDesc):AttachmentObject[]{
-  if(changes.empty||!objects.length)return objects;
-  return objects.flatMap(object=>{
-    const at=changes.mapPos(object.at,1,MapMode.TrackAfter);
-    return at===null?[]:at===object.at?[object]:[{...object,at}];
-  });
-}
-const setAttachmentObjects=StateEffect.define<AttachmentObject[]>({map:mapAttachments});
-const attachmentField=StateField.define<AttachmentObject[]>({
-  create:()=>[],
-  update:(objects,tr)=>{
-    const replacement=tr.effects.find(effect=>effect.is(setAttachmentObjects));
-    return replacement?.value??mapAttachments(objects,tr.changes);
-  },
-  toJSON:objects=>objects,
-  fromJSON:value=>Array.isArray(value)?value:[],
-});
 const clipboardAttachmentType='application/x-kasaneri-attachments';
-
-function assetInfo(id:string):Promise<Asset> {
-  let result=assets.get(id);
-  if(!result){
-    result=window.reading.request<Asset>('asset',{id});assets.set(id,result);
-    if(assets.size>512)assets.delete(assets.keys().next().value!);
-  }
-  return result;
-}
+const clipboardHighlightType='application/x-kasaneri-highlight';
 
 class RichWidget extends WidgetType {
   constructor(readonly type:'math'|'markdown'|'media'|'link',readonly value:string,
     readonly onNavigate:(id:string)=>void,
     readonly autoplay=false,readonly onImageContext?:EditorOptions['onImageContext'],readonly attachment?:AttachmentObject,readonly mediaReadOnly=false,
-    readonly math?:{from:number;block:boolean;indent:number;quoted:boolean;formula:string}){
+    readonly math?:{from:number;block:boolean;indent:number;quoted:boolean;formula:string},
+    readonly highlight?:{type:string;ids:string}){
     super();
   }
   eq(other:RichWidget):boolean { return this.type===other.type&&this.value===other.value&&this.autoplay===other.autoplay&&
     this.attachment?.at===other.attachment?.at&&this.attachment?.embed===other.attachment?.embed&&this.mediaReadOnly===other.mediaReadOnly&&
     this.math?.from===other.math?.from&&this.math?.block===other.math?.block&&this.math?.indent===other.math?.indent&&
-    this.math?.quoted===other.math?.quoted&&this.math?.formula===other.math?.formula; }
+    this.math?.quoted===other.math?.quoted&&this.math?.formula===other.math?.formula&&
+    this.highlight?.type===other.highlight?.type&&this.highlight?.ids===other.highlight?.ids; }
   toDOM(view:EditorView):HTMLElement {
     const wrapper=document.createElement('span');
     wrapper.className='reading-rich reading-rich-'+this.type;
@@ -178,7 +93,18 @@ class RichWidget extends WidgetType {
       }
       const display=this.value.startsWith('$$')||this.value.startsWith('\\[');
       try{wrapper.innerHTML=renderFormula(this.math!.formula,display);}
-      catch{wrapper.textContent=this.value;}
+      catch{
+        const fallback=document.createElement('span');
+        fallback.className='katex-error';fallback.textContent=this.value;
+        wrapper.append(fallback);
+      }
+      if(this.highlight){
+        const targets=this.math?.block?wrapper.querySelectorAll<HTMLElement>('.katex-html > .katex-base,.katex-tag,.katex-error'):[wrapper];
+        for(const target of targets){
+          target.classList.add('irtree-extracted','irtree-extracted-'+this.highlight.type);
+          if(this.highlight.ids)target.dataset.anchorNodes=this.highlight.ids;
+        }
+      }
     }else if(this.type==='markdown'){
       wrapper.innerHTML=DOMPurify.sanitize(renderer.render(this.value));
       for(const link of wrapper.querySelectorAll('a')){
@@ -197,7 +123,6 @@ class RichWidget extends WidgetType {
       const embed=object?.embed;
       if(!object||!embed)return wrapper;
       wrapper.classList.add('reading-media');
-      // 不先写「载入附件…」再换内容——切卡片时那行字会闪一下；留同高空位，加载完直接画上去
       wrapper.textContent='';wrapper.style.minHeight='22px';
       const id=embed.assetId;
       assetInfo(id).then(asset=>{
@@ -278,7 +203,6 @@ class RichWidget extends WidgetType {
           handle.hidden=this.mediaReadOnly;
         }else if(asset.mime.startsWith('audio/')||asset.mime.startsWith('video/')){
           const tag=asset.mime.startsWith('audio/')?'audio':'video';
-          // Each editor owns its players, even when both sections reference the same file.
           let mediaCache=editorMedia.get(view);
           if(!mediaCache){mediaCache=new Map();editorMedia.set(view,mediaCache);}
           let media=mediaCache.get(asset.id);
@@ -289,10 +213,6 @@ class RichWidget extends WidgetType {
             mediaCache.set(asset.id,media);
             if(mediaCache.size>24)mediaCache.delete(mediaCache.keys().next().value!);
           }
-          // 全局开关打开时自动播放。
-          // 照 Anki 的做法——先只显示一个圆形 ▶ 按钮（不带进度条，所以没有播放动画可闪）。
-          // 2026-11-18：改成“始终”先显示这个圆钮，与自动播放开关无关；
-          // 用户手动点过一次之后，才展开原生控件（进度条/音量），并记住这个状态（同一个 <audio> 元素复用）。
           const expanded=media.dataset.expanded==='1';
           media.controls=expanded;
           if(!expanded){
@@ -323,7 +243,6 @@ class RichWidget extends WidgetType {
       if(view.state.readOnly||event.button!==0||event.shiftKey||event.ctrlKey||event.metaKey)return;
       event.preventDefault();
       const delimiter=this.value.startsWith('\\')||this.value.startsWith('$$')?2:1;
-      // 2026-11-19：点公式内部，光标落在源码末尾（闭合符号之前），方便接着写
       view.dispatch({selection:{anchor:math.from+this.value.length-delimiter}});
       view.focus();
     };
@@ -346,80 +265,6 @@ const lastCodeLine=Decoration.line({class:'md-code-line-end'});
 const hiddenCodeFence=Decoration.replace({});
 const hiddenMarkdownMarker=Decoration.replace({});
 
-/**
- * 2026-11-20：高亮棍。锚点区间跨行时，首行/末行各一根；同一条线上有多根时按顺序往左错开，
- * 让「重叠之外的部分」也能各自看见自己的棍。棍可上下拖动，拖动即改锚点边界（按行吸附）。
- */
-class TaskCheckbox extends WidgetType {
-  constructor(readonly from:number,readonly checked:boolean,readonly readOnly:boolean){
-    super();
-  }
-
-  eq(other:TaskCheckbox):boolean{
-    return this.from===other.from&&this.checked===other.checked&&this.readOnly===other.readOnly;
-  }
-
-  toDOM(view:EditorView):HTMLElement{
-    const checkbox=view.dom.ownerDocument.createElement('input');
-    checkbox.type='checkbox';
-    checkbox.className='md-task-checkbox';
-    checkbox.checked=this.checked;
-    checkbox.disabled=this.readOnly;
-    checkbox.setAttribute('aria-label',t(this.checked?'已完成任务':'未完成任务'));
-    checkbox.addEventListener('mousedown',event=>event.preventDefault());
-    checkbox.addEventListener('change',()=>{
-      if(view.state.readOnly)return;
-      view.dispatch({changes:{from:this.from+1,to:this.from+2,insert:checkbox.checked?'x':' '},userEvent:'input.task'});
-    });
-    return checkbox;
-  }
-}
-
-class CodeBlockCopy extends WidgetType {
-  constructor(readonly code:string,readonly language:string){
-    super();
-  }
-
-  eq(other:CodeBlockCopy):boolean {
-    return this.code===other.code&&this.language===other.language;
-  }
-
-  toDOM(view:EditorView):HTMLElement {
-    const document=view.dom.ownerDocument;
-    const button=document.createElement('button');
-    button.type='button';
-    button.className='md-code-copy';
-    if(this.language){
-      const label=document.createElement('span');
-      label.className='md-code-language';
-      label.textContent=this.language;
-      button.append(label);
-    }
-    const glyph=document.createElement('span');
-    button.append(glyph);
-    const update=(label:string,iconName:'copy'|'check')=>{
-      button.title=label;
-      button.setAttribute('aria-label',label);
-      setIcon(glyph,iconName);
-    };
-    const reset=()=>update(t('复制代码'),'copy');
-    let timer=0;
-    reset();
-    button.addEventListener('mousedown',event=>event.preventDefault());
-    button.addEventListener('click',async()=>{
-      try{
-        await navigator.clipboard.writeText(this.code);
-        update(t('已复制'),'check');
-      }catch{
-        update(t('复制失败'),'copy');
-      }
-      window.clearTimeout(timer);
-      timer=window.setTimeout(reset,1500);
-    });
-    return button;
-  }
-}
-
 const highlighting=HighlightStyle.define([
   {tag:tags.heading1,fontSize:'1.8em',fontWeight:'700'},
   {tag:tags.heading2,fontSize:'1.5em',fontWeight:'650'},
@@ -435,6 +280,7 @@ const highlighting=HighlightStyle.define([
 ]);
 
 const highlightDelimiter={resolve:'Highlight',mark:'HighlightMark'};
+const singleStrikeDelimiter={resolve:'Strikethrough',mark:'StrikethroughMark'};
 
 const indentationWidth=4;
 function lastIndentGuideColumn(columns:number):number{
@@ -494,17 +340,14 @@ export class ReadingEditor {
   private options:EditorOptions;
   private readonly editability=new Compartment();
   private destroyed=false;
+  private liveRanges=new Map<string,{start:number;end:number}[]>();
+  private liveDirected=new Map<string,{start:number;end:number}[]>();
   private cursorFrame=0;
   private readonly mouseEvents=new AbortController();
   private mouseSelecting=false;
   private mousePress:{x:number;y:number;sourceMath:number|null}|null=null;
   private selectionFrame=0;
 
-  /** 2026-11-20：锚点在文档里的位置（每次重绘更新），悬停时据此画把手。 */
-  private anchorRanges=new Map<string,{from:number;to:number;type:string}>();
-  /** 当前悬停的锚点 id；null 表示没悬停。 */
-  private hoverAnchor:string|null=null;
-  private draggingAnchor=false;
   private undoPending=false;
   private mousePoint:{x:number;y:number;target:Element|null}|null=null;
 
@@ -513,16 +356,22 @@ export class ReadingEditor {
     const initial=options.document?.objects.length?options.document:readLegacyDocument(options.value);
     const decorationField=StateField.define<DecorationSet>({
       create:state=>this.decorations(state),
-      update:(old,tr)=>tr.docChanged||tr.selection||tr.effects.some(effect=>effect.is(redraw)||effect.is(setAttachmentObjects))
-        ||syntaxTree(tr.startState)!==syntaxTree(tr.state)?this.decorations(tr.state):old,
+      update:(old,tr)=>{
+        if(tr.docChanged)this.trackAnchorChanges([tr]);
+        return tr.docChanged||tr.selection||tr.effects.some(effect=>effect.is(redraw)||effect.is(setAttachmentObjects))
+          ||syntaxTree(tr.startState)!==syntaxTree(tr.state)?this.decorations(tr.state):old;
+      },
       provide:field=>EditorView.decorations.from(field),
     });
     const extensions=[
-      history(),focusedField,wrappingMath,this.editability.of(this.modeExtensions()),EditorView.lineWrapping,markdown({base:markdownLanguage,extensions:{
-        // Users indent paragraphs with Tab. Fences explicitly mark source code.
+      history({newGroupDelay:800}),focusedField,wrappingMath,this.editability.of(this.modeExtensions()),EditorView.lineWrapping,markdown({base:markdownLanguage,extensions:{
         remove:['IndentedCode'],
         defineNodes:['Highlight','HighlightMark'],
-        parseInline:[{name:'Highlight',parse(cx,next,at){
+        parseInline:[{name:'SingleStrikethrough',after:'Strikethrough',parse(cx,next,at){
+          if(next!==126||cx.char(at-1)===126||cx.char(at+1)===126)return -1;
+          const before=cx.slice(at-1,at),after=cx.slice(at+1,at+2);
+          return cx.addDelimiter(singleStrikeDelimiter,at,at+1,!/\s|^$/.test(after),!/\s|^$/.test(before));
+        }},{name:'Highlight',parse(cx,next,at){
           if(next!==61||cx.char(at+1)!==61||cx.char(at-1)===61||cx.char(at+2)===61)return -1;
           return cx.addDelimiter(highlightDelimiter,at,at+2,!/\s/.test(String.fromCharCode(cx.char(at+2))),!/\s/.test(String.fromCharCode(cx.char(at-1))));
         }}],
@@ -541,6 +390,8 @@ export class ReadingEditor {
       EditorView.contentAttributes.of({'aria-label':options.label,spellcheck:'false',tabindex:'0'}),
       EditorState.tabSize.of(indentationWidth),indentUnit.of(' '.repeat(indentationWidth)),
       keymap.of([
+        {key:'ArrowUp',run:view=>this.moveVerticalCursor(view,false,view.state.field(decorationField))},
+        {key:'ArrowDown',run:view=>this.moveVerticalCursor(view,true,view.state.field(decorationField))},
         {key:'Enter',run:continueIndentedParagraph},
         {key:'Tab',run:view=>changeIndentation(view),shift:view=>changeIndentation(view,true)},
         ...defaultKeymap,...historyKeymap,
@@ -554,7 +405,6 @@ export class ReadingEditor {
         return true;
       }),
       EditorView.updateListener.of(update=>{
-        // 每次重绘后检查高亮棍有没有顶到左边缘：顶到了就先把 ">" 藏起来，只留 "|"
         if(update.transactions.some(tr=>tr.isUserEvent('undo.workspace')))return;
         const objects=update.state.field(attachmentField);
         if(update.docChanged||objects!==update.startState.field(attachmentField)){
@@ -565,24 +415,16 @@ export class ReadingEditor {
       EditorView.domEventHandlers({
         focus:(_,view)=>{queueMicrotask(()=>{if(!this.destroyed)view.dispatch({effects:[focusChanged.of(true),redraw.of()]});});return false;},
         blur:(_,view)=>{queueMicrotask(()=>{if(!this.destroyed)view.dispatch({effects:[focusChanged.of(false),redraw.of()]});});return false;},
-        // Ctrl（macOS 为 Cmd）+ 点击摘录/检测卡高亮 → 打开对应卡片（类似 Obsidian 的 Ctrl+点击链接）
         mousedown:(event)=>{
           if(event.button===0&&event.ctrlKey&&(event.target as Element)?.closest('[data-editor-link]')){
             event.preventDefault();return true;
           }
           if(!event.ctrlKey&&!event.metaKey)return false;
-          // 沿祖先链收集所有被点中的锚点；高亮被关掉时这些 mark 根本不存在，自然也跳不了
-          const start=event.target as HTMLElement|null;
-          const ids:string[]=[];let node:HTMLElement|null=start;
-          while(node&&node!==this.view?.contentDOM){
-            const id=node.getAttribute?.('data-anchor-node');
-            if(id&&!ids.includes(id))ids.push(id);
-            node=node.parentElement;
-          }
+          const ids=this.anchorIdsAt(event.target);
           if(!ids.length)return false;
           event.preventDefault();event.stopPropagation();
           if(ids.length===1)this.options.onNavigate(ids[0]!);
-          else if(this.options.onNavigateChoice)this.options.onNavigateChoice(ids,{x:event.clientX,y:event.clientY});
+          else if(this.options.onNavigateChoice)this.options.onNavigateChoice(ids,{x:event.clientX,y:event.clientY},this.highlightTypes(ids));
           else this.options.onNavigate(ids[0]!);
           return true;
         },
@@ -603,7 +445,19 @@ export class ReadingEditor {
         },
         mouseleave:()=>{this.clearMousePointer();return false;},
         contextmenu:(event,view)=>{
+          const ids=this.anchorIdsAt(event.target);
+          if(ids.length&&options.onAnchorContext){
+            event.preventDefault();
+            options.onAnchorContext(event,ids,options.section);
+            return true;
+          }
           if(view.state.readOnly)return false;
+          const selected=view.state.selection.main;
+          if(!ids.length&&selected.from!==selected.to&&options.onSelectionContext){
+            event.preventDefault();
+            options.onSelectionContext(event,options.section,this.sourcePosition(selected.from),this.sourcePosition(selected.to));
+            return true;
+          }
           const at=view.posAtCoords({x:event.clientX,y:event.clientY})??view.state.selection.main.head;
           event.preventDefault();
           options.onInsertMenu(event,()=>this.pickAttachments(at),()=>void this.insertFileLink(at));
@@ -663,6 +517,25 @@ export class ReadingEditor {
     window.addEventListener('blur',finish,{signal});
   }
 
+
+  private moveVerticalCursor(view:EditorView,forward:boolean,decorations:DecorationSet):boolean{
+    const {selection}=view.state;
+    const current=selection.main;
+    if(view.state.readOnly||selection.ranges.length!==1||!current.empty)return false;
+    let next=view.moveVertically(current,forward);
+    if(next.head===current.head)next=view.moveToLineBoundary(current,forward);
+    decorations.between(next.head,next.head,(from,to,{spec})=>{
+      if(spec.widget instanceof RichWidget&&spec.widget.math&&next.head>from&&next.head<=to&&
+        (current.head<from||current.head>to)){
+        next=EditorSelection.cursor(from,1,undefined,next.goalColumn);
+        return false;
+      }
+    });
+    const moved=EditorSelection.create([next]);
+    if(moved.eq(selection,true))return false;
+    view.dispatch({selection:moved,scrollIntoView:true,userEvent:'select'});
+    return true;
+  }
 
   private scheduleSelectionRedraw(){
     cancelAnimationFrame(this.selectionFrame);
@@ -788,13 +661,33 @@ export class ReadingEditor {
     const state=this.view.state,{from,to}=state.selection.main;
     const objects=state.field(attachmentField).filter(entry=>entry.at>=from&&entry.at<to)
       .map(entry=>({...entry,at:entry.at-from}));
-    if(!objects.length||!event.clipboardData)return false;
+    if(!event.clipboardData)return false;
     const text=state.doc.sliceString(from,to);
+    const anchor=!cut&&this.options.onCopyHighlight&&state.selection.ranges.length===1&&this.selectedHighlight(from,to);
+    const token=anchor?this.options.onCopyHighlight!(anchor):null;
+    if(!objects.length&&!token)return false;
     event.preventDefault();
     event.clipboardData.setData('text/plain',text.replaceAll(attachmentCharacter,''));
     event.clipboardData.setData(clipboardAttachmentType,JSON.stringify({text,objects}));
+    if(token)event.clipboardData.setData(clipboardHighlightType,token);
     if(cut&&!state.readOnly)this.view.dispatch({changes:{from,to},userEvent:'delete.cut',annotations:isolateHistory.of('full')});
     return true;
+  }
+
+  private selectedHighlight(from:number,to:number):string|null{
+    if(from===to)return null;
+    const document=this.attachmentDocument(),source=projectDocument(document);
+    const start=projectedOffset(document.objects,from),end=projectedOffset(document.objects,to);
+    const selected=source.slice(start,end),text=selected.trim();
+    if(!text)return null;
+    const selectedStart=start+selected.indexOf(text);
+    const selectedEnd=selectedStart+text.length;
+    const matches=this.options.anchors.filter(anchor=>{
+      if(!anchor.nodeId||anchor.highlight==='related'||(anchor.section??'question')!==this.options.section||
+        this.options.highlights?.[anchor.highlight??'extract']===false)return false;
+      return anchorSpans(source,anchor).some(span=>span.start<=selectedStart&&span.end>=selectedEnd);
+    });
+    return matches.length===1?matches[0].nodeId!:null;
   }
 
   private pasteObjects(event:ClipboardEvent):boolean{
@@ -806,6 +699,8 @@ export class ReadingEditor {
     if(!validAttachmentDocument(document))return false;
     event.preventDefault();
     const {from,to}=this.view.state.selection.main;
+    const token=event.clipboardData?.getData(clipboardHighlightType);
+    if(token&&this.options.onPasteHighlight?.(token,document,this.attachmentDocument(),from,to))return true;
     this.insertDocument(from,to,document);
     return true;
   }
@@ -816,12 +711,12 @@ export class ReadingEditor {
     const sourceMode=this.options.mode==='source';
     const editing=!state.readOnly&&state.field(focusedField)&&!this.mouseSelecting;
     const head=selection.head;
-    // A caret next to a closing delimiter is still at the formatted span's end.
     const inside=(from:number,to:number,includeStart=false)=>editing&&selection.empty&&(includeStart?head>=from:head>from)&&head<=to;
     const touches=(from:number,to:number)=>!selection.empty&&selection.from<to&&selection.to>from;
     const selectedMarker=(from:number,to:number)=>editing&&touches(from,to);
     const result:DecorationRange<Decoration>[]=[];
     const replaced:Array<[number,number]>=[];
+    const renderedMath:Array<[number,number]>=[];
     const listMarkerLines=new Set<number>();
     const overlaps=(from:number,to:number)=>replaced.some(([a,b])=>from<b&&to>a);
     const within=(position:number,names:RegExp)=>{
@@ -831,6 +726,23 @@ export class ReadingEditor {
       return false;
     };
     const inCode=(position:number)=>within(position,/Code|HTMLBlock/);
+    const source=this.options.anchors.length?projectDocument({text,objects}):text;
+    const placed:Array<{anchor:Anchor;type:string;from:number;to:number}>=[];
+    for(const anchor of this.options.anchors){
+      if((anchor.section??'question')!==this.options.section)continue;
+      const type=anchor.highlight||'extract';
+      if(this.options.highlights?.[type]===false)continue;
+      const live=anchor.highlight==='related'&&anchor.nodeId
+        ?this.liveDirected.get(anchor.nodeId)
+        :anchor.nodeId?this.liveRanges.get(anchor.nodeId):undefined;
+      const spans=live??anchorSpans(source,anchor);
+      for(const span of spans){
+        try{
+          const from=documentOffset(objects,span.start),to=documentOffset(objects,span.end,true);
+          if(to>from&&to<=text.length)placed.push({anchor,type,from,to});
+        }catch{}
+      }
+    }
     const addRich=(from:number,to:number,type:RichWidget['type'],value:string,block=false,showSource=false,object?:AttachmentObject,quotePrefix?:RegExp)=>{
       const formulaStart=type==='math'?from+text.slice(from,to).indexOf(value):from;
       if(overlaps(from,to)||(type!=='media'&&(sourceMode||inCode(formulaStart))))return;
@@ -852,16 +764,19 @@ export class ReadingEditor {
         }
         return;
       }
+      const highlighted=math?placed.filter(anchor=>anchor.from<formulaStart+value.length&&anchor.to>formulaStart):[];
+      const highlight=highlighted.length?{type:highlighted[0].type,
+        ids:highlighted.flatMap(entry=>entry.anchor.nodeId??[]).join(' ')}:undefined;
       const widget=new RichWidget(type,value,this.options.onNavigate,!!this.options.audioAutoplay,
-        this.options.onImageContext,object,type==='media'&&state.readOnly,math);
+        this.options.onImageContext,object,type==='media'&&state.readOnly,math,highlight);
       result.push(Decoration.replace({widget,block}).range(from,to));
       replaced.push([from,to]);
+      if(math)renderedMath.push([from,to]);
     };
     for(const object of objects){
       const {at}=object,line=state.doc.lineAt(at),block=line.text===attachmentCharacter;
       addRich(at,at+1,'media','',block,false,object);
     }
-    // Render inactive tables as a whole before replacing individual math spans.
     if(!sourceMode)tree.iterate({enter:node=>{
       if(node.name==='Table'&&!overlaps(node.from,node.to)){
         let source=inside(node.from,node.to,true);
@@ -893,8 +808,8 @@ export class ReadingEditor {
       const sourceMath=this.mousePress?.sourceMath;
       const draggingSource=sourceMath!=null&&sourceMath>=start&&sourceMath<=end;
       const editingSelection=editing&&!selection.empty&&[selection.anchor,head].some(at=>at>from&&at<to);
-      const active=inside(start,end,block)||selectedMarker(from,from+fence)||selectedMarker(to-fence,to)||draggingSource||editingSelection||
-        // 2026-11-19：只要选区跨过公式就展开源码（拖动框选时也要能选中公式内部，不限于编辑态）
+      const caretInside=editing&&selection.empty&&head>from&&head<to;
+      const active=caretInside||selectedMarker(from,from+fence)||selectedMarker(to-fence,to)||draggingSource||editingSelection||
         touches(start,end)||(editing&&state.field(wrappingMath)&&touches(from,to));
       addRich(start,end,'math',match[0],block,active,undefined,quotePrefix);
     }
@@ -918,7 +833,6 @@ export class ReadingEditor {
         }
         result.push(firstCodeLine.range(first.from),lastCodeLine.range(last.from));
 
-        // Keep each source line editable so clicks, arrow keys and selections use CodeMirror's positions.
         const active=inside(first.from,last.to,true)||selectedMarker(opening.from,first.to)||
           (!!closing&&selectedMarker(closing.from,last.to));
         if(!active){
@@ -952,9 +866,7 @@ export class ReadingEditor {
           }
         }
       }
-      // `[文字]` 这类没有 URL 的方括号不该按链接着色（本项目没有双链，方括号就是普通字符）。
-      // 外部链接和附件由各自的控件渲染。
-      if(node.name==='Link'&&!node.node.getChild('URL')&&!overlaps(node.from,node.to)&&text[node.to]!=='('&&!inside(node.from,node.to)){
+      if(node.name==='Link'&&!node.node.getChild('URL')&&!overlaps(node.from,node.to)&&text[node.to]!=='('){
         result.push(Decoration.mark({class:'plain-bracket-text'}).range(node.from,node.to));
       }
       if(node.name==='InlineCode'&&!overlaps(node.from,node.to)){
@@ -1007,39 +919,78 @@ export class ReadingEditor {
       }
       lineStart+=line.length+1;
     }
-    const source=this.options.anchors.length?projectDocument({text,objects}):text;
-    // 先把能定位的锚点算出来，第二步再画（棍要按「同一行有几根」错开，需要彼此的区间）
-    const placed:Array<{anchor:Anchor;type:string;from:number;to:number}>=[];
-    for(const anchor of this.options.anchors){
-      if(anchor.section&&anchor.section!==this.options.section)continue;
-      const type=anchor.highlight||'extract';if(this.options.highlights?.[type]===false)continue;
-      const start=locateAnchor(source,anchor);
-      const from=documentOffset(objects,start),to=documentOffset(objects,start+anchor.quote.length,true);
-      // 同一段文字可能有多条锚点（重复摘录/检测卡），这里不去重，让点击时能列出候选卡片
-      if(from<0||to<=from)continue;
-      placed.push({anchor,type,from,to});
-      result.push(Decoration.mark({class:'irtree-extracted irtree-extracted-'+type,
-        // 把目标节点 id 写到 DOM 上，配合 Ctrl+点击跳转
-        attributes:anchor.nodeId?{'data-anchor-node':anchor.nodeId}:undefined}).range(from,to));
+    for(const {anchor,type,from,to} of placed){
+      const mark=Decoration.mark({class:'irtree-extracted irtree-extracted-'+type,
+        attributes:anchor.nodeId?{'data-anchor-node':anchor.nodeId}:undefined});
+      let mathIndex=0;
+      for(let line=state.doc.lineAt(from);line.from<to;line=state.doc.line(line.number+1)){
+        const start=Math.max(from,line.from),slice=text.slice(start,Math.min(to,line.to));
+        const nonblank=slice.trim();
+        if(nonblank){
+          let cursor=start+slice.length-slice.trimStart().length;
+          const end=cursor+nonblank.length;
+          while(mathIndex<renderedMath.length&&renderedMath[mathIndex][0]<end){
+            const [mathFrom,mathTo]=renderedMath[mathIndex];
+            if(mathFrom>cursor)result.push(mark.range(cursor,mathFrom));
+            cursor=Math.max(cursor,mathTo);
+            if(mathTo>end)break;
+            mathIndex++;
+          }
+          if(cursor<end)result.push(mark.range(cursor,end));
+        }
+        if(line.to>=to)break;
+      }
     }
     return Decoration.set(result,true);
+  }
+
+  private anchorIdsAt(target:EventTarget|null):string[]{
+    const ids=new Set<string>();
+    for(let element=target instanceof HTMLElement?target:target instanceof Element?target.parentElement:null;
+      element&&element!==this.view.contentDOM;element=element.parentElement){
+      if(element.dataset.anchorNode)ids.add(element.dataset.anchorNode);
+      if(element.dataset.anchorNodes)for(const id of element.dataset.anchorNodes.split(' '))ids.add(id);
+    }
+    return [...ids];
+  }
+
+  private highlightTypes(ids:string[]):Record<string,string>{
+    const types:Record<string,string>={};
+    for(const anchor of this.options.anchors){
+      if(!anchor.nodeId||types[anchor.nodeId]||!ids.includes(anchor.nodeId))continue;
+      types[anchor.nodeId]=anchor.highlight??'extract';
+    }
+    return types;
   }
 
   focus():void {this.view.focus();}
   snapshot():any {return this.view.state.toJSON({history:historyField,attachments:attachmentField});}
 
   setUndoPending(pending:boolean){this.undoPending=pending;}
+  canUndo():boolean{return undoDepth(this.view.state)>0;}
 
-  restoreDocument(document:AttachmentDocument){
-    const view=this.view,before=view.state.doc.toString(),after=document.text;
+  attachmentDocument():AttachmentDocument{
+    const state=this.view.state;
+    return {text:state.doc.toString(),objects:state.field(attachmentField)};
+  }
+
+  restoreDocument(document:AttachmentDocument,caret?:number){
+    const view=this.view,state=view.state,before=state.doc.toString(),after=document.text;
     let from=0,end=0;
     while(from<before.length&&from<after.length&&before[from]===after[from])from++;
     while(end<before.length-from&&end<after.length-from&&before[before.length-1-end]===after[after.length-1-end])end++;
     const change=ChangeSet.of({from,to:before.length-end,insert:after.slice(from,after.length-end)},before.length);
-    const scroll=view.scrollSnapshot().map(change);
-    const effects=[setAttachmentObjects.of(document.objects),...(scroll?[scroll]:[])];
-    view.dispatch({changes:change,selection:view.state.selection.map(change),effects,
+    const snapshot=view.scrollSnapshot();
+    const scroll=snapshot.value.range.to<=change.length?snapshot.map(change):undefined;
+    const transaction=state.update({changes:change,selection:caret===undefined?state.selection.map(change):{anchor:caret},
+      effects:[setAttachmentObjects.of(document.objects),...(scroll?[scroll]:[])],
       annotations:Transaction.addToHistory.of(false),userEvent:'undo.workspace'});
+    if(!scroll){view.setState(transaction.state);return;}
+    try{view.dispatch(transaction);}
+    catch(error){
+      if(!(error instanceof RangeError)||!/is out of range for changeset of length/.test(error.message))throw error;
+      view.setState(transaction.state);
+    }
   }
   selectedText():string{
     const {state}=this.view,{from,to}=state.selection.main;
@@ -1047,7 +998,6 @@ export class ReadingEditor {
   }
   sourcePosition(at:number):number{return projectedOffset(this.view.state.field(attachmentField),at);}
   editorPosition(at:number):number{return documentOffset(this.view.state.field(attachmentField),at);}
-  /** 选区两侧切换 `**加粗**` / `*斜体*`（Ctrl+B / Ctrl+I）。已包裹则去掉。 */
   toggleWrap(marker:string):void{
     const view=this.view;
     if(view.state.readOnly)return;
@@ -1076,19 +1026,57 @@ export class ReadingEditor {
   }
   setMediaVisible(visible:boolean):void{
     for(const media of this.view.dom.querySelectorAll<HTMLMediaElement>('audio,video')){
-      if(!visible){media.pause();autoplayStarted.delete(media);}
+      if(!visible){media.pause();resetAutoplay(media);}
       else if(media.hasAttribute('data-auto-playback'))startAutomaticPlayback(media);
     }
   }
-  setAnchors(anchors:Anchor[]):void {this.options.anchors=anchors;this.view.dispatch({effects:redraw.of()});}
-  setHighlights(value:{extract:boolean;cloze:boolean}){this.options.highlights=value;this.view.dispatch({effects:redraw.of()});}
+  setAnchors(anchors:Anchor[]):void {
+    this.options.anchors=anchors;
+    this.liveRanges.clear();
+    this.liveDirected.clear();
+    const source=projectDocument({text:this.view.state.doc.toString(),objects:this.view.state.field(attachmentField)});
+    for(const anchor of anchors){
+      if(!anchor.nodeId||(anchor.section??'question')!==this.options.section)continue;
+      const ranges=anchorSpans(source,anchor);
+      if(!ranges.length)continue;
+      if(anchor.highlight==='related'){this.liveDirected.set(anchor.nodeId,ranges);continue;}
+      this.liveRanges.set(anchor.nodeId,ranges);
+    }
+    this.view.dispatch({effects:redraw.of()});
+  }
+
+  anchorRangesForSave():Array<{id:string;section:'question'|'answer';ranges:Array<{start:number;end:number}>}>{
+    const result=[];
+    for(const [id,ranges] of this.liveRanges)result.push({id,section:this.options.section,ranges:ranges.map(range=>({...range}))});
+    return result;
+  }
+
+  private trackAnchorChanges(transactions:readonly Transaction[]):void{
+    if(!this.liveRanges.size&&!this.liveDirected.size)return;
+    for(const transaction of transactions){
+      if(!transaction.docChanged)continue;
+      const changes:DocumentChange[]=[];
+      transaction.changes.iterChanges((fromA,toA,fromB,toB)=>changes.push({fromA,toA,fromB,toB}));
+      if(!changes.length)continue;
+      for(const live of [this.liveRanges,this.liveDirected]){
+        for(const [id,ranges] of live){
+          const next=transformRanges(ranges,changes);
+          if(next.length)live.set(id,next);
+          else live.delete(id);
+        }
+      }
+    }
+  }
+
+  setHighlights(value:Partial<HighlightVisibility>){this.options.highlights=value;this.view.dispatch({effects:redraw.of()});}
   selectSource(anchor:Anchor):boolean {
     const {state}=this.view;
     const source=projectDocument({text:state.doc.toString(),objects:state.field(attachmentField)});
-    const start=locateAnchor(source,anchor);
-    if(start<0)return false;
-    const at=this.editorPosition(start);
-    this.view.dispatch({selection:{anchor:at,head:at+anchor.quote.length},effects:EditorView.scrollIntoView(at,{y:'center'})});
+    const spans=anchorSpans(source,anchor);
+    if(!spans.length)return false;
+    const at=this.editorPosition(spans[0].start);
+    const head=this.editorPosition(spans[spans.length-1].end);
+    this.view.dispatch({selection:{anchor:at,head},effects:EditorView.scrollIntoView(at,{y:'center'})});
     this.view.focus();return true;
   }
   destroy():void {

@@ -20,13 +20,8 @@ import { LocalUiState } from './local-state';
 import { DEFAULT_LOCALE, getLocale, parseLocale, setLocale, t } from '../core/i18n';
 import { ACTION_NAMES } from '../data/action-names';
 
-// Windows 11 的「自动隐藏滚动条」会让 Chromium 用 overlay 滚动条——鼠标悬停时滑块会临时变宽，
-// 盖住旁边内容。这里关掉 overlay 滚动条，让样式表里的固定宽度滚动条始终生效。
 app.commandLine.appendSwitch('disable-features','OverlayScrollbar');
-// Linux 上让 Electron 用 Wayland（niri 下平铺/最大化才正常），并启用 Wayland 输入法
 if(process.platform==='linux'){
-  // Electron 的 ozone 平台在 JS 执行前就定了，这里只能设 hint；真正的 Wayland 参数
-  // 由 Linux 包的 run-linux.sh 在启动命令行加上（有 WAYLAND_DISPLAY 时用 --ozone-platform=wayland）。
   app.commandLine.appendSwitch('ozone-platform-hint','auto');
   app.commandLine.appendSwitch('enable-wayland-ime');
 }
@@ -41,15 +36,9 @@ const defaultDataDir=defaultDataDirectory(appDirectory);
 const configuredDataDir=process.env.READING_DATA_DIR;
 const dataDirectoryOverride=configuredDataDir&&existsSync(configuredDataDir)?realpathSync(configuredDataDir):configuredDataDir;
 let dataDir=dataDirectoryOverride||defaultDataDir;
-// ===== 数据目录分离 =====
-// data\library\ 是"同步单元"：资料库 SQLite + 附件 + 可重建缓存（备份/同步只搬这个文件夹）。
-// data\window-profile 是 Chromium 运行时缓存，永远不参与同步。首启自动把旧布局迁移进来。
 let libraryDir=join(dataDir,'library');
-// data 目录只保留「资料库 / 垃圾桶 / 快照备份」；窗口缓存与设备 id 属于本机状态，
-// 挪到同级 state 目录，避免被误当成用户数据备份或同步出去。
 const stateDir=join(dirname(dataDir),'state');
 const startupFile=join(stateDir,'startup.json');
-// 本机界面状态（聚焦的卡片等），不跟资料库/快照/同步走。
 const uiState=new LocalUiState(stateDir);
 function installerLocale(){
   try{return parseLocale(readFileSync(join(appDirectory,'install-language.txt'),'utf8').trim());}
@@ -61,21 +50,28 @@ const writeLog=installApplicationLogging(stateDir);
 migrateStateFiles(dataDir,stateDir);
 app.setPath('userData',join(stateDir,'window-profile'));
 app.setName('Kasaneri');
-// 浏览卡片里双击打开的独立编辑窗口（每个窗口只编辑一张卡）
 const cardWindows=new Set<BrowserWindow>();
 const approvedCardClosures=new WeakSet<BrowserWindow>();
+const workspaceWindows=new Set<BrowserWindow>();
+const approvedWindowClosures=new WeakSet<BrowserWindow>();
 const editorCards=new Map<number,Map<EditorSlot,Set<string>>>();
 let waitingForEditors:string[]=[];
 let contentRetry:ReturnType<typeof setTimeout>|undefined;
 let lastContentReport=0;
 function windowOf(sender:WebContents):BrowserWindow|null{
   if(window&&!window.isDestroyed()&&sender===window.webContents)return window;
+  for(const child of workspaceWindows)if(!child.isDestroyed()&&sender===child.webContents)return child;
   for(const child of cardWindows)if(!child.isDestroyed()&&sender===child.webContents)return child;
   return null;
 }
+function mainWindows():BrowserWindow[]{return [...workspaceWindows].filter(candidate=>!candidate.isDestroyed());}
+function broadcastMain(channel:string,...args:unknown[]):void{for(const target of mainWindows())target.webContents.send(channel,...args);}
+function broadcastOthers(sender:WebContents,channel:string,...args:unknown[]):void{
+  for(const target of mainWindows())if(target.webContents!==sender)target.webContents.send(channel,...args);
+}
 const isOurWindow=(sender:WebContents)=>Boolean(windowOf(sender));
 let database:DatabaseClient|undefined;
-let contentRequestId=0, window:BrowserWindow, allowClose=false, shuttingDown=false;
+let contentRequestId=0, window:BrowserWindow, shuttingDown=false;
 let librarySwitching=false;
 function activeDatabase():DatabaseClient{
   if(librarySwitching)throw Error(t('资料库正在切换。'));
@@ -88,10 +84,10 @@ async function call<T=any>(action:string,payload?:unknown):Promise<T> {
   const client=activeDatabase();
   if(action!=='syncContentApply'){
     const result=await client.request<T>(action,payload);
-    if(['syncApplyOps','syncReplayPending','syncApplyDecisions','syncSettingsReceive','syncSettingsResolve'].includes(action)&&window&&!window.isDestroyed()){
+    if(['syncApplyOps','syncReplayPending','syncApplyDecisions','syncSettingsReceive','syncSettingsResolve'].includes(action)){
       const update=result as {applied?:number|unknown[];conflicts?:unknown[]};
       const hasApplied=Array.isArray(update?.applied)?update.applied.length>0:Boolean(update?.applied);
-      if(hasApplied||update?.conflicts?.length||action==='syncSettingsResolve')window.webContents.send('reading:synced-content',false);
+      if(hasApplied||update?.conflicts?.length||action==='syncSettingsResolve')broadcastMain('reading:synced-content',false);
     }
     return result;
   }
@@ -102,7 +98,7 @@ async function call<T=any>(action:string,payload?:unknown):Promise<T> {
     waitingForEditors=result.editingIds??[];
     retryAfterEditing();
   }
-  if((result.applied||result.conflicts)&&window&&!window.isDestroyed())window.webContents.send('reading:synced-content',result.applied>0);
+  if((result.applied||result.conflicts))broadcastMain('reading:synced-content',result.applied>0);
   return result as T;
 }
 
@@ -127,7 +123,7 @@ function retryAfterEditing():void{
 
 function editorSlot(value:unknown):value is EditorSlot{return value==='workspace'||value==='browser';}
 
-ipcMain.handle('reading:editor-card',async(event,slot:unknown,id:unknown)=>{
+ipcMain.handle('reading:editor-card',async(event,slot:unknown,id:unknown,light:unknown)=>{
   if(!isOurWindow(event.sender)||!editorSlot(slot)||typeof id!=='string'||!id)throw Error(t('无效的卡片请求。'));
   await waitForDatabase();
   if(event.sender.isDestroyed())return null;
@@ -141,7 +137,7 @@ ipcMain.handle('reading:editor-card',async(event,slot:unknown,id:unknown)=>{
   }
   const cards=slots.get(slot)??new Set<string>();
   cards.add(id);slots.set(slot,cards);
-  return call('editorGet',{id});
+  return call('openCard',{id,light:light===true});
 });
 ipcMain.on('reading:editor-active',(event,slot:unknown,id:unknown)=>{
   if(!isOurWindow(event.sender)||!editorSlot(slot)||(id!==null&&typeof id!=='string'))return;
@@ -161,7 +157,7 @@ async function bootDatabase():Promise<void>{
   });
   const client=new DatabaseClient(worker,error=>{
     writeLog(t('资料库进程'),error);
-    if(!shuttingDown&&window&&!window.isDestroyed())window.webContents.send('storage-error',error.message);
+    if(!shuttingDown)broadcastMain('storage-error',error.message);
   });
   database=client;
   try{await client.ready;}
@@ -175,7 +171,7 @@ async function closeDatabase():Promise<void>{
 }
 
 const allowed=new Set<string>(ACTION_NAMES);
-// 本机界面状态的读写（state/ui-state.json，各机器独立）。
+let notifyLocalChange:(action:string)=>void=()=>{};
 ipcMain.handle('reading:ui-state-get',(event,key:unknown)=>{
   if(!isOurWindow(event.sender)||typeof key!=='string'||!key||key.length>64)throw Error(t('无效的本机状态请求。'));
   return uiState.get(key);
@@ -200,14 +196,12 @@ ipcMain.handle('reading:request',async(event,action,payload)=>{
     const media=(await dialog.showOpenDialog(window,{title:t('选择 Anki collection.media 文件夹'),properties:['openDirectory']})).filePaths[0];
     if(!media)return null;
     const result=await call('importAnkiExport',{bundle,media});
-    window.webContents.send('reading:synced-content',true);
+    notifyLocalChange('importAnkiExport');
+    broadcastMain('reading:synced-content',true);
     return result;
   }
-  // 独立编辑窗口也走同一个 worker。
   if(!isOurWindow(event.sender)||!allowed.has(action))throw Error(t('无效请求。'));
-  // 打开独立编辑窗口是主进程行为，不进 worker。
   if(action==='cardWindow'){openCardWindow(String(payload?.id||''));return true;}
-  // 在文件管理器里打开某个目录（备份文件夹）
   if(action==='openPath'){const target=String((payload as any)?.path||'');if(target)await shell.openPath(target);return true;}
   if(action==='pickFileLink'){
     const owner=windowOf(event.sender);
@@ -248,10 +242,22 @@ ipcMain.handle('reading:request',async(event,action,payload)=>{
     return;
   }
   const result=await call(action,payload);
-  // 独立「添加卡片」等子窗口新建内容后，通知主窗口刷新目录树与计数（否则要等下次数同步才看到）
-  // 带上新卡所在父级，主窗口只刷新那一个分支，避免整棵树重建造成的闪动
-  if(action==='create'&&!window.isDestroyed()&&event.sender!==window.webContents)
-    window.webContents.send('reading:synced-content',true,String((payload as any)?.parentId||'')||null,String((result as any)?.node?.id||'')||null);
+  if(action==='save'){
+    const input=payload as {id?:string;content?:string;answer?:string;documents?:unknown};
+    broadcastOthers(event.sender,'reading:card-saved',{
+      id:String(input?.id||''),revision:Number((result as any)?.revision)||0,
+      content:typeof input?.content==='string'?input.content:'',
+      answer:typeof input?.answer==='string'?input.answer:'',
+      documents:input?.documents,
+    });
+  }
+  notifyLocalChange(action);
+  if(action==='create')
+    broadcastOthers(event.sender,'reading:synced-content',true,String((payload as any)?.parentId||'')||null,String((result as any)?.node?.id||'')||null);
+  if(action==='remove'){
+    const {parentId,destinationId}=result as {parentId:string|null;destinationId:string|null};
+    broadcastOthers(event.sender,'reading:node-removed',parentId,destinationId);
+  }
   return result;
 });
 ipcMain.handle('reading:import-files',async(event,files:IncomingAttachment[])=>{
@@ -261,18 +267,11 @@ ipcMain.handle('reading:import-files',async(event,files:IncomingAttachment[])=>{
 });
 ipcMain.on('reading:window',(event,action)=>{
   const target=windowOf(event.sender);if(!target)return;
-  // Linux（尤其 niri/Wayland 平铺）没有最小化语义，忽略而不是卡住窗口
+  if(action==='new'){createWorkspaceWindow();return;}
   if(action==='minimize'&&process.platform!=='linux')target.minimize();
   if(action==='maximize')target.isMaximized()?target.unmaximize():target.maximize();
   if(action==='close')target.close();
 });
-// ===== 为某张卡片打开独立编辑窗口 =====
-// 浏览卡片里双击一行 → 这里新建一个 BrowserWindow，用 ?card=<id> 告诉渲染层"只编辑这张卡"。
-// 子窗口与主窗口共用同一个 worker（同一份数据库），界面走 solo 布局（隐藏目录树与功能栏）。
-// 子窗口统一走这一条路径——卡片编辑（?card=）、浏览卡片（?browser=1）、添加卡片（?add=1）。
-// 2026-11-21：同一个窗口要显示「另一种内容」（例如浏览窗口已被打开，再从设置点「打开冲突文件」）
-// 时，必须按新参数重新加载；以前只 show() 一下就返回，结果仍然停在原来的普通浏览列表，
-// 冲突文件看起来像「一张都没有」。
 const childWindowQueries=new Map<string,string>();
 function openChildWindow(key:string,query:Record<string,string>,size:{width:number;height:number;minWidth:number;minHeight:number}){
   for(const child of cardWindows){if(child.isDestroyed()){cardWindows.delete(child);continue;}}
@@ -286,10 +285,8 @@ function openChildWindow(key:string,query:Record<string,string>,size:{width:numb
     }
     return;
   }
-  // 子窗口先把深色窗框显示出来（窗口本身很便宜），内容加载期间不再是"点了没反应"。
   const child=new BrowserWindow({...size,frame:false,backgroundColor:'#1e1e1e',show:false,
     webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,
-      // 允许自动播放（否则 Chromium 会拦截无手势的 play()）
       autoplayPolicy:'no-user-gesture-required'}});
   child.removeMenu();child.setTitle(key);
   child.webContents.setWindowOpenHandler(({url})=>{if(/^https?:\/\//i.test(url))shell.openExternal(url);return {action:'deny'};});
@@ -309,16 +306,33 @@ function openChildWindow(key:string,query:Record<string,string>,size:{width:numb
 function openCardWindow(id:string){
   openChildWindow('IR-card-'+id,{card:id},{width:920,height:760,minWidth:520,minHeight:420});
 }
-// 浏览卡片与「添加卡片」各自独立成窗，主窗口的工作区不被占用，也不会闪。
 function openBrowserWindow(status?:'conflict',cardId?:string|null){
   const child=openChildWindow('IR-browser',{browser:'1',...(status?{status}:{}),...(cardId?{select:cardId}:{})},{width:1280,height:840,minWidth:880,minHeight:520});
-  // 浏览卡片默认全屏——新窗口直接最大化（窗口还没显示，不会出现"小窗变大窗"）
   if(child&&!child.isDestroyed())child.maximize();
 }
 function openAddCardWindow(folderId:string|null){
   openChildWindow('IR-add',{add:'1',...(folderId?{folderId}:{})},{width:760,height:640,minWidth:560,minHeight:460});
 }
-function closeCardWindowFor(sender:WebContents){const target=windowOf(sender);if(target&&target!==window)target.close();}
+function createWorkspaceWindow(load=true):BrowserWindow{
+  const win=new BrowserWindow({
+    width:1440,height:920,minWidth:760,minHeight:500,frame:false,backgroundColor:'#1e1e1e',
+    show:false,webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true},
+  });
+  win.removeMenu();
+  win.webContents.setWindowOpenHandler(({url})=>{if(/^https?:\/\//i.test(url))shell.openExternal(url);return {action:'deny'};});
+  win.webContents.on('will-navigate',event=>event.preventDefault());
+  win.on('close',event=>{
+    if(approvedWindowClosures.has(win))return;
+    event.preventDefault();
+    win.webContents.send('reading:close-requested');
+  });
+  win.on('closed',()=>workspaceWindows.delete(win));
+  workspaceWindows.add(win);
+  win.once('ready-to-show',()=>{if(!win.isDestroyed()){win.maximize();win.show();}});
+  if(load)void win.loadFile(join(__dirname,'index.html'),{query:{locale:getLocale()}});
+  return win;
+}
+function closeCardWindowFor(sender:WebContents){const target=windowOf(sender);if(target&&cardWindows.has(target))target.close();}
 ipcMain.handle('reading:card-window',(event,payload:unknown)=>{
   if(!isOurWindow(event.sender))throw Error(t('无效请求。'));
   const id=String((payload as any)?.id||'');if(!id)throw Error(t('卡片编号无效。'));
@@ -338,17 +352,9 @@ ipcMain.handle('reading:add-card-window',(event,payload:unknown)=>{
   return true;
 });
 ipcMain.on('reading:card-window-close',event=>closeCardWindowFor(event.sender));
-// ===== 从卡片启动外部程序/终端 =====
-// 渲染层在沙盒（sandbox:true, nodeIntegration:false）里，只有这里能 spawn。
-// 安全边界（不要放松）：
-//   1. 只接受本窗口发来的请求；
-//   2. 始终 shell:false——command 按可执行文件路径直接执行，参数逐个传入，
-//      卡片里存的字符串不会经过任何 shell 解析，命令注入无从发生；
-//   3. cwd 必须真实存在且是目录，缺省回落到程序数据目录。
-// 终端模式（command 为 'cmd'/'cmd.exe'/':terminal'）在 cwd 打开一个新的控制台窗口；
-// 目前按 Windows cmd.exe 实现，Linux 的终端启动留待 Linux 实机验证。
 ipcMain.handle('reading:launch',async(event,payload:unknown)=>{
-  if(event.sender!==window.webContents)throw Error(t('无效请求。'));
+  const owner=windowOf(event.sender);
+  if(!owner||!workspaceWindows.has(owner))throw Error(t('无效请求。'));
   const input=(payload||{}) as {command?:unknown;args?:unknown;cwd?:unknown};
   const command=typeof input.command==='string'?input.command.trim():'';
   const args=Array.isArray(input.args)?input.args.slice(0,20).map(value=>String(value).slice(0,512)):[];
@@ -359,7 +365,6 @@ ipcMain.handle('reading:launch',async(event,payload:unknown)=>{
   const child=terminal
     ?spawn('cmd.exe',['/d','/s','/c','start','','cmd.exe'],{cwd,detached:true,stdio:'ignore',windowsHide:false})
     :spawn(command,args,{cwd,detached:true,stdio:'ignore',windowsHide:false});
-  // spawn 的 ENOENT 等错误是异步事件；不监听会变成未处理异常，这里等它落定再返回。
   await new Promise<void>((resolvePromise,rejectPromise)=>{
     child.once('spawn',()=>resolvePromise());
     child.once('error',rejectPromise);
@@ -369,7 +374,7 @@ ipcMain.handle('reading:launch',async(event,payload:unknown)=>{
 ipcMain.on('reading:close-ready',event=>{
   const target=windowOf(event.sender);
   if(!target)return;
-  if(target===window)allowClose=true;
+  if(workspaceWindows.has(target))approvedWindowClosures.add(target);
   else approvedCardClosures.add(target);
   target.close();
 });
@@ -378,7 +383,6 @@ const closeTerminals=registerTerminalHost(ipcMain,()=>window,()=>dataDir);
 
 let backupService:ReturnType<typeof createBackupService>|undefined;
 let snapshotQueue=Promise.resolve();
-// Keep an export's database and attachments together when a restore is requested at the same time.
 function withSnapshot<T>(run:()=>Promise<T>):Promise<T>{
   const work=snapshotQueue.then(async()=>{
     if(shuttingDown||librarySwitching)throw Error(t('资料库正在关闭或重启。'));
@@ -390,16 +394,18 @@ function withSnapshot<T>(run:()=>Promise<T>):Promise<T>{
 }
 const exportSnapshot=(destination:string)=>withSnapshot(()=>writeSnapshot(libraryDir,destination));
 ipcMain.handle('reading:snapshot:export',async(event,payload:unknown)=>{
-  if(event.sender!==window.webContents)throw Error(t('无效请求。'));
+  const owner=windowOf(event.sender);
+  if(!owner||!workspaceWindows.has(owner))throw Error(t('无效请求。'));
   const destination=typeof payload==='string'&&payload?payload
-    :(await dialog.showOpenDialog(window,{title:t('选择快照保存位置'),properties:['openDirectory','createDirectory']})).filePaths[0];
+    :(await dialog.showOpenDialog(owner,{title:t('选择快照保存位置'),properties:['openDirectory','createDirectory']})).filePaths[0];
   if(!destination)return {ok:false,cancelled:true};
   return {ok:true,path:await exportSnapshot(destination)};
 });
 ipcMain.handle('reading:snapshot:import',async(event,payload:unknown)=>{
-  if(event.sender!==window.webContents)throw Error(t('无效请求。'));
+  const owner=windowOf(event.sender);
+  if(!owner||!workspaceWindows.has(owner))throw Error(t('无效请求。'));
   const source=typeof payload==='string'&&payload?payload
-    :(await dialog.showOpenDialog(window,{title:t('选择快照文件夹（含 manifest.json）'),properties:['openDirectory']})).filePaths[0];
+    :(await dialog.showOpenDialog(owner,{title:t('选择快照文件夹（含 manifest.json）'),properties:['openDirectory']})).filePaths[0];
   if(!source)return {ok:false,cancelled:true};
   return withSnapshot(async()=>{
     try{
@@ -424,10 +430,9 @@ ipcMain.handle('reading:snapshot:import',async(event,payload:unknown)=>{
   });
 });
 
-// ===== 桌面对等同步（阶段 1，Windows/Linux 通用）=====
 if(!app.requestSingleInstanceLock())app.quit();
 else{
-  app.on('second-instance',()=>{if(window){if(window.isMinimized())window.restore();window.focus();}});
+  app.on('second-instance',()=>{const target=mainWindows()[0]??window;if(target&&!target.isDestroyed()){if(target.isMinimized())target.restore();target.focus();}});
   app.whenReady().then(async()=>{
     const managedStartup=process.platform==='win32'&&!dataDirectoryOverride;
     let startup=managedStartup?readStartupConfiguration(startupFile):null;
@@ -453,11 +458,12 @@ else{
     const syncService=createSyncService({
       contentSync:true,call,waitForDatabase,dataDir,stateDir,writeLog,getVersion:()=>app.getVersion(),
       isDatabaseRunning:()=>Boolean(database?.available)&&!librarySwitching,
-      isMainWindow:sender=>Boolean(window&&!window.isDestroyed()&&sender===window.webContents),
+      isMainWindow:sender=>{const owner=windowOf(sender);return !!owner&&workspaceWindows.has(owner);},
       isOurWindow,
       isEditingElsewhere:(sender,nodeId)=>protectedCards(sender.id).has(nodeId),
     });
     syncService.registerIpc(ipcMain);
+    notifyLocalChange=action=>syncService.notifyLocalChange(action);
     await syncService.loadSettings();
     backupService=createBackupService({
       dataDir,call,isOurWindow,exportSnapshot,
@@ -469,37 +475,17 @@ else{
     backupService.registerIpc(ipcMain);
     await backupService.loadSettings();
     backupService.start();
-    // 垃圾桶阶段式清理——启动时跑一次，之后每 6 小时一次（永久删除超期条目）。
     const runTrashCleanup=()=>{void call('trashCleanup').catch(()=>{});};
     runTrashCleanup();setInterval(runTrashCleanup,6*3600*1000);
     protocol.handle('reading-asset',assetHandler(libraryDir,call));
-    window=new BrowserWindow({
-      width:1440,height:920,minWidth:760,minHeight:500,frame:false,backgroundColor:'#1e1e1e',
-      show:false,webPreferences:{preload:join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true},
-    });
-    window.removeMenu();
-    window.webContents.setWindowOpenHandler(({url})=>{
-      if(/^https?:\/\//i.test(url))shell.openExternal(url);
-      return {action:'deny'};
-    });
-    window.webContents.on('will-navigate',event=>event.preventDefault());
-    window.on('close',event=>{
-      if(allowClose)return;
-      event.preventDefault();
-      window.webContents.send('reading:close-requested');
-    });
-    window.once('ready-to-show',()=>{
-      window.maximize();
-      window.show();
-    });
+    window=createWorkspaceWindow(false);
     await window.loadFile(join(__dirname,'index.html'),{query:{locale:getLocale()}});
   }).catch(error=>{dialog.showErrorBox(t('程序启动失败'),String(error));app.quit();});
   app.on('window-all-closed',async()=>{
-    if(!window)return; // 首次启动窗口关闭后仍要继续打开主窗口。
+    if(!window)return;
     shuttingDown=true;
     await backupService?.stop();
     await snapshotQueue;
-    // 退出前回收所有 PTY，避免残留 shell 进程。
     closeTerminals();
     await closeDatabase().catch(()=>{});
     app.quit();

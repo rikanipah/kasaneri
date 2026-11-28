@@ -38,7 +38,6 @@ export function assetHandler(libraryDir:string,call:RequestDatabase){
       if(url.searchParams.has('preview')&&asset.mime.startsWith('image/')){
         try{
           const preview=await call<{relativePath:string;mime:string}>('preview',{id,bound:Number(url.searchParams.get('preview'))});
-          // Preview paths are relative to the library, and a missing preview falls back to the original.
           const candidate=join(libraryDir,preview.relativePath);
           if(existsSync(candidate)){file=candidate;mime=preview.mime;}
         }catch{}

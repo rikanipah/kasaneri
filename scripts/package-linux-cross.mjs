@@ -1,10 +1,3 @@
-// ===== 从 Windows/任何平台交叉打包 Linux 版 =====
-// 用途：在 Windows 开发机上产出 Arch Linux 能直接跑的完整目录 + tar.gz。
-// 步骤：① 安装 Linux 原生产物（sharp/@open-spaced-repetition 的 linux 变体，--no-save 不动 package.json）；
-//       ② 下载 electron-vX-linux-x64.zip（官方 release，可用 ELECTRON_MIRROR 换镜像）；
-//       ③ 组装与 package-linux.mjs 相同布局（resources/app：dist + node_modules 原生依赖 + package.json）；
-//       ④ 附 run-linux.sh 与 .desktop，打 tar.gz。
-// 产物：release/Kasaneri-Linux/ 与 release/Kasaneri-Linux.tar.gz。
 import {cpSync,mkdirSync,writeFileSync,readFileSync,renameSync,chmodSync,existsSync,createWriteStream,rmSync} from 'node:fs';
 import {resolve,join,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -21,8 +14,6 @@ process.chdir(root);
 const version=JSON.parse(readFileSync('node_modules/electron/package.json','utf8')).version;
 const cache=resolve('scripts/.cache');mkdirSync(cache,{recursive:true});
 
-// ① Linux 原生产物（Windows 下 npm 只装了 win32 变体）——直接从 registry 下载解压，
-// 不跑包管理器，避免 pnpm/npm 混用破坏现有 node_modules 布局。
 const lockedPackages=JSON.parse(readFileSync('package-lock.json','utf8')).packages;
 async function fetchLinuxPackage(name){
   const target=`node_modules/${name}`;
@@ -46,7 +37,6 @@ await fetchLinuxPackage('@img/sharp-linux-x64');
 await fetchLinuxPackage('@img/sharp-libvips-linux-x64');
 await fetchLinuxPackage('@open-spaced-repetition/binding-linux-x64-gnu');
 
-// ② Electron Linux 发行包
 const mirror=process.env.ELECTRON_MIRROR||'https://github.com/electron/electron/releases/download';
 const url=`${mirror}/v${version}/electron-v${version}-linux-x64.zip`;
 const zip=join(cache,`electron-v${version}-linux-x64.zip`);
@@ -62,7 +52,6 @@ if(!existsSync(join(unpack,'electron'))){
   execFileSync('tar',['-xf',zip,'-C',unpack],{stdio:'inherit'});
 }
 
-// ③ 组装
 const output=resolve('release/Kasaneri-Linux');rmSync(output,{recursive:true,force:true});mkdirSync(output,{recursive:true});
 cpSync(unpack,output,{recursive:true});
 const app=join(output,'resources/app');copyApplication(app);
@@ -71,7 +60,6 @@ pruneForeignPlatforms(app,'linux');
 copyLicenses(join(output,'licenses'));
 renameSync(join(output,'electron'),join(output,'Kasaneri'));chmodSync(join(output,'Kasaneri'),0o755);
 
-// ④ Wayland/niri 启动脚本 + .desktop（数据目录在 XDG_DATA_HOME 或 ~/.local/share/kasaneri）
 writeFileSync(join(output,'run-linux.sh'),`#!/bin/sh
 # 启动脚本。有 Wayland 会话就直接用 Wayland（niri/sway/Hyprland 下 hint=auto 会退回 X11）；
 # 没有 Wayland 时退回 --ozone-platform-hint=auto（X11/XWayland 环境）。

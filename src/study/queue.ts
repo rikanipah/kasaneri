@@ -5,13 +5,9 @@ import {dayStartMs,dailySlots,quotaChain,hasDailyQuota,type QuotaContext} from '
 
 type Row=Record<string,any>;
 
-/** 队列构建要用的 service 依赖。额度部分复用 QuotaContext，其余是候选查询与排序专用的。 */
 export interface QueueContext extends QuotaContext{
-  /** 先修锁定的卡片 id 列表（json 数组字符串，直接拼进 SQL 的 json_each）。 */
   blockedJson():string;
-  /** review_cards 的一行 → 调度器卡片（会校验算法版本）。 */
   card(row:Row):any;
-  /** 按牌组取调度器，用来算可提取度。 */
   deckScheduler(folderId:string):{chrono:{difference(a:Date,b:Date):number};model:{forgettingCurve(card:any,elapsed:number):number}};
 }
 
@@ -22,7 +18,6 @@ export const inDeck=`n.folder_id IN(WITH RECURSIVE decks(id) AS(
 export const unlocked='n.id NOT IN(SELECT value FROM json_each(?))';
 export const deckScope=(folderId:string|null)=>folderId?{filter:`AND ${inDeck}`,args:[folderId]}:{filter:'',args:[]};
 
-/** 学新与复习混合：照 Anki 的 Intersperser —— ratio=(复习+1)/(新卡+1)，双向均匀摊，等长时复习先出。 */
 export function interleave<T>(review:T[],fresh:T[]):T[]{
   const result:T[]=[];
   if(!fresh.length)return [...review];
@@ -37,10 +32,6 @@ export function interleave<T>(review:T[],fresh:T[]):T[]{
   return result;
 }
 
-/**
- * 候选队列：先按额度取舍，再按 Anki 的收集/排列顺序分组（学习 / 复习+跨日学习 / 新卡），
- * 最后按「展示顺序」合并。返回卡片 id 列表。
- */
 export function buildQueue(context:QueueContext):string[]{
   const {repository,settings,profiles}=context;
   const session=context.active(),now=context.now(),at=new Date(now),blocked=context.blockedJson();
@@ -107,16 +98,9 @@ export function buildQueue(context:QueueContext):string[]{
     const elapsed=card.lastReviewAt?scheduler.chrono.difference(card.lastReviewAt,at):0;
     return {id,pathNodeIds,priority:5 as const,retrievability:scheduler.model.forgettingCurve(card,elapsed)};
   }),{priorityRatio:1,materialDispersion:settings.directoryDispersion===false?undefined:{}}).map(row=>row.id);
-  // 展示顺序（对应 Anki 牌组选项的「展示顺序」）。
-  //   新学/复习的先后：mixed=学新与复习混合（默认）、newFirst=新卡先出、reviewFirst=复习先出；
-  //   新卡插入位置：position=顺序插入（旧卡片在前，默认）、random=随机；
-  //   复习排列顺序：forgetting=最容易忘的先（默认）、due=按到期日期、random=随机。
-  // 学习/重学永远排最前，组内顺序沿用上面的遗忘程度/位置排序。
   const stages=new Map(limited.map(row=>[String(row.id),Number(row.stage)]));
   const dueAt=new Map(limited.map(row=>[String(row.id),Number(row.due_at)]));
   const groups:{learning:string[];review:string[];fresh:string[]}={learning:[],review:[],fresh:[]};
-  // 2026-11-19：照 Anki，跨日学习（due 在明天及以后）按「跨日学习与复习的混合」处理：
-  // 混合=并入复习组；复习之后=排在复习组末尾；复习之前=排在复习组开头。
   const tomorrowStart=dayStartMs(context.now(),settings.dayStartHour)+86400000;
   const interdayIds:string[]=[];
   for(const id of ordered){const stage=stages.get(id),due=dueAt.get(id)||0;
@@ -131,8 +115,6 @@ export function buildQueue(context:QueueContext):string[]{
       groups.review=mix==='before'?[...interdayIds,...reviews]:[...reviews,...interdayIds];
     }
   }
-  // 2026-11-19：新卡收集（Anki 的 NewCardGatherPriority）与复习排序（ReviewCardOrder）。
-  // 随机一律用「卡片 id + 今天是第几天」的哈希，同一天内重建队列顺序不变（Anki 的 fnvhash）。
   const folders=new Map(limited.map(row=>[String(row.id),String(row.folder_id??'')]));
   const dayIndex=Math.floor((Date.now()-Date.UTC(2020,0,1))/86400000);
   const stableHash=(value:string)=>{
@@ -145,7 +127,6 @@ export function buildQueue(context:QueueContext):string[]{
     return parts.join('/');};
   const pathOf=(id:string)=>folderPath(folders.get(id)||'');
   const createdAt=new Map(limited.map(row=>[String(row.id),Number(row.created_at||0)]));
-  // 新卡收集顺序：位置（默认）/按目录/按目录再随机/最高位置/最低位置/随机
   const gather=settings.newCardGatherOrder||'position';
   if(gather==='deck'||gather==='deckThenRandom'){
     const base=(a:string,b:string)=>pathOf(a).localeCompare(pathOf(b));
@@ -153,7 +134,6 @@ export function buildQueue(context:QueueContext):string[]{
   }else if(gather==='lowest')groups.fresh.sort((a,b)=>(Number(createdAt.get(a))||0)-(Number(createdAt.get(b))||0)||(a<b?-1:1));
   else if(gather==='highest')groups.fresh.sort((a,b)=>-(Number(createdAt.get(a))||0)+(Number(createdAt.get(b))||0)||(a<b?-1:1));
   else if(gather==='random'||settings.newOrder==='random')groups.fresh.sort((a,b)=>stableHash(a)-stableHash(b));
-  // 复习排列顺序：Anki ReviewCardOrder 的可用子集，末尾统一用当天稳定哈希兜底。
   const intervalDays=new Map(limited.map(row=>{
     try{const state=JSON.parse(String(row.state??'{}'));return [String(row.id),Number(state.scheduledDays??0)];}
     catch{return [String(row.id),0];}
@@ -189,7 +169,7 @@ export function buildQueue(context:QueueContext):string[]{
     case 'added':groups.review.sort((a,b)=>(createdAt.get(a)||0)-(createdAt.get(b)||0)||tie(a,b));break;
     case 'addedDesc':groups.review.sort((a,b)=>(createdAt.get(b)||0)-(createdAt.get(a)||0)||tie(a,b));break;
     case 'random':groups.review.sort(tie);break;
-    default:break; // forgetting=默认：沿用 assembleFsrsPushQueue 的可提取度排序
+    default:break;
   }
   const order=settings.newReviewOrder||'mixed';
   if(order==='newFirst')return [...groups.learning,...groups.fresh,...groups.review];

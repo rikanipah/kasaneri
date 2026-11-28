@@ -39,9 +39,9 @@ $$
 
 | Action | Shortcut |
 | --- | --- |
-| Extract | Alt+A |
+| Extract | Alt+D |
 | Test card | Alt+S |
-| New topic | Alt+D |
+| New topic | Alt+A |
 
 ## Links and images
 

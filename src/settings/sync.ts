@@ -1,7 +1,6 @@
 import {createHash} from 'node:crypto';
 import {DEFAULT_SETTINGS,normalizeSettings,REVIEW_KEYS,type StudySettings} from './index';
 
-// 只同步全局默认复习/待办设置；牌组覆盖（deck_settings）、界面/设备偏好与仅今日临时额度保持本机。
 export const SYNC_SETTING_KEYS=[...new Set<string>([
   ...REVIEW_KEYS,
   'dayStartHour',

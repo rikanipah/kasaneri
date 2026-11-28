@@ -1,5 +1,6 @@
 import {parentPort,workerData} from 'node:worker_threads';
 import { DEFAULT_LOCALE, parseLocale, setLocale, t } from '../core/i18n';
+import { splitTags } from '../core/tags';
 import {join} from 'node:path';
 import {Repository} from './database';
 import {StudyService} from '../study/study';
@@ -31,15 +32,11 @@ function contentAssets():ContentAssets{
   return assets??=new ContentAssets(repository);
 }
 const ready=(async()=>{
-  // workerData.libraryDir 是同步单元根目录（见 main.ts 的 migrateLibraryFolder）。
-  // 垃圾桶文件夹与数据库文件夹同级——data/library 与 data/trash
   const libraryDir=workerData.libraryDir||workerData.dataDir;
   repository=new Repository(libraryDir,String(workerData.trashDir||join(libraryDir,'..','trash')));
- // 没有文件夹就建「默认」；旧库的「未归类」按当前设置改名。
  repository.ensureDefaultFolder();
   if(!repository.getSetting('importComplete')&&workerData.sourceVault&&existsSync(workerData.sourceVault))importVault(repository,workerData.sourceVault);
   study=await StudyService.create(repository);catalog=new CardCatalog(repository);directory=new DirectoryProjection(repository);
-  // 全新的资料库在默认文件夹里放一份使用引导（老库不受影响）
   seedDefaultLibrary(repository,id=>study.register(id));
   relations=new CardRelations(repository);port.postMessage({ready:true,info:repository.info()});
 })();
@@ -54,11 +51,35 @@ port.on('message',async({id,action,payload})=>{
       case 'directoryPath':result=directory.path(payload.id,payload.types);break;
       case 'folders':result=repository.folders();break;
       case 'get':result=repository.getNode(payload.id);break;
-      case 'editorGet':result=repository.getNodeForEditor(payload.id);break;
+      case 'openCard':{
+        const openId=String(payload?.id||'');
+        const opened=repository.getNodeForEditor(openId);
+        if(opened&&payload?.light===true){result={note:opened,anchors:[],highlights:null,cardSplit:null,flags:null};break;}
+        result=opened?{
+          note:opened,
+          anchors:repository.anchors(openId),
+          highlights:repository.getSetting('highlights:'+openId)??null,
+          cardSplit:repository.getSetting('cardSplit:'+openId)??null,
+          flags:study.nodeState(openId),
+        }:null;
+        break;
+      }
       case 'path':result=repository.path(payload.id);break;
       case 'anchors':result=repository.anchors(payload.id);break;
-      // 2026-11-20：拖高亮棍改锚点边界（按行给 from/to）
-      case 'setAnchor':result=repository.setAnchor({id:String(payload?.id||''),from:Number(payload?.from)||0,to:Number(payload?.to)||0});break;
+      case 'setAnchor':result=repository.setAnchor({id:String(payload?.id||''),from:Number(payload?.from)||0,to:Number(payload?.to)||0,sourceId:payload?.sourceId,sourceRevision:payload?.sourceRevision});break;
+      case 'setDirectedHighlight':result=repository.setDirectedHighlight({
+        sourceId:String(payload?.sourceId||''),targetId:String(payload?.targetId||''),
+        from:Number(payload?.from)||0,to:Number(payload?.to)||0,
+        section:payload?.section==='answer'?'answer':'question',revision:Number(payload?.revision)||0,
+      });break;
+      case 'removeHighlight':result=repository.removeHighlight({id:String(payload?.id||''),sourceId:payload?.sourceId?String(payload.sourceId):undefined});break;
+      case 'pasteHighlight':
+      case 'undoHighlightPaste':
+        result=action==='pasteHighlight'?repository.pasteHighlight(payload):repository.undoHighlightPaste(payload);
+        study.register(payload.targetId);
+        directory.invalidate();
+        await study.hierarchyChanged();
+        break;
       case 'save':result=repository.save(payload);study.register(payload.id);study.invalidate();break;
       case 'saveImageOcclusion':
         result=saveImageOcclusion(repository,payload,id=>study.register(id));directory.invalidate();study.invalidate();break;
@@ -76,7 +97,7 @@ port.on('message',async({id,action,payload})=>{
       case 'searchPrerequisites':result=relations.search(payload.id,payload.query,true);break;
       case 'setPrerequisite':result=study.setPrerequisite(payload);break;
       case 'addRelatedCard':result=relations.addRelated(payload.id,payload.targetId);break;
-      case 'addMemoryChild':result=relations.addMemoryChild(payload.id,payload.targetId);if(result)study.invalidate();break;
+      case 'addMemoryChild':result=relations.addMemoryChild(payload.id,payload.targetId,payload.requirePrerequisite===true);if(result)study.invalidate();break;
       case 'removeAllCardRelations':result=relations.removeAll(payload.id);if(result)study.invalidate();break;
       case 'removeCardRelation':
         result=relations.remove(payload.id,payload.relation);
@@ -86,19 +107,34 @@ port.on('message',async({id,action,payload})=>{
       case 'move':result=repository.move(payload.id,payload.parentId);directory.invalidate();await study.hierarchyChanged();break;
       case 'restoreMove':result=repository.move(payload.id,payload.parentId,{expectedParentId:payload.expectedParentId});directory.invalidate();await study.hierarchyChanged();break;
       case 'moveCards':{
-        const ids=new Set<string>(payload.ids);
-        result=repository.transaction(()=>[...ids].flatMap(id=>{
-          const node=repository.getNode(id);
-          if(!node||node.kind==='folder'&&payload.includeFolders!==true)throw Error(t('选择中有不存在的卡片。'));
-          if(node.parentId===payload.parentId||repository.path(id).some(parent=>parent.id!==id&&ids.has(parent.id)))return [];
-          repository.move(id,payload.parentId,undefined,payload.peerId,payload.allowCardParent===true);
-          return [{id,parentId:node.parentId}];
-        }));
+        const selection=new Set<string>(payload.ids);
+        result=repository.transaction(()=>{
+          const moved=[...selection].flatMap(id=>{
+            const node=repository.getNode(id);
+            if(!node||node.kind==='folder'&&payload.includeFolders!==true)throw Error(t('选择中有不存在的卡片。'));
+            if(repository.path(id).some(parent=>parent.id!==id&&selection.has(parent.id)))return [];
+            if(node.parentId===payload.parentId&&!payload.peerId)return [];
+            return [{id,parentId:node.parentId}];
+          });
+          for(const node of moved){
+            repository.move(node.id,payload.parentId,undefined,payload.peerId,payload.allowCardParent===true);
+          }
+          const order=payload.peerId&&moved.length
+            ?repository.placeSiblings(payload.parentId,moved.map(node=>node.id),payload.peerId,payload.afterPeer===true):[];
+          return {moved,order};
+        });
         directory.invalidate();await study.hierarchyChanged();break;
       }
       case 'restoreMovedCards':
         repository.transaction(()=>{
+          const order=payload.order??[];
+          for(const {id,after} of order){
+            const row=repository.query('SELECT parent_id,position FROM nodes WHERE id=? AND deleted_at IS NULL').get(id);
+            if(!row||row.parent_id!==payload.expectedParentId||row.position!==after)
+              throw Error(t('卡片位置已变化，无法撤销这次移动。'));
+          }
           for(const {id,parentId} of payload.previous)repository.move(id,parentId,{expectedParentId:payload.expectedParentId});
+          for(const {id,before} of order)repository.query('UPDATE nodes SET position=? WHERE id=?').run(before,id);
         });
         directory.invalidate();await study.hierarchyChanged();break;
       case 'remove':result=repository.remove(payload.id,payload.mode==='single'?'single':'branch');directory.invalidate();await study.hierarchyChanged();break;
@@ -110,15 +146,12 @@ port.on('message',async({id,action,payload})=>{
         break;
       }
       case 'search':result=repository.search(payload.query);break;
-      // 卡片标签（标签）——列表 / 添加 / 删除
       case 'cardTags':result=repository.query('SELECT tag FROM node_tags WHERE node_id=? ORDER BY tag').all(String(payload.id)).map(row=>String(row.tag));break;
-      // leech 属性后面显示累计重来次数
       case 'leechCount':result=study.leechLapses(String(payload.id));break;
       case 'addCardTag':{
-        const tag=String(payload.tag||'').replace(/\s+/gu,' ').trim().slice(0,40);
-        // hold / buried / leech 是内部状态，走 study 里带队列联动的那条路
-        if(tag)study.setCardTag(String(payload.id),tag,true);
-        result=!!tag;break;
+        const tags=splitTags(String(payload.tag||''));
+        for(const tag of tags)study.setCardTag(String(payload.id),tag,true);
+        result=tags.length;break;
       }
       case 'removeCardTag':study.setCardTag(String(payload.id),String(payload.tag),false);result=true;break;
       case 'catalog':result=catalog.list(payload||{});break;
@@ -133,8 +166,6 @@ port.on('message',async({id,action,payload})=>{
         break;
       }
       case 'nodeMetadata':{
-        // 卡片 metadata 浅合并（目前只有启动配置 launch）。形状校验在这里做，
-        // 真正的执行安全边界在 main.ts 的 'reading:launch'（spawn 时不经过 shell）。
         if(!payload||typeof payload.id!=='string'||!payload.patch||typeof payload.patch!=='object'||Array.isArray(payload.patch))throw Error(t('元数据无效。'));
         const patch=payload.patch as Record<string,unknown>;
         if(JSON.stringify(patch).length>8192)throw Error(t('元数据过大。'));
@@ -160,7 +191,7 @@ port.on('message',async({id,action,payload})=>{
       }
       case 'deckConfig':result=study.deckConfig(payload.folderId);break;
       case 'deckConfigSave':result=await study.saveDeckConfig(payload);break;
-      case 'folderCounts':result=study.counts();break;
+      case 'folderCounts':result=study.folderCounts();break;
       case 'nodeStudy':result=study.nodeState(payload.id);break;
       case 'setPriority':result=study.setPriority(payload.id,payload.priority,payload.reading);break;
       case 'setStudyEnabled':result=study.setEnabled(payload.id,payload.enabled);break;
@@ -181,8 +212,6 @@ port.on('message',async({id,action,payload})=>{
       case 'assetPurge':result=repository.purgeTrashedAsset(payload.id);break;
 
       case 'readingStatistics':result=study.readingStatistics(payload||{});break;
-      // FSRS 一键优化 + 留存度测算。只读复习历史，耗时较长（原生组件在 libuv 线程池跑），
-      // 因此是 async action；完成前 worker 仍能处理其他消息。
       case 'optimizeDeck':result=await optimizeParameters(repository,payload);break;
       case 'optimizeDeckApply':{
         const folderId=String(payload?.folderId||'');
@@ -201,7 +230,6 @@ port.on('message',async({id,action,payload})=>{
           fsrsVersion:effective.fsrsVersion,fsrsWeights:trained.weights}});
         result=trained;break;
       }
-      // 逐牌组优化的进度来源——列出有复习记录的牌组及条数
       case 'optimizeDeckList':{
         const rows=repository.query(`SELECT n.folder_id AS folderId,count(*) AS count FROM review_log l JOIN nodes n ON n.id=l.node_id
           WHERE l.undone_at IS NULL AND n.deleted_at IS NULL AND n.folder_id IS NOT NULL
@@ -209,15 +237,11 @@ port.on('message',async({id,action,payload})=>{
         result=rows.map(row=>{const folder=repository.getNode(String(row.folderId));return {folderId:String(row.folderId),title:folder?folder.title:String(row.folderId),count:Number(row.count)};});
         break;
       }
-      // 留存度快速统计（秒级，不再训练）
       case 'retentionReport':result=retentionReport(repository,payload||{});break;
-      // 2026-11-20：simulateWorkload 是异步的（要按留存率现造调度器），这里必须 await，
-      // 否则 Promise 会被当成结果 postMessage，主进程侧报「could not be cloned」。
       case 'simulateWorkload':result=await study.simulateWorkload(payload?.folderId??null);break;
       case 'importAnkiExport':
         result=importAnkiExport(repository,payload.bundle,payload.media,true);
         directory.invalidate();await study.hierarchyChanged();break;
-      // 桌面对等同步。ids=全部日志 id；ops=按 id 取回日志；apply=幂等落库 + 本地重放。
       case 'syncIdsAll':result=collectSyncIds(repository,payload?.studyChanges===1);break;
       case 'syncOps':result=collectSyncOps(repository,payload?.ids||[]);break;
       case 'syncApplyOps':result=applySyncOps(repository,payload?.ops||[]);study.invalidate();break;
@@ -235,14 +259,29 @@ port.on('message',async({id,action,payload})=>{
         result=resolved;break;
       }
       case 'syncContentList':{
-        const content=contentJournal(),after=payload?.after??null;
+        const content=contentJournal();
+        const since=payload?.since;
+        if(since!==undefined){
+          if(!Number.isSafeInteger(since)||since<0)throw Error(t('卡片版本分页参数无效。'));
+          if(since===0)content.enqueueUntracked();
+          while(repository.query('SELECT 1 FROM sync_content_dirty LIMIT 1').get())content.captureDirty();
+          result={...content.listSince(since),indexId:content.indexId()};
+          break;
+        }
+        const after=payload?.after??null;
         if(after===null){
           content.enqueueUntracked();
           while(repository.query('SELECT 1 FROM sync_content_dirty LIMIT 1').get())content.captureDirty();
         }
         result=content.listVersionIds(after);break;
       }
+      case 'syncContentPeerSeq':result=contentJournal().peerSeq(String(payload?.deviceId||''),String(payload?.indexId||''));break;
+      case 'syncContentPeerSeqSave':{
+        contentJournal().savePeerSeq(String(payload?.deviceId||''),String(payload?.indexId||''),Number(payload?.seq));
+        result=true;break;
+      }
       case 'syncContentPrepareFull':result=contentJournal().prepareFullSync();break;
+      case 'syncContentGc':result=contentJournal().collectGarbage(payload||{});break;
       case 'syncContentRead':result=contentJournal().readVersions(payload?.ids);break;
       case 'syncContentMissing':result=contentJournal().missingVersionIds(payload?.ids);break;
       case 'syncContentReceive':contentJournal().receive(payload?.versions);result=true;break;
@@ -257,7 +296,6 @@ port.on('message',async({id,action,payload})=>{
         }
         result=outcome;break;
       }
-      // 冲突处理里的「删除卡片」——写一条删除版本再按正常删除进垃圾桶。
       case 'syncDiscardContent':{
         const journal=contentJournal();
         const outcome=journal.discard(String(payload?.nodeId||''));
@@ -267,6 +305,7 @@ port.on('message',async({id,action,payload})=>{
       case 'syncContentAssetRead':result=contentAssets().read(payload?.id,payload?.offset);break;
       case 'syncContentAssetReceive':result=contentAssets().receive(payload?.id,payload?.chunk);break;
       case 'syncContentAssetAbort':contentAssets().abort(payload?.id);result=true;break;
+      case 'syncContentAssetResume':result=contentAssets().resume(payload?.id);break;
       case 'syncContentApply':{
         const outcomes=contentJournal().applyPending(new Set<string>(payload?.protectedIds??[]));
         const applied=outcomes.filter(item=>item.result.status==='applied');
@@ -280,12 +319,16 @@ port.on('message',async({id,action,payload})=>{
           if(outcome.status==='pending'&&outcome.reason==='attachment')for(const id of outcome.ids)missingAssets.add(id);
           if(outcome.status==='pending'&&outcome.reason==='editing')editingIds.push(nodeId);
         }
+        const waiting=outcomes.filter(item=>item.result.status==='pending').slice(0,200).map(item=>{
+          const outcome=item.result as {reason?:string;ids?:string[]};
+          const node=repository.getNode(item.nodeId,true) as {title?:string}|null;
+          return {nodeId:item.nodeId,reason:String(outcome.reason||''),ids:outcome.ids??[],title:String(node?.title||'')};
+        });
         result={applied:applied.length,merged:applied.filter(item=>item.result.status==='applied'&&item.result.merged).length,
           conflicts:outcomes.filter(item=>item.result.status==='conflict').length,
-          pending:outcomes.filter(item=>item.result.status==='pending').length,missingAssets:[...missingAssets],editingIds};
+          pending:outcomes.filter(item=>item.result.status==='pending').length,missingAssets:[...missingAssets],editingIds,waiting};
         break;
       }
-      // 2026-11-21：陈旧冲突判定（卡片在那之后又变过，两侧都已无法应用）
       case 'syncConflictObsolete':result=isObsoleteConflict(repository,payload?.conflict);break;
       case 'syncConflictResolutions':result=Object.fromEntries((payload?.items||[]).filter((item:any)=>isConflictFile(item.file))
         .map((item:any)=>[item.file,{
@@ -303,15 +346,14 @@ port.on('message',async({id,action,payload})=>{
       case 'reviewRefresh':result=study.refresh();break;
       case 'reviewFocus':result=study.focus(payload.id);break;
       case 'pauseCard':result=study.pauseActive(payload);break;
-      case 'undoPauseCard':result=study.undoPause(payload.change,payload.sessionId);break;
+      case 'undoPauseCard':result=study.undoPause(payload.change);break;
       case 'reviewGrade':result=study.grade(payload);break;
       case 'reviewAgainDependents':result=study.againDependents(payload);break;
       case 'recordForgotten':result=study.recordForgotten(payload.id);break;
       case 'resetMemory':result=study.resetMemory(payload.id);break;
+      case 'clearMemoryHistory':result=study.clearMemoryHistory(payload.id);break;
       case 'reviewUndo':result=payload?.eventId?study.undo(payload.eventId):study.undo();break;
-      // 2026-11-19：撤销「置于末尾」——只在会话队列里把卡片放回当前位
       case 'readingUnqueue':result=study.unqueue(String(payload?.id));break;
-      // 垃圾桶（软删除的卡片）。cleanup 在启动与定时任务里跑。
       case 'trashList':result=repository.trashList(Number(payload?.limit)||200);break;
       case 'trashRestore':result=repository.trashRestore(String(payload?.id));directory.invalidate();await study.hierarchyChanged();break;
       case 'trashPurge':repository.trashPurge(String(payload?.id));result=true;study.invalidate();break;
