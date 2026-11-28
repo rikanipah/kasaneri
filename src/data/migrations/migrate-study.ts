@@ -27,8 +27,6 @@ export function migrateStudy(repository:Repository):void {
     db.prepare(`UPDATE nodes AS n SET parent_id=? WHERE kind!='folder' AND deleted_at IS NULL
       AND(parent_id IS NULL OR NOT EXISTS(SELECT 1 FROM nodes p WHERE p.id=n.parent_id AND p.deleted_at IS NULL))`).run(fallback);
   }
-  // Materialize ownership once: a correlated recursive CTE would rebuild the
-  // entire tree for each updated row when upgrading a large existing library.
   db.exec(`CREATE TEMP TABLE migration_ownership(id TEXT PRIMARY KEY,folder_id TEXT NOT NULL);
     WITH RECURSIVE ownership(id,folder_id) AS (
     SELECT id,id FROM nodes WHERE kind='folder' AND deleted_at IS NULL

@@ -4,8 +4,8 @@ import type { Anchor } from './model';
 export const CARD_START = '<!-- irtree-card -->\n';
 export const CARD_DIVIDER = '\n\n<!-- irtree-answer -->\n';
 
-export function titleFrom(text: string): string {
-  return Array.from(text.replace(/\s+/gu, ' ').trim()).slice(0, 100).join('') || t('未命名');
+export function titleFrom(text: string, limit = 40): string {
+  return Array.from(text.replace(/\s+/gu, ' ').trim()).slice(0, limit).join('') || t('未命名');
 }
 
 export function cardParts(body: string): { content: string; answer: string } {

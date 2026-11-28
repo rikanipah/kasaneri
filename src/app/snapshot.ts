@@ -20,7 +20,6 @@ async function databaseHash(file:string):Promise<string>{
 async function copyDatabase(source:string,target:string):Promise<void>{
   const live=new DatabaseSync(source,{readOnly:true,timeout:5000});
   try{
-    // Establish a read snapshot so concurrent edits on the worker connection cannot move its boundary.
     live.exec('BEGIN');
     live.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
     await backup(live,target);
@@ -43,7 +42,7 @@ export async function writeSnapshot(libraryDir:string,destination:string):Promis
       if(existsSync(from))await cp(from,join(library,name),{recursive:true});
     }
     const now=new Date().toISOString();
-    const manifest={app:'kasaneri',snapshotVersion:1,schemaVersion:readSnapshotSchemaVersion(database),
+    const manifest={app:'kasaneri',snapshotVersion:1,schemaVersion:readSnapshotSchemaVersion(database,true),
       librarySha256:await databaseHash(database),exportedAt:now};
     await writeFile(join(staging,'manifest.json'),JSON.stringify(manifest,null,2),'utf8');
     const base=join(parent,SNAPSHOT_PREFIX+now.replace(/[:.]/g,'-'));
@@ -67,7 +66,7 @@ export async function validateSnapshot(folder:string):Promise<string>{
   if(!existsSync(database))throw Error(t('快照缺少资料库文件。'));
   if(manifest.librarySha256&&await databaseHash(database)!==manifest.librarySha256)
     throw Error(t('快照校验失败（sha256 不匹配）。'));
-  readSnapshotSchemaVersion(database);
+  readSnapshotSchemaVersion(database,true);
   return library;
 }
 

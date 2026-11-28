@@ -18,10 +18,6 @@ export interface OnboardingTopic {
   content: Record<Locale, string>;
 }
 
-/**
- * 新资料库自带的引导内容。正文放在同目录的 Markdown 文件里，按界面语言各一份，
- * 打包时随程序一起分发，不依赖资料库里的旧卡片。
- */
 export const ONBOARDING_TOPICS: OnboardingTopic[] = [
   {
     id: 'incremental-reading',

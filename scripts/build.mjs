@@ -34,12 +34,9 @@ export async function bundle(entry,output,platform){
   target:platform==='browser'?'chrome130':'node22',legalComments:'eof',
   plugins:[{name:'host-file-access',setup(builder){
    builder.onResolve({filter:/.*/},args=>{
-    // node:sqlite 是 Node 22.5+ 新内置模块，旧版 esbuild 的内置清单里没有，必须显式声明为 external，
-    // 否则在 Node 20 的 CI 上会报 Cannot find module 'node:sqlite'。
     if(builtins.has(args.path)||args.path==='electron'||args.path==='sharp'||args.path==='node:sqlite')return {path:args.path,external:true};
     const parent=files.get(args.importer)||input;
     const path=args.path.startsWith('.')?resolveLocal(args.path,parent):createRequire(parent).resolve(args.path);
-    // Resolve imports from their real locations but give the bundled modules relative names.
     const name=modulePath(path);
     files.set(name,path);
     return {path:name,namespace:'host'};
@@ -47,7 +44,6 @@ export async function bundle(entry,output,platform){
    builder.onLoad({filter:/.*/,namespace:'host'},args=>{
     const path=files.get(args.path);
     const extension=extname(path);
-    // .md 是引导内容的正文，按文本内联进包里，安装包不需要另外带这些文件。
     const loader=extension==='.json'?'json':extension==='.ts'?'ts':extension==='.md'?'text':'js';
     return {contents:readFileSync(path,'utf8'),loader};
    });
@@ -63,12 +59,10 @@ await bundle('src/ui/app.ts','dist/renderer.js','browser');
 cpSync('src/ui/index.html','dist/index.html');
 cpSync('src/ui/onboarding.html','dist/onboarding.html');
 cpSync('src/ui/styles.css','dist/styles.css');
-  // 正文字体（Inter）随包分发
   cpSync('src/ui/fonts','dist/fonts',{recursive:true});
 mkdirSync('dist/katex',{recursive:true});
 cpSync('node_modules/katex/dist/katex.min.css','dist/katex/katex.min.css');
 cpSync('node_modules/katex/dist/fonts','dist/katex/fonts',{recursive:true});
-// xterm 的样式单独复制（JS 会打进 renderer.js，CSS 由 index.html 引用）。
 mkdirSync('dist/xterm',{recursive:true});
 cpSync('node_modules/@xterm/xterm/css/xterm.css','dist/xterm/xterm.css');
 console.log('Built desktop main, database worker, preload and editor.');

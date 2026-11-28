@@ -26,7 +26,6 @@ export function migrateMemoryPrerequisites(repository:Repository):void{
   `).all() as unknown as Dependency[];
   const remove=repository.query("DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=? AND mode='ignore'");
   const ignore=repository.query("INSERT OR IGNORE INTO card_dependency_overrides VALUES(?,?,'ignore')");
-  // 原先忽略的是这对父子卡的自动先修，随关系方向一起迁移。
   for(const {prerequisiteId,dependentId} of ignored)remove.run(dependentId,prerequisiteId);
   for(const {prerequisiteId,dependentId} of ignored)ignore.run(prerequisiteId,dependentId);
 
@@ -51,7 +50,6 @@ export function migrateMemoryPrerequisites(repository:Repository):void{
       )
       ORDER BY r.parent_id,r.child_id
     `).all() as unknown as Dependency[];
-    // 手动指定的先修保留原方向。会形成循环的自动关系标为忽略，仍可在卡片信息中查看。
     for(const edge of inherited){
       if(reaches(dependents,edge.dependentId,edge.prerequisiteId))ignore.run(edge.prerequisiteId,edge.dependentId);
       else add(edge);

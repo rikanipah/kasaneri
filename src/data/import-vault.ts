@@ -205,7 +205,7 @@ export function importVault(repository:Repository,vaultPath:string):{count:numbe
       const appearance=JSON.parse(readFileSync(appearanceFile,'utf8'));
       repository.setSetting('theme',appearance.theme==='moonstone'?'light':'dark');
       if(Number.isFinite(appearance.baseFontSize))repository.setSetting('fontSize',appearance.baseFontSize);
-    }catch{/* Appearance has no effect on imported material. */}
+    }catch{}
   }
   const workspaceFile=join(root,'.obsidian/workspace.json');
   if(existsSync(workspaceFile)){
@@ -220,7 +220,7 @@ export function importVault(repository:Repository,vaultPath:string):{count:numbe
       const last=byPath.get(active||'')||byPath.get('开始阅读.md');
       if(last)repository.setSetting('lastNode',last.id);
       if(workspace.left?.width)repository.setSetting('sidebarWidth',workspace.left.width);
-    }catch{/* The last viewed note is optional. */}
+    }catch{}
   }
   return {count,warnings};
 }

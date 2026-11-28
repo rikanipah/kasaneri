@@ -9,8 +9,12 @@ export type TreeSort=typeof sortModes[number];
 const naturalName=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 const typeOrder:Record<NodeKind,number>={folder:0,topic:1,material:2,cloze:3};
 
-export function sortTreeRows<T extends {title:string;kind:NodeKind}>(rows:readonly T[],sort:TreeSort):T[]{
+export function sortTreeRows<T extends {id?:string;title:string;kind:NodeKind}>(rows:readonly T[],sort:TreeSort,pinnedId?:string|null):T[]{
   return [...rows].sort((a,b)=>{
+    if(pinnedId){
+      const pinned=Number(b.id===pinnedId)-Number(a.id===pinnedId);
+      if(pinned)return pinned;
+    }
     const folders=Number(b.kind==='folder')-Number(a.kind==='folder');
     if(folders)return folders;
     if(sort==='type')return typeOrder[a.kind]-typeOrder[b.kind];
@@ -90,8 +94,7 @@ export function bindTreeFilters(host:HTMLElement,pick:(type:TreeType)=>void):voi
   }
 }
 
-/** 2026-11-17：两棵树的表头搜索。点开输入即按标题全文检索卡片，回车或点击打开。 */
-export function bindTreeSearch(popover:HTMLElement,search:(query:string)=>Promise<TreeNode[]>,pick:(id:string)=>void):void{
+export function bindTreeSearch(popover:HTMLElement,search:(query:string)=>Promise<TreeNode[]>,pick:(id:string)=>void,error:(message:string)=>void):void{
   const input=popover.querySelector<HTMLInputElement>('.tree-search-input')!;
   const results=popover.querySelector<HTMLElement>('.tree-search-results')!;
   let timer:ReturnType<typeof setTimeout>|undefined,version=0,entries:TreeNode[]=[],active=-1;
@@ -119,16 +122,22 @@ export function bindTreeSearch(popover:HTMLElement,search:(query:string)=>Promis
     }
     mark();
   };
-  const run=async()=>{
-    const query=input.value.trim(),current=++version;
-    if(!query){show(null);return;}
+  const run=async(query:string,current:number)=>{
     try{
       const nodes=await search(query);
-      if(current===version)show(nodes);
-    }catch{/* 出错时保留上一次的结果，不打断输入 */}
+      if(current===version&&popover.matches(':popover-open'))show(nodes);
+    }catch(cause){
+      if(current===version&&popover.matches(':popover-open'))error(cause instanceof Error?cause.message:String(cause));
+    }
   };
-  input.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>void run(),150);};
+  input.oninput=()=>{
+    clearTimeout(timer);
+    const query=input.value.trim(),current=++version;
+    show(null);
+    if(query)timer=setTimeout(()=>void run(query,current),150);
+  };
   input.onkeydown=event=>{
+    if(event.isComposing)return;
     if(event.key==='ArrowDown'||event.key==='ArrowUp'){
       if(!entries.length)return;
       event.preventDefault();

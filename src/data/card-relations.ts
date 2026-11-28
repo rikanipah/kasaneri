@@ -1,4 +1,5 @@
 import { t } from '../core/i18n';
+import { parseCardSearch, prefixClauses, escapeLikeText } from '../core/search-filter';
 import type {CardRelation,CardRelationCandidate,CardRelationKey,MemoryTreeCard,MemoryTreeLink,MemoryTreeSnapshot} from '../core/model';
 import type {Repository} from './database';
 
@@ -60,51 +61,91 @@ export class CardRelations {
     focus.children=children.map(child=>child.id);
     focus.memoryChildren=children.filter(child=>child.manual).map(child=>child.id);
     focus.related=rows.filter(row=>row.role==='related').map(({id,title,kind})=>({id,title,kind}));
-    const siblingCards=new Map<string,MemoryTreeCard>();
     const focusChildren=new Set(focus.children);
-    const parentConnections=parents.length?this.repository.query(`
-      WITH parents AS (SELECT value AS id FROM json_each(?)), edges AS (
-        SELECT p.id AS owner,n.id,0 AS manual FROM parents p JOIN nodes n ON n.parent_id=p.id
-        UNION ALL SELECT p.id,r.child_id,1 FROM parents p JOIN card_relations r ON r.parent_id=p.id AND r.kind='memory'
+    const parentCards=parents.map(parent=>({...card(parent,true),children:[id],
+      memoryChildren:parent.manual?[id]:[]}));
+    const upstream=parents.length?this.repository.query(`
+      WITH RECURSIVE edges(parentId,childId,manual) AS (
+        SELECT parent_id,id,0 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'
+        UNION ALL SELECT parent_id,child_id,1 FROM card_relations WHERE kind='memory'
+      ), ancestors(id) AS (
+        SELECT value FROM json_each(?)
+        UNION SELECT p.id FROM ancestors a JOIN edges e ON e.childId=a.id
+          JOIN nodes p ON p.id=e.parentId AND p.deleted_at IS NULL AND p.kind<>'folder'
+        WHERE p.id<>?
       )
-      SELECT e.owner,n.id,n.title,n.kind,MAX(e.manual) AS manual
-      FROM edges e JOIN nodes n ON n.id=e.id AND n.deleted_at IS NULL AND n.kind<>'folder'
-      GROUP BY e.owner,n.id ORDER BY n.title COLLATE NOCASE,n.id
-    `).all(JSON.stringify([...parentIds])) as unknown as Array<MemoryTreeRow&{owner:string}>:[];
-    const parentCards=parents.map(parent=>{
-      const siblings=parentConnections.filter(row=>row.owner===parent.id&&row.id!==id&&!parentIds.has(row.id)&&!focusChildren.has(row.id));
-      for(const sibling of siblings)siblingCards.set(sibling.id,card(sibling,false));
-      return {...card(parent,true),children:[id,...siblings.map(row=>row.id)],
-        memoryChildren:[...(parent.manual?[id]:[]),...siblings.filter(row=>row.manual).map(row=>row.id)]};
-    });
-    return {roots:parents.length?[...parentIds]:[id],cards:[...parentCards,focus,...children.map(child=>card(child,false)),...siblingCards.values()]};
+      SELECT p.id,p.title,p.kind,e.childId,MAX(e.manual) AS manual
+      FROM ancestors a JOIN edges e ON e.childId=a.id
+      JOIN ancestors upper ON upper.id=e.parentId JOIN nodes p ON p.id=upper.id
+      GROUP BY p.id,e.childId ORDER BY p.title COLLATE NOCASE,p.id,e.childId
+    `).all(JSON.stringify([...parentIds]),id) as unknown as Array<MemoryTreeRow&{childId:string}>:[];
+    const lineage=new Map(parentCards.map(parent=>[parent.id,parent]));
+    const nested=new Set<string>();
+    const reaches=(from:string,to:string):boolean=>{
+      const pending=[from],seen=new Set<string>();
+      while(pending.length){
+        const next=pending.pop()!;
+        if(next===to)return true;
+        if(seen.has(next))continue;
+        seen.add(next);
+        pending.push(...(lineage.get(next)?.children??[]));
+      }
+      return false;
+    };
+    for(const edge of upstream){
+      if(focusChildren.has(edge.id)||reaches(edge.childId,edge.id))continue;
+      let parent=lineage.get(edge.id);
+      if(!parent){parent=card(edge,true);lineage.set(edge.id,parent);}
+      if(!parent.children.includes(edge.childId))parent.children.push(edge.childId);
+      if(edge.manual&&!parent.memoryChildren.includes(edge.childId))parent.memoryChildren.push(edge.childId);
+      nested.add(edge.childId);
+    }
+    return {roots:parents.length?[...lineage.keys()].filter(parent=>!nested.has(parent)):[id],
+      cards:[...lineage.values(),focus,...children.map(child=>card(child,false))]};
   }
 
   createChild(id:string,title:string,kind?:MemoryTreeLink['kind']){
     const parent=this.repository.getNode(id);
     if(!parent||parent.kind==='folder'||!parent.folderId)throw Error(t('卡片或所属文件夹不存在。'));
     if(typeof title!=='string'||!title.trim())throw Error(t('名称不能为空。'));
-    // 记忆子卡直接挂在父卡下面（目录树里像记忆树那样体现归属）；主题/提取也支持，子卡沿用父卡类型。
     return this.repository.create({parentId:id,kind:kind??parent.kind,title},node=>{
       this.insert({parentId:id,childId:node.id,kind:'memory'});
     });
   }
 
-  addMemoryChild(id:string,targetId:string):boolean{
+  addMemoryChild(id:string,targetId:string,requirePrerequisite=false):boolean{
     if(typeof id!=='string'||typeof targetId!=='string'||id===targetId)throw Error(t('请选择另一张检测卡片。'));
     return this.repository.transaction(()=>{
       const parent=this.repository.getNode(id),child=this.repository.getNode(targetId);
       if(!parent||parent.kind==='folder'||!child||child.kind==='folder')throw Error(t('卡片不存在。'));
-      if(this.repository.query("SELECT 1 FROM card_relations WHERE parent_id=? AND child_id=? AND kind='memory'").get(id,targetId))return false;
+      if(requirePrerequisite&&(parent.kind!=='cloze'||child.kind!=='cloze'))throw Error(t('先修关系只适用于检测卡片。'));
+      const existing=this.repository.query("SELECT 1 FROM card_relations WHERE parent_id=? AND child_id=? AND kind='memory'").get(id,targetId);
+      const required=requirePrerequisite&&this.repository.query(
+        "SELECT 1 FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=? AND mode='require'").get(targetId,id);
+      if(existing&&(!requirePrerequisite||required))return false;
       const cycle=this.repository.query(`WITH RECURSIVE edges(parentId,childId) AS (
         SELECT parent_id,id FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'
         UNION SELECT parent_id,child_id FROM card_relations WHERE kind='memory'
-        UNION SELECT dependent_id,prerequisite_id FROM card_dependency_overrides WHERE mode='require'
       ), descendants(id) AS (
         VALUES (?) UNION SELECT edges.childId FROM edges JOIN descendants ON edges.parentId=descendants.id
-      ) SELECT 1 FROM descendants WHERE id=?`).get(targetId,id);
-      if(cycle)throw Error(t('这条先修关系会形成循环。'));
-      return this.insert({parentId:id,childId:targetId,kind:'memory'});
+      )
+      SELECT EXISTS(SELECT 1 FROM descendants WHERE id=?) AS cycle`).get(targetId,id);
+      if(cycle?.cycle)throw Error(t('两张卡片不能互为子卡片，这会形成循环。'));
+      if(requirePrerequisite){
+        const loop=this.repository.query(`WITH RECURSIVE edges(prerequisiteId,dependentId) AS (
+          SELECT prerequisite_id,dependent_id FROM card_dependency_overrides WHERE mode='require'
+        ), descendants(id) AS (
+          VALUES (?) UNION SELECT edges.dependentId FROM edges JOIN descendants ON edges.prerequisiteId=descendants.id
+        )
+        SELECT EXISTS(SELECT 1 FROM descendants WHERE id=?) AS loop`).get(id,targetId);
+        if(loop?.loop)throw Error(t('这条先修关系会形成循环。'));
+      }
+      const added=this.insert({parentId:id,childId:targetId,kind:'memory'});
+      if(requirePrerequisite){
+        this.repository.query(`INSERT INTO card_dependency_overrides(prerequisite_id,dependent_id,mode) VALUES(?,?,'require')
+          ON CONFLICT(prerequisite_id,dependent_id) DO UPDATE SET mode='require'`).run(targetId,id);
+      }
+      return added||!!requirePrerequisite;
     });
   }
 
@@ -130,27 +171,25 @@ export class CardRelations {
     if((id!==parentId&&id!==childId)||!['memory','related'].includes(kind))throw Error(t('无效的卡片关系。'));
     if(kind==='related'&&parentId>childId)[parentId,childId]=[childId,parentId];
     return this.repository.transaction(()=>{
-      const removed=Number(this.repository.query('DELETE FROM card_relations WHERE parent_id=? AND child_id=? AND kind=?')
+      return Number(this.repository.query('DELETE FROM card_relations WHERE parent_id=? AND child_id=? AND kind=?')
         .run(parentId,childId,kind).changes)>0;
-      if(removed&&kind==='memory')this.repository.query(`
-        DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=? AND mode='ignore'
-      `).run(childId,parentId);
-      return removed;
     });
   }
 
   private insert({parentId,childId,kind}:CardRelationKey):boolean{
-    return Number(this.repository.query('INSERT INTO card_relations VALUES (?,?,?) ON CONFLICT DO NOTHING')
+    return Number(this.repository.query('INSERT INTO card_relations(parent_id,child_id,kind) VALUES (?,?,?) ON CONFLICT DO NOTHING')
       .run(parentId,childId,kind).changes)>0;
   }
 
   search(id:string,query:string,onlyTests=false):CardRelationCandidate[]{
-    const keyword=query.slice(0,240).trim().toLowerCase();
+    const parsed=parseCardSearch(query);
+    const keyword=parsed.text.slice(0,240).trim().toLowerCase();
     const segments=keyword.split('/').map(segment=>segment.trim()).filter(Boolean);
     if(keyword.includes('/')&&segments.length){
-      const pathPattern='%'+segments.map(segment=>segment.replace(/[\\%_]/gu,'\\$&')).join('% / %')
+      const pathPattern='%'+segments.map(escapeLikeText).join('% / %')
         +(keyword.endsWith('/')?'% / %':'%');
-      // 由父路径拼出子路径，共用祖先前缀。
+      const {clauses,args}=prefixClauses(parsed,'paths');
+      const filter=clauses.map(clause=>' AND '+clause).join('');
       return this.repository.query(`
         WITH RECURSIVE paths(id,kind,position,path) AS (
           SELECT id,kind,position,title FROM nodes WHERE parent_id IS NULL AND deleted_at IS NULL
@@ -159,14 +198,17 @@ export class CardRelations {
           FROM paths JOIN nodes n ON n.parent_id=paths.id AND n.deleted_at IS NULL
         )
         SELECT id,path FROM paths
-        WHERE id<>? AND kind<>'folder' AND (NOT ? OR kind='cloze') AND lower(path) LIKE ? ESCAPE '\\'
+        WHERE id<>? AND kind<>'folder' AND (NOT ? OR kind='cloze')${filter} AND lower(path) LIKE ? ESCAPE '\\'
         ORDER BY position DESC,id DESC LIMIT 40
-      `).all(id,onlyTests?1:0,pathPattern) as unknown as CardRelationCandidate[];
+      `).all(id,onlyTests?1:0,...args,pathPattern) as unknown as CardRelationCandidate[];
     }
+    const {clauses,args}=prefixClauses(parsed,'nodes');
+    const filter=clauses.map(clause=>' AND '+clause).join('');
+    const titleClause=keyword?' AND instr(lower(title),?)>0':'';
     return this.repository.query(`
       WITH RECURSIVE candidates AS MATERIALIZED (
         SELECT id,parent_id,title,position FROM nodes
-        WHERE deleted_at IS NULL AND kind<>'folder' AND id<>? AND (NOT ? OR kind='cloze') AND instr(lower(title),?)>0
+        WHERE deleted_at IS NULL AND kind<>'folder' AND id<>? AND (NOT ? OR kind='cloze')${filter}${titleClause}
         ORDER BY position DESC,id DESC LIMIT 40
       ), paths(id,parent_id,path) AS (
         SELECT id,parent_id,title FROM candidates
@@ -177,6 +219,6 @@ export class CardRelations {
       SELECT paths.id,paths.path FROM paths JOIN candidates USING(id)
       WHERE paths.parent_id IS NULL
       ORDER BY candidates.position DESC,candidates.id DESC
-    `).all(id,onlyTests?1:0,segments[0]??'') as unknown as CardRelationCandidate[];
+    `).all(id,onlyTests?1:0,...args,...(keyword?[keyword]:[])) as unknown as CardRelationCandidate[];
   }
 }

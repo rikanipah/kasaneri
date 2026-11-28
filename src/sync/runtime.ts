@@ -2,14 +2,19 @@ import { t } from '../core/i18n';
 import type { IpcMain, WebContents } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, appendFile, rename, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { localAddresses, normalizePeers, syncPeerPost, type SyncPeer } from './peers';
+import { fetchCauseDetail, syncErrorMessage } from './error-message';
 import { createSyncRequestVerifier, SYNC_CLOCK_TOLERANCE_MS } from './request-auth';
 import { isConflictFile,isStudyDecision } from './resolve-conflict';
 import { createSyncHttpServer } from './server';
 import { pullContentVersions } from './content-transport';
+import { createLanDiscovery, LAN_ANNOUNCE_TTL_MS, type LanDiscovery } from './lan-discovery';
+import { createChangePush, isLocalChangeAction } from './local-changes';
+import { firstReachable } from './address-race';
+import { failureKind, type SyncFailureKind } from './failure-kind';
 import { isVersionId } from './content-versions';
 import type { SyncConflictItem } from '../core/model';
 import type { SettingsConflict, SettingsReceiveResult, SettingsSnapshot } from '../settings/sync';
@@ -20,7 +25,6 @@ type SyncDependencies = {
   waitForDatabase:()=>Promise<void>;
   isDatabaseRunning:()=>boolean;
   isMainWindow:(sender:WebContents)=>boolean;
-  /** 独立浏览窗口也要能读冲突列表并处理冲突（浏览卡片常驻子窗口）。 */
   isOurWindow?:(sender:WebContents)=>boolean;
   isEditingElsewhere:(sender:WebContents,nodeId:string)=>boolean;
   dataDir:string;
@@ -34,16 +38,26 @@ const syncDefault={enabled:true,startEnabled:true,port:38641,peers:[] as SyncPee
 export function createSyncService({
   contentSync, call, waitForDatabase, isDatabaseRunning, isMainWindow, isOurWindow, isEditingElsewhere, dataDir, stateDir, getVersion, writeLog,
 }:SyncDependencies){
-  // 冲突列表与冲突处理允许主窗口和独立浏览子窗口发起，其余同步操作仍只认主窗口。
   const canHandleConflicts=(sender:WebContents)=>isMainWindow(sender)||Boolean(isOurWindow?.(sender));
   let syncDeviceName=hostname();
   let syncConfig={...syncDefault};let syncPassphrase='';let syncServer:ReturnType<typeof createSyncHttpServer>|null=null;
-  // 同步反馈——running 表示正在跑，logs 保存最近 30 次结果（时间/对端/条数/耗时/错误）
-  let syncStatus:any={at:0,pulled:0,pushed:0,error:'',running:false,connected:false,lastOk:0,lastCheck:0,logs:[] as any[]};
+  const lastOkFile=join(stateDir,'sync-last-ok.json');
+  const loadLastOk=()=>{try{const raw=JSON.parse(readFileSync(lastOkFile,'utf8')) as {at?:number};return Number(raw?.at)||0;}catch{return 0;}};
+  const saveLastOk=(at:number)=>{try{writeFileSync(lastOkFile,JSON.stringify({at}),'utf8');}catch{}};
+
+  let syncStatus:any={at:0,pulled:0,pushed:0,error:'',running:false,connected:false,lastOk:loadLastOk(),lastCheck:0,okPeers:0,failedPeers:0,activePeer:'',peers:[] as any[],logs:[] as any[],pendingItems:[] as any[]};
   let lastLogSignature='';
+  let lastFailureSignature='';
+  let lastHeartbeatDay='';
+  const reportedPeerVersions=new Map<string,string>();
   function pushSyncLog(entry:any){syncStatus.logs.unshift(entry);if(syncStatus.logs.length>30)syncStatus.logs.length=30;}
   const syncDeviceId=(()=>{const file=join(stateDir,'sync-device-id');try{if(existsSync(file))return readFileSync(file,'utf8').trim();}catch{}const id=randomUUID();try{writeFileSync(file,id,'utf8');}catch{}return id;})();
+  let lanDiscovery:LanDiscovery|undefined;
+  const deviceIdByName=new Map<string,string>();
+  const announcedDevices=new Set<string>();
   const verify=createSyncRequestVerifier(join(stateDir,'sync-requests.sqlite'));
+  const nudgeAddresses=new Set<string>();
+  let lastOkAddresses:string[]=[];
 
   async function startSyncServer(){
     if(syncServer){syncServer.close();syncServer=null;}
@@ -51,12 +65,12 @@ export function createSyncService({
     syncServer=createSyncHttpServer({
       contentSync,passphrase:()=>syncPassphrase,verify,waitForDatabase,call,getVersion,deviceId:syncDeviceId,
       promoteLegacyDecisions,writeConflicts,
+      requestSync:()=>scheduleSync(),
       onError:error=>{syncStatus.error=error instanceof Error?error.message:String(error);},
     });
     syncServer.listen({port:syncConfig.port,host:syncPassphrase?undefined:'127.0.0.1'});
   }
 
-  // 冲突文件目录 = <data>/conflicts，文件名带日期时间与卡片 id（类似 Syncthing 的 .sync-conflict）
   const conflictsDir=join(dataDir,'conflicts');
   async function writeConflicts(list:any[],peer:string){
     try{
@@ -72,10 +86,22 @@ export function createSyncService({
     }catch{}
   }
   function countConflicts(){try{return readdirSync(conflictsDir).filter((name:string)=>name.endsWith('.json')).length;}catch{return 0;}}
-  /**
-   * 2026-11-21：已选过、或卡片在那之后又变过（两侧排程都已过期）的记录无法再应用，
-   * 移进 conflicts/resolved/ 保留证据，但不再出现在冲突列表里，也不再计入冲突数。
-   */
+  const contentHistoryFile=join(conflictsDir,'content-history.jsonl');
+  async function appendContentHistory(entry:Record<string,unknown>){
+    try{
+      await mkdir(conflictsDir,{recursive:true});
+      await appendFile(contentHistoryFile,JSON.stringify(entry)+'\n','utf8');
+    }catch{}
+  }
+  function readContentHistory(limit=100):Array<{at:number;nodeId:string;choice:string;versionId:string;title:string}>{
+    try{
+      return readFileSync(contentHistoryFile,'utf8').trim().split('\n').filter(Boolean).slice(-limit)
+        .map(line=>{try{return JSON.parse(line);}catch{return null;}})
+        .filter(Boolean).map((item:any)=>({at:Number(item.at)||0,nodeId:String(item.nodeId||''),
+          choice:String(item.choice||''),versionId:String(item.versionId||''),title:String(item.title||'')}))
+        .sort((a,b)=>b.at-a.at);
+    }catch{return [];}
+  }
   async function archiveConflict(name:string,reason:string){
     try{
       if(!isConflictFile(name))return;
@@ -93,6 +119,7 @@ export function createSyncService({
       const items=await call('syncLegacyDecisions');
       for(const {file,choice} of items){
         if(!isConflictFile(file))continue;
+        if(!existsSync(join(conflictsDir,file)))continue;
         try{
           const conflict=JSON.parse(readFileSync(join(conflictsDir,file),'utf8'));
           await call('syncResolveConflict',{file,choice,conflict});
@@ -117,7 +144,6 @@ export function createSyncService({
         const resolved=resolutions[item.file];
         if(resolved?.resolution&&!resolved.dispute){await archiveConflict(item.file,'已经选择过');continue;}
         if(resolved?.dispute){items.push({...item,...resolved});continue;}
-        // 卡片在冲突之后又复习/改过：两侧都已无法应用，归档而不是留着点了报错。
         if(!resolved?.resolution&&await call('syncConflictObsolete',{conflict:item.detail}).catch(()=>false)){
           await archiveConflict(item.file,'卡片在那之后又更新，两侧排程都已过期');
           continue;
@@ -133,26 +159,50 @@ export function createSyncService({
     const startedAt=Date.now();let pulled=0,pushed=0;
     let contentSummary='',settingsSummary='',contentError:Error|undefined;
     const send=syncPeerPost(base,syncPassphrase);
-    const post=(path:string,body:unknown,deadline=AbortSignal.timeout(path==='/sync/ping'?5000:30000))=>
+    const post=(path:string,body:unknown,deadline=AbortSignal.timeout(path==='/sync/ping'?10000:45000))=>
       send(path,body,AbortSignal.any([signal,deadline]));
-    // 时钟保护——先 ping 拿到对端时间，偏差超过容差就拒绝同步，
-    // 否则两端 (reviewedAt, id) 全序会错乱（快的一方"未来"op 会盖掉慢的一方）。
     const ping=await post('/sync/ping',{});
     signal.throwIfAborted();
     onConnect();
+    const peerVersion=String(ping.version||'');
+    if(ping.nudge===1)nudgeAddresses.add(base);else nudgeAddresses.delete(base);
+    if(peerVersion&&peerVersion!==getVersion()&&reportedPeerVersions.get(base)!==peerVersion){
+      reportedPeerVersions.set(base,peerVersion);
+      writeLog(t('对端版本不一致'),JSON.stringify({peer:base,peerVersion,local:getVersion()}));
+    }
     const peerNow=Number(ping.now);
     if(Number.isFinite(peerNow)){
       const skew=peerNow-Date.now();
       if(Math.abs(skew)>SYNC_CLOCK_TOLERANCE_MS){
-        throw Error(t('时钟偏差 {0} 秒，请先校准两台机器的系统时间。',Math.round(Math.abs(skew)/1000)));
+        const seconds=Math.round(Math.abs(skew)/1000);
+        const direction=skew>0
+          ?t('本机时钟比 {0} 慢 {1} 秒',base,seconds)
+          :t('本机时钟比 {0} 快 {1} 秒',base,seconds);
+        throw Error(direction+t('，已超过 {0} 分钟的同步容差，本轮同步已暂停：请在两台机器上开启自动校时（Windows：设置 → 时间和语言 → 自动设置时间；Linux：sudo timedatectl set-ntp true）。',Math.round(SYNC_CLOCK_TOLERANCE_MS/60000)));
       }
     }
-    if(contentSync&&syncPassphrase&&ping.contentVersions===1){
+    if(contentSync&&syncPassphrase&&ping.contentVersions===1&&ping.contentAnchorRanges!==1){
+      if(reportedPeerVersions.get(base)!==peerVersion+'!anchorRanges'){
+        reportedPeerVersions.set(base,peerVersion+'!anchorRanges');
+        writeLog(t('对端版本不一致'),JSON.stringify({peer:base,peerVersion,local:getVersion(),missing:'contentAnchorRanges'}));
+      }
+    }
+    if(contentSync&&syncPassphrase&&ping.contentVersions===1&&ping.contentAnchorRanges===1){
       try{
-        const content=await pullContentVersions(post,(action,payload)=>{
+        const pull=()=>pullContentVersions(post,(action,payload)=>{
           signal.throwIfAborted();
           return call(action,payload);
-        },ping.contentAssets===1);
+        },ping.contentAssets===1,ping.contentSeq===1?String(ping.deviceId||''):undefined);
+        let content;
+        try{
+          content=await pull();
+        }catch(error){
+          if(!isTransientSyncError(error))throw error;
+          await new Promise(resolve=>setTimeout(resolve,1500));
+          signal.throwIfAborted();
+          content=await pull();
+        }
+        syncStatus.pendingItems=content.waiting??[];
         if(content.received||content.applied||content.merged||content.conflicts||content.pending||content.attachments){
           contentSummary=t(' · 内容接收 {0} / 写入 {1} / 附件 {2} / 冲突 {3} / 待处理 {4}',content.received,content.applied,content.attachments,content.conflicts,content.pending)
             +(content.merged?t(' / 自动合并 {0}',content.merged):'');
@@ -160,8 +210,8 @@ export function createSyncService({
         }
       }catch(error){
         signal.throwIfAborted();
-        contentError=Error(t('卡片内容同步失败 · {0}',syncErrorMessage(error)),{cause:error});
-        writeLog(t('卡片内容同步失败 {0}',base),error);
+        contentError=Object.assign(Error(t('卡片内容同步失败 · {0}',syncErrorMessage(error)),{cause:error}),{syncStage:'content'});
+        writeLog(t('卡片内容同步失败 {0}',base),fetchCauseDetail(error)||error);
       }
     }
     signal.throwIfAborted();
@@ -180,7 +230,6 @@ export function createSyncService({
       const {ops}=await post('/sync/fetch',{ids:batch});
       signal.throwIfAborted();
       const result=await call('syncApplyOps',{ops});syncStatus.pulled+=result.applied;pulled+=result.applied;
-      // 被覆盖的操作写成冲突文件（保留内容与日期），供用户判断
       if(Array.isArray(result.conflicts)&&result.conflicts.length)await writeConflicts(result.conflicts,base);
     }
     for(let start=0;start<toSend.length;start+=2000){
@@ -230,6 +279,7 @@ export function createSyncService({
         }
       }catch(error){
         signal.throwIfAborted();
+        recordFailure('settings',base,'',syncErrorMessage(error));
         writeLog(t('设置同步失败 {0}',base),error);
       }
     }
@@ -237,26 +287,32 @@ export function createSyncService({
     if(contentError)throw contentError;
     syncStatus.at=Date.now();
     syncStatus.lastOk=Date.now();
-    // 没有变化就不刷日志（Syncthing 风格），只更新时间戳
     if(pulled>0||pushed>0||contentSummary||settingsSummary){
       const signature='ok:'+base+':'+pulled+':'+pushed+contentSummary+settingsSummary;
       if(signature!==lastLogSignature){lastLogSignature=signature;
         pushSyncLog({at:Date.now(),peer:base,ok:true,pulled,pushed,ms:Date.now()-startedAt,message:t('拉取 {0} 条 / 推送 {1} 条{2}{3}',pulled,pushed,contentSummary,settingsSummary)});}
     }
+    return {deviceId:String(ping.deviceId||'')};
   }
-  function syncErrorMessage(reason:unknown):string{
-    if(!(reason instanceof Error))return String(reason);
-    const error=reason as Error&{status?:number;cause?:{code?:string}};
-    if(error.status===401)return t('口令不一致（401），请核对两台设备的同步口令。');
-    if(error.status===408)return t('同步请求时间超出容差，请校准两端系统时间。');
-    if(error.status===409)return t('对端拒绝了重复的同步请求。');
-    if(error.cause?.code==='ECONNREFUSED')return t('连接被拒绝，请检查对端程序和端口。');
-    if(error.name==='TimeoutError')return t('连接超时，请检查对端和网络。');
-    return error.message;
+
+  function isTransientSyncError(error:unknown):boolean{
+    const code=(error as {cause?:{code?:string}}|undefined)?.cause?.code??'';
+    return code==='ECONNRESET'||code==='EPIPE'||code==='UND_ERR_SOCKET'
+      ||code==='UND_ERR_CONNECT_TIMEOUT'||code==='UND_ERR_HEADERS_TIMEOUT'||code==='UND_ERR_BODY_TIMEOUT'
+      ||code==='EHOSTUNREACH'||code==='ENETUNREACH'||code==='EAI_AGAIN'
+      ||(error as Error|undefined)?.name==='TimeoutError';
   }
   let activeSyncCycle:Promise<void>|undefined;
   let cycleController:AbortController|undefined;
-  let automaticSync:ReturnType<typeof setInterval>|undefined;
+  let automaticSync:ReturnType<typeof setTimeout>|undefined;
+  function scheduleAutomaticSync(){
+    if(automaticSync)clearTimeout(automaticSync);
+    automaticSync=setTimeout(()=>{
+      backgroundSync();
+      scheduleAutomaticSync();
+    },45_000+Math.floor(Math.random()*30_000));
+    automaticSync.unref?.();
+  }
   let nextSync:ReturnType<typeof setTimeout>|undefined;
   function backgroundSync(){
     if(isDatabaseRunning()&&syncPassphrase)void runSyncCycle().catch(error=>writeLog(t('同步'),error));
@@ -264,6 +320,27 @@ export function createSyncService({
   function scheduleSync(){
     clearTimeout(nextSync);
     nextSync=setTimeout(backgroundSync,1000).unref();
+  }
+  async function nudgePeersToPull(){
+    const addresses=[...new Set(lastOkAddresses.filter(address=>nudgeAddresses.has(address)))];
+    for(const address of addresses){
+      try{await syncPeerPost(address,syncPassphrase)('/sync/notify',{},AbortSignal.timeout(5000));}
+      catch{}
+    }
+  }
+  const changePush=createChangePush({
+    push:async()=>{
+      if(!isDatabaseRunning()||!syncPassphrase)return;
+      await runSyncCycle();
+      scheduleAutomaticSync();
+      await nudgePeersToPull();
+    },
+    onError:error=>writeLog(t('同步'),error),
+  });
+  function notifyLocalChange(action?:string){
+    if(!syncConfig.enabled||!syncConfig.peers.length||!syncPassphrase)return;
+    if(action&&!isLocalChangeAction(action))return;
+    changePush.notify();
   }
   let configurationQueue=Promise.resolve();
   function runSyncCycle():Promise<void>{
@@ -275,40 +352,140 @@ export function createSyncService({
     });
     return activeSyncCycle;
   }
+  const transient=(error:unknown)=>{
+    const item=error as Error&{cause?:{code?:string};name?:string};
+    if(item?.name==='TimeoutError')return true;
+    const code=item?.cause?.code||'';
+    if(code==='ECONNRESET'||code==='ETIMEDOUT'||code==='EPIPE'||code==='UND_ERR_SOCKET')return true;
+    return /fetch failed/i.test(String(item?.message||''));
+  };
+  async function syncPeerWithRetry(address:string,signal:AbortSignal,onConnect:()=>void):Promise<{deviceId:string}>{
+    try{
+      return await syncWithPeer(address,signal,onConnect);
+    }catch(error){
+      if(signal.aborted||!transient(error))throw error;
+      await new Promise(resolve=>setTimeout(resolve,1500));
+      if(signal.aborted)throw error;
+      return await syncWithPeer(address,signal,onConnect);
+    }
+  }
+
+  const peerBackoff=new Map<string,{failures:number;until:number}>();
+  function backoffDelay(failures:number):number{
+    const base=[0,2*60_000,5*60_000,15*60_000][Math.min(failures,3)];
+    return base*Math.max(0,1+(Math.random()*0.2-0.1));
+  }
   async function performSyncCycle(peers:typeof syncConfig.peers,signal:AbortSignal){
-    let connected=false;
+    let connected=false,succeeded=0;
     const started=Date.now(),beforePull=syncStatus.pulled,beforePush=syncStatus.pushed;
     const failures:string[]=[];
+    const okAddresses:string[]=[];
+    const peerResults:any[]=[...(syncStatus.peers||[])];
     syncStatus.running=true;
     syncStatus.lastCheck=started;
+    const devices=new Map<string,typeof peers>();
+    for(const peer of peers){
+      const list=devices.get(peer.name)||[];
+      list.push(peer);devices.set(peer.name,list);
+    }
+    const record=(address:string,name:string,ok:boolean,message:string)=>{
+      const hit=peerResults.find(item=>item.address===address);
+      const result={name,address,ok,at:Date.now(),message};
+      if(hit)Object.assign(hit,result);else peerResults.push(result);
+    };
     try{
-      for(const peer of peers){
-        const startedAt=Date.now();
+      for(const [name,addresses] of devices){
         if(signal.aborted)break;
-        try{await syncWithPeer(peer.address,signal,()=>{connected=true;syncStatus.connected=true;});}
-        catch(error){
+        const learned=deviceIdByName.get(name);
+        const discovered=learned?lanDiscovery?.addressesFor(learned)??[]:[];
+        const fresh=learned?(Date.now()-(lanDiscovery?.lastSeenAt(learned)??0)<=LAN_ANNOUNCE_TTL_MS):false;
+        const extra=discovered.filter(address=>!addresses.some(peer=>peer.address===address)).map(address=>({name,address}));
+        const candidates=fresh?[...extra,...addresses]:[...addresses,...extra];
+        const backedOff=(peer:{address:string})=>{
+          const state=peerBackoff.get(peer.address);
+          return Boolean(state&&state.until>Date.now()&&candidates.length>1);
+        };
+        const winner=await firstReachable(
+          (address,probeSignal)=>syncPeerPost(address,syncPassphrase)('/sync/health',{},probeSignal),
+          candidates.filter(peer=>!backedOff(peer)).map(peer=>peer.address),{signal});
+        const ordered=winner
+          ?[...candidates.filter(peer=>peer.address===winner),...candidates.filter(peer=>peer.address!==winner)]
+          :candidates;
+        let deviceOk=false,lastError:unknown=undefined,lastAddress='',skipped=0,attempted=0;
+        for(const peer of ordered){
           if(signal.aborted)break;
-          const message=syncErrorMessage(error);
-          failures.push(peer.name+'：'+message);
-          // 同一条错误不重复刷屏，只在变化时记一条
-          const signature='error:'+peer.name+':'+message;
-          if(signature!==lastLogSignature){lastLogSignature=signature;
-            pushSyncLog({at:Date.now(),peer:peer.name,ok:false,pulled:0,pushed:0,ms:Date.now()-startedAt,message});}
+          const state=peerBackoff.get(peer.address);
+          if(state&&state.until>Date.now()&&candidates.length>1){skipped++;continue;}
+          attempted++;
+          const startedAt=Date.now();
+          syncStatus.activePeer=peer.address;
+          try{
+            const reachable=await syncPeerWithRetry(peer.address,signal,()=>{connected=true;syncStatus.connected=true;});
+            if(reachable?.deviceId)deviceIdByName.set(name,reachable.deviceId);
+            peerBackoff.delete(peer.address);
+            succeeded+=1;deviceOk=true;
+            okAddresses.push(peer.address);
+            record(peer.address,name,true,'');
+            break;
+          }catch(error){
+            if(signal.aborted)break;
+            lastError=error;lastAddress=peer.address;
+            const count=(peerBackoff.get(peer.address)?.failures??0)+1;
+            peerBackoff.set(peer.address,{failures:count,until:Date.now()+backoffDelay(count)});
+            const message=syncErrorMessage(error);
+            const kind=failureKind(error);
+            recordFailure(kind,name,peer.address,message);
+            record(peer.address,name,false,message);
+            const signature='error:'+name+'@'+peer.address+':'+message;
+            if(signature!==lastLogSignature){lastLogSignature=signature;
+              pushSyncLog({at:Date.now(),peer:name,ok:false,pulled:0,pushed:0,ms:Date.now()-startedAt,message,kind});}
+          }
+        }
+        if(!deviceOk&&(attempted>0||!skipped)){
+          const message=lastError?syncErrorMessage(lastError):t('连接超时（5 秒）。');
+          failures.push(name+'（'+candidates.map(peer=>peer.address).join(' / ')+'）：'+message);
         }
       }
     }finally{
+      lastOkAddresses=okAddresses;
       syncStatus.connected=connected&&!signal.aborted;
+      syncStatus.okPeers=succeeded;
+      syncStatus.failedPeers=failures.length;
+      syncStatus.peers=peerResults;
+      syncStatus.activePeer='';
       syncStatus.error=failures.join('；');
+      if(failures.length){
+        const signature='fail:'+failures.join('|');
+        if(signature!==lastFailureSignature){lastFailureSignature=signature;writeLog(t('同步失败'),failures.join('；'));}
+      }else lastFailureSignature='';
+      const day=new Date().toISOString().slice(0,10);
+      if(!failures.length&&succeeded>0&&day!==lastHeartbeatDay){
+        lastHeartbeatDay=day;
+        writeLog(t('同步心跳'),JSON.stringify({ok:true,peers:peers.length,devices:devices.size,lastOk:syncStatus.lastOk,at:started,version:getVersion()}));
+      }
       syncStatus.lastCycle={pulled:syncStatus.pulled-beforePull,pushed:syncStatus.pushed-beforePush,ms:Date.now()-started,failed:failures.length};
       syncStatus.running=false;
     }
   }
 
+  const failureEvents:Array<{at:number;kind:SyncFailureKind;peer:string;address:string;message:string}>=[];
+  const failureCounts:Partial<Record<SyncFailureKind,number>>={};
+  let failureTotal=0;
+  function recordFailure(kind:SyncFailureKind,peer:string,address:string,message:string){
+    failureTotal+=1;
+    failureCounts[kind]=(failureCounts[kind]??0)+1;
+    failureEvents.unshift({at:Date.now(),kind,peer,address,message});
+    if(failureEvents.length>20)failureEvents.length=20;
+  }
+  function failureState(){
+    return {total:failureTotal,counts:{...failureCounts},recent:[...failureEvents]};
+  }
+
   function registerIpc(ipcMain:Pick<IpcMain,'handle'>){
-    const state=async()=>{
+    const state=async(light=false)=>{
       let settingsConflicts=0;
-      try{if(isDatabaseRunning())settingsConflicts=(await call<SettingsConflict[]>('syncSettingsConflicts')).length;}catch{}
-      return {status:{...syncStatus,conflicts:countConflicts()},config:syncConfig,deviceId:syncDeviceId,deviceName:syncDeviceName,
+      try{if(!light&&isDatabaseRunning())settingsConflicts=(await call<SettingsConflict[]>('syncSettingsConflicts')).length;}catch{}
+      return {status:{...syncStatus,conflicts:countConflicts(),failures:failureState()},config:syncConfig,deviceId:syncDeviceId,deviceName:syncDeviceName,
         hasPassphrase:Boolean(syncPassphrase),addresses:localAddresses(),port:syncConfig.port,settingsConflicts};
     };
     ipcMain.handle('sync:configure',async(event,payload:unknown)=>{
@@ -360,12 +537,25 @@ export function createSyncService({
       if(contentSync)items.push(...await call<SyncConflictItem[]>('syncContentConflicts'));
       return {count:new Set(items.map(item=>item.nodeId)).size,items};
     });
+    ipcMain.handle('sync:conflict-history',async(event)=>{
+      if(!canHandleConflicts(event.sender))throw Error(t('无效请求。'));
+      const content=readContentHistory();
+      const schedule:Array<{file:string;at:number;peer:string;nodeId:string}>=[];
+      try{
+        const dir=join(conflictsDir,'resolved');
+        for(const name of readdirSync(dir).filter((file:string)=>file.endsWith('.json')).sort().reverse().slice(0,100)){
+          let info:any={};
+          try{info=JSON.parse(readFileSync(join(dir,name),'utf8'));}catch{}
+          schedule.push({file:name,at:Number(info.at)||0,peer:String(info.peer||''),nodeId:String(info.nodeId||'')});
+        }
+      }catch{}
+      return {content,schedule};
+    });
     ipcMain.handle('sync:resolve-conflict',async(event,file:unknown,choice:unknown)=>{
       if(!canHandleConflicts(event.sender)||!isConflictFile(file)||(choice!=='local'&&choice!=='incoming'))
         throw Error(t('无效的冲突选择。'));
       const conflict=JSON.parse(readFileSync(join(conflictsDir,file),'utf8'));
       const result=await call('syncResolveConflict',{file,choice,conflict});
-      // 选完之后这条记录就不能再用了：移到 resolved/，列表与计数立刻干净。
       await archiveConflict(file,'已选择');
       return result;
     });
@@ -373,13 +563,20 @@ export function createSyncService({
       if(!contentSync||!canHandleConflicts(event.sender)||typeof nodeId!=='string'||!nodeId||
           !Array.isArray(heads)||!heads.every(isVersionId)||!isVersionId(selected))throw Error(t('无效的冲突选择。'));
       if(isEditingElsewhere(event.sender,nodeId))throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
-      return call('syncChooseContent',{nodeId,heads,selected});
+      const result=await call('syncChooseContent',{nodeId,heads,selected});
+      let title='';
+      try{title=String((await call<{title?:string}|null>('get',{id:nodeId}))?.title||'');}catch{}
+      await appendContentHistory({at:Date.now(),nodeId,choice:'version',versionId:selected,title});
+      return result;
     });
-    // 冲突处理里直接删除这张卡片（写删除版本 + 进垃圾桶），不再要求先选某一版。
     ipcMain.handle('sync:discard-content',async(event,nodeId:unknown)=>{
       if(!contentSync||!canHandleConflicts(event.sender)||typeof nodeId!=='string'||!nodeId)throw Error(t('无效的冲突处理。'));
       if(isEditingElsewhere(event.sender,nodeId))throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
-      return call('syncDiscardContent',{nodeId});
+      const result=await call('syncDiscardContent',{nodeId});
+      let title='';
+      try{title=String((await call<{title?:string}|null>('get',{id:nodeId}))?.title||'');}catch{}
+      await appendContentHistory({at:Date.now(),nodeId,choice:'discard',versionId:'',title});
+      return result;
     });
     ipcMain.handle('sync:test-peer',async(event,address:unknown)=>{
       if(!isMainWindow(event.sender)||typeof address!=='string'||!syncConfig.peers.some(peer=>peer.address===address))
@@ -387,7 +584,6 @@ export function createSyncService({
       const started=Date.now();
       try{
         const reply=await syncPeerPost(address,syncPassphrase)('/sync/health',{},AbortSignal.timeout(5000));
-        // 同步对端可使用旧应用名称。
   if(!['kasaneri','leafloop','IncrementalReading'].includes(reply?.app)||!Number.isFinite(reply.now))
           return {ok:false,message:t('对端返回了无效响应。')};
         const duration=Date.now()-started;
@@ -405,9 +601,9 @@ export function createSyncService({
         return {ok:false,message:error.status?t('对端返回 HTTP {0}。',error.status):t('连接失败，请检查对端地址和网络。')};
       }
     });
-    ipcMain.handle('sync:status',async(event)=>{
+    ipcMain.handle('sync:status',async(event,payload)=>{
       if(!isMainWindow(event.sender))throw Error(t('无效请求。'));
-      return state();
+      return state(Boolean((payload as {light?:boolean}|undefined)?.light));
     });
     ipcMain.handle('sync:settings-conflicts',async(event)=>{
       if(!isMainWindow(event.sender))throw Error(t('无效请求。'));
@@ -428,19 +624,48 @@ export function createSyncService({
     const saved=await call<{startEnabled?:boolean;port?:number;peers?:unknown}>('settingGet',{key:'syncSettings'});
     const startEnabled=saved?.startEnabled??syncDefault.startEnabled;
     syncConfig={enabled:startEnabled,startEnabled,port:saved?.port||syncDefault.port,peers:normalizePeers(saved?.peers)};
-    // 设备名（可在设置里改，缺省用主机名）
     try{const savedName=await call<string|null>('settingGet',{key:'syncDeviceName'});if(savedName)syncDeviceName=String(savedName);}catch{}
-    // 把上次保存的口令恢复回来，否则重启后所有对端都会 401
     try{const secret=await call<{pass?:string}|null>('settingGet',{key:'syncSecret'});
       if(secret?.pass)syncPassphrase=Buffer.from(secret.pass,'base64').toString('utf8');}catch{}
     await startSyncServer();
-    // 2026-11-21：启动时先扫一遍冲突记录，把「已经选过」和「卡片之后又变过、两边都已过期」
-    // 的旧文件归档到 conflicts/resolved/，避免冲突数一直不降、点开全是点不动的记录。
+    try{
+      lanDiscovery?.close();
+      lanDiscovery=createLanDiscovery({
+        deviceId:syncDeviceId,
+        name:()=>syncDeviceName,
+        port:()=>syncConfig.port,
+        staticAddresses:()=>localAddresses().map(item=>item.address),
+        unicastTargets:()=>syncConfig.peers.map(peer=>peer.address.split(':')[0]).filter(Boolean),
+        cacheFile:join(stateDir,'sync-discovered.json'),
+        onAnnounce:peer=>{
+          const name=[...deviceIdByName.entries()].find(([,id])=>id===peer.deviceId)?.[0];
+          if(name){
+            deviceIdByName.set(name,peer.deviceId);
+            for(const address of peer.addresses)peerBackoff.delete(address+':'+peer.port);
+            scheduleSync();
+          }
+          if(announcedDevices.has(peer.deviceId))return;
+          announcedDevices.add(peer.deviceId);
+          writeLog(t('局域网发现对端'),JSON.stringify({device:peer.name||peer.deviceId,addresses:peer.addresses,port:peer.port}));
+        },
+      });
+      for(const peer of lanDiscovery.snapshot()){
+        const match=syncConfig.peers.find(item=>peer.addresses.includes(item.address.split(':')[0]));
+        if(match)deviceIdByName.set(match.name,peer.deviceId);
+      }
+    }catch{}
     await listScheduleConflicts().catch(()=>{});
-    clearInterval(automaticSync);
-    automaticSync=setInterval(backgroundSync,60000).unref();
+    scheduleAutomaticSync();
     scheduleSync();
+    const collectGarbage=()=>{
+      void call<{nodes:number;versions:number;skipped:string}>('syncContentGc',{olderThanMs:90*24*60*60*1000})
+        .then(result=>{if(result?.versions)writeLog(t('版本回收'),JSON.stringify(result));})
+        .catch(()=>{});
+    };
+    collectGarbage();
+    setInterval(collectGarbage,24*60*60*1000).unref();
   }
 
-  return {registerIpc,loadSettings};
+  return {registerIpc,loadSettings,notifyLocalChange,
+    stopDiscovery:()=>{changePush.stop();lanDiscovery?.close();}};
 }

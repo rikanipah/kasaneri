@@ -1,6 +1,4 @@
 import { t } from '../core/i18n';
-// 评价与阅读沿用原日志格式。新版对端另交换队列状态和撤销操作。
-// 重放按事件编号去重，缺卡时先暂存，有分歧时保留双方排程供选择。
 import type {Repository} from '../data/database';
 import {dayStartMs} from '../study/quota';
 import {applyStudyChange,readSchedule,studyChangeFromRow,studyChangePrefix,studyChangeRows,studyChangeSession} from './study-changes';
@@ -95,11 +93,8 @@ function previousOperationAt(op:SyncOp):number|null{
 
 export function applySyncOps(repository:Repository,ops:SyncOp[],options:{clockToleranceMs?:number}={}):SyncApplyResult{
   if(!Array.isArray(ops)||ops.length>5000)throw Error(t('同步数据无效。'));
-  // 时钟保护（双保险）——明显来自未来的 op 不重放，避免打乱顺序。
-  // 容忍度可配置：默认 2 分钟；测试或时间旅行场景可放宽。
   const clockLimit=Date.now()+Math.max(0,Number(options.clockToleranceMs??2*60*1000));
   let applied=0,skipped=0,deferred=0;
-  // 记录「收到的操作比本地旧、被丢弃」的情况（= 冲突），供界面保留查看
   const conflicts:SyncConflict[]=[];
   const recordConflict=(op:SyncOp,localAt:number,localState:unknown,reason:SyncConflict['reason'])=>{
     const table=op.kind==='fsrs'?'review_log':'reading_log';
@@ -109,7 +104,6 @@ export function applySyncOps(repository:Repository,ops:SyncOp[],options:{clockTo
     conflicts.push({nodeId:op.nodeId,opId:op.id,opAt:op.reviewedAt,localAt,reason,
       incoming:op,local:row?opRow(table,row):null,localState});
   };
-  // 只重放"新收到"的 op；已存在的 op 幂等跳过
   const fresh:SyncOp[]=[];
   repository.transaction(()=>{
     for(const incoming of ops){
@@ -138,14 +132,13 @@ export function applySyncOps(repository:Repository,ops:SyncOp[],options:{clockTo
       }else fresh.push(op);
       repository.query('DELETE FROM settings WHERE key=?').run(key);
     }
-    // 按 (reviewed_at, event_id) 全序重放（两端规则一致 → 收敛）
     fresh.sort((a,b)=>a.reviewedAt-b.reviewedAt);
     const byNode=new Map<string,SyncOp[]>();
     for(const op of fresh){const list=byNode.get(op.nodeId)||[];list.push(op);byNode.set(op.nodeId,list);}
     for(const [nodeId,nodeOps] of byNode){
       for(const op of nodeOps){
         if(op.undoneAt)continue;
-      if(op.reviewedAt>clockLimit){skipped++;continue;} // 未来时间戳不重放
+      if(op.reviewedAt>clockLimit){skipped++;continue;}
         if(op.kind==='schedule'){
           const current=readSchedule(repository,nodeId);
           if(!current){skipped++;continue;}
@@ -165,15 +158,14 @@ export function applySyncOps(repository:Repository,ops:SyncOp[],options:{clockTo
         const base=previousOperationAt(op);
         if(op.kind==='fsrs'){
           const card=repository.query('SELECT * FROM review_cards WHERE node_id=?').get(nodeId);
-          if(!card)continue; // 卡片不在本地：保留日志，阶段 2 后补算
+          if(!card)continue;
           const current=JSON.parse(String(card.state));
           const last=current?.lastReviewAt?new Date(current.lastReviewAt).getTime():0;
           if(op.reviewedAt<=last){
             recordConflict(op,last,current,'older');
             continue;}
           if(base!==null&&base<last)recordConflict(op,last,current,'diverged');
-          
-          // ts-fsrs 的卡状态 JSON 用 dueAt/lastReviewAt（驼峰），不是 SQL 行的 due_at
+
           const dueAt=after.dueAt?new Date(after.dueAt).getTime():after.due?new Date(after.due).getTime():op.reviewedAt;
           const cols=syncedReviewColumns(repository,after,op.reviewedAt,dueAt);
           repository.query(`UPDATE review_cards SET state=?,stage=?,due_at=?,day_learning=?,learning_step=?,algorithm_version=?,revision=revision+1,updated_at=? WHERE node_id=?`)

@@ -8,20 +8,12 @@ export type ReadingAction='read'|'later'|'soon'|'dismiss';
 
 export interface ReadingActionInput{
   node:Material;
-  /** 评分前的 reading_state 行（撤销快照也用它）。 */
   before:Row;
   action:ReadingAction;
   eventId:string;
   now:number;
 }
 
-/**
- * 待办四动作的写库：读完 / 稍后 / 搁置（dismiss）改 reading_state 并记 reading_log；
- * 「本轮再出」（soon）**不写任何状态**——间隔/次数/due 都不动，只由调用方把卡塞回队尾，
- * 不记日志、不进撤销栈（Foliole 的 soon cohort 语义）。
- *
- * 读完 / 稍后在写库后顺带清掉 buried 标签并记一条同步用的标签变更。
- */
 export function applyReadingAction(context:PushContext,input:ReadingActionInput):void{
   const {node,before,action,eventId,now}=input;
   if(!['read','later','soon','dismiss'].includes(action))throw Error(t('阅读操作无效。'));
@@ -40,7 +32,6 @@ export function applyReadingAction(context:PushContext,input:ReadingActionInput)
   recordTagChange(repository,node.id,now,tagsBefore,readSchedule(repository,node.id)!);
 }
 
-/** 记录阅读点（滚到哪了）。随评价一起写时由调用方直接 UPDATE，不递增 revision。 */
 export function setReadingPosition(repository:PushContext['repository'],id:string,position:number):void{
   if(!Number.isFinite(position)||position<0)throw Error(t('阅读位置无效。'));
   if(!repository.query('UPDATE reading_state SET reading_position=?,revision=revision+1 WHERE node_id=?')

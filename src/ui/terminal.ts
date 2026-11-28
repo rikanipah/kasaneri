@@ -1,9 +1,4 @@
 import { t } from '../core/i18n';
-// ===== 卡片内嵌终端 =====
-// 渲染层：xterm.js 视图（纯 JS，随 esbuild 打进 renderer.js；样式 xterm.css 由构建脚本复制）。
-// 主进程：node-pty 起真实 shell（见 main.ts 'reading:terminal:*'）。
-// 数据流：xterm 输入 → terminalInput(单向 send) → PTY；PTY 输出 → onTerminalData → xterm.write。
-// 生命周期：对话框关闭时 dispose xterm 并 kill PTY；PTY 自己退出时由 onTerminalExit 提示。
 import {Terminal} from '@xterm/xterm';
 import {FitAddon} from '@xterm/addon-fit';
 
@@ -26,7 +21,6 @@ export class TerminalDialog{
     this.host.className='terminal-host';this.note.className='terminal-note';
     this.dialog.append(head,this.host,this.note);
     document.body.append(this.dialog);
-    // 主进程推送的事件只注册一次；按 id 过滤，防止多次打开后串台。
     window.reading.onTerminalData(event=>{if(this.term&&event.id===this.id)this.term.write(event.data);});
     window.reading.onTerminalExit(event=>{
       if(event.id!==this.id)return;
@@ -38,7 +32,6 @@ export class TerminalDialog{
       if(this.id){window.reading.terminalKill(this.id);this.id=null;}
       this.host.replaceChildren();this.note.textContent='';
     });
-    // 对话框尺寸变化时重新适配并同步 PTY 行列。
     new ResizeObserver(()=>this.syncSize()).observe(this.host);
   }
   async open(cwd?:string){
@@ -64,6 +57,6 @@ export class TerminalDialog{
     try{
       this.fit.fit();
       if(this.id&&this.term.cols>0)window.reading.terminalResize(this.id,this.term.cols,this.term.rows);
-    }catch{/* 对话框未布局完成时忽略 */}
+    }catch{}
   }
 }

@@ -41,13 +41,22 @@ export function saveImageOcclusion(repository:Repository,input:ImageOcclusionInp
 
     const linked=new Map<string,string>();
     if(embed.boxes.length){
+      const boxes=new Set(embed.boxes.map(box=>box.id));
       const rows=repository.query(`
         SELECT id,json_extract(anchor,'$.quote') AS box FROM nodes
-        WHERE source_id=? AND kind='cloze' AND deleted_at IS NULL
-          AND json_extract(anchor,'$.quote') IN(SELECT value FROM json_each(?))
+        WHERE source_id=? AND kind='cloze' AND deleted_at IS NULL AND
+          (json_extract(anchor,'$.quote') IN(SELECT value FROM json_each(?)) OR anchor IS NULL)
         ORDER BY position,id
-      `).all(source.id,JSON.stringify(embed.boxes.map(box=>box.id)));
-      for(const row of rows)linked.set(String(row.box),String(row.id));
+      `).all(source.id,JSON.stringify([...boxes]));
+      for(const row of rows){
+        const id=String(row.id);
+        if(row.box!==null){linked.set(String(row.box),id);continue;}
+        const card=repository.getNode(id);
+        for(const match of card?.content.matchAll(assetEmbeds)??[]){
+          const masked=parseAssetEmbed(match[0]);
+          if(masked?.assetId===embed.assetId&&masked.mask&&boxes.has(masked.mask.id))linked.set(masked.mask.id,id);
+        }
+      }
     }
     for(const [index,box] of input.boxes.entries()){
       const id=linked.get(box.id);

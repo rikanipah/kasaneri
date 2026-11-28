@@ -72,7 +72,7 @@ export function parseAssetEmbed(token:string):AssetEmbed|null {
   const displayParts=embed.display.split('|');
   const name=displayParts.at(-1);
   if(name?.startsWith('ir-name=')){
-    try{embed.name=decodeURIComponent(name.slice(8));embed.display=displayParts.slice(0,-1).join('|');}catch{/* Legacy display text */}
+    try{embed.name=decodeURIComponent(name.slice(8));embed.display=displayParts.slice(0,-1).join('|');}catch{}
   }
   return embed;
 }

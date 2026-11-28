@@ -7,7 +7,6 @@ type Result={status:string;reason?:string};
 type ConflictHandlers={
   chooseContent:(item:Extract<SyncConflictItem,{kind:'content'}>,selected:string)=>Promise<Result>;
   discard:(nodeId:string)=>Promise<Result>;
-  /** 处理完一张后重新取一遍冲突列表（浏览器里的 conflicts 也一起刷新）。 */
   reload:()=>Promise<ConflictGroup[]>;
   refresh:()=>Promise<void>;
 };
@@ -18,8 +17,6 @@ const pendingReason=(reason?:string)=>
   :reason==='editing'?t('卡片正在编辑，请先保存并关闭编辑窗口。')
   :t('暂时还不能删除：{0}',reason||t('未知原因'));
 
-/** 冲突处理队列——处理完一张自动跳到下一张，不用关窗口再点开。
- *  底部和右键菜单都有「删除卡片」（写删除版本，卡片进垃圾桶）。 */
 export function showSyncConflicts(groups:ConflictGroup[],startIndex:number,handlers:ConflictHandlers):void{
   const queue=groups.slice();
   let index=Math.max(0,Math.min(startIndex,queue.length-1));
@@ -39,7 +36,6 @@ export function showSyncConflicts(groups:ConflictGroup[],startIndex:number,handl
   const hint=document.createElement('span');hint.className='browser-conflict-hint';hint.textContent=t('右键也能删除；处理完一张会自动跳到下一张');
   footer.append(discard,hint);
   const status=document.createElement('p');status.className='browser-conflict-status';status.setAttribute('role','status');
-  // 右键菜单（和底部按钮同一个动作）
   const menu=document.createElement('div');menu.className='browser-conflict-menu';menu.hidden=true;
   const menuItem=document.createElement('button');menuItem.type='button';menuItem.textContent=t('删除卡片');
   menu.append(menuItem);
@@ -58,7 +54,6 @@ export function showSyncConflicts(groups:ConflictGroup[],startIndex:number,handl
   const current=()=>queue[index];
 
   const advance=async()=>{
-    // 处理完当前这张：重新读冲突列表，若这张还有记录就留在原地，否则删掉并显示下一张。
     const nodeId=current()?.nodeId;
     await handlers.refresh();
     const fresh=await handlers.reload();

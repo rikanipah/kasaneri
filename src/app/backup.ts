@@ -32,7 +32,7 @@ async function pruneBackups(folder:string,keepLast:number):Promise<number>{
       await rm(target,{recursive:true,force:true});
       pruned++;
     }
-  }catch{/* A retention error leaves the finished snapshot available. */}
+  }catch{}
   return pruned;
 }
 
@@ -49,7 +49,7 @@ export function createBackupService(options:BackupOptions){
       const saved=await options.call<Partial<BackupConfig>|null>('settingGet',{key:'backupSettings'});
       if(saved)config={...config,...saved,folder:saved.folder||defaultFolder};
       await mkdir(config.folder,{recursive:true}).catch(()=>{});
-    }catch{/* Keep defaults if settings cannot be read. */}
+    }catch{}
   }
 
   async function saveSettings(){

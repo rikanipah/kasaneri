@@ -55,12 +55,11 @@ export function prerequisiteSection(id:string,state:PrerequisiteState,actions:Ac
       const row=document.createElement('li');row.className='prerequisite-row';
       const name=document.createElement('span');name.className='prerequisite-name';name.textContent=card.title;name.title=card.title;
       const detail=document.createElement('span');detail.className='prerequisite-detail';
-      detail.textContent=(card.inherited?t('记忆树'):t('手动'))+' · '+(card.mode==='ignore'?t('已忽略'):
-        card.blocked?t('等待上游先修'):card.mastered?t('已掌握'):t('未掌握'));
+      detail.textContent=card.blocked?t('等待上游先修'):card.mastered?t('已掌握'):t('未掌握');
       const action=document.createElement('button');action.type='button';
-      action.textContent=card.inherited?(card.mode==='ignore'?t('恢复默认'):t('忽略')):t('移除');
+      action.textContent=t('移除');
       action.setAttribute('aria-label',action.textContent+' '+card.title);
-      action.onclick=()=>void change(card.id,card.inherited&&card.mode!=='ignore'?'ignore':null,card.mode);
+      action.onclick=()=>void change(card.id,null,card.mode);
       row.append(name,detail,action);list.append(row);
     }
   };

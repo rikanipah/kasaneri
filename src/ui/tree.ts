@@ -8,11 +8,8 @@ interface Row {node:TreeNode|null;parentId:string|null;depth:number;last:boolean
 export interface TreeActions {
   select:(node:TreeNode)=>void;
   context:(node:TreeNode|null,event:MouseEvent)=>void;
-  move:(nodes:TreeNode[],parentId:string|null,peerId?:string,allowCardParent?:boolean)=>void;
+  move:(nodes:TreeNode[],parentId:string|null,peerId?:string,allowCardParent?:boolean,afterPeer?:boolean)=>void;
   rename:(node:TreeNode)=>void;
-  canRelate:(nodes:TreeNode[])=>boolean;
-  relate:(nodes:TreeNode[])=>void;
-  /** 点目录树空白处取消牌组聚焦。 */
   deselect?:()=>void;
 }
 
@@ -25,6 +22,7 @@ export class DirectoryTree {
   private readonly selection=new TreeSelection();
   private pendingFrame=0;
   private dragged:TreeNode[]=[];
+  private pointer:{x:number;y:number;node:TreeNode;dragging:boolean;pointerId:number}|null=null;
   private rendered=new Map<string,{element:HTMLElement;signature:string}>();
   private counts:Record<string,FolderCounts>={};
   private topSticky=document.createElement('div');
@@ -34,7 +32,6 @@ export class DirectoryTree {
   private types:TreeType[]=[];
   private sort:TreeSort='position';
   private generation=0;
-  /** 双击自己判——浏览器 detail 为偶数、且 600 ms 内是同一行。 */
   private static readonly doubleClickDelay=600;
   private lastClick:{id:string;at:number}={id:'',at:0};
   private lastToggle:{id:string;at:number}={id:'',at:0};
@@ -61,9 +58,8 @@ export class DirectoryTree {
     });
     host.addEventListener('click',event=>{
       if((event.target as HTMLElement).closest('.tree-row'))return;
-      this.selection.select(null);this.render();this.actions.deselect?.();
+      this.clearSelection();
     });
-    // 普通行和吸顶行共用点击语义，事件委托在重绘期间保持稳定。
     const clickRow=(event:MouseEvent)=>{
       const target=event.target as HTMLElement;
       if(target.closest('.tree-toggle'))return;
@@ -78,19 +74,9 @@ export class DirectoryTree {
       if((event.target as HTMLElement).closest('.tree-row'))return;
       event.preventDefault();actions.context(null,event);
     };
-    const rootDrop=()=>this.dragged.length>0&&this.dragged.every(node=>node.kind==='folder');
-    const relatedDrop=()=>this.dragged.length>0&&this.dragged.every(node=>node.kind!=='folder')&&this.actions.canRelate(this.dragged);
-    host.ondragover=event=>{
-      if((event.target as HTMLElement).closest('.tree-row')||(!rootDrop()&&!relatedDrop()))return;
-      event.preventDefault();host.classList.add('drop-root');
-    };
-    host.ondragleave=()=>host.classList.remove('drop-root');
-    host.ondrop=event=>{
-      if((event.target as HTMLElement).closest('.tree-row')||(!rootDrop()&&!relatedDrop()))return;
-      event.preventDefault();host.classList.remove('drop-root');
-      if(rootDrop())this.actions.move(this.dragged,null);else this.actions.relate(this.dragged);
-      this.dragged=[];
-    };
+    document.addEventListener('pointermove',event=>this.dragMove(event));
+    document.addEventListener('pointerup',event=>this.dragEnd(event));
+    document.addEventListener('pointercancel',()=>this.dragCancel());
     new ResizeObserver(()=>this.render()).observe(host);
   }
 
@@ -101,6 +87,12 @@ export class DirectoryTree {
   selectNode(id:string):void{
     if(this.selection.anchor!==id)this.selection.select(id);
     this.render();
+  }
+  clearSelection():void{
+    this.selection.select(null);
+    this.lastClick={id:'',at:0};
+    this.render();
+    this.actions.deselect?.();
   }
   draggedCards():TreeNode[]{return this.dragged.filter(node=>node.kind!=='folder');}
   selectedForMove(node:TreeNode):TreeNode[]{
@@ -157,7 +149,6 @@ export class DirectoryTree {
     return true;
   }
 
-  /** 单击只选中聚焦；同一行的偶数次点击（2、4、6…）算双击，只展开/收起它自己这一级。 */
   private rowClick(node:TreeNode,event:MouseEvent):void{
     if(event.shiftKey){
       this.lastClick={id:'',at:0};
@@ -174,7 +165,6 @@ export class DirectoryTree {
     this.lastClick={id:node.id,at:now};
     const twice=sameRow&&event.detail>=2&&event.detail%2===0;
     if(!twice){this.focusRow(node);return;}
-    // 连点两下（同一行 250ms 内已经切过）不再切回去，避免手快了看起来「没展开」。
     if(this.lastToggle.id===node.id&&now-this.lastToggle.at<250)return;
     this.lastToggle={id:node.id,at:now};
     if(node.kind==='folder'||node.hasChildren)void this.toggle(node);
@@ -218,7 +208,6 @@ export class DirectoryTree {
     if(expandId)this.expanded.add(expandId);
     if(this.types.length){await this.reset();return;}
     const branches=new Set(parentIds);
-    // The expand toggle belongs to the parent row, which is stored in its own parent’s branch.
     for(const id of parentIds){
       const node=id?this.nodes.get(id):undefined;
       if(node)branches.add(node.parentId);
@@ -252,14 +241,11 @@ export class DirectoryTree {
     this.flatten();
     const at=this.flattened.findIndex(row=>row.node?.id===id);
     if(at>=0){
-      // 把当前卡片滚到**可视区中间**（以前只在贴边时才滚，进入复习/待办时
-      // 当前卡片常常被顶到最底边甚至看不见，用户找不到它在哪一行）
       const rowTop=at*this.rowHeight;
       const centered=rowTop-this.host.clientHeight/2+this.rowHeight/2;
       const max=Math.max(0,this.host.scrollHeight-this.host.clientHeight);
       this.host.scrollTop=Math.max(0,Math.min(centered,max));
       this.render();
-      // 布局稳定后再渲染一次，确保虚拟列表按新滚动位置生成行
       requestAnimationFrame(()=>this.render());
     }
   }
@@ -273,12 +259,12 @@ export class DirectoryTree {
   private flatten():void{
     const result:Row[]=[];
     this.indexByNode.clear();this.branchEnds.clear();
-    const branchRows=(id:string|null)=>sortTreeRows(this.cache.get(this.key(id))?.items??[],this.sort);
+    const branchRows=(id:string|null)=>sortTreeRows(this.cache.get(this.key(id))?.items??[],this.sort,id===null?'folder:unfiled':null);
     const stack=[{parentId:null as string|null,depth:0,ancestors:[] as boolean[],index:0,items:branchRows(null)}];
     while(stack.length){
       const frame=stack[stack.length-1],branch=this.cache.get(this.key(frame.parentId)),items=frame.items;
       if(frame.index>=items.length){
-        
+
         if(frame.parentId)this.branchEnds.set(frame.parentId,result.length);stack.pop();continue;
       }
       const node=items[frame.index++],last=frame.index===items.length&&!branch?.cursor;
@@ -349,20 +335,11 @@ export class DirectoryTree {
       badge.setAttribute('aria-hidden','true');
       const text=document.createElement('span');text.className='tree-name';text.textContent=node.title;
       label.append(badge,text);
-      // 点击统一交给 layer 上的代理处理（见 constructor），这里不再给每行绑 onclick。
-      // 行的元素会随选中状态重绘被换掉，绑在行上的事件会在连点时丢一次，代理就不会。
       label.onkeydown=event=>{
         if(event.key==='ArrowRight'&&expandable&&!this.expanded.has(node.id))void this.toggle(node);
         if(event.key==='ArrowLeft'&&this.expanded.has(node.id))void this.toggle(node);
       };
-      label.draggable=true;
-      label.ondragstart=event=>{
-        this.dragged=this.selectedForMove(node);
-        event.dataTransfer?.setData('application/x-reading-node',node.id);
-        if(event.dataTransfer)event.dataTransfer.effectAllowed='move';
-      };
-      label.ondragend=()=>{this.dragged=[];this.host.classList.remove('drop-root');};
-      this.bindDropTarget(element,node);
+      this.bindDragSource(element,node);
       element.oncontextmenu=event=>{event.preventDefault();event.stopPropagation();this.actions.context(node,event);};
       element.append(toggle,label);
       if(node.kind==='folder'){
@@ -387,33 +364,100 @@ export class DirectoryTree {
     }
     this.renderSticky();
   }
-  private bindDropTarget(element:HTMLElement,target:TreeNode):void{
+  private bindDragSource(row:HTMLElement,node:TreeNode):void{
+    row.addEventListener('pointerdown',event=>{
+      if(event.button!==0||event.isPrimary===false)return;
+      if((event.target as HTMLElement).closest('.tree-toggle'))return;
+      this.pointer={x:event.clientX,y:event.clientY,node,dragging:false,pointerId:event.pointerId};
+    });
+  }
+
+  private dragMove(event:PointerEvent):void{
+    const pointer=this.pointer;
+    if(!pointer)return;
+    if(!pointer.dragging){
+      if(Math.hypot(event.clientX-pointer.x,event.clientY-pointer.y)<4)return;
+      pointer.dragging=true;
+      this.dragged=this.selectedForMove(pointer.node);
+      document.body.classList.add('is-dragging-tree');
+    }
+    event.preventDefault();
+    this.paintDropTarget(event.clientX,event.clientY);
+  }
+
+  private dragEnd(event:PointerEvent):void{
+    const pointer=this.pointer;
+    this.pointer=null;
+    this.clearDropPaint();
+    document.body.classList.remove('is-dragging-tree');
+    if(!pointer?.dragging)return;
+    const drop=this.dropAt(event.clientX,event.clientY);
+    const nodes=this.dragged;
+    this.dragged=[];
+    if(!drop||!nodes.length)return;
+    this.actions.move(nodes,drop.parentId,drop.peerId,drop.allowCardParent,drop.after);
+  }
+
+  private dragCancel():void{
+    this.pointer=null;
+    this.dragged=[];
+    this.clearDropPaint();
+    document.body.classList.remove('is-dragging-tree');
+  }
+
+  private dropTargetAt(x:number,y:number):{parentId:string|null;peerId?:string;after:boolean;allowCardParent:boolean;row?:HTMLElement}|null{
+    const element=document.elementFromPoint(x,y) as HTMLElement|null;
+    const row=element?.closest('.tree-row') as HTMLElement|null;
+    if(!row||!row.dataset.id)return null;
+    const target=this.nodes.get(row.dataset.id);
+    if(!target)return null;
+    if(!this.dragged.length||this.dragged.some(node=>node.id===target.id))return null;
     const folder=target.kind==='folder';
-    const parentId=folder?target.id:target.parentId;
-    const canDrop=()=>this.dragged.length>0&&
-      !this.dragged.some(node=>node.id===target.id)&&
-      (folder||(parentId!==null&&(
-        this.nodes.get(parentId)?.kind==='folder'||this.dragged.every(node=>node.kind!=='folder')
-      )));
-    const toChildren=(event:DragEvent)=>{
-      if(folder||this.dragged.some(node=>node.kind==='folder'))return folder;
-      const bounds=element.getBoundingClientRect(),offset=(event.clientY-bounds.top)/bounds.height;
-      return offset>=.2&&(offset<=.8||this.expanded.has(target.id));
-    };
-    const clear=()=>element.classList.remove('is-drop-target','is-list-drop-target');
-    element.ondragover=event=>{
-      if(!canDrop())return;
-      event.preventDefault();event.stopPropagation();clear();
-      if(event.dataTransfer)event.dataTransfer.dropEffect='move';
-      element.classList.add(toChildren(event)?'is-drop-target':'is-list-drop-target');
-    };
-    element.ondragleave=clear;
-    element.ondrop=event=>{
-      if(!canDrop())return;
-      event.preventDefault();event.stopPropagation();clear();
-      const child=toChildren(event),nodes=this.dragged;this.dragged=[];
-      this.actions.move(nodes,child?target.id:parentId,child?undefined:target.id,child&&!folder);
-    };
+    const bounds=row.getBoundingClientRect();
+    const offset=(y-bounds.top)/bounds.height;
+    const sameGroup=this.dragged.every(node=>(node.kind==='folder')===folder);
+    if(this.sort==='position'&&sameGroup&&(offset<.25||offset>.75))
+      return {parentId:target.parentId,peerId:target.id,after:offset>.75,allowCardParent:false};
+    if(folder||this.dragged.every(node=>node.kind!=='folder'))
+      return {parentId:target.id,after:false,allowCardParent:!folder,row};
+    return null;
+  }
+
+  private paintDropTarget(x:number,y:number):void{
+    this.clearDropPaint();
+    const drop=this.dropTargetAt(x,y);
+    if(!drop){
+      if(this.dragged.length&&this.dragged.every(node=>node.kind==='folder')&&this.overHost(x,y))
+        this.host.classList.add('drop-root');
+      return;
+    }
+    const row=drop.row??this.rowElement(drop.peerId);
+    if(!row)return;
+    row.classList.add(drop.peerId?(drop.after?'is-list-drop-target':'is-before-drop-target'):'is-drop-target');
+  }
+
+  private dropAt(x:number,y:number):{parentId:string|null;peerId?:string;after:boolean;allowCardParent:boolean}|null{
+    const drop=this.dropTargetAt(x,y);
+    if(drop)return drop;
+    if(this.dragged.length&&this.dragged.every(node=>node.kind==='folder')&&this.overHost(x,y))
+      return {parentId:null,after:false,allowCardParent:false};
+    return null;
+  }
+
+  private rowElement(id:string|undefined):HTMLElement|null{
+    if(!id)return null;
+    return this.layer.querySelector<HTMLElement>(`.tree-row[data-id="${id}"]`);
+  }
+
+  private overHost(x:number,y:number):boolean{
+    const bounds=this.host.getBoundingClientRect();
+    return x>=bounds.left&&x<=bounds.right&&y>=bounds.top&&y<=bounds.bottom;
+  }
+
+  private clearDropPaint():void{
+    this.host.classList.remove('drop-root');
+    for(const row of Array.from(this.layer.querySelectorAll('.is-drop-target,.is-before-drop-target,.is-list-drop-target')))
+      row.classList.remove('is-drop-target','is-before-drop-target','is-list-drop-target');
   }
 
   private rootIndex(index:number):number{
@@ -436,7 +480,6 @@ export class DirectoryTree {
       Math.ceil((this.host.scrollTop+this.host.clientHeight)/this.rowHeight)-1);
     const branchIndex=this.rootIndex(last);
     const branch=this.flattened[branchIndex].node;
-    // Pin the first following top-level folder beneath the viewport.
     const below:number[]=[];
     for(let index=(branch&&this.branchEnds.get(branch.id))??(last+1);index<this.flattened.length;){
       const node=this.flattened[index].node;
@@ -456,8 +499,6 @@ export class DirectoryTree {
     const ancestors:number[]=[];
     let parentId:string|null=null;
     for(let depth=0;depth<limit;depth++){
-      // Each pinned parent covers one row. The next level follows the
-      // branch at the first row underneath that stack.
       const slot=scrollTop+depth*this.rowHeight;
       let index=Math.floor(slot/this.rowHeight);
       let row=this.flattened[index];
@@ -468,7 +509,6 @@ export class DirectoryTree {
       }
       if(!row?.node||row.depth!==depth||row.parentId!==parentId||index*this.rowHeight>=slot)break;
       const end=this.branchEnds.get(row.node.id);
-      // Release the old header as its last child passes the slot.
       if(end===undefined||end*this.rowHeight<=slot+this.rowHeight)break;
       ancestors.push(index);parentId=row.node.id;
     }
@@ -499,7 +539,6 @@ export class DirectoryTree {
     const row=this.flattened[index],node=row.node!,element=document.createElement('div');
     element.className='tree-row sticky-row'+(this.selection.includes(node.id)?' is-active':'');
     element.dataset.id=node.id;element.dataset.kind=node.kind;element.dataset.side=side;
-    // 上下吸附行与普通行共用点击处理。
     const open=this.expanded.has(node.id);
     const toggle=document.createElement('button');toggle.className='tree-toggle';toggle.textContent=open?'−':'+';
     toggle.setAttribute('aria-label',t('收展 {0}',node.title));toggle.setAttribute('aria-expanded',String(open));
@@ -507,9 +546,9 @@ export class DirectoryTree {
     const label=document.createElement('button');label.className='tree-label';label.title=node.title;
     const badge=document.createElement('span');badge.className='tree-type tree-type-'+node.kind;if(node.kind==='folder')setIcon(badge,'folder');else badge.textContent=node.kind==='cloze'?'L':'T';
     const text=document.createElement('span');text.className='tree-name';text.textContent=node.title;label.append(badge,text);
+    this.bindDragSource(element,node);
     element.append(toggle,label);
     if(node.kind==='folder'){const group=document.createElement('span');group.className='folder-counts';const counts=this.counts[node.id]||{new:0,learning:0,review:0};for(const key of ['new','learning','review'] as const){const count=document.createElement('span');count.className='count-'+key+(counts[key]===0?' is-zero':'');count.textContent=String(counts[key]);group.append(count);}element.append(group);}
-    this.bindDropTarget(element,node);
     element.oncontextmenu=event=>{event.preventDefault();this.actions.context(node,event);};return element;
   }
 }

@@ -8,10 +8,8 @@ export const studyChangeSession='sync-schedule-v1';
 export const studyChangePrefix='schedule:';
 type Reading={enabled:number;due_at:number;interval_ms:number;reps:number;last_read_at:number|null};
 type Review={enabled:number;due_at:number;stage:number;state:string;algorithm_version:string};
-// hold（留存判定）和 buried（已搁置）也随排程一起同步；旧版对端/旧操作里没有这两项。
 export type Schedule={reading:Reading;review:Review|null;leech:boolean;hold?:boolean;buried?:boolean};
 type UndoTarget={id:string;kind:'fsrs'|'reading';at:number};
-// tags 只同步 hold/buried 标签，不碰排程本身（复习时清除 buried、取消留存判定等场景）。
 type Change={action:'queue'|'undo'|'snapshot'|'tags';target?:UndoTarget};
 
 export function readSchedule(db:Repository,id:string):Schedule|null{
@@ -53,7 +51,6 @@ export function writeSchedule(db:Repository,id:string,value:Schedule):void{
   }
   if(value.leech)db.query("INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,'leech')").run(id);
   else db.query("DELETE FROM node_tags WHERE node_id=? AND tag='leech'").run(id);
-  // 旧操作/旧对端没有 hold/buried 字段：保持本机标签不动，避免升级时把用户状态清掉。
   const tag=(name:string,on:boolean|undefined)=>{
     if(on===undefined)return;
     if(on)db.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)').run(id,name);
@@ -80,7 +77,6 @@ export function sameSchedule(a:Schedule,b:Schedule):boolean{
     sameReviewProgress(a.review,b.review)&&sameReadingProgress(a.reading,b.reading);
 }
 
-/** 只同步标签变化（hold / buried），排程字段两边保持一致，所以不会跟评价/排程操作互相覆盖。 */
 export function recordTagChange(db:Repository,id:string,at:number,before:Schedule,after:Schedule):void{
   if(sameTag(before.hold,after.hold)&&sameTag(before.buried,after.buried))return;
   store(db,makeChange(id,at,before,after,{action:'tags'}));
@@ -148,7 +144,6 @@ export function applyStudyChange(db:Repository,op:SyncOp,current:Schedule){
   if(!!current.review!==!!after.review||!!before.review!==!!after.review)return {status:'skipped' as const};
   if(!store(db,op)||details.action==='snapshot')return {status:'skipped' as const};
   if(!sameSchedule(current,before)&&!sameSchedule(current,after)){
-    // Freeze the local side so a choice can be synchronized using the existing decision protocol.
     let target:UndoTarget|undefined;
     if(details.target){
       const table=details.target.kind==='fsrs'?'review_log':'reading_log';
@@ -168,7 +163,6 @@ export function applyStudyChange(db:Repository,op:SyncOp,current:Schedule){
 export function selectStudyChange(db:Repository,left:SyncOp,right:SyncOp,selected:SyncOp):void{
   const current=readSchedule(db,selected.nodeId);
   const a=parseSchedule(left.afterState),b=parseSchedule(right.afterState);
-  // Legacy score replay may have already merged one side's progress with the other side's queue.
   const known=current&&[a,b].some(value=>value.leech===current.leech)&&
     [a,b].some(value=>sameTag(value.hold,current.hold)&&sameTag(value.buried,current.buried))&&
     [a,b].some(value=>value.review?.enabled===current.review?.enabled&&value.reading.enabled===current.reading.enabled)&&

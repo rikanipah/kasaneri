@@ -27,6 +27,7 @@ On Windows, run `npm run package:windows` to build a portable app. On Linux, run
 | `src/settings/` | Setting defaults, validation, keyboard shortcuts, and cross-device setting sync |
 | `src/folders/` | Directory views and deck settings inheritance |
 | `src/sync/` | LAN sync, content versions, attachment transfer, and conflict resolution |
+| `src/features/` | Feature areas for the settings screen (`backup`, `help`, `sync`); each registers a manifest and is wired through `src/features/index.ts` |
 | `src/core/` | Shared types, rules, and interface translations |
 | `src/types/` | Type declarations for assets imported by the bundler |
 | `src/vendor/` | Adapted reading-queue algorithms, icon credits, and third-party licenses |

@@ -11,16 +11,13 @@ import {dayStartMs} from './quota';
 type Row=Record<string,any>;
 type Scheduler=Awaited<ReturnType<typeof DefaultScheduler>>;
 
-/** 评价写库要用的 service 依赖：写库、调度器、fuzz/负载均衡这几个能力。 */
 export interface GradeContext{
   repository:Repository;
   settings:StudySettings;
   profiles:DeckProfiles;
   card(row:Row):any;
   schedulerForDeck(folderId:string|null):Scheduler;
-  /** study.ts 的 reviewIntervalDays：负载均衡优先、否则 fuzz。 */
   reviewIntervalDays(node:Material,dueAt:number,raw:number,minimum:number,maximum:number,now:number,reps:number):number;
-  /** study.ts 的 loadBalanceAdjust：让额度缓存跟着同一次事务里的写入走。 */
   loadBalanceAdjust(presetKey:string,stage:unknown,enabled:unknown,dueAt:unknown,delta:number):void;
 }
 
@@ -33,7 +30,6 @@ export interface FsrsGradeInput{
   details:Record<string,unknown>;
 }
 
-/** 2026-11-19：把 '1m'/'10m'/'1h' 这类步骤文本转成毫秒。 */
 export function stepTextToMs(step:string|undefined):number{
   const match=String(step??'').match(/^([\d.]+)\s*([smhd])$/i);
   if(!match)return 0;
@@ -43,20 +39,12 @@ export function stepTextToMs(step:string|undefined):number{
   return value*({s:1000,m:60000,h:3600000,d:86400000}[unit]??0);
 }
 
-/**
- * FSRS 评价落库：算下一步状态 → 按 Anki 修正 Hard 步长/学习步抖动/复习 fuzz/负载均衡 →
- * 统一到日切点 → 写 review_cards → leech 处理 → 写 review_log。
- * 调用方负责事务、会话与撤销记录。
- */
 export function applyFsrsGrade(context:GradeContext,input:FsrsGradeInput):void{
   const {node,before,rating,now,eventId,details}=input;
   const {repository,settings,profiles}=context;
   const profile=profiles.resolve(node.folderId);
   const card=context.card(before),lapsesBefore=card.lapses;
   const result=context.schedulerForDeck(node.folderId).review({card,grade:rating,now:new Date(now)});
-  // 2026-11-19：照 Anki 修正两处——
-  // ① Hard 在非首步应停留「当前步」，ts-fsrs 恒用 (步1+步2)/2；
-  // ② 学习步到期时间要加随机抖动（最多 +25%，上限 5 分钟），Again 也加。
   let dueAt=result.card.dueAt.getTime();
   const stateBefore=Number(card.state),stepBefore=Number((card as any).learningStep??before.learning_step??0);
   const learningResult=result.card.state===1||result.card.state===3;
@@ -68,8 +56,6 @@ export function applyFsrsGrade(context:GradeContext,input:FsrsGradeInput):void{
       if(ms>0)dueAt=now+ms;
     }
   }
-  // 2026-11-19：学习步到期加确定性的随机抖动（0~+25%，上限 5 分钟），种子 = 卡片 id + 已答次数，
-  // 与 Anki 的 fuzz seed 一致；测试里可关掉。
   if((result.card.state===1||result.card.state===3)&&settings.learningStepFuzz!==false){
     const base=dueAt-now;
     if(base>0){
@@ -79,8 +65,6 @@ export function applyFsrsGrade(context:GradeContext,input:FsrsGradeInput):void{
       dueAt=now+base+Math.floor((hash/4294967296)*Math.min(base*0.25,300000));
     }
   }
-  // 2026-11-19：复习卡的下次间隔按 Anki 的 with_review_fuzz——先算 fuzz 窗口，
-  // 有负载均衡就按窗口加权挑天，否则用卡片确定的随机因子在窗口内取一天。
   if(result.card.state===2){
     const scheduled=Number((result.card as any).scheduled_days);
     const raw=Number.isFinite(scheduled)&&scheduled>0?scheduled:Math.round((dueAt-now)/86400000);
@@ -91,12 +75,8 @@ export function applyFsrsGrade(context:GradeContext,input:FsrsGradeInput):void{
     const days=context.reviewIntervalDays(node,dueAt,raw,minimum,maximum,now,Number((result.card as any).reps??0));
     if(days!==ideal)dueAt=dueAt+(days-ideal)*86400000;
   }
-  // 2026-11-19：把「跨日学习」写成独立标记，替代按 due 推断（用对齐前的 dueAt 判定）。
   const dayLearning=((result.card.state===1||result.card.state===3)&&dueAt>=dayStartMs(now,settings.dayStartHour)+86400000)?1:0;
-  // 2026-11-19（D3）：复习卡与跨日学习的到期日按「天」对齐到日切点——Anki 的 due 是天序号，
-  // 到那天 4 点就算到期，而不是等到当时那个钟点。
   if(result.card.state===2||dayLearning===1)dueAt=dayStartMs(dueAt,settings.dayStartHour);
-  // 状态 JSON 里的 dueAt 必须和库里一致（放在对齐之后），否则同步重放与卡片信息会拿到旧日期。
   if(result.card.dueAt.getTime()!==dueAt)(result.card as any).dueAt=new Date(dueAt);
   const version='ts-fsrs/6.0.0:'+(profile.fsrsVersion||'FSRS-6'),state=JSON.stringify(result.card);
   const learningStep=Math.max(0,Math.floor(Number((result.card as any).learningStep??0)))||0;

@@ -16,7 +16,7 @@ export function installApplicationLogging(stateDir:string){
         try{rmSync(log+'.1',{force:true});}catch{}
         renameSync(log,log+'.1');
       }
-    }catch{/* An unavailable log should not interrupt the application. */}
+    }catch{}
   }
 
   process.on('uncaughtException',error=>{
@@ -34,6 +34,6 @@ export function installApplicationLogging(stateDir:string){
   try{
     const chromiumLog=join(dirname(process.execPath),'debug.log');
     if(existsSync(chromiumLog)&&statSync(chromiumLog).size>8*1024*1024)rmSync(chromiumLog,{force:true});
-  }catch{/* Chromium may still own the file. */}
+  }catch{}
   return writeLog;
 }

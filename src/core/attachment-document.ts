@@ -6,8 +6,6 @@ export interface AttachmentObject {at:number;embed:AssetEmbed}
 export interface AttachmentDocument {text:string;objects:AttachmentObject[]}
 export interface CardDocuments {content:AttachmentDocument;answer:AttachmentDocument}
 
-// Legacy Markdown is accepted at import and sync boundaries. The document editor
-// and database store the objects separately from the text.
 export function readLegacyDocument(source:string):AttachmentDocument{
   if(!source.includes('![[asset:'))return {text:source,objects:[]};
   const matches=[...source.matchAll(assetEmbeds)];
@@ -34,6 +32,10 @@ export function readLegacyDocument(source:string):AttachmentDocument{
 
 export function readStoredDocument(text:string,encoded:unknown):AttachmentDocument{
   return {text,objects:typeof encoded==='string'&&encoded!=='[]'?JSON.parse(encoded) as AttachmentObject[]:[]};
+}
+
+export function cardDocuments(content:string,answer:string,documents?:CardDocuments):CardDocuments{
+  return {content:documents?.content??readLegacyDocument(content),answer:documents?.answer??readLegacyDocument(answer)};
 }
 
 export function projectDocument(document:AttachmentDocument):string{

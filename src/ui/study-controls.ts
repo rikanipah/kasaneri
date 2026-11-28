@@ -1,5 +1,5 @@
 import { t, getLocale } from '../core/i18n';
-import type {StudySnapshot,TreeNode} from '../core/model';
+import type {HighlightKey,HighlightVisibility,StudySnapshot,TreeNode} from '../core/model';
 import type {CommandId} from '../core/settings';
 import {setIcon} from './icons';
 
@@ -15,7 +15,7 @@ interface StudyControlsState {
   busy:boolean;
   editing:boolean;
   canUndo:boolean;
-  highlights:{extract:boolean;cloze:boolean};
+  highlights:HighlightVisibility;
 }
 
 interface StudyControlsActions {
@@ -29,7 +29,6 @@ interface StudyControlsActions {
 }
 
 function intervalText(dueAt:number,days?:number):string{
-  // 2026-11-19：复习卡按 Anki 口径显示整数天；学习中的卡仍按「距现在多久」显示。
   if(days!==undefined)return t('{0} 天',days);
   const minutes=Math.max(1,Math.round((dueAt-Date.now())/60000));
   if(minutes<60)return t('{0} 分',minutes);
@@ -39,7 +38,7 @@ function intervalText(dueAt:number,days?:number):string{
 
 export function renderStudyToggles(study:StudySnapshot|null,shortcutTitle:ShortcutTitle):void{
   for(const [id,mode,label,start,exit,graphic,command] of [
-    ['toggle-review','cards',t('复习'),t('进入复习'),t('退出复习'),'play','toggleReview'],
+    ['toggle-review','cards',t('复习'),t('进入复习'),t('退出复习'),'play',null],
     ['toggle-reading','reading',t('待办'),t('进入待办'),t('退出待办'),'book-open','toggleReading'],
   ] as const){
     const button=element(id),active=study?.mode===mode;
@@ -47,7 +46,7 @@ export function renderStudyToggles(study:StudySnapshot|null,shortcutTitle:Shortc
     const title=active&&study.folderId?action+' · '+study.folderTitle:label;
     button.setAttribute('aria-pressed',String(active));
     button.setAttribute('aria-label',action);
-    button.title=shortcutTitle(title,command);
+    button.title=command?shortcutTitle(title,command):title;
     button.classList.toggle('is-active',active);
     setIcon(button,active?'square':graphic);
   }
@@ -84,21 +83,20 @@ export function renderStudyBar(state:StudyControlsState,actions:StudyControlsAct
   const filters=element('highlight-controls');
   filters.hidden=!current||current.kind==='cloze';
   for(const button of filters.querySelectorAll<HTMLButtonElement>('button')){
-    const key=button.dataset.highlight as 'all'|'extract'|'cloze';
-    button.setAttribute('aria-pressed',String(key==='all'?highlights.extract&&highlights.cloze:highlights[key]));
+    const key=button.dataset.highlight as 'all'|HighlightKey;
+    button.setAttribute('aria-pressed',String(key==='all'?highlights.extract&&highlights.cloze&&highlights.topic&&highlights.related:highlights[key]));
   }
   document.body.classList.toggle('study-cards-mode',study?.mode==='cards');
+  document.body.classList.toggle('study-reading-mode',study?.mode==='reading');
   const buttons=element('study-buttons');buttons.replaceChildren();
   element('study-more').hidden=!study;
   element<HTMLButtonElement>('study-bury').disabled=!item||item.id!==current?.id||busy||editing;
-  // 2026-11-19：搁置按队列分叫法——复习里叫「记忆搁置」，待办里叫「待办搁置」
   element<HTMLButtonElement>('study-bury').textContent=t(item?.kind==='reading'?'待办搁置':'记忆搁置');
   const priority=element<HTMLButtonElement>('study-priority');
   priority.hidden=item?.kind!=='reading';
   if(item?.kind==='reading')priority.textContent=t('优先级 {0}',item.priority);
   const edit=element<HTMLButtonElement>('study-edit');
-  // 待办（材料）也显示左下角「编辑」，快捷键同样是 Alt+E。
-  edit.hidden=!item||item.id!==current?.id;
+  edit.hidden=item?.kind!=='fsrs'||item.id!==current?.id;
   edit.textContent=editing?t('完成编辑'):t('编辑');edit.disabled=busy;
   const pause=document.getElementById('study-pause') as HTMLButtonElement|null;
   if(pause){pause.hidden=item?.kind!=='fsrs';pause.disabled=busy;}
@@ -126,7 +124,6 @@ export function renderStudyBar(state:StudyControlsState,actions:StudyControlsAct
   }
   if(item.id!==current?.id){addChoice(t('返回当前复习卡片'),()=>actions.returnToCard(item.id),'primary');return;}
   if(item.kind==='reading'){
-    // 2026-11-19：待办预览也按整天显示（和复习一致），不再出现「23.9 小时」这种小数
     const days=(dueAt?:number)=>dueAt===undefined?undefined:Math.max(1,Math.round((dueAt-Date.now())/86400000));
     addChoice(t('读完'),()=>actions.grade({action:'read'}),'grade-good','readDone',item.pushPreview?.read,days(item.pushPreview?.read));
     addChoice(t('稍后'),()=>actions.grade({action:'later'}),'','readLater',item.pushPreview?.later,days(item.pushPreview?.later));

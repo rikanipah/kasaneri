@@ -1,7 +1,3 @@
-/**
- * 2026-11-19 重构：IPC 动作名的唯一清单。
- * 加一个动作时只改这里 + worker.ts 的 case；`scripts/check-actions.mjs` 会在构建前核对两边是否一致。
- */
 export const ACTION_NAMES = [
   'info',
   'children',
@@ -10,6 +6,10 @@ export const ACTION_NAMES = [
   'path',
   'anchors',
   'setAnchor',
+  'setDirectedHighlight',
+  'removeHighlight',
+  'pasteHighlight',
+  'undoHighlightPaste',
   'save',
   'create',
   'rename',
@@ -34,6 +34,7 @@ export const ACTION_NAMES = [
   'reviewAgainDependents',
   'recordForgotten',
   'resetMemory',
+  'clearMemoryHistory',
   'saveImageOcclusion',
   'undoImageOcclusion',
   'undoCreation',

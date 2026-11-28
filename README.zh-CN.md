@@ -14,7 +14,7 @@
 
 ## 这是什么
 
-Kasaneri是一个以 [FSRS 记忆算法](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler)、[渐进阅读](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/) 等理论为基础，借鉴了 [SuperMemo](https://supermemo.com)、[Anki](https://apps.ankiweb.net)等项目功能的学习工具。
+Kasaneri是一个以 [FSRS 记忆算法](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler)、[渐进阅读](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/) 等理论为基础，借鉴了 [SuperMemo](https://supermemo.com)、[Anki](https://apps.ankiweb.net)、[Syncthing](https://syncthing.net) 等项目功能的学习工具。
 
 Kasaneri 的复习与推送二者是区别开的：Kasaneri 可以建立主题卡，通过待办机制不断将需要学习的内容主动推送，对其建立提取卡，不断修改并提炼知识点建立检测卡；检测卡创立后即进入复习机制，利用 FSRS 算法，随即可以复习检测卡，也可以让检测卡回到推送机制进行修改，直到能够掌握相应知识点。
 
@@ -86,7 +86,7 @@ leech 属性后面带累计重来次数，比如 leech(6)，一眼能看出循�
 
 通过复习功能可以不断通过待办暂停将一些leech卡片或者需要更改的记忆卡片引入到待办功能中，便于反复修改和整理。
 
-对于新学的材料，通过待办功能也能渐进阅读，不断修改并生成主题卡、摘录卡、检测卡。
+对于新学的材料，通过待办功能也能渐进阅读，不断修改并生成主题卡、提取卡、检测卡。
 
 ## 目录树和记忆树
 
@@ -116,14 +116,14 @@ leech 属性后面带累计重来次数，比如 leech(6)，一眼能看出循�
 6. 卸载：设置 → 应用 → Kasaneri → 卸载，或者用开始菜单里的卸载项。
 7. 安装向导里显示的许可是 MIT。
 
-若已安装，则需要先退出应用，然后运行新安装包并沿用原安装目录。覆盖安装会保留资料库和设置。
+已安装 Kasaneri 的用户，先退出应用，然后运行新安装包并沿用原安装目录。覆盖安装会保留资料库和设置。
 
 ### Linux x64
 
-从 Releases 下载 Linux 压缩包，版本参照最新版。以 v0.5.1 为例，解压后这样启动：
+从 Releases 下载 `Kasaneri-Linux.tar.gz`，解压后这样启动：
 
 ```bash
-tar -xzf Kasaneri-Linux-x64-0.5.1.tar.gz
+tar -xzf Kasaneri-Linux.tar.gz
 cd Kasaneri-Linux
 ./run-linux.sh
 ```
@@ -136,7 +136,7 @@ cd Kasaneri-Linux
 
 ### 编辑
 
-编辑器用 CodeMirror 6，Markdown 渲染，公式用 KaTeX。摘录和挖空会在原文留彩色锚点，按住ctrl后，点锚点跳回原处。图片可以粘贴或拖入，显示宽度按卡片保存。图片遮挡是在图上画框，每个框生成一张检测卡。
+编辑器用 CodeMirror 6，Markdown 渲染，公式用 KaTeX。提取和挖空会在原文留彩色锚点，按住ctrl后，点锚点跳回原处。图片可以粘贴或拖入，显示宽度按卡片保存。图片遮挡是在图上画框，每个框生成一张检测卡。
 
 ### 数据与备份
 
