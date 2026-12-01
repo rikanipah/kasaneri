@@ -14,7 +14,7 @@
 
 ## 这是什么
 
-Kasaneri是一个以 [FSRS 记忆算法](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler)、[渐进阅读](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/) 等理论为基础，借鉴了 [SuperMemo](https://supermemo.com)、[Anki](https://apps.ankiweb.net)、[Syncthing](https://syncthing.net) 等项目功能的学习工具。
+Kasaneri是一个以 [FSRS 记忆算法](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler)、[渐进阅读](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/) 等理论为基础，借鉴了 [SuperMemo](https://supermemo.guru/wiki/SuperMemo_Guru)、[Anki](https://apps.ankiweb.net)、[Syncthing](https://syncthing.net) 等项目功能的学习工具。
 
 Kasaneri 的复习与推送二者是区别开的：Kasaneri 可以建立主题卡，通过待办机制不断将需要学习的内容主动推送，对其建立提取卡，不断修改并提炼知识点建立检测卡；检测卡创立后即进入复习机制，利用 FSRS 算法，随即可以复习检测卡，也可以让检测卡回到推送机制进行修改，直到能够掌握相应知识点。
 
