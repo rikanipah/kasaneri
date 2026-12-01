@@ -14,7 +14,7 @@
 
 ## What is this
 
-Kasaneri is a learning tool based on theories such as the [FSRS memory algorithm](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler) and [incremental reading](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/), borrowing features from projects such as [SuperMemo](https://supermemo.com), [Anki](https://apps.ankiweb.net), and [Syncthing](https://syncthing.net).
+Kasaneri is a learning tool based on theories such as the [FSRS memory algorithm](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler) and [incremental reading](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/), borrowing features from projects such as [SuperMemo](https://supermemo.guru/wiki/SuperMemo_Guru), [Anki](https://apps.ankiweb.net), and [Syncthing](https://syncthing.net).
 
 Kasaneri keeps review and pushing separate: you create topic cards, and the To-do mechanism keeps pushing the material you need to learn, where you make extract cards, keep revising them, and distill knowledge points into test cards. Once a test card is created it enters the review mechanism and is scheduled by FSRS. You can review test cards right away, or send a test card back to the pushing mechanism to revise it, until you have mastered the material.
 
