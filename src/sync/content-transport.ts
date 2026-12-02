@@ -18,7 +18,7 @@ export async function pullAsset(
 ):Promise<boolean>{
   let offset=0;
   try{offset=Number((await call<{offset:number}|null>('syncContentAssetResume',{id}))?.offset)||0;}catch{offset=0;}
-  const inflight=new Map<number,Promise<{chunk:AssetChunk|null}>>();
+  const inflight=new Map<number,Promise<{chunk:AssetChunk|null}|{error:unknown}>>();
   try{
     const first=await post(CONTENT_ASSET_PATH,{id,offset});
     if(!first?.chunk)return false;
@@ -31,14 +31,18 @@ export async function pullAsset(
     const prefetch=()=>{
       while(inflight.size<ASSET_PARALLEL_CHUNKS&&next<offsets.length){
         const at=offsets[next++];
-        inflight.set(at,post(CONTENT_ASSET_PATH,{id,offset:at})
-          .then((payload:{chunk:AssetChunk|null}|undefined)=>({chunk:payload?.chunk??null})));
+        inflight.set(at,post(CONTENT_ASSET_PATH,{id,offset:at}).then(
+          (payload:{chunk:AssetChunk|null}|undefined)=>({chunk:payload?.chunk??null}),
+          (error:unknown)=>({error}),
+        ));
       }
     };
     for(const at of offsets){
       prefetch();
-      const {chunk}=await inflight.get(at)!;
+      const result=await inflight.get(at)!;
       inflight.delete(at);
+      if('error' in result)throw result.error;
+      const {chunk}=result;
       if(!chunk)return false;
       const step=await call<{nextOffset:number;done:boolean}>('syncContentAssetReceive',{id,chunk});
       if(step.done)return true;
@@ -73,6 +77,7 @@ export async function pullContentVersions(
   call:<T=any>(action:string,payload?:unknown)=>Promise<T>,
   supportsAssets=false,
   seqDeviceId?:string,
+  acknowledgeAsDeviceId?:string,
 ):Promise<{received:number;applied:number;merged:number;conflicts:number;pending:number;attachments:number;
   waiting:Array<{nodeId:string;reason:string;ids:string[];title:string}>}>{
   let received=0;
@@ -111,6 +116,10 @@ export async function pullContentVersions(
       received+=await pullVersions(ids,post,call);
       after=page.nextAfter;
     }while(after!==null);
+  }
+  if(indexId&&acknowledgeAsDeviceId){
+    const receipt=await post('/sync/content/ack',{deviceId:acknowledgeAsDeviceId,indexId,seq:since});
+    if(receipt?.ok!==true)throw Error('内容版本接收回执未被接受');
   }
   let report=await call<ApplyReport>('syncContentApply');
   let applied=report.applied,merged=report.merged,attachments=0;

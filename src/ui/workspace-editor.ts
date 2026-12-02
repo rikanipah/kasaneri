@@ -3,6 +3,7 @@ import {t} from '../core/i18n';
 import type {HighlightPasteInput,HighlightVisibility,OpenedCard,ReadingBridge} from '../core/model';
 import {isDirty,type Draft,type Presentation} from './draft';
 import {ReadingEditor,type EditorOptions,type EditorMode,type AttachmentTarget} from './editor';
+import type { TextAnchorEdit } from './undo-stack';
 
 type Section=EditorOptions['section'];
 type MountedEditors={question:ReadingEditor;answer?:ReadingEditor};
@@ -10,8 +11,9 @@ type HighlightClipboard=Pick<HighlightPasteInput,'childId'|'sourceId'|'sourceSec
 type WorkspaceEditorDeps=Pick<EditorOptions,'onNavigate'|'onNavigateChoice'|'onAnchorContext'|'onSelectionContext'|'onInsertMenu'|'onAttachments'|'onError'> & {
   request:ReadingBridge['request'];
   onSaved:()=>void;
+  onStructureChange:()=>void;
   onAutosave:()=>void;
-  onChange:(draft:Draft,section:Section,value:string,typing:boolean)=>void;
+  onChange:(draft:Draft,section:Section,value:string,typing:boolean,composition?:string,anchors?:TextAnchorEdit[])=>void;
   onPasteHighlight:(draft:Draft,input:Omit<HighlightPasteInput,'targetRevision'>)=>void;
   onImageContext:(draft:Draft,section:Section,event:MouseEvent,image:AttachmentTarget)=>void;
 };
@@ -58,8 +60,8 @@ export class WorkspaceEditor{
     if(saved)this.deps.onSaved();
   };
 
-  private change(draft:Draft,section:Section,value:string,typing:boolean,document:AttachmentDocument):void{
-    this.deps.onChange(draft,section,value,typing);
+  private change(draft:Draft,section:Section,value:string,typing:boolean,document:AttachmentDocument,composition?:string,anchors?:TextAnchorEdit[]):void{
+    this.deps.onChange(draft,section,value,typing,composition,anchors);
     if(section==='answer'){draft.answer=value;draft.documents={...draft.documents,answer:document};}
     else{draft.content=value;draft.documents={...draft.documents,content:document};}
     clearTimeout(this.timer);
@@ -96,7 +98,8 @@ export class WorkspaceEditor{
         readOnly:presentation.readOnly,mode:options.mode,
         audioAutoplay:options.audioAutoplay,
         snapshot:section==='answer'?draft.answerState:draft.questionState,
-        onChange:(value,typing,document)=>this.change(draft,section,value,typing,document),
+        onStructureChange:this.deps.onStructureChange,
+        onChange:(value,typing,document,composition,anchors)=>this.change(draft,section,value,typing,document,composition,anchors),
         onNavigate:this.deps.onNavigate,
         onNavigateChoice:this.deps.onNavigateChoice,
         onInsertMenu:this.deps.onInsertMenu,

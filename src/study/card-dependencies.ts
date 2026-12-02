@@ -1,19 +1,47 @@
 import { t } from '../core/i18n';
 import type {Repository} from '../data/database';
 import type {DependencyOverride} from '../core/model';
+import {recordMemoryEvent} from '../sync/memory-ops';
+import {scheduledIntervalDays} from './quota';
 
 interface Rule {prerequisiteId:string;dependentId:string;mode:DependencyOverride}
 
-const liveCloze=(alias:string)=>`EXISTS(SELECT 1 FROM nodes ${alias} WHERE ${alias}.id=o.${alias==='p'?'prerequisite_id':'dependent_id'}
-  AND ${alias}.kind='cloze' AND ${alias}.deleted_at IS NULL)`;
+interface MasteryRow {
+  kind: string;
+  readingEnabled: number | null;
+  readingInterval: number | null;
+  readingReps: number | null;
+  reviewEnabled: number | null;
+  reviewState: string | null;
+  dueAt: number | null;
+  stage: number | null;
+}
+
+function isMasteredRow(row:MasteryRow|undefined,limits:{reviewDays:number;readingDays:number;dayStartHour:number}):boolean{
+  if(!row||row.kind==='folder')return false;
+  const readingPass=row.readingEnabled!==null&&Number(row.readingReps)>0
+    &&Number(row.readingInterval)>=limits.readingDays*86400000;
+  if(row.kind!=='cloze')return readingPass;
+  if(row.reviewEnabled===null||row.reviewState===null)return false;
+  let state:any;
+  try{state=JSON.parse(String(row.reviewState));}catch{return false;}
+  const last=Date.parse(state?.lastReviewAt??'');
+  if(!Number.isFinite(last)||Number(row.stage)!==2)return false;
+  const interval=scheduledIntervalDays(state,Number(row.dueAt),limits.dayStartHour);
+  const memoryPass=Number.isFinite(interval)&&interval>=limits.reviewDays;
+  const inReading=Number(row.readingEnabled)===1&&Number(row.reviewEnabled)===0;
+  return memoryPass&&(!inReading||readingPass);
+}
+
+const liveCard=(alias:string)=>`EXISTS(SELECT 1 FROM nodes ${alias} WHERE ${alias}.id=o.${alias==='p'?'prerequisite_id':'dependent_id'}
+  AND ${alias}.kind<>'folder' AND ${alias}.deleted_at IS NULL)`;
 
 export class CardDependencies {
-  private readonly masteryReps:(id:string)=>number;
-  constructor(private readonly repository:Repository,masteryReps?:(id:string)=>number){
-    this.masteryReps=masteryReps??(()=>{
-      const settings=repository.getSetting('studySettings') as {masteryReps?:unknown}|null;
-      const value=Number(settings?.masteryReps);
-      return Number.isInteger(value)&&value>=1?Math.min(9,value):1;
+  private readonly thresholds:(id:string)=>{reviewDays:number;readingDays:number;dayStartHour:number};
+  constructor(private readonly repository:Repository,thresholds?:(id:string)=>{reviewDays:number;readingDays:number;dayStartHour:number}){
+    this.thresholds=thresholds??(()=>{
+      const settings=repository.getSetting('studySettings') as any;
+      return {reviewDays:settings?.prerequisiteReviewDays??4,readingDays:settings?.prerequisiteReadingDays??4,dayStartHour:settings?.dayStartHour??4};
     });
   }
 
@@ -21,7 +49,7 @@ export class CardDependencies {
     return this.repository.query(`
       SELECT o.prerequisite_id AS prerequisiteId
       FROM card_dependency_overrides o
-      WHERE o.mode='require' AND o.dependent_id=? AND ${liveCloze('p')} AND ${liveCloze('d')}
+      WHERE o.mode='require' AND o.dependent_id=? AND ${liveCard('p')} AND ${liveCard('d')}
     `).all(id).map(row=>String(row.prerequisiteId));
   }
 
@@ -30,7 +58,7 @@ export class CardDependencies {
       SELECT o.prerequisite_id AS prerequisiteId,o.dependent_id AS dependentId,o.mode,prerequisite.title
       FROM card_dependency_overrides o
       JOIN nodes prerequisite ON prerequisite.id=o.prerequisite_id
-      WHERE o.mode='require' AND o.dependent_id=? AND ${liveCloze('p')} AND ${liveCloze('d')}
+      WHERE o.mode='require' AND o.dependent_id=? AND ${liveCard('p')} AND ${liveCard('d')}
       ORDER BY prerequisite.title COLLATE NOCASE,o.prerequisite_id
     `).all(id) as unknown as Array<Rule&{title:string}>;
     return rows.map(({prerequisiteId,title,mode})=>{
@@ -44,22 +72,24 @@ export class CardDependencies {
       throw Error(t('请选择另一张检测卡片。'));
     if(mode!==null&&mode!=='require'&&mode!=='ignore')throw Error(t('先修设置无效。'));
     this.repository.transaction(()=>{
-      const endpoints=this.repository.query("SELECT count(*) AS n FROM nodes WHERE id IN (?,?) AND kind='cloze' AND deleted_at IS NULL")
+      const endpoints=this.repository.query("SELECT count(*) AS n FROM nodes WHERE id IN (?,?) AND kind<>'folder' AND deleted_at IS NULL")
         .get(dependentId,prerequisiteId);
-      if(endpoints?.n!==2)throw Error(t('先修关系只适用于检测卡片。'));
+      if(endpoints?.n!==2)throw Error(t('卡片不存在。'));
       if(expected!==undefined){
         const rule=this.repository.query('SELECT mode FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=?')
           .get(prerequisiteId,dependentId);
         if((rule?.mode??null)!==expected)throw Error(t('先修设置已变化，请重新打开卡片信息。'));
       }
       if(mode===null){
-        this.repository.query('DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=?')
-          .run(prerequisiteId,dependentId);
+        const changes=Number(this.repository.query('DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=?')
+          .run(prerequisiteId,dependentId).changes);
+        if(changes)recordMemoryEvent(this.repository,{scope:'prerequisite',a:dependentId,b:prerequisiteId,state:'off',payload:{}});
       }else{
         this.repository.query(`
-          INSERT INTO card_dependency_overrides VALUES(?,?,?)
-          ON CONFLICT(prerequisite_id,dependent_id) DO UPDATE SET mode=excluded.mode
+          INSERT INTO card_dependency_overrides(prerequisite_id,dependent_id,mode,origin) VALUES(?,?,?,'manual')
+          ON CONFLICT(prerequisite_id,dependent_id) DO UPDATE SET mode=excluded.mode,origin='manual'
         `).run(prerequisiteId,dependentId,mode);
+        recordMemoryEvent(this.repository,{scope:'prerequisite',a:dependentId,b:prerequisiteId,state:'on',payload:{mode,origin:'manual'}});
       }
       if(mode!=='ignore'&&this.formsCycle(prerequisiteId,dependentId))throw Error(t('这条先修关系会形成循环。'));
     });
@@ -82,33 +112,41 @@ export class CardDependencies {
     const edges=this.repository.query(`
       SELECT o.prerequisite_id AS prerequisiteId,o.dependent_id AS dependentId
       FROM card_dependency_overrides o
-      WHERE o.mode='require' AND ${liveCloze('p')} AND ${liveCloze('d')}
+      WHERE o.mode='require' AND ${liveCard('p')} AND ${liveCard('d')}
     `).all() as unknown as Array<Pick<Rule,'prerequisiteId'|'dependentId'>>;
     const downstream=new Map<string,string[]>();
     for(const edge of edges){
       const children=downstream.get(edge.prerequisiteId)??[];
       children.push(edge.dependentId);downstream.set(edge.prerequisiteId,children);
     }
+    const parents=this.masteryRows([...downstream.keys()]);
     const blocked=new Set<string>();
     for(const [id,children] of downstream){
-      if(!this.mastered(id))for(const child of children)blocked.add(child);
+      if(!isMasteredRow(parents.get(id),this.thresholds(id)))for(const child of children)blocked.add(child);
     }
     for(const id of blocked)for(const child of downstream.get(id)??[])blocked.add(child);
     return blocked;
   }
 
+  private masteryRows(ids:readonly string[]):Map<string,MasteryRow>{
+    const rows=new Map<string,MasteryRow>();
+    const unique=[...new Set(ids)];
+    if(!unique.length)return rows;
+    const found=this.repository.query(`
+      SELECT n.id AS id,n.kind AS kind,
+        rs.enabled AS readingEnabled,rs.interval_ms AS readingInterval,rs.reps AS readingReps,
+        rc.enabled AS reviewEnabled,rc.state AS reviewState,rc.due_at AS dueAt,rc.stage AS stage
+      FROM nodes n
+      LEFT JOIN reading_state rs ON rs.node_id=n.id
+      LEFT JOIN review_cards rc ON rc.node_id=n.id
+      WHERE n.deleted_at IS NULL AND n.id IN(SELECT value FROM json_each(?))
+    `).all(JSON.stringify(unique)) as unknown as Array<MasteryRow&{id:string}>;
+    for(const row of found)rows.set(String(row.id),row);
+    return rows;
+  }
+
   private mastered(id:string):boolean{
-    const need=Math.max(1,Math.min(9,Math.round(this.masteryReps(id))));
-    const latest=this.effective(id);
-    if(!latest||latest.rating<3)return false;
-    if(need===1)return true;
-    const rows=this.repository.query(`
-      SELECT rating FROM review_log
-      WHERE node_id=? AND undone_at IS NULL AND rating BETWEEN 1 AND 4 AND reviewed_at<=?
-        AND COALESCE(json_extract(details,'$.anki.type'),-1) NOT IN (4,5)
-      ORDER BY reviewed_at DESC,event_id DESC LIMIT ?
-    `).all(id,latest.at,need) as Array<{rating:number}>;
-    return rows.length>=need&&rows.every(row=>Number(row.rating)>=3);
+    return isMasteredRow(this.masteryRows([id]).get(id),this.thresholds(id));
   }
 
   private effective(id:string):{rating:number;at:number}|null{

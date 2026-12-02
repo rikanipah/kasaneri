@@ -5,6 +5,7 @@ import { errorText } from '../../core/errors';
 export const manifest = {
   id: 'backup',
   title: '备份',
+  publicExports: ["manifest", "BackupHelpers", "renderBackup"],
   provides: ['BackupTab'],
   consumes: [],
   emits: [],

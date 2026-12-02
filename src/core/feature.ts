@@ -1,6 +1,7 @@
 export type FeatureManifest = {
   id: string;
   title: string;
+  publicExports?: readonly string[];
   provides: readonly string[];
   consumes?: readonly string[];
   emits?: readonly string[];

@@ -2,6 +2,8 @@ import { t } from '../core/i18n';
 export type DailyLimit=number|null;
 export const DAILY_LIMIT_KEYS=['newPerDay','reviewPerDay','readingPerDay'] as const;
 export type DailyLimitKey=typeof DAILY_LIMIT_KEYS[number];
+export const TRASH_RETENTION_RANGE=[7,3650] as const;
+
 export interface StudySettings {
   desiredRetention:number;
   maximumInterval:number;
@@ -27,6 +29,8 @@ export interface StudySettings {
   buryLearning:boolean;
   rescheduleOnChange:boolean;
   masteryReps:number;
+  prerequisiteReviewDays:number;
+  prerequisiteReadingDays:number;
   dayStartHour:number;
   trashRetentionDays:number;
   defaultPriority:number;
@@ -53,8 +57,8 @@ export interface StudySettings {
   defaultFolderName:string;
 }
 export const DEFAULT_SETTINGS:StudySettings={desiredRetention:.9,maximumInterval:36500,enableShortTerm:true,showHardRating:false,showEasyRating:false,fsrsVersion:'FSRS-6',fsrsWeights:[],learningSteps:['1m','10m'],relearningSteps:['10m'],leechThreshold:8,leechAction:'suspend',
-  readingInitialDays:1,readingLaterDays:0,newPerDay:null,reviewPerDay:null,readingPerDay:null,newReviewOrder:'mixed',newOrder:'position',reviewOrder:'forgetting',buryNew:false,buryReview:false,buryLearning:false,rescheduleOnChange:true,masteryReps:4,dayStartHour:4,trashRetentionDays:30,defaultPriority:5,priorityRatio:5,learnAheadMinutes:20,newCardsIgnoreReviewLimit:false,newCardGatherOrder:'position',learningStepFuzz:true,directoryDispersion:true,loadBalance:true,reviewFuzz:true,interdayLearningMix:'mixed',todayExtraNew:0,todayExtraReview:0,todayExtraDay:0,fsrsPerCycle:5,readingPerCycle:1,studyMode:'cards',fontSize:16,theme:'dark',audioAutoplay:false,confirmDelete:false,customCss:'',defaultFolderName:'默认'};
-export const REVIEW_KEYS=['desiredRetention','maximumInterval','enableShortTerm','fsrsVersion','fsrsWeights','learningSteps','relearningSteps','leechThreshold','leechAction','buryNew','buryReview','buryLearning','masteryReps',...DAILY_LIMIT_KEYS] as const;
+  readingInitialDays:1,readingLaterDays:1,newPerDay:null,reviewPerDay:null,readingPerDay:null,newReviewOrder:'mixed',newOrder:'position',reviewOrder:'forgetting',buryNew:false,buryReview:false,buryLearning:false,rescheduleOnChange:true,masteryReps:4,prerequisiteReviewDays:4,prerequisiteReadingDays:4,dayStartHour:4,trashRetentionDays:30,defaultPriority:5,priorityRatio:5,learnAheadMinutes:20,newCardsIgnoreReviewLimit:false,newCardGatherOrder:'position',learningStepFuzz:true,directoryDispersion:true,loadBalance:true,reviewFuzz:true,interdayLearningMix:'mixed',todayExtraNew:0,todayExtraReview:0,todayExtraDay:0,fsrsPerCycle:5,readingPerCycle:1,studyMode:'cards',fontSize:16,theme:'dark',audioAutoplay:false,confirmDelete:false,customCss:'',defaultFolderName:'默认'};
+export const REVIEW_KEYS=['desiredRetention','maximumInterval','enableShortTerm','fsrsVersion','fsrsWeights','learningSteps','relearningSteps','leechThreshold','leechAction','buryNew','buryReview','buryLearning','masteryReps','prerequisiteReviewDays','prerequisiteReadingDays',...DAILY_LIMIT_KEYS] as const;
 export type ReviewSettings=Pick<StudySettings,typeof REVIEW_KEYS[number]>;
 export function reviewSettings(value:StudySettings):ReviewSettings{return Object.fromEntries(REVIEW_KEYS.map(key=>[key,value[key]])) as unknown as ReviewSettings;}
 export function normalizeReviewOverrides(input:unknown):Partial<ReviewSettings>|null {
@@ -70,8 +74,8 @@ export function normalizeReviewOverrides(input:unknown):Partial<ReviewSettings>|
   }
   return result;
 }
-export type CommandId='extract'|'cloze'|'blank'|'parentTopic'|'parentCloze'|'parentExtract'|'showAnswer'|'again'|'hard'|'good'|'easy'|
-  'readDone'|'readLater'|'readSoon'|'readDismiss'|'enrollCard'|'stopCard'|'pauseReview'|'buryCard'|'buryReadingCard'|'navBack'|'navForward'|'editCard'|'stopCard'|'undoReview'|'search'|'save'|'rename'|'settings'|'shortcuts'|'toggleDirectory'|'clearDirectorySelection'|'browse'|'toggleReading'|
+export type CommandId='extract'|'cloze'|'blank'|'parentTopic'|'parentCloze'|'parentExtract'|'relatedCard'|'showAnswer'|'again'|'hard'|'good'|'easy'|
+  'readDone'|'readLater'|'readSoon'|'readDismiss'|'enrollCard'|'stopCard'|'pauseReview'|'buryCard'|'buryReadingCard'|'navBack'|'navForward'|'editCard'|'stopCard'|'undoReview'|'search'|'cardTags'|'save'|'rename'|'settings'|'shortcuts'|'toggleDirectory'|'clearDirectorySelection'|'browse'|'toggleReading'|
   'newTopic'|'newExtract'|'newCloze'|'newFolder'|'cardInfo'|'statistics'|'deleteCurrentCard'|'restoreDeleted'|
   'moveTo'|'undoMove'|'priorityUp'|'priorityDown'|'toggleHighlightExtract'|'toggleHighlightCloze'|
   'nextCard'|'previousCard'|'revealInTree'|'collapseAll'|'openInWindow'|'recordForgotten'|'addCard'|'bold'|'italic';
@@ -101,7 +105,8 @@ export const COMMANDS:Array<{id:CommandId;name:string;key:string;scope:'global'|
   {id:'readDismiss',name:'材料：完成',key:'Alt+4',scope:'reading'},
   {id:'enrollCard',name:'材料：加入复习',key:'Alt+5',scope:'reading'},
   {id:'undoReview',name:'撤销上次复习',key:'Ctrl+Z',scope:'global'},
-  {id:'search',name:'快速查找',key:'Ctrl+P',scope:'global'}, {id:'save',name:'保存',key:'Ctrl+S',scope:'global'},
+  {id:'search',name:'快速查找',key:'Ctrl+Shift+P',scope:'global'},
+  {id:'cardTags',name:'卡片标签',key:'Ctrl+P',scope:'global'}, {id:'save',name:'保存',key:'Ctrl+S',scope:'global'},
   {id:'rename',name:'修改显示名',key:'F2',scope:'global'},
   {id:'deleteCurrentCard',name:'删除当前卡片（进垃圾桶）',key:'Ctrl+Delete',scope:'global'},
   {id:'settings',name:'打开设置',key:'Ctrl+,',scope:'global'},
@@ -129,6 +134,7 @@ export const COMMANDS:Array<{id:CommandId;name:string;key:string;scope:'global'|
   {id:'parentTopic',name:'新建父主题',key:'Alt+Q',scope:'editor'},
   {id:'parentCloze',name:'新建父检测卡',key:'Alt+W',scope:'editor'},
   {id:'parentExtract',name:'新建父提取',key:'Alt+E',scope:'editor'},
+  {id:'relatedCard',name:'定向相关卡片',key:'Alt+R',scope:'editor'},
 ];
 export type Shortcuts=Record<CommandId,string>;
 export const DEFAULT_SHORTCUTS=Object.fromEntries(COMMANDS.map(command=>[command.id,command.key])) as Shortcuts;
@@ -157,9 +163,11 @@ export function normalizeSettings(input:unknown):StudySettings {
     const raw=Number(value[key]);if(!Number.isFinite(raw)||raw<min||raw>max)throw Error(t('设置数值超出范围：{0}',key));
     (value as any)[key]=integer?Math.round(raw):raw;
   };
+  if(value.readingLaterDays===0)value.readingLaterDays=1;
   number('desiredRetention',.7,.99);number('maximumInterval',1,36500,true);
-  number('readingInitialDays',1/1440,3650);number('readingLaterDays',0,36500,true);number('defaultPriority',1,9,true);number('priorityRatio',1,100);number('learnAheadMinutes',0,1440,true);
-  number('trashRetentionDays',7,3650,true);
+  number('readingInitialDays',0,3650);number('readingLaterDays',0,36500,true);number('defaultPriority',1,9,true);number('priorityRatio',1,100);number('learnAheadMinutes',0,1440,true);
+  if(value.readingLaterDays===0)value.readingLaterDays=1;
+  number('trashRetentionDays',...TRASH_RETENTION_RANGE,true);
   number('fsrsPerCycle',1,20,true);number('readingPerCycle',1,20,true);number('fontSize',10,48,true);
   for(const key of DAILY_LIMIT_KEYS)if(value[key]!==null)number(key,0,10000,true);
   number('leechThreshold',0,1000000,true);if(!['suspend','tag'].includes(value.leechAction))throw Error(t('难记卡片处理方式无效。'));
@@ -168,6 +176,7 @@ export function normalizeSettings(input:unknown):StudySettings {
   for(const key of ['buryNew','buryReview','buryLearning'] as const)if(typeof value[key]!=='boolean')throw Error(t('搁置设置无效。'));
   if(typeof value.rescheduleOnChange!=='boolean')throw Error(t('重新排程设置无效。'));
   number('masteryReps',1,9,true);
+  number('prerequisiteReviewDays',1,36500,true);number('prerequisiteReadingDays',1,36500,true);
   number('dayStartHour',0,23,true);
   if(typeof value.showHardRating!=='boolean'||typeof value.showEasyRating!=='boolean')throw Error(t('回答按钮设置无效。'));
   if(typeof value.audioAutoplay!=='boolean')throw Error(t('音频自动播放设置无效。'));
@@ -205,6 +214,7 @@ export function canonicalShortcut(key:string):string {
 }
 export function normalizeShortcuts(input:unknown,fromStorage=false):Shortcuts {
   const source=input&&typeof input==='object'?{...input as Record<string,unknown>}:{};
+  if(fromStorage&&source.cardTags===undefined&&source.search==='Ctrl+P')delete source.search;
   const migrateCreationKeys=fromStorage&&source.creationShortcutVersion!==1;
   if(migrateCreationKeys){
     if(source.extract==='Alt+A')delete source.extract;
@@ -232,7 +242,7 @@ export function normalizeShortcuts(input:unknown,fromStorage=false):Shortcuts {
       result[command.id]='';
     }
   }
-  for(const id of ['parentTopic','parentCloze','parentExtract'] as const){
+  for(const id of ['parentTopic','parentCloze','parentExtract','relatedCard'] as const){
     if(source[id]===undefined&&COMMANDS.some(other=>
       other.id!==id&&other.scope!=='card'&&result[other.id]===result[id]))result[id]='';
   }
@@ -240,6 +250,9 @@ export function normalizeShortcuts(input:unknown,fromStorage=false):Shortcuts {
     if(raw===undefined&&COMMANDS.some(command=>command.id!==id&&result[command.id]===result[id])){
       result[id]='';
     }
+  }
+  for(const id of ['search','cardTags'] as const){
+    if(source[id]===undefined&&COMMANDS.some(other=>other.id!==id&&result[other.id]===result[id]))result[id]='';
   }
   for(let i=0;i<COMMANDS.length;i++)for(let j=0;j<i;j++){
     const a=COMMANDS[i],b=COMMANDS[j];

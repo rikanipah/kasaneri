@@ -4,8 +4,8 @@ import type { Anchor, NodeKind } from '../core/model';
 import type { Repository } from '../data/database';
 import { projectStoredDocuments,type StoredDocuments } from '../content/document';
 import { localContentAsset } from './content-assets';
-import { chooseContentVersion, CONTENT_BATCH_SIZE, contentVersionCandidates, inspectContentVersions, isVersionId, makeContentVersion,
-  mergeContentVersions, validateContentVersion, type CardContent, type ContentVersion } from './content-versions';
+import { CONTENT_BATCH_SIZE, contentVersionCandidates, inspectVersionGraph, isVersionId, makeContentVersion,
+  mergeContentVersions, pickConflictHead, validateContentVersion, type CardContent, type ContentVersion, type VersionTopology } from './content-versions';
 
 type StoredVersion={version_id:string;node_id:string;parents:string;value:string;created_at:number};
 type ContentRow=StoredDocuments&{
@@ -33,13 +33,25 @@ function versionIdBatch(ids:readonly string[]):string{
 }
 
 export class ContentJournal {
-  constructor(private repository:Repository){}
+  constructor(private repository:Repository){
+    repository.transaction(()=>{
+      if(repository.getSetting('syncContentSequence')!==null)return;
+      const row=repository.query('SELECT COALESCE(MAX(seq),0) AS seq FROM sync_content_versions').get()!;
+      repository.setSetting('syncContentSequence',Number(row.seq));
+      repository.setSetting('syncContentIndexId',randomUUID());
+    });
+  }
 
   private insert(version:ContentVersion){
-    return Boolean(this.repository.query(`INSERT OR IGNORE INTO sync_content_versions(version_id,node_id,parents,value,created_at,seq)
-      VALUES(?,?,?,?,?,(SELECT COALESCE(MAX(seq),0)+1 FROM sync_content_versions))`)
-      .run(version.id,version.nodeId,JSON.stringify(version.parents),JSON.stringify(version.value),
-        version.createdAt??Date.now()).changes);
+    return this.repository.transaction(()=>{
+      if(this.repository.query('SELECT 1 FROM sync_content_versions WHERE version_id=?').get(version.id))return false;
+      const seq=Number(this.repository.getSetting('syncContentSequence'))+1;
+      if(!Number.isSafeInteger(seq)||seq<=0)throw Error('内容版本序号超出范围');
+      this.repository.query('INSERT INTO sync_content_versions(version_id,node_id,parents,value,created_at,seq) VALUES(?,?,?,?,?,?)')
+        .run(version.id,version.nodeId,JSON.stringify(version.parents),JSON.stringify(version.value),version.createdAt??Date.now(),seq);
+      this.repository.setSetting('syncContentSequence',seq);
+      return true;
+    });
   }
 
   private queue(nodeId:string){
@@ -111,11 +123,15 @@ export class ContentJournal {
     return {queued,captured};
   }
 
-  collectGarbage({olderThanMs=90*24*60*60*1000,limit=500}:{olderThanMs?:number;limit?:number}={}):{
+  collectGarbage({olderThanMs=90*24*60*60*1000,limit=500,requiredPeerIds=[]}:{olderThanMs?:number;limit?:number;requiredPeerIds?:string[]}={}):{
     nodes:number;versions:number;skipped:string}{
-    const watermark=this.repository.query('SELECT min(seq) AS seq FROM sync_content_peer_seq').get() as {seq:number|null}|undefined;
-    const confirmed=watermark?.seq===null||watermark?.seq===undefined?Number.NaN:Number(watermark.seq);
-    if(!Number.isSafeInteger(confirmed))return {nodes:0,versions:0,skipped:'还没有对端确认过水位'};
+    const peers=[...new Set(requiredPeerIds)];
+    if(!peers.length||peers.some(id=>!id))return {nodes:0,versions:0,skipped:'设备身份未齐全，尚无可用确认水位'};
+    const receipts=peers.map(id=>this.repository.getSetting('syncContentAck:'+id) as {indexId?:string;seq?:number}|null);
+    const indexId=this.indexId();
+    if(receipts.some(value=>!value||value.indexId!==indexId||!Number.isSafeInteger(value.seq)||Number(value.seq)<0))
+      return {nodes:0,versions:0,skipped:'仍有设备未确认本机当前代次水位'};
+    const confirmed=Math.min(...receipts.map(value=>Number(value!.seq)));
     const before=Date.now()-Math.max(0,olderThanMs);
     const orphans=this.repository.query(`SELECT v.node_id AS nodeId FROM sync_content_versions v
       WHERE NOT EXISTS(SELECT 1 FROM nodes n WHERE n.id=v.node_id)
@@ -196,6 +212,16 @@ export class ContentJournal {
       ON CONFLICT(device_id) DO UPDATE SET index_id=excluded.index_id,seq=excluded.seq`).run(deviceId,indexId,seq);
   }
 
+  acknowledge(deviceId:string,indexId:string,seq:number):boolean{
+    if(!deviceId||deviceId.length>200||indexId!==this.indexId()||
+        !Number.isSafeInteger(seq)||seq<0||seq>Number(this.repository.getSetting('syncContentSequence')))return false;
+    const key='syncContentAck:'+deviceId;
+    const previous=this.repository.getSetting(key) as {indexId?:string;seq?:number}|null;
+    if(previous?.indexId===indexId&&Number(previous.seq)>=seq)return true;
+    this.repository.setSetting(key,{indexId,seq});
+    return true;
+  }
+
   missingVersionIds(ids:readonly string[]):string[]{
     return this.repository.query(`SELECT requested.value AS id FROM json_each(?) requested
       LEFT JOIN sync_content_versions v ON v.version_id=requested.value
@@ -208,12 +234,22 @@ export class ContentJournal {
       .all(versionIdBatch(ids)) as StoredVersion[]).map(fromRow);
   }
 
-  private versions(nodeId:string):ContentVersion[]{
-    return (this.repository.query('SELECT * FROM sync_content_versions WHERE node_id=?').all(nodeId) as StoredVersion[]).map(fromRow);
+  private versionGraph(nodeId:string):VersionTopology[]{
+    return (this.repository.query('SELECT version_id,node_id,parents,created_at FROM sync_content_versions WHERE node_id=?')
+      .all(nodeId) as Array<{version_id:string;node_id:string;parents:string;created_at:number}>)
+      .map(row=>({id:String(row.version_id),nodeId:String(row.node_id),
+        parents:JSON.parse(String(row.parents||'[]')) as string[],createdAt:Number(row.created_at)}));
   }
 
   inspect(nodeId:string){
-    return inspectContentVersions(nodeId,this.versions(nodeId));
+    const {missing,headIds}=inspectVersionGraph(nodeId,this.versionGraph(nodeId));
+    const heads=this.readVersions(headIds).map(version=>{
+      const expected=makeContentVersion(nodeId,version.parents,version.value,version.createdAt);
+      if(expected.id!==version.id&&!contentVersionCandidates(nodeId,version.parents,version.value).includes(version.id))
+        throw Error(t('卡片版本与校验值不一致。'));
+      return expected.id===version.id?expected:{...expected,id:version.id};
+    }).sort((left,right)=>left.id.localeCompare(right.id));
+    return {missing,heads};
   }
 
   listConflicts(){
@@ -229,7 +265,9 @@ export class ContentJournal {
   choose(nodeId:string,expectedHeads:readonly string[],choice:string){
     return this.repository.transaction(()=>{
       this.captureIfDirty(nodeId);
-      const version=chooseContentVersion(nodeId,this.versions(nodeId),expectedHeads,choice);
+      const {missing,heads}=this.inspect(nodeId);
+      const selected=pickConflictHead(heads,missing,expectedHeads,choice);
+      const version=makeContentVersion(nodeId,heads.map(head=>head.id).sort(),selected.value);
       this.insert(version);
       this.queue(nodeId);
       return version;

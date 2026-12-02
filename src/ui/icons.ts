@@ -1,5 +1,6 @@
 /*! Lucide icons, ISC; Feather-derived icons, MIT. See src/vendor/lucide/LICENSE. */
 const icons={
+  "outline": '<svg viewBox="0 0 24 24"><path d="M8 6h12M12 12h8M8 18h12M4 6h.01M8 12h.01M4 18h.01"/></svg>',
   "list-ordered": '<svg viewBox="0 0 24 24"><path d="M10 6h10m-10 6h10m-10 6h10M4 10h3M5 10V4L4 5m0 10a1.5 1.5 0 1 1 3 0c0 1.5-3 2.5-3 4h3"/></svg>',
   "chevrons-in": '<svg viewBox="0 0 24 24"><path d="m7 3 5 5 5-5M7 21l5-5 5 5"/></svg>',
   "chevrons-out": '<svg viewBox="0 0 24 24"><path d="m7 8 5-5 5 5M7 16l5 5 5-5"/></svg>',

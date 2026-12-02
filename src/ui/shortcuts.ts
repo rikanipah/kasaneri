@@ -6,6 +6,7 @@ export type ShortcutState = {
   editing: boolean;
   answerShown: boolean;
   currentCardId: string | null;
+  hasTaggableCard: boolean;
   soloWindow: boolean;
   browserVisible: boolean;
 };
@@ -18,6 +19,7 @@ export type ShortcutActions = {
   escape(): void;
   excerpt(kind: 'extract' | 'cloze'): void;
   newParent(kind: 'topic' | 'cloze' | 'material'): void;
+  relatedCard(): void;
   toggleReading(): void;
   toggleDirectory(): void;
   clearTreeSelection(): void;
@@ -37,6 +39,7 @@ export type ShortcutActions = {
   wrap(kind: 'bold' | 'italic'): void;
   addCard(): void;
   search(): void;
+  cardTags(): void;
   save(): void;
   rename(): void;
   collapseAll(): void;
@@ -56,7 +59,7 @@ export function installShortcuts(deps: ShortcutDeps): void {
 
   document.addEventListener('keydown', event => {
     if (event.isComposing || document.querySelector('dialog[open]')) return;
-    if ((event.target as Element)?.closest('input,textarea,select')) return;
+    if ((event.target as Element)?.closest('input,textarea,select,.md-cell-input')) return;
     if ((event.target as Element)?.closest('.cm-editor') && actions.editorCanUndo?.()) return;
     const shortcut = actions.undoShortcut();
     if (!shortcut || shortcutFromEvent(event) !== shortcut) return;
@@ -67,6 +70,8 @@ export function installShortcuts(deps: ShortcutDeps): void {
 
   document.addEventListener('keydown', event => {
     if (event.isComposing) return;
+    const inTableCell = !!(event.target as Element)?.closest('.md-cell-input');
+    if (inTableCell && event.defaultPrevented) return;
     const key = shortcutFromEvent(event);
     const search = (event.target as Element)?.closest('.tree-search:popover-open');
     if (search && key !== actions.shortcutOf('clearDirectorySelection')) return;
@@ -81,7 +86,7 @@ export function installShortcuts(deps: ShortcutDeps): void {
     const editable = (event.target as Element)?.closest('input,textarea,[contenteditable="true"]');
     const command = matching.find(candidate => {
       if (candidate.id === 'clearDirectorySelection') return !state.soloWindow && !state.browserVisible;
-      if (candidate.scope === 'editor') return !!deps.focusedEditor();
+      if (candidate.scope === 'editor') return inTableCell ? candidate.id === 'bold' || candidate.id === 'italic' : !!deps.focusedEditor();
       if (candidate.scope === 'card') {
         if (candidate.id === 'editCard') return !!state.study && isActual && state.study.item?.kind === 'fsrs';
         if (candidate.id === 'buryCard' && (editable || event.repeat)) return false;
@@ -90,8 +95,9 @@ export function installShortcuts(deps: ShortcutDeps): void {
       if (candidate.scope === 'reading') return !!state.study && isActual && state.study.item?.kind === 'reading' && (key.includes('+')||(!editable&&!/^\d$/.test(key))||/^F\d+$/.test(key));
       if (candidate.id === 'deleteCurrentCard') {
         return !!state.currentCardId && !state.soloWindow && !state.browserVisible
-          && !(event.target as Element)?.closest('input,textarea,select');
+          && !inTableCell && !(event.target as Element)?.closest('input,textarea,select');
       }
+      if (candidate.id === 'cardTags') return state.hasTaggableCard && !state.browserVisible;
       if (candidate.id === 'undoReview') return false;
       return true;
     });
@@ -105,6 +111,7 @@ export function installShortcuts(deps: ShortcutDeps): void {
       case 'parentTopic': actions.newParent('topic'); return;
       case 'parentCloze': actions.newParent('cloze'); return;
       case 'parentExtract': actions.newParent('material'); return;
+      case 'relatedCard': actions.relatedCard(); return;
       case 'toggleReading': actions.toggleReading(); return;
       case 'toggleDirectory': actions.toggleDirectory(); return;
       case 'clearDirectorySelection': if (!event.repeat) actions.clearTreeSelection(); return;
@@ -132,6 +139,7 @@ export function installShortcuts(deps: ShortcutDeps): void {
       case 'italic': actions.wrap('italic'); return;
       case 'addCard': actions.addCard(); return;
       case 'search': actions.search(); return;
+      case 'cardTags': if (!event.repeat) actions.cardTags(); return;
       case 'save': actions.save(); return;
       case 'rename': actions.rename(); return;
       case 'collapseAll': actions.collapseAll(); return;

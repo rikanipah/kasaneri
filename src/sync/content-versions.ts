@@ -96,12 +96,43 @@ export function makeContentVersion(nodeId:string,parents:readonly string[],value
   return createdAt===undefined?{id,nodeId,parents:orderedParents,value:content}:{id,nodeId,parents:orderedParents,value:content,createdAt};
 }
 
+export interface VersionTopology {
+  id: string;
+  nodeId: string;
+  parents: string[];
+  createdAt?: number;
+}
+
+export function inspectVersionGraph(nodeId: string, rows: readonly VersionTopology[]): { missing: string[]; headIds: string[] } {
+  const known = new Set<string>();
+  const superseded = new Set<string>();
+  for (const row of rows) {
+    if (row.nodeId !== nodeId) throw Error(t('卡片版本与校验值不一致。'));
+    known.add(row.id);
+    for (const parent of row.parents) superseded.add(parent);
+  }
+  const missing = [...superseded].filter(id => !known.has(id)).sort();
+  const headIds = [...known].filter(id => !superseded.has(id)).sort((left, right) => left.localeCompare(right));
+  return { missing, headIds };
+}
+
+export function pickConflictHead(heads: readonly ContentVersion[], missing: readonly string[], expectedHeads: readonly string[], choice: string): ContentVersion {
+  const ids = heads.map(version => version.id).sort();
+  const expected = [...new Set(expectedHeads)].sort();
+  if (missing.length || ids.length < 2 || ids.length !== expected.length || ids.some((id, index) => id !== expected[index])) {
+    throw Error(t('卡片版本已经变化，请重新查看冲突详情。'));
+  }
+  const selected = heads.find(version => version.id === choice);
+  if (!selected) throw Error(t('所选卡片版本无效。'));
+  return selected;
+}
+
 export function inspectContentVersions(nodeId:string,versions:readonly ContentVersion[]){
   const known=new Map<string,ContentVersion>();
   const superseded=new Set<string>();
   for(const version of versions){
     const expected=makeContentVersion(nodeId,version.parents,version.value,version.createdAt);
-    if(version.nodeId!==nodeId||!contentVersionCandidates(nodeId,version.parents,version.value).includes(version.id))
+    if(version.nodeId!==nodeId||(expected.id!==version.id&&!contentVersionCandidates(nodeId,version.parents,version.value).includes(version.id)))
       throw Error(t('卡片版本与校验值不一致。'));
     known.set(version.id,expected.id===version.id?expected:{...expected,id:version.id});
     for(const parent of expected.parents)superseded.add(parent);
@@ -119,12 +150,6 @@ export function mergeContentVersions(nodeId:string,heads:readonly ContentVersion
 
 export function chooseContentVersion(nodeId:string,versions:readonly ContentVersion[],expectedHeads:readonly string[],choice:string){
   const {missing,heads}=inspectContentVersions(nodeId,versions);
-  const ids=heads.map(version=>version.id).sort();
-  const expected=[...new Set(expectedHeads)].sort();
-  if(missing.length||ids.length<2||ids.length!==expected.length||ids.some((id,index)=>id!==expected[index])){
-    throw Error(t('卡片版本已经变化，请重新查看冲突详情。'));
-  }
-  const selected=heads.find(version=>version.id===choice);
-  if(!selected)throw Error(t('所选卡片版本无效。'));
-  return makeContentVersion(nodeId,ids,selected.value);
+  const selected=pickConflictHead(heads,missing,expectedHeads,choice);
+  return makeContentVersion(nodeId,heads.map(version=>version.id).sort(),selected.value);
 }

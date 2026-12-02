@@ -1,6 +1,9 @@
+import {eventBucketDigests,eventBucketDifference,eventIndexDifference,type EventIndexListing} from './event-index';
+import {scheduleConflictFile,type StoredScheduleConflict} from './conflict-store';
+import {parseBuildIdentity,type BuildIdentity} from '../core/build-identity';
 import { t } from '../core/i18n';
 import type { IpcMain, WebContents } from 'electron';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, appendFile, rename, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
@@ -30,13 +33,14 @@ type SyncDependencies = {
   dataDir:string;
   stateDir:string;
   getVersion:()=>string;
+  getBuild?:()=>BuildIdentity|null;
   writeLog:(scope:string, detail:unknown)=>void;
 };
 
 const syncDefault={enabled:true,startEnabled:true,port:38641,peers:[] as SyncPeer[]};
 
 export function createSyncService({
-  contentSync, call, waitForDatabase, isDatabaseRunning, isMainWindow, isOurWindow, isEditingElsewhere, dataDir, stateDir, getVersion, writeLog,
+  contentSync, call, waitForDatabase, isDatabaseRunning, isMainWindow, isOurWindow, isEditingElsewhere, dataDir, stateDir, getVersion, getBuild, writeLog,
 }:SyncDependencies){
   const canHandleConflicts=(sender:WebContents)=>isMainWindow(sender)||Boolean(isOurWindow?.(sender));
   let syncDeviceName=hostname();
@@ -45,7 +49,7 @@ export function createSyncService({
   const loadLastOk=()=>{try{const raw=JSON.parse(readFileSync(lastOkFile,'utf8')) as {at?:number};return Number(raw?.at)||0;}catch{return 0;}};
   const saveLastOk=(at:number)=>{try{writeFileSync(lastOkFile,JSON.stringify({at}),'utf8');}catch{}};
 
-  let syncStatus:any={at:0,pulled:0,pushed:0,error:'',running:false,connected:false,lastOk:loadLastOk(),lastCheck:0,okPeers:0,failedPeers:0,activePeer:'',peers:[] as any[],logs:[] as any[],pendingItems:[] as any[]};
+  let syncStatus:any={at:0,pulled:0,pushed:0,error:'',running:false,connected:false,lastOk:loadLastOk(),lastCheck:0,okPeers:0,failedPeers:0,activePeer:'',peers:[] as any[],logs:[] as any[],pendingItems:[] as any[],version:getVersion(),build:getBuild?.(),peerBuilds:{},peerVersions:{} as Record<string,string>};
   let lastLogSignature='';
   let lastFailureSignature='';
   let lastHeartbeatDay='';
@@ -63,7 +67,7 @@ export function createSyncService({
     if(syncServer){syncServer.close();syncServer=null;}
     if(!syncConfig.enabled)return;
     syncServer=createSyncHttpServer({
-      contentSync,passphrase:()=>syncPassphrase,verify,waitForDatabase,call,getVersion,deviceId:syncDeviceId,
+      contentSync,passphrase:()=>syncPassphrase,verify,waitForDatabase,call,getVersion,getBuild,deviceId:syncDeviceId,
       promoteLegacyDecisions,writeConflicts,
       requestSync:()=>scheduleSync(),
       onError:error=>{syncStatus.error=error instanceof Error?error.message:String(error);},
@@ -76,9 +80,9 @@ export function createSyncService({
     try{
       await mkdir(conflictsDir,{recursive:true});
       for(const item of list){
-        const stamp=new Date(item.opAt||Date.now()).toISOString().replace(/[:.]/g,'-');
-        const id=createHash('sha256').update(JSON.stringify([item.opId,item.local?.id,item.localAt])).digest('hex').slice(0,20);
-        const file=join(conflictsDir,stamp+'_'+id+'.json');
+        const name=scheduleConflictFile(item);
+        await call('syncRememberConflict',{file:name,detail:item,peer});
+        const file=join(conflictsDir,name);
         const payload={at:item.opAt,peer,...item};
         await writeFile(file,JSON.stringify(payload,null,2),'utf8');
       }
@@ -106,10 +110,11 @@ export function createSyncService({
     try{
       if(!isConflictFile(name))return;
       const from=join(conflictsDir,name);
-      if(!existsSync(from))return;
+      if(!existsSync(from)){await call('syncArchiveConflict',{file:name,reason});return;}
       const to=join(conflictsDir,'resolved');
       await mkdir(to,{recursive:true});
       await rename(from,join(to,name));
+      await call('syncArchiveConflict',{file:name,reason});
       writeLog(t('冲突记录已归档'),{file:name,reason});
     }catch{}
   }
@@ -121,22 +126,35 @@ export function createSyncService({
         if(!isConflictFile(file))continue;
         if(!existsSync(join(conflictsDir,file)))continue;
         try{
-          const conflict=JSON.parse(readFileSync(join(conflictsDir,file),'utf8'));
+          const conflict=await readScheduleConflict(file);
           await call('syncResolveConflict',{file,choice,conflict});
         }catch(error){writeLog(t('同步历史选择'),error);}
       }
     })().catch(error=>{promotion=undefined;throw error;});
   }
+  async function readScheduleConflict(file:string){
+    const records=await call<StoredScheduleConflict[]>('syncConflictRecords',{includeArchived:true});
+    const record=records.find(item=>item.file===file);
+    return record?.detail??JSON.parse(readFileSync(join(conflictsDir,file),'utf8'));
+  }
   async function listScheduleConflicts():Promise<SyncConflictItem[]>{
     try{
-      await mkdir(conflictsDir,{recursive:true});
-      const names=readdirSync(conflictsDir).filter((name:string)=>name.endsWith('.json')).sort().reverse();
-      const raw=names.map((name:string)=>{
+      let names:string[]=[];
+      try{await mkdir(conflictsDir,{recursive:true});names=readdirSync(conflictsDir).filter((name:string)=>name.endsWith('.json')).sort().reverse();}
+      catch{}
+      const rawFiles=names.map((name:string)=>{
         let info:any={};
         try{info=JSON.parse(readFileSync(join(conflictsDir,name),'utf8'));}catch{}
         return {kind:'schedule' as const,file:name,at:Number(info.at||0),nodeId:String(info.nodeId||''),peer:String(info.peer||''),detail:info,
           selectable:isConflictFile(name)&&!!info.local&&!!info.incoming};
       });
+      for(const item of rawFiles)if(item.nodeId&&isConflictFile(item.file))
+        await call('syncRememberConflict',{file:item.file,detail:item.detail,peer:item.peer});
+      const persisted=await call<StoredScheduleConflict[]>('syncConflictRecords');
+      const byFile=new Map(rawFiles.map(item=>[item.file,item]));
+      for(const record of persisted)byFile.set(record.file,{kind:'schedule',file:record.file,at:record.at,
+        nodeId:record.detail.nodeId,peer:record.peer,detail:record.detail,selectable:!!record.detail.local&&!!record.detail.incoming});
+      const raw=[...byFile.values()].sort((a,b)=>b.at-a.at||b.file.localeCompare(a.file));
       const resolutions=await call('syncConflictResolutions',{items:raw.map(({file,detail})=>({file,detail}))});
       const items:SyncConflictItem[]=[];
       for(const item of raw){
@@ -150,7 +168,7 @@ export function createSyncService({
         }
         items.push({...item,...resolved});
       }
-      syncStatus.conflicts=countConflicts();
+      syncStatus.conflicts=items.length;
       return items;
     }catch{return [];}
   }
@@ -165,6 +183,9 @@ export function createSyncService({
     signal.throwIfAborted();
     onConnect();
     const peerVersion=String(ping.version||'');
+    const peerBuild=parseBuildIdentity(ping.build);
+    if(peerBuild)syncStatus.peerBuilds[base]=peerBuild;else delete syncStatus.peerBuilds[base];
+    if(peerVersion){syncStatus.version=getVersion();syncStatus.peerVersions={...syncStatus.peerVersions,[base]:peerVersion};}
     if(ping.nudge===1)nudgeAddresses.add(base);else nudgeAddresses.delete(base);
     if(peerVersion&&peerVersion!==getVersion()&&reportedPeerVersions.get(base)!==peerVersion){
       reportedPeerVersions.set(base,peerVersion);
@@ -192,7 +213,7 @@ export function createSyncService({
         const pull=()=>pullContentVersions(post,(action,payload)=>{
           signal.throwIfAborted();
           return call(action,payload);
-        },ping.contentAssets===1,ping.contentSeq===1?String(ping.deviceId||''):undefined);
+        },ping.contentAssets===1,ping.contentSeq===1?String(ping.deviceId||''):undefined,ping.contentAck===1?syncDeviceId:undefined);
         let content;
         try{
           content=await pull();
@@ -219,12 +240,21 @@ export function createSyncService({
     syncStatus.pulled+=replayed.applied;pulled+=replayed.applied;
     if(replayed.conflicts?.length)await writeConflicts(replayed.conflicts,t('先前暂存的对端操作'));
     const studyChanges=ping.studyChanges===1?1:undefined;
-    const peerIndex=await post('/sync/ids',{studyChanges});
-    const peerIds:string[]=peerIndex.ids||[];
-    const ourIds:string[]=await call('syncIdsAll',{studyChanges});
-    const peerSet=new Set(peerIds),ourSet=new Set(ourIds);
-    const toFetch=peerIds.filter(id=>!ourSet.has(id));
-    const toSend=ourIds.filter(id=>!peerSet.has(id));
+    const indexRequest={studyChanges,eventReceipts:ping.eventReceipts===1?1:undefined};
+    const digest=await call<string>('syncIdsAll',{...indexRequest,digestOnly:true});
+    const requestBuckets=ping.eventBuckets===1?1:undefined;
+    const peerIndex=await post('/sync/ids',{...indexRequest,knownDigest:digest,requestBuckets});
+    let difference={toFetch:[] as string[],toSend:[] as string[]};
+    if(peerIndex.unchanged!==true||peerIndex.digest!==digest){
+      const own:EventIndexListing=indexRequest.eventReceipts
+        ?await call<EventIndexListing>('syncIdsAll',indexRequest)
+        :{ids:await call<string[]>('syncIdsAll',indexRequest)};
+      if(requestBuckets&&peerIndex.bucketRetry===true){
+        const reply=await post('/sync/ids',{...indexRequest,knownBuckets:eventBucketDigests(own.ids)});
+        difference=eventBucketDifference(own.ids,reply,own.retiredIds);
+      }else difference=eventIndexDifference(own.ids,digest,peerIndex,own.retiredIds);
+    }
+    const {toFetch,toSend}=difference;
     for(let start=0;start<toFetch.length;start+=2000){
       const batch=toFetch.slice(start,start+2000);
       const {ops}=await post('/sync/fetch',{ids:batch});
@@ -485,7 +515,7 @@ export function createSyncService({
     const state=async(light=false)=>{
       let settingsConflicts=0;
       try{if(!light&&isDatabaseRunning())settingsConflicts=(await call<SettingsConflict[]>('syncSettingsConflicts')).length;}catch{}
-      return {status:{...syncStatus,conflicts:countConflicts(),failures:failureState()},config:syncConfig,deviceId:syncDeviceId,deviceName:syncDeviceName,
+      return {status:{...syncStatus,conflicts:light?Number(syncStatus.conflicts)||0:(await listScheduleConflicts()).length,failures:failureState()},config:syncConfig,deviceId:syncDeviceId,deviceName:syncDeviceName,
         hasPassphrase:Boolean(syncPassphrase),addresses:localAddresses(),port:syncConfig.port,settingsConflicts};
     };
     ipcMain.handle('sync:configure',async(event,payload:unknown)=>{
@@ -549,14 +579,19 @@ export function createSyncService({
           schedule.push({file:name,at:Number(info.at)||0,peer:String(info.peer||''),nodeId:String(info.nodeId||'')});
         }
       }catch{}
-      return {content,schedule};
+      const stored=await call<StoredScheduleConflict[]>('syncConflictRecords',{includeArchived:true});
+      for(const record of stored)if(record.archived&&!schedule.some(item=>item.file===record.file))
+        schedule.push({file:record.file,at:record.at,peer:record.peer,nodeId:record.detail.nodeId});
+      schedule.sort((a,b)=>b.at-a.at);
+      return {content,schedule:schedule.slice(0,100)};
     });
     ipcMain.handle('sync:resolve-conflict',async(event,file:unknown,choice:unknown)=>{
       if(!canHandleConflicts(event.sender)||!isConflictFile(file)||(choice!=='local'&&choice!=='incoming'))
         throw Error(t('无效的冲突选择。'));
-      const conflict=JSON.parse(readFileSync(join(conflictsDir,file),'utf8'));
+      const conflict=await readScheduleConflict(file);
       const result=await call('syncResolveConflict',{file,choice,conflict});
       await archiveConflict(file,'已选择');
+      if(syncConfig.enabled&&syncConfig.peers.length)scheduleSync();
       return result;
     });
     ipcMain.handle('sync:choose-content',async(event,nodeId:unknown,heads:unknown,selected:unknown)=>{
@@ -567,6 +602,7 @@ export function createSyncService({
       let title='';
       try{title=String((await call<{title?:string}|null>('get',{id:nodeId}))?.title||'');}catch{}
       await appendContentHistory({at:Date.now(),nodeId,choice:'version',versionId:selected,title});
+      if(syncConfig.enabled&&syncConfig.peers.length)scheduleSync();
       return result;
     });
     ipcMain.handle('sync:discard-content',async(event,nodeId:unknown)=>{
@@ -576,6 +612,7 @@ export function createSyncService({
       let title='';
       try{title=String((await call<{title?:string}|null>('get',{id:nodeId}))?.title||'');}catch{}
       await appendContentHistory({at:Date.now(),nodeId,choice:'discard',versionId:'',title});
+      if(syncConfig.enabled&&syncConfig.peers.length)scheduleSync();
       return result;
     });
     ipcMain.handle('sync:test-peer',async(event,address:unknown)=>{
@@ -658,8 +695,9 @@ export function createSyncService({
     scheduleAutomaticSync();
     scheduleSync();
     const collectGarbage=()=>{
-      void call<{nodes:number;versions:number;skipped:string}>('syncContentGc',{olderThanMs:90*24*60*60*1000})
-        .then(result=>{if(result?.versions)writeLog(t('版本回收'),JSON.stringify(result));})
+      void call<{nodes:number;versions:number;skipped:string;memory?:number}>('syncContentGc',{olderThanMs:90*24*60*60*1000,
+        requiredPeerIds:syncConfig.peers.map(peer=>deviceIdByName.get(peer.name)||'')})
+        .then(result=>{if(result?.versions||result?.memory)writeLog(t('版本回收'),JSON.stringify(result));})
         .catch(()=>{});
     };
     collectGarbage();

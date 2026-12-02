@@ -1,5 +1,5 @@
 import {cardDocuments} from '../core/attachment-document';
-import {locateAnchor,makeAnchor} from '../content/anchors';
+import {highlightOfKind,locateAnchor,makeAnchor} from '../content/anchors';
 import { t } from '../core/i18n';
 import { Scheduling } from './scheduling';
 import {DefaultScheduler,type DefaultSchedulerCard,Rating} from 'ts-fsrs';
@@ -10,9 +10,10 @@ import {Repository} from '../data/database';
 import {CardDependencies} from './card-dependencies';
 import {DEFAULT_SETTINGS,normalizeSettings,normalizeShortcuts,normalizeReviewOverrides,type StudySettings,type ReviewSettings} from '../core/settings';
 import {DeckProfiles,profileKey} from '../folders/decks';
-import {dayStartMs,dailySlots,hasDailyQuota,type DailySlots,type QuotaContext} from './quota';
-import {buildQueue,unlocked,deckScope,type QueueContext} from './queue';
-import {applyFsrsGrade,type GradeContext} from './grade';
+import {dayStartMs,nextDayStartMs,offsetStudyDayStart,studyDayInterval} from '../core/study-day';
+import {dailySlots,hasDailyQuota,type DailySlots,type QuotaContext} from './quota';
+import {buildQueue,unlocked,deckScope,readingEligible,readingReleaseAt,type QueueContext} from './queue';
+import {applyFsrsGrade,calculateFsrsGrade,type GradeContext} from './grade';
 import {againChildBatch,childOperations,findUndoableOperation,restoreOperation} from './undo';
 import {computeCounts,availableByFolder,cardInfo,statistics,readingStatistics,simulateWorkload,type StatsContext} from './stats';
 import {pushPriority,pushSchedule,type PushContext} from '../reading/push';
@@ -31,6 +32,7 @@ export class StudyService {
   private session:Session|null=null;
   private statsCache:{at:number;value:Record<string,FolderCounts>;total:FolderCounts;direct:Map<string,DailySlots>}|null=null;
   private profiles!:DeckProfiles;
+  private profileUpdates:Promise<unknown>=Promise.resolve();
   private schedulers=new Map<string,Scheduler>();
   private readonly dependencies:CardDependencies;
   private dependencyCache:{ids:Set<string>;json:string}|null=null;
@@ -39,7 +41,8 @@ export class StudyService {
     this.scheduling=new Scheduling(repository,()=>this.settings,(folder:string|null)=>profileKey(this.profiles.resolve(folder)));
     this.dependencies=new CardDependencies(repository,id=>{
       const folder=repository.query('SELECT folder_id FROM nodes WHERE id=?').get(id)?.folder_id;
-      return this.profiles?this.profiles.resolve(folder?String(folder):null).masteryReps:this.settings.masteryReps;
+      const profile=this.profiles?.resolve(folder?String(folder):null)??this.settings;
+      return {reviewDays:profile.prerequisiteReviewDays,readingDays:profile.prerequisiteReadingDays,dayStartHour:this.settings.dayStartHour};
     });
   }
   static async create(repository:Repository,now:()=>number=Date.now):Promise<StudyService>{
@@ -77,7 +80,7 @@ export class StudyService {
   }
   private rescheduleCards(folderId:string|null):number{
     const scope=folderId?deckScope(folderId):{filter:'',args:[] as any[]};
-    const rows=this.repository.query(`SELECT r.node_id AS id,r.state,n.folder_id AS folderId FROM review_cards r JOIN nodes n ON n.id=r.node_id
+    const rows=this.repository.query(`SELECT r.node_id AS id,r.state,r.due_at,n.folder_id AS folderId FROM review_cards r JOIN nodes n ON n.id=r.node_id
       WHERE n.kind='cloze' AND n.deleted_at IS NULL AND r.enabled=1 AND r.stage=2 ${scope.filter}`).all(...scope.args) as Row[];
     const now=this.now();let changed=0;
     this.repository.transaction(()=>{
@@ -89,10 +92,13 @@ export class StudyService {
         const interval=StudyService.nextInterval(this.schedulerForDeck((row.folderId as string|null)||null),state,profile.desiredRetention);
         if(!Number.isFinite(interval)||interval<=0)continue;
         const last=state.lastReviewAt?new Date(state.lastReviewAt).getTime():now;
-        const due=dayStartMs(Math.round(last+interval*86400000),this.settings.dayStartHour);
-        if(Number(row.due_at)===due)continue;
+        const due=offsetStudyDayStart(last,this.settings.dayStartHour,Math.max(1,Math.round(interval)));
+        const finalIntervalDays=studyDayInterval(last,due,this.settings.dayStartHour);
+        if(Number(row.due_at)===due&&new Date(state.dueAt).getTime()===due&&state.finalIntervalDays===finalIntervalDays)continue;
+        state.dueAt=new Date(due).toISOString();
+        state.finalIntervalDays=finalIntervalDays;
         const id=String(row.id),before=readSchedule(this.repository,id);
-        this.repository.query('UPDATE review_cards SET due_at=?,revision=revision+1,updated_at=? WHERE node_id=?').run(due,now,id);
+        this.repository.query('UPDATE review_cards SET due_at=?,state=?,revision=revision+1,updated_at=? WHERE node_id=?').run(due,JSON.stringify(state),now,id);
         const after=readSchedule(this.repository,id);
         if(before&&after)recordStudyChange(this.repository,id,now,before,after,{id:'reschedule-'+id+'-'+now,kind:'fsrs',at:now});
         changed++;
@@ -104,49 +110,72 @@ export class StudyService {
     const model=scheduler?.model;
     if(!model)return 0;
     for(const input of [Number(state?.stability),state]){
-      try{const value=model.next_interval(input,retention);if(Number.isFinite(value)&&value>0)return value;}catch{}
+      try{const value=model.nextInterval(input,retention);if(Number.isFinite(value)&&value>0)return value;}catch{}
     }
     return 0;
   }
   private schedulerForDeck(folderId:string|null){return this.schedulers.get(profileKey(this.profiles.resolve(folderId)))!;}
-  async hierarchyChanged(){this.invalidate();const profiles=new DeckProfiles(this.repository,this.settings);await this.prepareProfiles(profiles);this.profiles=profiles;this.invalidate();if(this.session)this.session.queue=[];}
+  private updateProfiles<T>(update:()=>Promise<T>):Promise<T>{
+    const result=this.profileUpdates.then(update);
+    this.profileUpdates=result.catch(()=>undefined);
+    return result;
+  }
+  hierarchyChanged(){
+    this.invalidate();
+    return this.updateProfiles(async()=>{
+      const profiles=new DeckProfiles(this.repository,this.settings);
+      await this.prepareProfiles(profiles);
+      this.profiles=profiles;this.invalidate();if(this.session)this.session.queue=[];
+    });
+  }
   deckConfig(folderId:string){return this.profiles.configuration(folderId);}
   private schedulerSettingsChanged(profiles:DeckProfiles):boolean{
     return [null,...profiles.folders.keys()].some(id=>profileKey(this.profiles.resolve(id))!==profileKey(profiles.resolve(id)));
   }
-  async saveDeckConfig(input:{folderId:string;overrides:unknown}){
-    this.profiles.configuration(input.folderId);const overrides=normalizeReviewOverrides(input.overrides);
-    const profiles=new DeckProfiles(this.repository,this.settings,{folderId:input.folderId,overrides});await this.prepareProfiles(profiles);
-    if(overrides)this.repository.query('INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?) ON CONFLICT(folder_id) DO UPDATE SET overrides=excluded.overrides,updated_at=excluded.updated_at')
-      .run(input.folderId,JSON.stringify(overrides),this.now());
-    else this.repository.query('DELETE FROM deck_settings WHERE folder_id=?').run(input.folderId);
-    const reschedule=this.settings.rescheduleOnChange&&this.schedulerSettingsChanged(profiles);
-    this.profiles=profiles;if(this.session)this.session.queue=[];
-    if(reschedule)this.rescheduleCards(input.folderId);
-    return this.deckConfig(input.folderId);
-  }
-  async saveConfig(input:{settings:unknown;shortcuts:unknown}){
-    const previous=this.settings;
-    const settings=normalizeSettings(input.settings),shortcuts=normalizeShortcuts(input.shortcuts);
-    const profiles=new DeckProfiles(this.repository,settings);await this.prepareProfiles(profiles);
-    const now=this.now();
-    this.repository.transaction(()=>{
-      this.repository.setSetting('studySettings',settings);this.repository.setSetting('shortcuts',{...shortcuts,creationShortcutVersion:1});
-      this.repository.setSetting('fontSize',settings.fontSize);this.repository.setSetting('theme',settings.theme);
-      this.repository.recordSyncedSettingChanges(previous,settings,now);
+  saveDeckConfig(input:{folderId:string;overrides:unknown}){
+    return this.updateProfiles(async()=>{
+      this.profiles.configuration(input.folderId);const overrides=normalizeReviewOverrides(input.overrides);
+      const profiles=new DeckProfiles(this.repository,this.settings,{folderId:input.folderId,overrides});await this.prepareProfiles(profiles);
+      if(overrides)this.repository.query('INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?) ON CONFLICT(folder_id) DO UPDATE SET overrides=excluded.overrides,updated_at=excluded.updated_at')
+        .run(input.folderId,JSON.stringify(overrides),this.now());
+      else this.repository.query('DELETE FROM deck_settings WHERE folder_id=?').run(input.folderId);
+      const reschedule=this.settings.rescheduleOnChange&&this.schedulerSettingsChanged(profiles);
+      this.profiles=profiles;this.invalidate();if(this.session)this.session.queue=[];
+      if(reschedule)this.rescheduleCards(input.folderId);
+      return this.deckConfig(input.folderId);
     });
-    const reschedule=settings.rescheduleOnChange&&this.schedulerSettingsChanged(profiles);
-    this.settings=settings;this.profiles=profiles;this.invalidate();if(this.session)this.session.queue=[];
-    if(reschedule)this.rescheduleCards(null);
-    return this.config();
   }
-  async reloadSettings(rescheduleIfEnabled=true){
+  saveConfig(input:{settings:unknown;shortcuts:unknown}){
+    return this.updateProfiles(async()=>{
+      const previous=this.settings;
+      const settings=normalizeSettings(input.settings),shortcuts=normalizeShortcuts(input.shortcuts);
+      const profiles=new DeckProfiles(this.repository,settings);await this.prepareProfiles(profiles);
+      const now=this.now();
+      this.repository.transaction(()=>{
+        this.repository.setSetting('studySettings',settings);this.repository.setSetting('shortcuts',{...shortcuts,creationShortcutVersion:1});
+        this.repository.setSetting('fontSize',settings.fontSize);this.repository.setSetting('theme',settings.theme);
+        this.repository.recordSyncedSettingChanges(previous,settings,now);
+      });
+      const reschedule=settings.rescheduleOnChange&&this.schedulerSettingsChanged(profiles);
+      this.settings=settings;this.profiles=profiles;this.invalidate();if(this.session)this.session.queue=[];
+      if(reschedule)this.rescheduleCards(null);
+      return this.config();
+    });
+  }
+  applySyncedSettings<T>(apply:()=>T,changed:(result:T)=>boolean):Promise<T>{
+    return this.updateProfiles(async()=>{
+      const result=apply();
+      if(changed(result))await this.reloadSettings();
+      return result;
+    });
+  }
+  private async reloadSettings(){
     const stored=this.repository.getSetting('studySettings') as Record<string,unknown>|null;
     const settings=normalizeSettings({...DEFAULT_SETTINGS,...(stored&&typeof stored==='object'&&!Array.isArray(stored)?stored:{}),
       fontSize:this.repository.getSetting('fontSize')||DEFAULT_SETTINGS.fontSize,
       theme:this.repository.getSetting('theme')||DEFAULT_SETTINGS.theme});
     const profiles=new DeckProfiles(this.repository,settings);await this.prepareProfiles(profiles);
-    const reschedule=rescheduleIfEnabled&&settings.rescheduleOnChange&&this.schedulerSettingsChanged(profiles);
+    const reschedule=settings.rescheduleOnChange&&this.schedulerSettingsChanged(profiles);
     this.settings=settings;this.profiles=profiles;this.invalidate();if(this.session)this.session.queue=[];
     if(reschedule)this.rescheduleCards(null);
     return this.config();
@@ -220,8 +249,11 @@ export class StudyService {
     this.next();
     return this.snapshot();
   }
-  setEnabled(id:string,enabled:boolean){
+  setEnabled(id:string,enabled:boolean,memoryMode:'preserve'|'new'='preserve'){
+    if(memoryMode!=='preserve'&&memoryMode!=='new')throw Error(t('复习模式无效。'));
+    if(memoryMode==='new'&&!enabled)throw Error(t('复习模式无效。'));
     const node=this.repository.getNode(id);if(!node||node.kind==='folder')throw Error(t('卡片不存在。'));
+    if(memoryMode==='new'&&node.kind!=='cloze')throw Error(t('复习模式无效。'));
     this.register(id);const table=node.kind==='cloze'?'review_cards':'reading_state';
     if(node.kind==='cloze'&&enabled&&!this.repository.query('SELECT study_ready FROM nodes WHERE id=?').get(id)?.study_ready)throw Error(t('请先补全检测内容和答案，再加入复习。'));
     const change=this.repository.transaction(()=>{
@@ -229,10 +261,13 @@ export class StudyService {
       if((node.kind==='cloze'?before.review?.enabled:before.reading.enabled)===Number(enabled))return null;
       const now=this.now();
       this.repository.query(`UPDATE ${table} SET enabled=?,revision=revision+1 WHERE node_id=?`).run(enabled?1:0,id);
-      if(node.kind==='cloze')this.repository.query('UPDATE reading_state SET enabled=?,due_at=MIN(due_at,?),revision=revision+1 WHERE node_id=?').run(enabled?0:1,now,id);
+      if(node.kind==='cloze'){
+        if(enabled)this.repository.query('UPDATE reading_state SET enabled=0,revision=revision+1 WHERE node_id=?').run(id);
+        else this.repository.query('UPDATE reading_state SET enabled=1,due_at=?,interval_ms=0,reps=0,last_read_at=NULL,revision=revision+1 WHERE node_id=?').run(now,id);
+      }
       let learned=false;
       try{learned=JSON.parse(before.review?.state??'{}')?.lastReviewAt!=null;}catch{}
-      if(node.kind==='cloze'&&enabled&&before.review?.enabled===0&&!learned){
+      if(node.kind==='cloze'&&enabled&&before.review?.enabled===0&&(!learned||memoryMode==='new')){
         const profile=this.profiles.resolve(node.folderId);
         const card={...this.schedulerForDeck(node.folderId).newCard({now:new Date(now)}),cardId:id};
         this.repository.query(`UPDATE review_cards SET state=?,due_at=?,stage=0,day_learning=0,learning_step=0,algorithm_version=?,revision=revision+1
@@ -244,6 +279,22 @@ export class StudyService {
     });
     if(this.session)this.session.queue=[];this.invalidate();
     return change;
+  }
+  enrollReading(input:Submission&{id:string;memoryMode:'preserve'|'new'}){
+    const session=this.active();
+    if(session.mode!=='reading'||session.current!==input.id)throw Error(t('复习会话已改变。'));
+    const {node}=this.currentSubmission(session,input);
+    if(node.kind!=='cloze')throw Error(t('请选择检测卡。'));
+    const change=this.setEnabled(node.id,true,input.memoryMode);
+    return {change,study:this.refresh()};
+  }
+  undoReadingEnrollment(change:Parameters<StudyService['restoreEnabledBatch']>[0][number],sessionId?:string){
+    if(this.repository.getNode(change.id)?.kind!=='cloze')throw Error(t('卡片的排程已变化，无法撤销。'));
+    this.restoreEnabledBatch([change],true);
+    const session=this.session;
+    if(!session||session.id!==sessionId)return null;
+    if(session.mode==='reading'&&this.candidates().includes(change.id))return this.focus(change.id);
+    return this.refresh();
   }
   setHold(id:string,hold:boolean){
     const node=this.repository.getNode(id);
@@ -270,7 +321,7 @@ export class StudyService {
     const change=this.repository.transaction(()=>{
       const before=readSchedule(this.repository,id)!;
       const now=this.now();
-      const until=dayStartMs(now,this.settings.dayStartHour)+86400000;
+      const until=nextDayStartMs(now,this.settings.dayStartHour);
       const table=mode==='reading'||!before.review?'reading_state':'review_cards';
       const previous=table==='reading_state'?before.reading:before.review!;
       void table; void previous;
@@ -407,15 +458,17 @@ export class StudyService {
       return change?[change]:[];
     }));
   }
-  restoreEnabledBatch(changes:{id:string;before:Schedule;after:Schedule}[]){
+  restoreEnabledBatch(changes:{id:string;before:Schedule;after:Schedule}[],preserveBurial=false){
     this.repository.transaction(()=>{
       for(const {id,before,after} of changes){
         const current=readSchedule(this.repository,id);
         if(!this.repository.getNode(id)||!current||!sameSchedule(current,after))
           throw Error(t('卡片的排程已变化，无法撤销。'));
         writeSchedule(this.repository,id,before);
-      this.repository.query('UPDATE review_cards SET buried_until=0 WHERE node_id=?').run(id);
-      this.repository.query('UPDATE reading_state SET buried_until=0 WHERE node_id=?').run(id);
+        if(!preserveBurial){
+          this.repository.query('UPDATE review_cards SET buried_until=0 WHERE node_id=?').run(id);
+          this.repository.query('UPDATE reading_state SET buried_until=0 WHERE node_id=?').run(id);
+        }
         recordStudyChange(this.repository,id,this.now(),current,before);
       }
     });
@@ -425,7 +478,7 @@ export class StudyService {
     if(!['topic','material','cloze'].includes(kind))throw Error(t('卡片类型无效。'));const node=this.repository.getNode(id);if(!node||node.kind==='folder')throw Error(t('卡片不存在。'));
     if(node.kind===kind)return node;
     this.repository.transaction(()=>{
-      if(node.anchor&&!node.anchor.highlight)this.repository.query("UPDATE nodes SET anchor=json_set(anchor,'$.highlight',?) WHERE id=?").run(node.kind==='cloze'?'cloze':'extract',id);
+      if(node.anchor)this.repository.query("UPDATE nodes SET anchor=json_set(anchor,'$.highlight',?) WHERE id=?").run(highlightOfKind(kind),id);
       const merge=node.kind==='cloze'&&kind==='material'&&node.answer.trim()!=='';
       let content=node.content,answer=node.answer;
       if(merge){
@@ -501,6 +554,9 @@ export class StudyService {
     this.next();return this.snapshot();
   }
   stop(){this.session=null;return true;}
+  refreshIfActive(sessionId:string):StudySnapshot|null {
+    return this.session?.id===sessionId?this.refresh():null;
+  }
   refresh():StudySnapshot {
     const session=this.active();
     if(session.current){const node=this.repository.getNode(session.current),row=node?this.stateRow(node):null;
@@ -529,7 +585,13 @@ export class StudyService {
   setReadingPosition(id:string,position:number):void{setReadingPosition(this.repository,id,position);}
   cardInfo(input:{id:string;offset?:number;horizon?:number}){return cardInfo(this.statsContext(),input);}
   statistics(input:{folderId?:string;days?:number}={}){return statistics(this.statsContext(),input);}
-  readingStatistics(input:{folderId?:string;days?:number}={}){return readingStatistics(this.statsContext(),input);}
+  readingStatistics(input:{folderId?:string;days?:number}={}){
+    this.counts();
+    const context=this.statsContext();
+    const available=availableByFolder(context,dailySlots(this.quotaContext(),'all'),this.statsCache!.direct);
+    const result=readingStatistics(context,input);
+    return {...result,summary:{...result.summary,availableToday:available.get(input.folderId??null)?.reading??0}};
+  }
   async simulateWorkload(folderId:string|null){return simulateWorkload(this.statsContext(),folderId);}
   private card(row:Row):DefaultSchedulerCard<'FSRS-7'>{
     if(!/^ts-fsrs\/6\.0\.0:FSRS-[67]$/.test(row.algorithm_version))throw Error(t('这张卡片的复习数据来自其他算法版本，需要迁移后使用。'));
@@ -566,8 +628,8 @@ export class StudyService {
       const scope=deckScope(session.folderId);
       const urgent=this.repository.query(`SELECT r.node_id,r.day_learning FROM review_cards r JOIN nodes n ON n.id=r.node_id
         WHERE n.kind='cloze' AND n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1 AND r.stage IN(1,3)
-          AND r.due_at<=? AND ${unlocked} ${scope.filter}
-          ORDER BY (COALESCE(json_extract(r.state,'$.reps'),0)=0), r.due_at, r.learning_step, r.node_id LIMIT 1`).get(this.now(),blocked.json,...scope.args);
+          AND COALESCE(r.day_learning,0)=0 AND COALESCE(r.buried_until,0)<=? AND r.due_at<=? AND ${unlocked} ${scope.filter}
+          ORDER BY (COALESCE(json_extract(r.state,'$.reps'),0)=0), r.due_at, r.learning_step, r.node_id LIMIT 1`).get(this.now(),this.now(),blocked.json,...scope.args);
       if(urgent){session.current=String(urgent.node_id);session.token=randomUUID();session.shownAt=this.now();return;}
     }
     const slots=dailySlots(this.quotaContext());
@@ -589,7 +651,7 @@ export class StudyService {
       const scope=deckScope(session.folderId);
       const aheadRows=this.repository.query(`SELECT r.node_id FROM review_cards r JOIN nodes n ON n.id=r.node_id
         WHERE n.kind='cloze' AND n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1 AND r.stage IN(1,3)
-          AND r.due_at<=? AND COALESCE(r.buried_until,0)<=? AND ${unlocked} ${scope.filter} ORDER BY r.due_at LIMIT 2`).all(this.now()+this.learnAheadMs(),this.now(),blocked.json,...scope.args) as Row[];
+          AND COALESCE(r.day_learning,0)=0 AND r.due_at<=? AND COALESCE(r.buried_until,0)<=? AND ${unlocked} ${scope.filter} ORDER BY r.due_at LIMIT 2`).all(this.now()+this.learnAheadMs(),this.now(),blocked.json,...scope.args) as Row[];
       const ahead=aheadRows.find(row=>String(row.node_id)!==this.lastGraded?.id)??aheadRows[0];
       if(ahead){session.current=String(ahead.node_id);session.token=randomUUID();session.shownAt=this.now();return;}
     }
@@ -602,19 +664,22 @@ export class StudyService {
     if(session.current&&!blocked.ids.has(session.current)){
       const node=this.repository.getNode(session.current),row=node?this.stateRow(node):null;
       if(node&&row&&(!session.folderId||this.matchesMode(node))){
-        const isReview=session.mode==='cards',now=this.now();const preview=isReview?[...this.schedulerForDeck(node.folderId).preview({card:this.card(row),now:new Date(now)})]
-          .map(result=>({rating:result.grade as 1|2|3|4,
-            dueAt:result.card.state===2?dayStartMs(result.card.dueAt.getTime(),this.settings.dayStartHour):result.card.dueAt.getTime(),
-            ...(result.card.state===2?{days:Math.max(1,Math.round(Number(result.card.scheduledDays)||0))}:{})})):[];
+        const isReview=session.mode==='cards',now=this.now();const preview=isReview?([1,2,3,4] as const).map(rating=>{
+          const {result,dueAt,finalIntervalDays}=calculateFsrsGrade(this.gradeContext(),{node,before:row,rating,now});
+          return {rating,dueAt,...(result.card.state===2?{days:finalIntervalDays}:{})};
+        }):[];
         item={id:node.id,token:session.token,kind:isReview?'fsrs':'reading',isTest:node.kind==='cloze',title:node.title,
           state:isReview?(row.stage===0?'new':row.stage===2?'review':'learning'):row.reps===0?'new':'review',
           priority:this.priority(node.id),revision:row.revision,preview,...(!isReview?{pushPreview:{read:pushSchedule(this.pushContext(),node.id,row,'read',now).dueAt,later:pushSchedule(this.pushContext(),node.id,row,'later',now).dueAt}}:{})};
       }
     }
-    const next=this.repository.query(`SELECT MIN(r.due_at) due_at FROM ${session.mode==='cards'?'review_cards':'reading_state'} r JOIN nodes n ON n.id=r.node_id
-      WHERE n.deleted_at IS NULL AND n.${session.mode==='cards'?'study_ready':'push_ready'}=1 AND r.enabled=1
-      AND ${unlocked}
-      AND ${session.mode==='cards'?"n.kind='cloze'":"(n.kind!='cloze' OR NOT EXISTS(SELECT 1 FROM review_cards active WHERE active.node_id=n.id AND active.enabled=1))"} ${scope.filter}`).get(blocked.json,...scope.args);
+    const nextSql=session.mode==='cards'
+      ?`SELECT MIN(r.due_at) due_at FROM review_cards r JOIN nodes n ON n.id=r.node_id
+        WHERE n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1 AND n.kind='cloze' AND ${unlocked} ${scope.filter}`
+      :`SELECT MIN(${readingReleaseAt}) due_at FROM reading_state s JOIN nodes n ON n.id=s.node_id
+        LEFT JOIN review_cards r ON r.node_id=n.id
+        WHERE ${readingEligible} AND ${unlocked} ${scope.filter}`;
+    const next=this.repository.query(nextSql).get(blocked.json,...scope.args);
     const byFolder=this.counts();
     const counts=session.folderId?byFolder[session.folderId]??{new:0,learning:0,review:0,readingDue:0}:this.statsCache!.total;
     const available=this.availableToday(session.folderId);
@@ -725,7 +790,7 @@ export class StudyService {
   private buryRelated(node:Material,now:number):Array<{id:string;revision:number;dueAt:number;buriedAt:number}>{
     const profile=this.profiles.resolve(node.folderId);
     if(!profile.buryNew&&!profile.buryReview&&!profile.buryLearning)return [];
-    const tomorrow=dayStartMs(now,this.settings.dayStartHour)+24*3600000;const limit=tomorrow;
+    const tomorrow=nextDayStartMs(now,this.settings.dayStartHour);const limit=tomorrow;
     const rows=this.repository.query(`SELECT r.node_id AS id,r.stage,r.due_at AS dueAt,r.revision
       FROM review_cards r JOIN nodes n ON n.id=r.node_id
       WHERE n.deleted_at IS NULL AND n.kind='cloze' AND n.study_ready=1 AND r.enabled=1 AND r.due_at<?
@@ -747,13 +812,13 @@ export class StudyService {
   private loadBalanceAdjust(presetKey:string,stage:unknown,enabled:unknown,dueAt:unknown,delta:number){
     this.scheduling.adjust(presetKey,stage,enabled,dueAt,delta);
   }
-  private reviewIntervalDays(node:Material,dueAt:number,raw:number,minimum:number,maximum:number,now:number,reps:number):number{
-    return this.scheduling.reviewIntervalDays(node,dueAt,raw,minimum,maximum,now,reps);
+  private reviewIntervalDays(node:Material,raw:number,minimum:number,maximum:number,now:number,reps:number):number{
+    return this.scheduling.reviewIntervalDays(node,raw,minimum,maximum,now,reps);
   }
   private gradeContext():GradeContext{
     return {repository:this.repository,settings:this.settings,profiles:this.profiles,
       card:row=>this.card(row),schedulerForDeck:id=>this.schedulerForDeck(id),
-      reviewIntervalDays:(node,dueAt,raw,minimum,maximum,now,reps)=>this.reviewIntervalDays(node,dueAt,raw,minimum,maximum,now,reps),
+      reviewIntervalDays:(node,raw,minimum,maximum,now,reps)=>this.reviewIntervalDays(node,raw,minimum,maximum,now,reps),
       loadBalanceAdjust:(presetKey,stage,enabled,dueAt,delta)=>this.loadBalanceAdjust(presetKey,stage,enabled,dueAt,delta)};
   }
   private applyFsrsGrade(node:Material,before:Row,rating:1|2|3|4,now:number,eventId:string,details:Record<string,unknown>){
@@ -763,35 +828,40 @@ export class StudyService {
     const session=this.active();if(session.id!==input.sessionId)throw Error(t('复习会话已改变。'));
     if(session.submitted.has(input.token))return this.snapshot();
     const {node,before}=this.currentSubmission(session,input);
-    if(!hasDailyQuota(this.quotaContext(),node.folderId,before.stage))throw Error(t('已达到此牌组的每日上限，请刷新队列。'));
+    if(!hasDailyQuota(this.quotaContext(),node.folderId,before.stage,undefined,Number(before.due_at),Number(before.day_learning||0)))throw Error(t('已达到此牌组的每日上限，请刷新队列。'));
     const now=this.now(),kind=session.mode==='cards'?'fsrs':'reading',eventId=input.token;
     if(input.againChildren!==undefined&&(kind!=='fsrs'||input.rating!==Rating.Again||!Array.isArray(input.againChildren)))
       throw Error(t('请在父卡的重来操作中选择子卡。'));
-    this.repository.transaction(()=>{
-      const children=this.checkedAgainChildren(node.id,input.againChildren??[]);
-      if(Number.isFinite(Number(input.position)))
-        this.repository.query('UPDATE reading_state SET reading_position=? WHERE node_id=?')
-          .run(Math.min(1e8,Math.max(0,Math.floor(Number(input.position)))),node.id);
-      const beforeOperation=this.operationState(node.id,before);
-      if(kind==='fsrs'){
-        if(![1,2,3,4].includes(Number(input.rating)))throw Error(t('评价无效。'));
-        this.applyFsrsGrade(node,before,input.rating!,now,eventId,{durationMs:Math.max(0,Math.min(600000,now-session.shownAt))});
-      this.lastGraded={id:node.id,at:now};
-        for(const child of children){
-          const childEvent=randomUUID(),previous=this.operationState(child.node.id,child.before);
-          this.applyFsrsGrade(child.node,child.before,Rating.Again,now,childEvent,{source:'selected_child_again',parentEventId:eventId});
-          this.logOperation(child.node.id,childEvent,againChildBatch+eventId,'fsrs',now,previous,this.stateRow(child.node)!);
+    try{
+      this.repository.transaction(()=>{
+        const children=this.checkedAgainChildren(node.id,input.againChildren??[]);
+        if(Number.isFinite(Number(input.position)))
+          this.repository.query('UPDATE reading_state SET reading_position=? WHERE node_id=?')
+            .run(Math.min(1e8,Math.max(0,Math.floor(Number(input.position)))),node.id);
+        const beforeOperation=this.operationState(node.id,before);
+        if(kind==='fsrs'){
+          if(![1,2,3,4].includes(Number(input.rating)))throw Error(t('评价无效。'));
+          this.applyFsrsGrade(node,before,input.rating!,now,eventId,{durationMs:Math.max(0,Math.min(600000,now-session.shownAt))});
+          for(const child of children){
+            const childEvent=randomUUID(),previous=this.operationState(child.node.id,child.before);
+            this.applyFsrsGrade(child.node,child.before,Rating.Again,now,childEvent,{source:'selected_child_again',parentEventId:eventId});
+            this.logOperation(child.node.id,childEvent,againChildBatch+eventId,'fsrs',now,previous,this.stateRow(child.node)!);
+          }
+          const tagsBefore=readSchedule(this.repository,node.id)!;
+          this.repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='buried'").run(node.id);
+          recordTagChange(this.repository,node.id,now,tagsBefore,readSchedule(this.repository,node.id)!);
+          const buried=this.buryRelated(node,now);
+          if(buried.length)(beforeOperation as any)._buried=buried;
+        }else{
+          applyReadingAction(this.pushContext(),{node,before,action:input.action as ReadingAction,eventId,now});
         }
-        const tagsBefore=readSchedule(this.repository,node.id)!;
-        this.repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='buried'").run(node.id);
-        recordTagChange(this.repository,node.id,now,tagsBefore,readSchedule(this.repository,node.id)!);
-        const buried=this.buryRelated(node,now);
-        if(buried.length)(beforeOperation as any)._buried=buried;
-      }else{
-        applyReadingAction(this.pushContext(),{node,before,action:input.action as ReadingAction,eventId,now});
-      }
-      if(input.action!=='soon')this.logOperation(node.id,eventId,session.id,kind,now,beforeOperation,this.stateRow(node)!);
-    });
+        if(input.action!=='soon')this.logOperation(node.id,eventId,session.id,kind,now,beforeOperation,this.stateRow(node)!);
+      });
+    }catch(error){
+      this.invalidate();
+      throw error;
+    }
+    if(kind==='fsrs')this.lastGraded={id:node.id,at:now};
     session.submitted.add(eventId);
     if(input.action==='soon')session.queue.push(node.id);
     else{session.history.push(eventId);session.completed++;}

@@ -1,9 +1,13 @@
+import {EditorView} from '@codemirror/view';
+import {mountHeadingOutline} from './editor-headings';
 import {loadContextMenus} from './context-menu-settings';
 import {localizeMarkup} from './localize-markup';
 import { t } from '../core/i18n';
-import type { EditorMode } from './editor';
+import {ReadingEditor,type EditorMode} from './editor';
 import { cardDocuments, projectDocument,type AttachmentDocument } from '../core/attachment-document';
 import {DirectoryTree} from './tree';
+import {mountHScroll} from './tree-hscroll';
+import {installScrollbarSizing} from './scrollbar-sizing';
 import {bindTreeFilters,bindTreeSearch,bindTreeSort,updateTreeFilters,updateTreeToggle,type TreeType} from './tree-controls';
 import {setIcon,type IconName} from './icons';
 import {CardBrowser} from './browser';
@@ -11,8 +15,11 @@ import {mountCardTags} from './card-tags';
 import {cardChoiceKind,cardChoiceLabel,cardChoiceRow,type CardChoiceKind} from './card-choice';
 import {mountCardMenus} from './card-menus';
 import {mountSwitcher} from './switcher';
-import type {Schedule} from '../sync/study-changes';
-import {CardRelationsPanel} from './card-relations';
+import type {StudyRequest} from '../study/contracts';
+import type {TrashRequest} from '../data/trash-contracts';
+import type {DirectoryMoveRequest} from '../data/directory-moves';
+import type {RelationRequest} from '../data/relation-contracts';
+import {createMemoryTree} from '../features/memory';
 import {StatisticsDialog} from './statistics';
 import {renderStudyCounts} from './study-controls';
 import {TrashDialog} from './trash';
@@ -33,24 +40,28 @@ import {showContextMenu,showBrowserTrashContext,type ContextMenuDeps} from './co
 import {chooseMoveFolder,openMovePicker,openSelectionMenu,type MovePickerDeps} from './move-picker';
 import {renderBreadcrumbs as renderBreadcrumbsView,selectSource as selectSourceView,refreshAnchors as refreshAnchorsView,type WorkspaceViewDeps} from './workspace-view';
 import {newNode as newNodeAction,createMemoryChild as createMemoryChildAction,createTopicInDefaultFolder as createTopicInDefaultFolderAction,saveName as saveNameAction,recordCreation as recordCreationAction,untitledCard as untitledCardOf,type NodeActionsDeps} from './node-actions';
-import {createUndoStack,type UndoEntry} from './undo-stack';
-import type { Anchor,HighlightKey,HighlightVisibility,HighlightPasteInput,HighlightPasteResult,HighlightPasteUndo,Material,NodeKind,TreeNode,FolderCounts,StudySnapshot,DeckConfiguration,LaunchRequest,OpenedCard } from '../core/model';
+import {createUndoStack,type UndoEntry,type TextAnchorEdit} from './undo-stack';
+import type { Anchor,HighlightKey,HighlightVisibility,HighlightPasteInput,HighlightPasteUndo,Material,NodeKind,TreeNode,FolderCounts,StudySnapshot,DeckConfiguration,LaunchRequest,OpenedCard } from '../core/model';
 import {registerFeatures} from '../features';
 
 localizeMarkup();
 for(const problem of registerFeatures())console.error('[features]',problem);
 const $=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id) as T;
 const request=<T=any>(action:string,payload?:unknown)=>window.reading.request<T>(action,payload);
+const studyRequest:StudyRequest=request;
+const trashRequest:TrashRequest=request;
+const directoryMove:DirectoryMoveRequest=request;
+const relationRequest:RelationRequest=request;
 const statistics=new StatisticsDialog(request,change=>{
   recordUndo({run:async applied=>{
     await save();
-    await request('setPrerequisite',{...change,mode:change.expected,expected:change.mode});
+    await studyRequest('setPrerequisite',{...change,mode:change.expected,expected:change.mode});
     applied();
     await refreshPrerequisiteQueues();
   }});
   void enqueue(refreshPrerequisiteQueues);
 });
-const trash=new TrashDialog(request,(id,parentId)=>void enqueue(async()=>{
+const trash=new TrashDialog(trashRequest,request,(id,parentId)=>void enqueue(async()=>{
   await refreshAnchors();
   await tree.refresh([null,parentId,id]);
   if(session.study){session.study=await request<StudySnapshot>('reviewRefresh');await session.present();}
@@ -90,6 +101,7 @@ const workspaceEditor=new WorkspaceEditor($('workspace'),{
   onSaved:()=>{void refreshAnchors();},
   onAutosave:()=>{void enqueue(async()=>{await save();await refreshCounts();});},
   onChange:recordTextChange,
+  onStructureChange:()=>outline.refresh(),
   onPasteHighlight:pasteHighlight,
   onNavigate:target=>{void enqueue(()=>open(target));},
   onNavigateChoice:(ids,at,types)=>{void showLinkPicker(ids,at,types);},
@@ -100,7 +112,10 @@ const workspaceEditor=new WorkspaceEditor($('workspace'),{
   onAttachments:files=>window.reading.importFiles(files),
   onError:message,
 });
+const outline=mountHeadingOutline(()=>workspaceEditor.editors);
 const save=workspaceEditor.save;
+const focusedTableCell=()=> $('workspace').querySelector<HTMLElement>('.md-cell-input:focus');
+const commitFocusedTableCell=()=>focusedTableCell()?.blur();
 let queue=Promise.resolve();
 let fontSize=16;
 let configuration:Configuration={settings:{...DEFAULT_SETTINGS},shortcuts:{...DEFAULT_SHORTCUTS},algorithm:''};
@@ -113,6 +128,7 @@ const editorModes={
   reading:{label:'浏览模式',next:'live'},
 } as const;
 function setEditorMode(mode:EditorMode){
+  commitFocusedTableCell();
   editorMode=mode;
   editorModeButton.textContent=t(editorModes[mode].label);
   workspaceEditor.editors?.question.setMode(mode);
@@ -125,14 +141,13 @@ editorModeButton.onclick=()=>setEditorMode(editorModes[editorMode].next);
 function applyCompactStudyTools(){
   const narrow=innerWidth<1200;
   document.body.classList.toggle('compact-study-tools',narrow);
-  for(const id of ['menu-card-tags','menu-editor-mode','menu-priority'] as const){
+  for(const id of ['menu-editor-mode','menu-priority'] as const){
     const item=document.getElementById(id) as HTMLButtonElement|null;
     if(item)item.hidden=!narrow;
   }
 }
 window.addEventListener('resize',applyCompactStudyTools);
 applyCompactStudyTools();
-$<HTMLButtonElement>('menu-card-tags')?.addEventListener('click',()=>{hideStudyMenu();$('card-tags').click();});
 $<HTMLButtonElement>('menu-editor-mode')?.addEventListener('click',()=>{hideStudyMenu();setEditorMode(editorModes[editorMode].next);});
 $<HTMLButtonElement>('menu-priority')?.addEventListener('click',()=>{hideStudyMenu();$('study-priority').click();});
 let directoryCollapsed=false;
@@ -141,11 +156,12 @@ const windowFlags=readWindowFlags(location.search);
 const soloCard=windowFlags.cardId;
 const soloBrowser=windowFlags.mode==='browser';
 const soloWindow=windowFlags.isSolo;
-let directoryTypes:TreeType[]=[];
+let directoryTypes:TreeType[]=['topic','material','cloze'];
 let highlights:HighlightVisibility={extract:true,cloze:true,topic:true,related:true};
 
 const session=new StudySession({
   request,enqueue,save,open,refreshCounts,emptyWorkspace,message,hideStudyMenu,applyCardBadge,scrollEditorTo,
+  onPresentationChange:outline.refresh,
   recordUndo:entry=>recordUndo(entry),
   canUndo:()=>undoStack.size()>0,
   shortcutKey,shortcutTitle,
@@ -164,7 +180,7 @@ const session=new StudySession({
   setEditorMode,
 });
 
-for(const [id,name] of Object.entries({'toggle-directory':'panel-right-close','toggle-review':'play','toggle-reading':'book-open','open-browser':'panels-top-left','new-window':'copy','open-add-card':'square-plus','open-shortcuts':'keyboard','open-settings':'settings',minimize:'minus',maximize:'maximize-2',close:'x'}))setIcon($(id),name as IconName);
+for(const [id,name] of Object.entries({'toggle-directory':'panel-right-close','toggle-review':'play','toggle-reading':'book-open','open-browser':'panels-top-left','new-window':'copy','open-add-card':'square-plus','open-shortcuts':'keyboard','open-settings':'settings','toggle-outline':'outline',minimize:'minus',maximize:'maximize-2',close:'x'}))setIcon($(id),name as IconName);
 
 for(const button of document.querySelectorAll<HTMLElement>('button,summary'))button.tabIndex=-1;
 document.addEventListener('focusin',event=>{
@@ -215,12 +231,12 @@ function undoLatest(){
     }
   });
 }
-function recordTextChange(draft:Draft,section:'question'|'answer',value:string,typing:boolean):void{
+function recordTextChange(draft:Draft,section:'question'|'answer',value:string,typing:boolean,composition?:string,anchors:TextAnchorEdit[]=[]):void{
   const previous=section==='answer'?draft.answer:draft.content;
   const now=Date.now();
-  if(!typing||!undoStack.coalesceText({id:draft.note.id,section,previous,value,now})){
+  if(!typing||!undoStack.coalesceText({id:draft.note.id,section,previous,value,now,composition,anchors})){
     const beforeDocument=section==='answer'?draft.documents.answer:draft.documents.content;
-    const text={id:draft.note.id,section,before:previous,beforeDocument,after:value,typedAt:typing?now:0};
+    const text={id:draft.note.id,section,before:previous,beforeDocument,after:value,composition,anchors,typedAt:typing?now:0};
     recordUndo({text,run:async applied=>{
       await save();
       const note=await request<Material|null>('get',{id:text.id});
@@ -229,7 +245,8 @@ function recordTextChange(draft:Draft,section:'question'|'answer',value:string,t
         throw Error(t('正文已变化，无法撤销这次编辑。'));
       const documents={...cardDocuments(note.content,note.answer,note.documents),[key]:text.beforeDocument};
       const {revision}=await request<{revision:number}>('save',{id:note.id,revision:note.revision,
-        content:documents.content.text,answer:documents.answer.text,documents});
+        content:documents.content.text,answer:documents.answer.text,documents,
+        anchors:text.anchors.map(anchor=>({...anchor,section:text.section}))});
       applied();
       const editor=workspaceEditor.editors?.[text.section];
       if(workspaceEditor.current?.note.id===note.id&&editor){
@@ -239,6 +256,7 @@ function recordTextChange(draft:Draft,section:'question'|'answer',value:string,t
         workspaceEditor.current.answer=workspaceEditor.current.savedAnswer=answer;
         workspaceEditor.current.documents=documents;
         editor.restoreDocument(text.beforeDocument);
+        await refreshAnchors();
         session.applyPresentation();
       }else{
         workspaceEditor.forgetDraft(note.id);
@@ -281,6 +299,7 @@ async function refreshHighlightMove(undo:HighlightPasteUndo){
   if(browser.visible)void browser.refresh();
 }
 
+const requestHighlightMove:import('../data/highlight-move-contracts').HighlightMoveRequest=request;
 function pasteHighlight(draft:Draft,input:Omit<HighlightPasteInput,'targetRevision'>):void{
   void enqueue(async()=>{
     const editors=workspaceEditor.editors,editor=editors?.[input.section];
@@ -291,10 +310,10 @@ function pasteHighlight(draft:Draft,input:Omit<HighlightPasteInput,'targetRevisi
     editors?.answer?.setUndoPending(true);
     try{
       await save();
-      const {revision,document,undo}=await request<HighlightPasteResult>('pasteHighlight',{...input,targetRevision:draft.note.revision});
+      const {revision,document,undo}=await requestHighlightMove('pasteHighlight',{...input,targetRevision:draft.note.revision});
       recordUndo({run:async applied=>{
         await save();
-        const restored=await request<{revision:number;document:AttachmentDocument}>('undoHighlightPaste',undo);
+        const restored=await requestHighlightMove('undoHighlightPaste',undo);
         applied();
         showCommittedHighlightText(undo.targetId,undo.section,restored.document,restored.revision);
         await refreshHighlightMove(undo);
@@ -310,17 +329,34 @@ function pasteHighlight(draft:Draft,input:Omit<HighlightPasteInput,'targetRevisi
 
 const navHistory=createNavigationHistory(200);
 let openedReadingPosition:{id:string;position:number}|null=null;
+let returnCardId:string|null=null;
+const returnCardButton=(()=>{
+  const host=document.createElement('div');host.id='return-default-card';host.hidden=true;
+  const button=document.createElement('button');button.type='button';button.className='study-action primary';
+  button.onclick=()=>{const id=returnCardId;setReturnCard(null);if(id)void open(id);};
+  host.append(button);document.body.append(host);
+  return {host,button};
+})();
+function setReturnCard(id:string|null){
+  returnCardId=id;
+  returnCardButton.button.textContent=t('返回默认卡片');
+  returnCardButton.host.hidden=!id;
+}
+let openingCards=0,workspaceWasInert=false;
 async function open(id:string,source?:Anchor,force=false,treeScroll:'center'|'preserve'|'selected'='center'):Promise<void>{
-  await save();
+  if(returnCardId&&id===returnCardId)setReturnCard(null);
   if(workspaceEditor.current?.note.id===id&&!force){
+    await save();
     if(session.editing&&session.study?.item?.id!==id)session.editing=false;
     if(treeScroll==='preserve')tree.selectNode(id);
     else if(treeScroll==='center'&&tree.selectedNode()?.id!==id)await tree.reveal(id);
     browser.markActive(id,workspaceEditor.current.note.folderId);
     if(source)selectSource(source);
+    relationsPanel.focusCard(id,false);
     return;
   }
-  const workspace=$('workspace'),wasInert=workspace.inert;
+  const workspace=$('workspace');
+  if(openingCards++===0)workspaceWasInert=workspace.inert;
   workspace.inert=true;
   try{
     await save();
@@ -330,7 +366,7 @@ async function open(id:string,source?:Anchor,force=false,treeScroll:'center'|'pr
     if(treeScroll==='selected'&&workspaceEditor.current&&tree.selectedNode()?.id===id)tree.selectNode(workspaceEditor.current.note.id);
     throw error;
   }finally{
-    workspace.inert=wasInert;
+    if(--openingCards===0)workspace.inert=workspaceWasInert;
     window.reading.setEditorCard('workspace',workspaceEditor.current?.note.id??null);
   }
 }
@@ -342,6 +378,7 @@ async function mountEditor(opened:OpenedCard,source:Anchor|undefined,treeScroll:
     mode:editorMode,audioAutoplay:!!configuration.settings.audioAutoplay,
     presentation:draft=>session.presentationFor(draft),
   });
+  outline.refresh();
   anchorActions.cancelReselection();
   navHistory.record(id,previousId);
   if(treeScroll!=='selected'||tree.selectedNode()?.id===id)activeFolderId=note.folderId;
@@ -374,10 +411,10 @@ const renderBreadcrumbs=(note:Material)=>renderBreadcrumbsView(workspaceViewDeps
 const selectSource=(source:Anchor)=>selectSourceView(workspaceViewDeps.editors,source);
 const refreshAnchors=()=>refreshAnchorsView(workspaceViewDeps);
 
-const cardTags=mountCardTags({request,enqueue,currentCardId:()=>workspaceEditor.current?.note.id??null,flags:id=>cardFlags.get(id)});
-async function createExcerpt(draft:Draft|null,section:'question'|'answer',kind:'extract'|'cloze',from:number,to:number):Promise<void>{
+const cardTags=mountCardTags({request,enqueue,currentCardId:()=>{const note=workspaceEditor.current?.note;return note&&note.kind!=='folder'?note.id:null;},flags:id=>cardFlags.get(id)});
+async function createExcerpt(draft:Draft|null,section:'question'|'answer',kind:'extract'|'cloze',from:number,to:number,document?:AttachmentDocument):Promise<void>{
   const source=draft?(section==='answer'?draft.answer:draft.content):'';
-  const selected=to>from?source.slice(from,to):'';
+  const selected=document?projectDocument(document):to>from?source.slice(from,to):'';
   const hasSelection=!!selected.trim();
   void enqueue(async()=>{
     if(draft&&workspaceEditor.current!==draft)return;
@@ -386,28 +423,31 @@ async function createExcerpt(draft:Draft|null,section:'question'|'answer',kind:'
     const focus=tree.selectedNode();
     const parentId=await safeParentId(focus?.id??(hasSelection&&draft?draft.note.id:null));
     const payload={parentId,kind:kind==='cloze'?'cloze':'material',
-      ...(hasSelection?{content:selected}:{}),
+      ...(hasSelection?{content:selected,...(document?{documents:{content:document,answer:{text:"",objects:[]}}}:{})}:{}),
       ...(kind==='cloze'?{answer:''}:{}),
       ...(hasSelection&&draft&&draft.note.kind!=='cloze'&&parentId===draft.note.id?
         {from,to,section,revision:draft.note.revision}:{})};
     const result=await request<{node:Material;undoable:boolean}>('create',payload);
     recordCreation(result.node);
     await tree.refresh([parentId,focus?.parentId??null],parentId);
-    await refreshRelations();
-    await refreshCounts();
+    await open(result.node.id);
+    workspaceEditor.editors?.question.view.focus();
+    void refreshCounts().catch(error=>message(error instanceof Error?error.message:String(error)));
     message(kind==='cloze'?t('已生成检测卡。'):t('已生成提取卡。'));
-    if(draft)await refreshAnchors();
+    if(draft&&workspaceEditor.current===draft)await refreshAnchors();
   });
 }
 async function createRelativeCard(
   relation:'parent'|'sibling'|'child',
   kind:'topic'|'material'|'cloze',
   draft:Draft,section:'question'|'answer',from:number,to:number,
+  prerequisite?:'parent'|'child',
 ):Promise<void>{
   const source=section==='answer'?draft.answer:draft.content;
   const selected=to>from?source.slice(from,to):'';
   const hasSelection=!!selected.trim();
   if(!hasSelection){
+    if(prerequisite)return;
     const focus=tree.selectedNode();
     if(kind==='topic'){
       if(focus)void newNode('topic',focus.id);
@@ -423,29 +463,52 @@ async function createRelativeCard(
     const parentId=relation==='child'?cardId:await safeParentId(draft.note.parentId);
     const {node:created}=await request<{node:Material}>('create',{parentId,kind,
       content:selected,from,to,section,revision:draft.note.revision,sourceId:cardId,
-      ...(kind==='cloze'?{answer:''}:{})});
-    if(relation==='parent'){
-      const moved=await request<{moved:Array<{id:string;parentId:string|null}>;order:Array<{id:string;before:number;after:number}>}>(
-        'moveCards',{ids:[cardId],parentId:created.id,allowCardParent:true});
-      recordUndo({run:async applied=>{
-        await save();
-        await request('restoreMovedCards',{previous:moved.moved,order:moved.order,expectedParentId:created.id});
-        await request('undoCreation',{id:created.id});
-        applied();
-        workspaceEditor.forgetDraft(created.id);
-        await tree.refresh([parentId,cardId]);
-        await refreshRelations();
-        await refreshAnchors();
-        await refreshCounts();
-      }});
-    }else recordCreation(created);
-    await tree.refresh(relation==='parent'?[parentId,cardId,created.id]:[parentId,cardId],relation==='parent'?created.id:cardId);
-    if(relation==='parent')await tree.reveal(created.id);
-    await refreshRelations();
-    await refreshCounts();
-    if(hasSelection)await refreshAnchors();
+      ...(kind==='cloze'?{answer:''}:{}),prerequisite});
+    recordCreation(created);
+    await tree.refresh([parentId,cardId],cardId);
+    if(prerequisite)await refreshAfterLink('memory');
+    else {
+      await refreshRelations();
+      await refreshCounts();
+      await refreshAnchors();
+    }
     const live=await request<Material|null>('get',{id:cardId});
     if(live&&workspaceEditor.current?.note.id===cardId){workspaceEditor.current.note=live;await renderBreadcrumbs(live);}
+    message(kind==='cloze'?t('已生成检测卡。'):kind==='topic'?t('已生成主题卡。'):t('已生成提取卡。'));
+  });
+}
+async function createParentAbove(
+  kind:'topic'|'material'|'cloze',
+  draft:Draft,section:'question'|'answer',from:number,to:number,
+  jumpToParent=false,
+):Promise<void>{
+  const source=section==='answer'?draft.answer:draft.content;
+  const selected=to>from?source.slice(from,to):'';
+  await enqueue(async()=>{
+    if(workspaceEditor.current!==draft)return;
+    await save();
+    if((section==='answer'?draft.answer:draft.content)!==source)return;
+    const cardId=draft.note.id;
+    const parentId=await safeParentId(draft.note.parentId);
+    const {node:created}=await request<{node:Material}>('create',{parentId,kind,content:selected,
+      ...(kind==='cloze'?{answer:''}:{})});
+    const moved=await directoryMove('moveCards',{ids:[cardId],parentId:created.id,allowCardParent:true});
+    recordUndo({run:async applied=>{
+      await save();
+      await directoryMove('restoreMovedCards',{previous:moved.moved,order:moved.order,expectedParentId:created.id});
+      await trashRequest('undoCreation',{id:created.id});
+      applied();
+      workspaceEditor.forgetDraft(created.id);
+      await tree.refresh([parentId,cardId]);
+      await refreshRelations();
+      await refreshCounts();
+    }});
+    await tree.refresh([parentId,cardId,created.id],created.id);
+    await tree.reveal(created.id);
+    await refreshRelations();
+    await refreshCounts();
+    await save();
+    if(jumpToParent)await open(created.id);
     message(kind==='cloze'?t('已生成检测卡。'):kind==='topic'?t('已生成主题卡。'):t('已生成提取卡。'));
   });
 }
@@ -492,8 +555,8 @@ const nodeActionsDeps:NodeActionsDeps={
   activeFolderId:()=>activeFolderId,
   setActiveFolder:id=>{activeFolderId=id;},
 };
-const newNode=(kind:'folder'|'topic'|'material'|'cloze',parentId:string|null,content?:string,
-  anchor?:{from:number;to:number;section:'question'|'answer';revision:number},options?:{jump?:boolean})=>
+const newNode=(kind:'folder'|'topic'|'material'|'cloze',parentId:string|null,content?:string|AttachmentDocument,
+  anchor?:{from:number;to:number;section:'question'|'answer';revision:number},options?:{jump?:boolean;wrapId?:string})=>
   newNodeAction(nodeActionsDeps,kind,parentId,content,anchor,options);
 const createMemoryChild=(id:string,kind:'topic'|'material'|'cloze',title?:string)=>
   createMemoryChildAction(nodeActionsDeps,id,kind,title);
@@ -534,10 +597,10 @@ async function moveNode(node:TreeNode,parentId:string|null){
   if(!live)throw Error(t('卡片已删除。'));
   const previous=live.parentId;
   if(previous===parentId)return;
-  await request('move',{id:node.id,parentId});
+  await directoryMove('move',{id:node.id,parentId});
   recordUndo({run:async applied=>{
     await save();
-    await request('restoreMove',{id:node.id,parentId:previous,expectedParentId:parentId});
+    await directoryMove('restoreMove',{id:node.id,parentId:previous,expectedParentId:parentId});
     applied();
     await refreshMovedNode(node.id,parentId,previous);
     message(t('已把「{0}」移回原处。',node.title));
@@ -557,10 +620,7 @@ async function refreshMovedNode(id:string,previous:string|null,parentId:string|n
 
 async function moveGroup(ids:string[],parentId:string|null,peerId?:string,includeFolders=false,allowCardParent=false,afterPeer=false):Promise<void>{
   await save();
-  const {moved:previous,order}=await request<{
-    moved:Array<{id:string;parentId:string|null}>;
-    order:Array<{id:string;before:number;after:number}>;
-  }>('moveCards',{ids,parentId,peerId,includeFolders,allowCardParent,afterPeer});
+  const {moved:previous,order}=await directoryMove('moveCards',{ids,parentId,peerId,includeFolders,allowCardParent,afterPeer});
   if(!previous.length)return;
   const [first,...others]=previous;
   const refresh=async()=>{
@@ -570,11 +630,42 @@ async function moveGroup(ids:string[],parentId:string|null,peerId?:string,includ
   };
   recordUndo({run:async applied=>{
     await save();
-    await request('restoreMovedCards',{previous,order,expectedParentId:parentId});
+    await directoryMove('restoreMovedCards',{previous,order,expectedParentId:parentId});
     applied();
     await refresh();
   }});
   await refresh();
+}
+
+function moveAsParent(nodes:TreeNode[],target:TreeNode):void{
+  const dragged=nodes[0];
+  if(!dragged||nodes.length!==1||dragged.id===target.id)return;
+  void enqueue(async()=>{
+    await save();
+    const draggedParent=dragged.parentId;
+    const targetParent=target.parentId;
+    if(targetParent===dragged.id)return;
+    const {undo}=await directoryMove('moveAsParent',{dragged:{id:dragged.id,parentId:draggedParent},target:{id:target.id,parentId:targetParent}});
+    if(!undo)return;
+    const refresh=async()=>{
+      await tree.refresh([draggedParent,targetParent,dragged.id,target.id]);
+      await tree.reveal(dragged.id);
+      if(workspaceEditor.current){
+        const live=await request<Material|null>('get',{id:workspaceEditor.current.note.id});
+        if(live){workspaceEditor.current.note=live;activeFolderId=live.folderId;await renderBreadcrumbs(live);}
+      }
+      await refreshRelations();
+      await refreshCounts();
+      if(browser.visible)void browser.refresh();
+    };
+    recordUndo({run:async applied=>{
+      await save();
+      await directoryMove('restoreParentMove',undo);
+      applied();
+      await refresh();
+    }});
+    await refresh();
+  });
 }
 
 async function remove(node:TreeNode,mode:'single'|'branch'='branch'):Promise<void>{
@@ -589,16 +680,16 @@ async function remove(node:TreeNode,mode:'single'|'branch'='branch'):Promise<voi
   await enqueue(async()=>{
     await save();
     const wasCurrent=workspaceEditor.current?.note.id===node.id;
-    const result=await request<{destinationId:string|null}>('remove',{id:node.id,mode});workspaceEditor.forgetDraft(node.id);
+    const result=await trashRequest('remove',{id:node.id,mode});workspaceEditor.forgetDraft(node.id);
     recordUndo({run:async applied=>{
       await save();
-      const restored=await request<{parentId:string|null;title:string}>('trashRestore',{id:node.id});
+      const restored=await trashRequest('trashRestore',{id:node.id});
       applied();
       await refreshAnchors();
       await tree.refresh([null,restored.parentId,result.destinationId,node.id]);
       await tree.reveal(node.id);
       if(session.study){
-        session.study=await request<StudySnapshot>('reviewFocus',{id:node.id}).catch(()=>null)??await request<StudySnapshot>('reviewRefresh');
+        session.study=await studyRequest('reviewFocus',{id:node.id}).catch(()=>null)??await request<StudySnapshot>('reviewRefresh');
         await session.present();
         if(session.study?.item?.id!==node.id)await open(node.id,undefined,true);
         await tree.reveal(node.id);
@@ -651,7 +742,7 @@ const movePickerDeps:MovePickerDeps={
 const showMovePicker=(node:TreeNode)=>openMovePicker(movePickerDeps,node);
 const showSelectionMenu=(nodes:TreeNode[],event:MouseEvent)=>openSelectionMenu(movePickerDeps,nodes,event);
 
-const createTopicInDefaultFolder=(content?:string)=>createTopicInDefaultFolderAction(nodeActionsDeps,content);
+const createTopicInDefaultFolder=(content?:string|AttachmentDocument)=>createTopicInDefaultFolderAction(nodeActionsDeps,content);
 
 const anchorActions=createAnchorActions({
   request,enqueue,save,recordUndo,
@@ -659,7 +750,7 @@ const anchorActions=createAnchorActions({
   current:()=>workspaceEditor.current,
   editorFor:section=>workspaceEditor.editors?.[section]??null,
   forgetDraft:id=>workspaceEditor.forgetDraft(id),
-  refreshAnchors,refreshCounts,
+  refreshAnchors,refreshRelations,refreshCounts,
   browser:{visible:()=>browser.visible,hasUnsavedEdit:(id,content,answer)=>browser.hasUnsavedEdit(id,content,answer),
     reloadEdit:id=>browser.reloadEdit(id),refresh:()=>browser.refresh()},
   createRelativeCard,
@@ -667,17 +758,7 @@ const anchorActions=createAnchorActions({
     const draft=workspaceEditor.current;
     return !!draft&&(anchorCache.get(draft.note.id)??[]).some(anchor=>anchor.highlight==='related'&&anchor.nodeId===id);
   },
-  pickRelatedCard:(draft,section,from,to)=>{
-    relationsPanel.openPicker(draft.note.id,'related',targetId=>{
-      void enqueue(async()=>{
-        if(workspaceEditor.current!==draft)return;
-        await save();
-        await request('setDirectedHighlight',{sourceId:draft.note.id,targetId,from,to,section,revision:draft.note.revision});
-        await refreshAnchors();
-        await refreshRelations();
-      });
-    });
-  },
+  pickRelatedCard:pickDirectedRelatedCard,
   focusInMemoryTree:id=>relationsPanel.focusCard(id),
 });
 
@@ -713,16 +794,53 @@ function linkCards(ids:string[],target:string,kind:'memory'|'related',requirePre
     }finally{await refreshAfterLink(kind);}
   });
 }
-const relationsPanel=new CardRelationsPanel($('card-relations'),$('relation-picker'),{
+function relateMemoryCards(ids:string[],targetId:string,zone:'parent'|'sibling'|'child',parentId?:string){
+  void enqueue(async()=>{
+    try{
+      const input=zone==='sibling'?(parentId?{ids,targetId,zone,parentId}:null):{ids,targetId,zone};
+      if(!input)return;
+      const changes=await relationRequest('relateMemoryCards',input);
+      if(changes.length)recordUndo({run:async applied=>{
+        await save();
+        await relationRequest('restoreMemoryEdges',{changes});
+        applied();
+        await refreshAfterLink('memory');
+      }});
+    }catch(cause){
+      const error=cause instanceof Error?cause.message:String(cause);
+      message(error.replace(/^Error invoking remote method 'reading:request': Error: /,''));
+    }finally{await refreshAfterLink('memory');}
+  });
+}
+const relationsPanel=createMemoryTree($('card-relations'),{
   add:(id,targetId,kind)=>linkCards([targetId],id,kind,kind==='memory'),
   dragged:()=>tree.draggedCards().map(node=>node.id),
   link:linkCards,
+  relate:relateMemoryCards,
   open:id=>cardMenus.openMemoryCard(id),
-  context:(targetId,kind,relation,event)=>cardMenus.relationContext(targetId,kind,relation,event),
+  context:(targetId,kind,relation,event,prerequisite,role)=>cardMenus.relationContext(targetId,kind,relation,event,prerequisite,role),
   error:message,
 });
+function pickDirectedRelatedCard(draft:Draft,section:'question'|'answer',from:number,to:number,
+  relation:'parent'|'sibling'|'child'='sibling'):void{
+  relationsPanel.openPicker(draft.note.id,'related',targetId=>{
+    void enqueue(async()=>{
+      if(workspaceEditor.current!==draft)return;
+      await save();
+      if(relation!=='sibling'){
+        const [id,childId]=relation==='parent'?[targetId,draft.note.id]:[draft.note.id,targetId];
+        await request('addMemoryChild',{id,targetId:childId});
+      }
+      await request('setDirectedHighlight',{sourceId:draft.note.id,targetId,from,to,section,revision:draft.note.revision});
+      await refreshAfterLink('memory');
+    });
+  });
+}
 function refreshRelations():Promise<void>{
-  return relationsPanel.show(!soloCard&&workspaceEditor.current!==null&&workspaceEditor.current.note.kind!=='folder'?workspaceEditor.current.note.id:null);
+  const id=!soloCard&&workspaceEditor.current!==null&&workspaceEditor.current.note.kind!=='folder'?workspaceEditor.current.note.id:null;
+  return relationsPanel.show(id).then(()=>{
+    if(id)relationsPanel.focusCard(id,false);
+  });
 }
 const untitledCard=untitledCardOf();
 const contextMenuDeps:ContextMenuDeps={
@@ -746,6 +864,8 @@ const contextMenuDeps:ContextMenuDeps={
   openCardInfo,
   createMemoryChild,
   memoryActions:(id,kind)=>cardMenus.memoryActions(id,kind),
+  createRelated:(id,relation)=>cardMenus.createRelated(id,relation),
+  convertToRelated:id=>cardMenus.convertToRelated(id),
   untitledCard,
   launchCurrent,
   setLaunch,
@@ -753,7 +873,7 @@ const contextMenuDeps:ContextMenuDeps={
   openTerminal:cwd=>terminal.open(cwd),
   remove,
   ask,
-  request,enqueue,save,message,recordUndo,
+  request,studyRequest,enqueue,save,message,recordUndo,
   refreshCounts,refreshAnchors,refreshRelations,
   open,
   patchCardFlags,
@@ -775,11 +895,26 @@ const tree=new DirectoryTree($('tree'),{
   }),
   context,rename:node=>void rename(node),
   move:(nodes,parentId,peerId,allowCardParent,afterPeer)=>void enqueue(()=>moveGroup(nodes.map(node=>node.id),parentId,peerId,true,allowCardParent,afterPeer)),
+  moveAsParent:(nodes,target)=>moveAsParent(nodes,target),
   deselect:()=>{activeFolderId=null;},
+  dropOutside:(ids,x,y)=>relationsPanel.dropFromDirectory(ids,x,y),
 },directoryToggle);
 $('directory-heading-space').onclick=event=>{
   event.preventDefault();
   tree.clearSelection();
+};
+const directoryCountsMode=$<HTMLButtonElement>('directory-count-mode');
+const showReadingCounts=(reading:boolean)=>{
+  tree.setCountsMode(reading?'reading':'fsrs');
+  directoryCountsMode.setAttribute('aria-pressed',String(reading));
+  directoryCountsMode.setAttribute('aria-label',t('目录树待办计数'));
+  directoryCountsMode.title=reading?t('切换到 FSRS 计数'):t('切换到待办计数');
+  setIcon(directoryCountsMode,reading?'book-open':'play');
+};
+showReadingCounts(false);
+directoryCountsMode.onclick=event=>{
+  event.preventDefault();
+  showReadingCounts(directoryCountsMode.getAttribute('aria-pressed')!=='true');
 };
 directoryToggle.onclick=event=>{
   event.preventDefault();
@@ -831,6 +966,9 @@ treeDivider.onkeydown=event=>{
   resizeTrees(treeSplit+(event.key==='ArrowUp'?-3:3));
   saveTreeSplit();
 };
+mountHScroll($('tree'),$('directory-hscroll'));
+const relationPanel=document.querySelector<HTMLElement>('.relation-panel');
+if(relationPanel)mountHScroll(relationPanel,$('memory-hscroll'));
 document.addEventListener('keydown',event=>{
   if(event.key==='Control'||event.key==='Meta')document.body.classList.add('ctrl-down');
 });
@@ -874,6 +1012,7 @@ installShortcuts({
     editing:session.editing,
     answerShown:session.answerShown,
     currentCardId:workspaceEditor.current?.note.id??null,
+    hasTaggableCard:!!workspaceEditor.current&&workspaceEditor.current.note.kind!=='folder',
     soloWindow,
     browserVisible:browser.visible,
   }),
@@ -889,7 +1028,7 @@ installShortcuts({
       if(!workspaceEditor.current){void createExcerpt(null,'question',kind,0,0);return;}
       const from=focused?focused.editor.sourcePosition(focused.editor.view.state.selection.main.from):0;
       const to=focused?focused.editor.sourcePosition(focused.editor.view.state.selection.main.to):0;
-      void createExcerpt(workspaceEditor.current,focused?focused.section:'question',kind,from,to);
+      void createExcerpt(workspaceEditor.current,focused?focused.section:'question',kind,from,to,focused?.editor.selectedDocument());
     },
     newParent:kind=>{
       const draft=workspaceEditor.current;
@@ -897,7 +1036,17 @@ installShortcuts({
       const focused=focusedEditor();
       const from=focused?focused.editor.sourcePosition(focused.editor.view.state.selection.main.from):0;
       const to=focused?focused.editor.sourcePosition(focused.editor.view.state.selection.main.to):0;
-      void createRelativeCard('parent',kind,draft,focused?focused.section:'question',from,to);
+      void createParentAbove(kind,draft,focused?focused.section:'question',from,to,true);
+    },
+    relatedCard:()=>{
+      const draft=workspaceEditor.current;
+      const focused=focusedEditor();
+      if(!draft||!focused)return;
+      const selection=focused.editor.view.state.selection.main;
+      const from=focused.editor.sourcePosition(selection.from),to=focused.editor.sourcePosition(selection.to);
+      if(to<=from)return;
+      if(!(focused.section==='answer'?draft.answer:draft.content).slice(from,to).trim())return;
+      pickDirectedRelatedCard(draft,focused.section,from,to);
     },
     toggleReading:()=>void enqueue(()=>session.toggle('reading')),
     toggleDirectory,
@@ -918,7 +1067,7 @@ installShortcuts({
     blank:()=>{
       const parent=tree.selectedNode();
       const focused=focusedEditor();
-      const content=focused?.editor.selectedText();
+      const content=focused?.editor.selectedDocument();
       const selection=focused?.editor.view.state.selection.main;
       const anchored=!!focused&&!!parent&&!!workspaceEditor.current&&parent.id===workspaceEditor.current.note.id&&!!selection&&selection.from!==selection.to;
       if(anchored&&workspaceEditor.current?.note.kind!=='cloze'){
@@ -937,10 +1086,16 @@ installShortcuts({
     bury:()=>session.bury(),
     revealInTree:()=>{if(workspaceEditor.current?.note)void enqueue(()=>tree.reveal(workspaceEditor.current!.note.id));},
     editCard:()=>{if(session.study?.item)void enqueue(()=>session.toggleEditing());},
-    wrap:kind=>{const focused=focusedEditor();if(focused)focused.editor.toggleWrap(kind==='bold'?'**':'*');},
+    wrap:kind=>{
+      const cell=focusedTableCell();
+      if(cell){document.execCommand(kind);return;}
+      const view=focusedEditor()?.editor.view;
+      if(view)ReadingEditor.toggleWrap(view,kind==='bold'?'**':'*');
+    },
     addCard:()=>void window.reading.openAddCardWindow(activeFolderId||workspaceEditor.current?.note.folderId||null).catch(()=>{}),
     search:()=>switcher.show(),
-    save:()=>void enqueue(async()=>{await save();await refreshCounts();}),
+    cardTags:()=>{hideStudyMenu();cardTags.toggle(true);},
+    save:()=>{commitFocusedTableCell();void enqueue(async()=>{await save();await refreshCounts();});},
     rename:()=>{const node=tree.selectedNode()||workspaceEditor.current?.note;if(node)void rename(node);},
     collapseAll:()=>void enqueue(async()=>tree.collapseAll()),
     deleteCurrentCard:()=>{if(workspaceEditor.current)void remove(workspaceEditor.current.note);},
@@ -963,10 +1118,11 @@ $('workspace').addEventListener('pointerdown',()=>{
 $('workspace').addEventListener('wheel',event=>{
   if(!event.ctrlKey||!event.deltaY)return;
   event.preventDefault();event.stopPropagation();
-  fontSize=Math.max(10,Math.min(48,fontSize+(event.deltaY<0?1:-1)));
-  configuration.settings.fontSize=fontSize;
-  document.documentElement.style.setProperty('--text-size',fontSize+'px');
-  void request('settingSet',{key:'fontSize',value:fontSize});
+  const next=Math.max(10,Math.min(48,fontSize+(event.deltaY<0?1:-1)));
+  if(next===fontSize)return;
+  applyEditorFontSize(next,event);
+  configuration.settings.fontSize=next;
+  void request('settingSet',{key:'fontSize',value:next}).catch(error=>message(String(error)));
 },{passive:false,capture:true});
 $('resize').onpointerdown=event=>{
   const element=event.currentTarget as HTMLElement;element.setPointerCapture(event.pointerId);
@@ -981,14 +1137,15 @@ if(window.reading.platform==='linux')$('minimize').hidden=true;
 $('maximize').onclick=()=>window.reading.windowAction('maximize');
 $('close').onclick=()=>window.reading.windowAction('close');
 window.reading.onCloseRequested(()=>{
+  commitFocusedTableCell();
   const occlusion=$<HTMLDialogElement>('image-occlusion');
   if(occlusion.open)occlusion.close();
   void enqueue(async()=>{
     document.body.inert=true;
     try{
       await save();
+      await browser.flushEdit();
       if(!soloCard&&!soloWindow){
-        await browser.flushEdit();
         const lastId=workspaceEditor.current?.note.id||null;
         await request('settingSet',{key:'lastNode',value:lastId});
         void window.reading.uiStateSet('lastNode',lastId).catch(()=>{});
@@ -1035,6 +1192,7 @@ async function refreshCounts(){
   renderStudyCounts(session.study,session.answerShown);
 }
 async function refreshPrerequisiteQueues(){
+  await refreshRelations();
   if(session.study){
     const previous=session.study.item?.id;
     session.study=await request<StudySnapshot>('reviewRefresh');
@@ -1046,9 +1204,9 @@ async function refreshPrerequisiteQueues(){
   }
   await refreshCounts();
 }
-function emptyWorkspace(text:string){anchorActions.cancelReselection();workspaceEditor.clear();void relationsPanel.show(null);window.reading.setEditorCard('workspace',null);$('workspace').replaceChildren();const empty=document.createElement('div');empty.className='empty';empty.textContent=text;$('workspace').append(empty);$('breadcrumbs').replaceChildren();session.renderControls();}
+function emptyWorkspace(text:string){anchorActions.cancelReselection();workspaceEditor.clear();outline.refresh();void relationsPanel.show(null);window.reading.setEditorCard('workspace',null);$('workspace').replaceChildren();const empty=document.createElement('div');empty.className='empty';empty.textContent=text;$('workspace').append(empty);$('breadcrumbs').replaceChildren();session.renderControls();}
 const preferences=new PreferencesDialog(async(draft,node,priority)=>{
-  const result=await request<Configuration>('configSave',{settings:draft.settings,shortcuts:draft.shortcuts});
+  const result=await studyRequest('configSave',{settings:draft.settings,shortcuts:draft.shortcuts});
   const reordered=node&&await session.setPriority(node,priority);
   configuration=result;applyConfiguration();
   if(!reordered){
@@ -1057,33 +1215,32 @@ const preferences=new PreferencesDialog(async(draft,node,priority)=>{
   }
   return result;
 },async(folderId,overrides)=>{
-  await save();const result=await request<DeckConfiguration>('deckConfigSave',{folderId,overrides});
+  await save();const result=await studyRequest('deckConfigSave',{folderId,overrides});
   await refreshCounts();await session.refreshAfterSettings();return result;
 },()=>void window.reading.openBrowserWindow('conflict').catch(()=>{}),async(node,priority)=>{
   const reordered=await session.setPriority(node,priority);
   if(session.study&&!reordered){session.study=await request<StudySnapshot>('reviewRefresh');session.applyPresentation();}
 });
 const browser=new CardBrowser($('card-browser'),$('browser-rule'),$('browser-filters'),{
-  onInsertMenu:(event,attachment,fileLink)=>cardMenus.showEditorInsertMenu(event,attachment,fileLink),
-  onImageContext:(event,attachment)=>cardMenus.showAttachmentMenu(event,attachment),
   run:enqueue,
   beforeOpen:async()=>{await save();if(session.study)await session.stop();browserOrigin=workspaceEditor.current?.note.id||null;},
   beforeQuery:save,
-  select:async id=>{if(!id)emptyWorkspace(t('没有匹配的卡片。'));},
   openWindow:id=>void request('cardWindow',{id}).catch(()=>{}),
   setEnabled:async(ids,enabled)=>{
     if(!ids.length)return;
     await save();
-    const changes=await request<{id:string;before:Schedule;after:Schedule}[]>('setStudyEnabledBatch',{ids,enabled});
+    const changes=await studyRequest('setStudyEnabledBatch',{ids,enabled});
     if(changes.length)recordUndo({run:async applied=>{
       await save();
-      await request('restoreStudyEnabledBatch',{changes});
+      await studyRequest('restoreStudyEnabledBatch',{changes});
       applied();
       await refreshCounts();
       if(browser.visible)void browser.refresh();
     }});
     await refreshCounts();
   },
+  moveTree:(nodes,parentId,peerId,allowCardParent,afterPeer)=>void enqueue(()=>moveGroup(nodes.map(node=>node.id),parentId,peerId,true,allowCardParent,afterPeer)),
+  moveAsParent:(nodes,target)=>moveAsParent(nodes,target),
   move:ids=>chooseMoveFolder(movePickerDeps,parentId=>moveGroup(ids,parentId)),
   remove:async ids=>{
     if(!ids.length)return;
@@ -1110,7 +1267,7 @@ const browser=new CardBrowser($('card-browser'),$('browser-rule'),$('browser-fil
     for(const note of roots){
       try{
         if(browser.hasConflict(note.id)&&!note.hasChildren)await window.reading.syncDiscardContent(note.id);
-        else await request('remove',{id:note.id});
+        else await trashRequest('remove',{id:note.id});
         workspaceEditor.forgetDraft(note.id);
         removed.push({id:note.id,parentId:note.parentId});
       }catch{}
@@ -1118,7 +1275,7 @@ const browser=new CardBrowser($('card-browser'),$('browser-rule'),$('browser-fil
     if(!removed.length)return;
     recordUndo({run:async applied=>{
       await save();
-      for(const item of removed)await request('trashRestore',{id:item.id});
+      for(const item of removed)await trashRequest('trashRestore',{id:item.id});
       applied();
       await refreshAnchors();
       await tree.refresh([null]);
@@ -1135,37 +1292,12 @@ const browser=new CardBrowser($('card-browser'),$('browser-rule'),$('browser-fil
     if(browser.visible)void browser.refresh();
     message(t('已删除 {0} 张卡片，可按 Ctrl+Z 撤销。',removed.length));
   },
-  saveEdit:async input=>{
-    await save();
-    const before=await request<Material|null>('get',{id:input.id});
-    if(!before)throw Error(t('卡片已删除。'));
-    const result=await request<{revision:number}>('save',input);
-    if(before.content!==input.content||before.answer!==input.answer){
-      recordUndo({run:async applied=>{
-        await save();
-        const latest=await request<Material|null>('get',{id:input.id});
-        if(!latest||latest.content!==input.content||latest.answer!==input.answer||
-          browser.hasUnsavedEdit(input.id,input.content,input.answer))throw Error(t('正文已变化，请先处理未保存的编辑。'));
-        await request('save',{id:input.id,revision:latest.revision,content:before.content,answer:before.answer});
-        applied();
-        workspaceEditor.forgetDraft(input.id);
-        if(workspaceEditor.current?.note.id===input.id)await open(input.id,undefined,true);
-        await browser.reloadEdit(input.id);
-        void browser.refresh();
-        await refreshCounts();
-      }});
-    }
-    workspaceEditor.forgetDraft(input.id);
-    if(workspaceEditor.current?.note.id===input.id)await open(input.id,undefined,true);
-    return result;
-  },
   context:(row,event)=>void enqueue(async()=>{
     await save();
     if(row.deletedAt){browserTrashContext(row,event);return;}
     const note=await request<Material>('get',{id:row.id});
     if(note)context(note,event,true,browser.hasConflict(row.id)?[['冲突文件…',()=>void browser.openConflict(row.id)]]:[]);
   }),
-  info:id=>void openCardInfo(id),
   contentChanged:async id=>{
     workspaceEditor.forgetDraft(id);
     if(workspaceEditor.current?.note.id===id)await open(id,undefined,true);
@@ -1182,11 +1314,35 @@ const cardMenus=mountCardMenus({
   browser,
   tree:{refresh:(ids,extra)=>tree.refresh(ids,extra),reveal:id=>tree.reveal(id)},
   createMemoryChild,
-  relationsPanel:{openPicker:(id,kind)=>relationsPanel.openPicker(id,kind)},
+  cancelPrerequisite:targetId=>{
+    const current=workspaceEditor.current?.note.id;
+    if(!current)return;
+    void enqueue(async()=>{
+      await studyRequest('setPrerequisite',{id:current,prerequisiteId:targetId,mode:'ignore',expected:'require'});
+      await refreshPrerequisiteQueues();
+    });
+  },
+  relationsPanel:{openPicker:(id,kind,onPick,scope)=>relationsPanel.openPicker(id,kind,onPick,scope)},
   openCardInfo,
+  openWorkspace:id=>{
+    const previous=workspaceEditor.current?.note.id??null;
+    void open(id);
+    if(previous&&previous!==id)setReturnCard(previous);
+  },
   refreshAfterLink,
   refreshOcclusionViews,
 });
+window.reading.onNodeRenamed((id,title)=>void enqueue(async()=>{
+  const node=tree.nodes.get(id);
+  if(node)tree.update({...node,title});
+  const cached=workspaceEditor.getDraft(id);
+  if(cached)cached.note={...cached.note,title};
+  const current=workspaceEditor.current;
+  if(current?.note.id===id)current.note={...current.note,title};
+  if(current)await renderBreadcrumbs(current.note);
+  if(!soloWindow)await refreshRelations();
+  if(browser.visible)void browser.refresh();
+}));
 window.reading.onNodeRemoved((parentId,destinationId)=>void enqueue(async()=>{
   if(soloWindow)return;
   const currentId=workspaceEditor.current?.note.id;
@@ -1213,11 +1369,17 @@ window.reading.onNodeRemoved((parentId,destinationId)=>void enqueue(async()=>{
 }));
 window.reading.onCardSaved(saved=>{
   const draft=workspaceEditor.current;
-  if(!draft||draft.note.id!==saved.id||!saved.documents||isDirty(draft))return;
-  draft.note={...draft.note,revision:saved.revision,content:saved.content,answer:saved.answer,documents:saved.documents};
+  if(!draft||draft.note.id!==saved.id||saved.revision<=draft.note.revision||!saved.documents||isDirty(draft))return;
+  const kindChanged=saved.kind!==undefined&&saved.kind!==draft.note.kind;
+  draft.note={...draft.note,revision:saved.revision,content:saved.content,answer:saved.answer,documents:saved.documents,
+    ...(saved.kind?{kind:saved.kind}:{})};
   draft.content=saved.content;draft.answer=saved.answer;
   draft.savedContent=saved.content;draft.savedAnswer=saved.answer;
   draft.documents=saved.documents;
+  if(kindChanged){
+    void enqueue(async()=>{await open(saved.id,undefined,true,'preserve');await refreshCounts();});
+    return;
+  }
   const editors=workspaceEditor.editors;
   try{
     const question=editors?.question;
@@ -1227,21 +1389,70 @@ window.reading.onCardSaved(saved=>{
   }catch{}
   void refreshAnchors();
 });
+async function refreshStudyView(settings:boolean){
+  if(settings){
+    configuration=await studyRequest('configGet');
+    applyConfiguration();
+  }
+  if(session.study){
+    const previous=session.study;
+    const next=await studyRequest('reviewRefresh',{sessionId:previous.sessionId});
+    if(next){
+      session.study=next;
+      if(next.item?.id!==previous.item?.id||next.item?.token!==previous.item?.token){
+        await save();
+        await session.present();
+      }else session.applyPresentation();
+    }
+  }
+  const id=workspaceEditor.current?.note.id;
+  if(id){
+    const flags=await studyRequest('nodeStudy',{id});
+    if(flags)patchCardFlags(id,flags);
+    applyCardBadge();
+  }
+  await refreshCounts();
+  await refreshRelations();
+  await statistics.refreshCard();
+  cardTags.refreshIfOpen();
+  if(browser.visible)void browser.refresh();
+}
+window.reading.onStudyChanged((settings,relationsChanged)=>void enqueue(async()=>{
+  if(soloCard||soloWindow)return;
+  await refreshStudyView(settings);
+  if(relationsChanged)await refreshAnchors();
+}));
+window.reading.onDirectoryMoved(parentIds=>void enqueue(async()=>{
+  if(soloCard||soloWindow)return;
+  await tree.refresh(parentIds);
+  const draft=workspaceEditor.current;
+  if(draft){
+    const live=await request<Material|null>('get',{id:draft.note.id});
+    if(live){
+      draft.note={...draft.note,parentId:live.parentId,folderId:live.folderId,sourceId:live.sourceId,anchor:live.anchor};
+      activeFolderId=live.folderId;
+      await renderBreadcrumbs(draft.note);
+    }
+  }
+  await refreshAnchors();
+  await refreshStudyView(false);
+}));
 window.reading.onSyncedContent((applied,parentId,nodeId)=>void enqueue(async()=>{
   if(soloCard||soloWindow)return;
   if(applied){
     if(parentId)await tree.refresh([parentId]);else await tree.reset();
     if(nodeId){const created=await request<Material|null>('get',{id:nodeId});if(created)recordCreation(created);}
-    await refreshCounts();await refreshRelations();
+    await refreshCounts();await refreshRelations();await refreshAnchors();
   }
   else{
-    configuration=await request<Configuration>('configGet');
+    configuration=await studyRequest('configGet');
     applyConfiguration();
     await refreshCounts();
   }
   if(browser.visible)void browser.refresh();
 }));
 function applyDirectory(){
+  outline.setVisible(!soloWindow&&!soloCard&&!browser.visible);
   document.body.classList.toggle('directory-collapsed',directoryCollapsed);
   const collapsed=directoryCollapsed||browser.visible;
   const button=$('toggle-directory');button.setAttribute('aria-expanded',String(!collapsed));button.setAttribute('aria-label',collapsed?t('展开目录树'):t('收起目录树'));setIcon(button,collapsed?'panel-right-open':'panel-right-close');
@@ -1251,7 +1462,21 @@ function toggleDirectory(){
   directoryCollapsed=!directoryCollapsed;applyDirectory();void request('settingSet',{key:'directoryCollapsed',value:directoryCollapsed});
 }
 function hideStudyMenu(){$('study-more-menu').hidden=true;$('study-more').setAttribute('aria-expanded','false');}
-function applyConfiguration(){fontSize=configuration.settings.fontSize;document.documentElement.style.setProperty('--text-size',fontSize+'px');document.documentElement.dataset.theme='dark';applyCustomCss(configuration.settings.customCss);}
+function applyEditorFontSize(size:number,origin?:MouseEvent){
+  const editors=[workspaceEditor.editors?.question,workspaceEditor.editors?.answer];
+  const views=editors.flatMap(editor=>editor?[editor.view]:[]);
+  const view=origin&&views.find(view=>origin.target instanceof Node&&view.dom.contains(origin.target));
+  const pos=view&&origin?view.posAtCoords({x:origin.clientX,y:origin.clientY}):null;
+  const top=view&&pos!==null?view.coordsAtPos(pos)?.top:undefined;
+  fontSize=size;
+  document.documentElement.style.setProperty('--text-size',size+'px');
+  for(const editor of views)editor.requestMeasure();
+  if(view&&pos!==null&&top!==undefined){
+    const margin=Math.max(0,top-view.scrollDOM.getBoundingClientRect().top);
+    view.dispatch({effects:EditorView.scrollIntoView(pos,{y:'start',yMargin:margin})});
+  }
+}
+function applyConfiguration(){applyEditorFontSize(configuration.settings.fontSize);document.documentElement.dataset.theme='dark';applyCustomCss(configuration.settings.customCss);}
 function applyCustomCss(css:string|undefined){
   const text=(css||'').trim();
   let style=document.getElementById('custom-css') as HTMLStyleElement|null;
@@ -1262,7 +1487,7 @@ function applyCustomCss(css:string|undefined){
 async function openPreferences(tab:PreferenceTab|'settings'){await enqueue(save);preferences.open(tab==='settings'?'general':tab,configuration,tree.selectedNode()||workspaceEditor.current?.note||null);}
 async function openDeckSettings(folderId:string){
   await enqueue(save);
-  const [deck,node]=await Promise.all([request<DeckConfiguration>('deckConfig',{folderId}),request<TreeNode|null>('get',{id:folderId})]);
+  const [deck,node]=await Promise.all([studyRequest('deckConfig',{folderId}),request<TreeNode|null>('get',{id:folderId})]);
   if(node)preferences.openDeck(deck,configuration,node);
 }
 const focusedDeck=()=>activeFolderId||undefined;
@@ -1309,9 +1534,27 @@ for(const button of $('highlight-controls').querySelectorAll<HTMLButtonElement>(
 };
 function applyDirectoryTypes(){updateTreeFilters($('directory-filters'),directoryTypes);}
 bindTreeFilters($('directory-filters'),type=>void enqueue(async()=>{
-  directoryTypes=directoryTypes.includes(type)?directoryTypes.filter(value=>value!==type):[...directoryTypes,type];
+  const all:TreeType[]=['topic','material','cloze'];
+  if(type==='all')directoryTypes=directoryTypes.length===3?[]:[...all];
+  else directoryTypes=directoryTypes.includes(type)?directoryTypes.filter(value=>value!==type):[...directoryTypes,type];
   applyDirectoryTypes();await tree.setTypes(directoryTypes);await request('settingSet',{key:'directoryTypes',value:directoryTypes});
 }));
+{
+  const backdrop=document.getElementById('filter-backdrop');
+  const popovers=['directory-filters','memory-filters'].map(id=>document.getElementById(id)).filter((item):item is HTMLElement=>!!item);
+  if(backdrop&&popovers.length){
+    const close=()=>{for(const popover of popovers)if(popover.matches(':popover-open'))popover.hidePopover();};
+    const sync=(event?:Event)=>{
+      const open=popovers.some(popover=>popover.matches(':popover-open'))||(event as Event&{newState?:string}|undefined)?.newState==='open';
+      if(!open){backdrop.hidden=true;return;}
+      requestAnimationFrame(()=>{if(popovers.some(popover=>popover.matches(':popover-open')))backdrop.hidden=false;});
+    };
+    for(const popover of popovers)popover.addEventListener('toggle',event=>sync(event));
+    backdrop.addEventListener('pointerdown',event=>{event.preventDefault();event.stopPropagation();});
+    backdrop.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();close();});
+    document.addEventListener('keydown',event=>{if(event.key==='Escape')close();});
+  }
+}
 setInterval(()=>{
   if(document.hidden||document.querySelector('dialog[open]')||session.busy)return;
   void enqueue(async()=>{await refreshCounts();if(session.study&&!session.study.item){session.study=await request<StudySnapshot>('reviewRefresh');if(session.study.item)await session.present();else session.renderControls();}});
@@ -1323,8 +1566,9 @@ mountSyncIndicator({
   notify:message,
 });
 
+installScrollbarSizing();
 void enqueue(async()=>{
-  configuration=await request<Configuration>('configGet');applyConfiguration();
+  configuration=await studyRequest('configGet');applyConfiguration();
   await loadContextMenus().catch(()=>{});
   if(await mountSoloWindow(windowFlags,{request,enqueue,message,closeWindow:()=>window.reading.closeCardWindow(),browser})){
     performance.mark('reading-ready');
@@ -1338,11 +1582,19 @@ void enqueue(async()=>{
   ]);
   const last=typeof localLast==='string'&&localLast?localLast:dbLast;
   if(typeof last==='string'&&last)void window.reading.uiStateSet('lastNode',last).catch(()=>{});
-  if(size){fontSize=Math.max(10,Math.min(48,size));document.documentElement.style.setProperty('--text-size',fontSize+'px');}
+  if(size)applyEditorFontSize(Math.max(10,Math.min(48,size)));
   document.documentElement.dataset.theme='dark';
   void theme;
   if(width)document.documentElement.style.setProperty('--sidebar-width',width+'px');
-  const savedTypes=await request('settingGet',{key:'directoryTypes'});directoryTypes=Array.isArray(savedTypes)?savedTypes.filter(type=>['topic','material','cloze'].includes(type)):[];
+  const savedTypes=await request('settingGet',{key:'directoryTypes'});
+  const allTypes:TreeType[]=['topic','material','cloze'];
+  directoryTypes=Array.isArray(savedTypes)?savedTypes.filter(type=>['topic','material','cloze'].includes(type)):allTypes;
+  try{
+    if(!localStorage.getItem('ir.directoryTypes.emptyIsAll')){
+      if(directoryTypes.length===0)directoryTypes=[...allTypes];
+      localStorage.setItem('ir.directoryTypes.emptyIsAll','1');
+    }
+  }catch{}
   applyDirectoryTypes();await tree.setTypes(directoryTypes);
   await refreshCounts();
   if(soloCard){

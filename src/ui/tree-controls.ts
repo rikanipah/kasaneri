@@ -3,6 +3,7 @@ import type { NodeKind,TreeNode } from '../core/model';
 import { setIcon } from './icons';
 
 export type TreeType='topic'|'material'|'cloze';
+export type TreeFilterType=TreeType|'all';
 
 const sortModes=['position','name-asc','name-desc','type'] as const;
 export type TreeSort=typeof sortModes[number];
@@ -84,13 +85,14 @@ export function updateTreeToggle(button:HTMLButtonElement,expanded:boolean):void
 
 export function updateTreeFilters(host:HTMLElement,types:readonly TreeType[]):void{
   for(const button of host.querySelectorAll<HTMLButtonElement>('button[data-type]')){
-    button.setAttribute('aria-pressed',String(types.includes(button.dataset.type as TreeType)));
+    const type=button.dataset.type as TreeFilterType;
+    button.setAttribute('aria-pressed',String(type==='all'?types.length===3:types.includes(type)));
   }
 }
 
-export function bindTreeFilters(host:HTMLElement,pick:(type:TreeType)=>void):void{
+export function bindTreeFilters(host:HTMLElement,pick:(type:TreeFilterType)=>void):void{
   for(const button of host.querySelectorAll<HTMLButtonElement>('button[data-type]')){
-    button.onclick=event=>{event.preventDefault();pick(button.dataset.type as TreeType);};
+    button.onclick=event=>{event.preventDefault();pick(button.dataset.type as TreeFilterType);};
   }
 }
 

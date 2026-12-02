@@ -81,7 +81,9 @@ export function renderStudyBar(state:StudyControlsState,actions:StudyControlsAct
   const item=study?.item;
   element('study-controls').hidden=!study&&!current;
   const filters=element('highlight-controls');
-  filters.hidden=!current||current.kind==='cloze';
+  const hasCard=!!current&&current.kind!=='folder';
+  filters.hidden=!hasCard;
+  element('card-tags').hidden=!hasCard;
   for(const button of filters.querySelectorAll<HTMLButtonElement>('button')){
     const key=button.dataset.highlight as 'all'|HighlightKey;
     button.setAttribute('aria-pressed',String(key==='all'?highlights.extract&&highlights.cloze&&highlights.topic&&highlights.related:highlights[key]));
@@ -129,7 +131,7 @@ export function renderStudyBar(state:StudyControlsState,actions:StudyControlsAct
     addChoice(t('稍后'),()=>actions.grade({action:'later'}),'','readLater',item.pushPreview?.later,days(item.pushPreview?.later));
     addChoice(t('置于末尾'),()=>actions.grade({action:'soon'}),'','readSoon');
     addChoice(t('完成'),()=>actions.grade({action:'dismiss'}),'','readDismiss');
-    if(item.isTest)addChoice(t('加入复习'),()=>actions.enroll(item.id),'','enrollCard');
+    if(item.isTest)addChoice(t('加入复习'),()=>actions.enroll(item.id),'','enrollCard').dataset.enrollCard=item.id;
     return;
   }
   if(!answerShown){addChoice(t('显示答案'),actions.revealAnswer,'primary','showAnswer');return;}

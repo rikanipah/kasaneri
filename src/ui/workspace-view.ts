@@ -16,41 +16,51 @@ export type WorkspaceViewDeps = {
   plain: () => boolean;
 };
 
+let breadcrumbObserver:ResizeObserver|undefined;
+
 export async function renderBreadcrumbs(deps: WorkspaceViewDeps, note: Material): Promise<void> {
   const path = await deps.request<TreeNode[]>('path', { id: note.id });
+  if(deps.currentDraft()?.note.id!==note.id)return;
   const nav = document.getElementById('breadcrumbs')!;
-  nav.replaceChildren();
-  for (const node of path) {
-    const slash = document.createElement('span');
-    slash.className = 'slash';
-    slash.textContent = '/';
-    nav.append(slash);
-    if (node.id === note.id) {
-      const name = document.createElement('span');
-      name.className = 'current';
-      name.textContent = node.title;
-      nav.append(name);
-    } else if (deps.plain()) {
-      const text = document.createElement('span');
-      text.textContent = node.title;
-      nav.append(text);
-    } else if (node.kind === 'folder') {
-      const button = document.createElement('button');
-      button.className = 'breadcrumb-folder';
-      button.textContent = node.title;
-      button.title = t('打开这个文件夹');
-      button.onclick = () => void deps.enqueue(async () => {
-        deps.setActiveFolder(node.id);
-        await deps.tree.reveal(node.id);
-      });
-      nav.append(button);
-    } else {
-      const button = document.createElement('button');
-      button.textContent = node.title;
-      button.onclick = () => void deps.enqueue(() => deps.open(node.id));
-      nav.append(button);
+  breadcrumbObserver?.disconnect();
+  const parts=path.map(node=>{
+    const name=Array.from(node.title);
+    const title=name.length>30?name.slice(0,29).join('')+'…':node.title;
+    const element=document.createElement(node.id===note.id||deps.plain()?'span':'button');
+    element.textContent=title;
+    element.title=node.title;
+    if(node.id===note.id)element.className='current';
+    else if(!deps.plain()){
+      if(node.kind==='folder'){
+        element.className='breadcrumb-folder';
+        element.onclick=()=>void deps.enqueue(async()=>{
+          deps.setActiveFolder(node.id);
+          await deps.tree.reveal(node.id);
+        });
+      }else element.onclick=()=>void deps.enqueue(()=>deps.open(node.id));
     }
-  }
+    return element;
+  });
+  const display=(collapsed:boolean)=>{
+    const shown=collapsed?[...parts.slice(0,2),Object.assign(document.createElement('span'),{textContent:'…',className:'breadcrumb-ellipsis'}),...parts.slice(-2)]:parts;
+    nav.replaceChildren();
+    for(const part of shown){
+      const slash=document.createElement('span');
+      slash.className='slash';slash.textContent='/';
+      nav.append(slash,part);
+    }
+  };
+  const layout=()=>{
+    if(deps.currentDraft()?.note.id!==note.id)return;
+    nav.classList.add('is-measuring');
+    display(false);
+    const narrow=nav.scrollWidth>nav.clientWidth+1;
+    nav.classList.remove('is-measuring');
+    if(path.length>4&&narrow)display(true);
+  };
+  layout();
+  breadcrumbObserver=new ResizeObserver(layout);
+  breadcrumbObserver.observe(nav);
 }
 
 export function selectSource(editors: WorkspaceViewDeps['editors'], source: Anchor): void {

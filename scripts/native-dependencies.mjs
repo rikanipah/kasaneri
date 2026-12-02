@@ -1,6 +1,7 @@
-import {cpSync,mkdirSync,existsSync,readFileSync,rmSync} from 'node:fs';
+import {mkdirSync,existsSync,readFileSync,rmSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {createRequire} from 'node:module';
+import {copyTree} from './copy-tree.mjs';
 export function copyNativeDependencies(appDirectory){
  const done=new Set();
  const copy=(name,parent,optional=false,lenient=false)=>{
@@ -10,7 +11,7 @@ export function copyNativeDependencies(appDirectory){
   if(!root){if(optional||lenient)return;throw Error('缺少依赖 '+name);}
   done.add(name);
   const target=join(appDirectory,'node_modules',name);mkdirSync(target,{recursive:true});
-  cpSync(root,target,{recursive:true});
+  copyTree(root,target);
   const manifest=JSON.parse(readFileSync(join(root,'package.json'),'utf8'));
   for(const dependency of Object.keys(manifest.dependencies||{}))copy(dependency,join(root,'package.json'),false,lenient);
   for(const dependency of Object.keys(manifest.optionalDependencies||{}))copy(dependency,join(root,'package.json'),true,true);

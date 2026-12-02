@@ -276,6 +276,74 @@ export function migrateLibrary(repository:Repository):void{
     }
     repository.db.exec('PRAGMA user_version=25;');
   });
+  if(version<26)repository.transaction(()=>{
+    repository.query(`UPDATE nodes SET title=substr(title,1,40),updated_at=?
+      WHERE deleted_at IS NULL AND kind IN ('topic','material','cloze') AND length(title)>40`)
+      .run(new Date().toISOString());
+    repository.db.exec('PRAGMA user_version=26;');
+  });
+  if(version<27)repository.transaction(()=>{
+    const labels=[t('检测 · {0}',''),'检测 · ','Test · '].filter(Boolean);
+    const rows=repository.query(`SELECT id,title,content FROM nodes
+      WHERE deleted_at IS NULL AND kind='cloze'`)
+      .all() as Array<{id:string;title:string;content:string}>;
+    const now=new Date().toISOString();
+    for(const row of rows){
+      if(!labels.some(label=>row.title.startsWith(label)))continue;
+      const plain=row.content.replace(/!\[[^\]]*\]\([^)]*\)/g,' ').replace(/\[[^\]]*asset:[^\]]*\]/g,' ');
+      const title=titleFrom(plain);
+      if(!title||title===t('未命名')||title===row.title)continue;
+      repository.query('UPDATE nodes SET title=?,updated_at=? WHERE id=?').run(title,now,row.id);
+    }
+    repository.db.exec('PRAGMA user_version=27;');
+  });
+  if(version<28)repository.transaction(()=>{
+    const columns=new Set(repository.query('PRAGMA table_info(card_dependency_overrides)').all().map(row=>String(row.name)));
+    if(!columns.has('origin'))repository.db.exec("ALTER TABLE card_dependency_overrides ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'");
+    repository.db.exec(`
+      -- 已经落成「检测卡直挂检测卡」的那几对，本来就是目录树写出来的，一并标成 tree。
+      UPDATE card_dependency_overrides SET origin='tree'
+      WHERE mode='require' AND EXISTS(
+        SELECT 1 FROM nodes child JOIN nodes parent ON parent.id=card_dependency_overrides.dependent_id
+        WHERE child.id=card_dependency_overrides.prerequisite_id AND child.parent_id=parent.id
+          AND child.kind='cloze' AND parent.kind='cloze'
+          AND child.deleted_at IS NULL AND parent.deleted_at IS NULL);
+      PRAGMA user_version=28;
+    `);
+  });
+  if(version<29)repository.transaction(()=>{
+    repository.db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_events(
+        event_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK(scope IN ('relation','prerequisite')),
+        a_id TEXT NOT NULL,
+        b_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('on','off')),
+        payload TEXT NOT NULL DEFAULT '{}',
+        updated_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS memory_events_edge ON memory_events(scope,a_id,b_id,updated_at);
+      PRAGMA user_version=29;
+    `);
+  });
+  if(version<30)repository.transaction(()=>{
+    repository.query("DELETE FROM settings WHERE key='leechDefault4'").run();
+    repository.db.exec('PRAGMA user_version=30;');
+  });
+  if(version<31)repository.transaction(()=>{
+    repository.db.exec(`
+      CREATE TABLE IF NOT EXISTS retired_memory_events(event_id TEXT PRIMARY KEY) WITHOUT ROWID;
+      PRAGMA user_version=31;
+    `);
+  });
+  if(version<32)repository.transaction(()=>{
+    repository.db.exec(`
+      CREATE INDEX IF NOT EXISTS study_node_operations ON study_operations(node_id, session_id, reviewed_at);
+      CREATE INDEX IF NOT EXISTS sync_content_dag ON sync_content_versions(node_id, version_id, parents, created_at);
+      PRAGMA user_version=32;
+    `);
+  });
   const metaColumns=new Set(repository.query('PRAGMA table_info(settings_meta)').all().map(row=>String(row.name)));
   if(metaColumns.size>0&&!metaColumns.has('ancestors'))
     repository.db.exec("ALTER TABLE settings_meta ADD COLUMN ancestors TEXT NOT NULL DEFAULT '[]'");

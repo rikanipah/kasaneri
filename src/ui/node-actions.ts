@@ -1,4 +1,5 @@
 import { t } from '../core/i18n';
+import {projectDocument,type AttachmentDocument} from '../core/attachment-document';
 import type { Anchor, Material, StudySnapshot, TreeNode } from '../core/model';
 import type { UndoEntry } from './undo-stack';
 
@@ -47,9 +48,9 @@ export async function newNode(
   deps: NodeActionsDeps,
   kind: 'folder' | 'topic' | 'material' | 'cloze',
   parentId: string | null,
-  content?: string,
+  content?: string|AttachmentDocument,
   anchor?: { from: number; to: number; section: 'question' | 'answer'; revision: number },
-  { jump }: { jump?: boolean } = {},
+  { wrapId }: { jump?: boolean; wrapId?: string } = {},
 ): Promise<void> {
   const title = kind === 'folder' ? await deps.ask(t('新建文件夹'), '') : '';
   if (kind === 'folder' && !title) return;
@@ -58,21 +59,33 @@ export async function newNode(
     await deps.save();
     const target = await safeParentId(deps, parentId, kind);
     const useAnchor = anchor && target === parentId;
-    const { node } = await deps.request<{ node: Material }>('create', { parentId: target, kind, content, ...(title ? { title } : {}), ...(useAnchor ? anchor : {}) });
-    recordCreation(deps, node);
+    const body=typeof content==='object'?{content:projectDocument(content),documents:{content,answer:{text:'',objects:[]}}}:{content};
+    const { node } = await deps.request<{ node: Material }>('create', { parentId: target, kind, ...body, ...(title ? { title } : {}), ...(useAnchor ? anchor : {}), wrapId });
+    if(wrapId){
+      deps.recordUndo({run:async applied=>{
+        await deps.save();
+        await deps.request('restoreMove',{id:wrapId,parentId:target,expectedParentId:node.id});
+        await deps.request('undoCreation',{id:node.id});
+        applied();
+        deps.forgetDraft(node.id);
+        await deps.tree.refresh([target,wrapId]);
+        await deps.open(wrapId,undefined,true);
+        await deps.refreshCounts();
+      }});
+    }else recordCreation(deps, node);
     await deps.tree.refresh([target], parentId && parentId !== 'folder:unfiled' ? parentId : undefined);
-    const shouldJump = kind === 'folder' ? false : kind === 'topic' ? !!jump : true;
+    const shouldJump = kind !== 'folder';
     if (kind === 'folder') {
       deps.setActiveFolder(node.id);
       await deps.tree.reveal(node.id);
-    } else if (shouldJump) await deps.open(node.id);
+    } else if (shouldJump) {await deps.open(node.id);deps.focusEditor();}
     else if (anchor) await deps.refreshAnchors();
     await deps.refreshCounts();
     deps.session.applyPresentation();
   });
 }
 
-export async function createTopicInDefaultFolder(deps: NodeActionsDeps, content?: string): Promise<void> {
+export async function createTopicInDefaultFolder(deps: NodeActionsDeps, content?: string|AttachmentDocument): Promise<void> {
   let parentId: string | null = null;
   try {
     const saved = await deps.request<{ folderId?: string } | null>('settingGet', { key: 'defaultTopicFolder' });
@@ -82,7 +95,7 @@ export async function createTopicInDefaultFolder(deps: NodeActionsDeps, content?
     const folder = await deps.request<TreeNode | null>('get', { id: parentId });
     if (folder?.kind !== 'folder') parentId = null;
   }
-  await newNode(deps, 'topic', parentId ?? 'folder:unfiled', content, undefined, { jump: !content?.trim() });
+  await newNode(deps, 'topic', parentId ?? 'folder:unfiled', content);
 }
 
 export async function createMemoryChild(
@@ -106,6 +119,7 @@ export async function createMemoryChild(
 export function saveName(deps: NodeActionsDeps, node: TreeNode, title: string): Promise<void> {
   return deps.enqueue(async () => {
     await deps.save();
+    title = title.trim();
     await deps.request('rename', { id: node.id, title });
     node.title = title;
     deps.tree.update(node);

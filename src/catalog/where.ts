@@ -2,6 +2,7 @@ import {t} from '../core/i18n';
 import {parseCardSearch,prefixClauses,escapeLikeText} from '../core/search-filter';
 import type {CatalogStatus,NodeKind} from '../core/model';
 import {parseSearch} from './search-syntax';
+import type {SearchTerm} from './search-syntax';
 
 export const enabled=`CASE WHEN n.kind='cloze' THEN COALESCE(r.enabled,1) ELSE COALESCE(s.enabled,1) END`;
 export const stage=`CASE WHEN n.kind='cloze' THEN COALESCE(r.stage,0) WHEN COALESCE(s.reps,0)=0 THEN 0 ELSE 2 END`;
@@ -61,56 +62,87 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
   if(input.folderId){conditions.push(`n.folder_id IN(WITH RECURSIVE decks(id) AS(SELECT id FROM nodes WHERE id=? AND kind='folder' AND deleted_at IS NULL
     UNION ALL SELECT c.id FROM nodes c JOIN decks p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL) SELECT id FROM decks)`);args.push(String(input.folderId));}
   const parsed=parseSearch(prefix.text);
-  const freeText:string[]=[];
-  for(const term of parsed.terms){
-    if(term.value==='__OR__')continue;
-    if(term.field===''){freeText.push(term.value);continue;}
-    const not=term.negated?'NOT ':'';
-    if(term.field==='deck'){
-      conditions.push(`${not}n.folder_id IN(WITH RECURSIVE d(id) AS(SELECT id FROM nodes WHERE kind='folder' AND deleted_at IS NULL AND title LIKE ? ESCAPE '\\'
-        UNION ALL SELECT c.id FROM nodes c JOIN d p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL) SELECT id FROM d)`);
-      args.push(escapeLike(term.value));
-    }else if(term.field==='tag'){
-      conditions.push(`${not}EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`);
-      args.push(escapeLike(term.value));
-    }else if(term.field==='is'){
-      const map:Record<string,string>={
-        new:"n.kind='cloze' AND r.stage=0",
-        learning:"n.kind='cloze' AND r.stage IN(1,3)",
-        review:"n.kind='cloze' AND r.stage=2",
-        suspended:"n.kind='cloze' AND r.enabled=0",
-        buried:'COALESCE(r.buried_until,0)>'+String(context.now()),
-        due:"n.kind='cloze' AND r.due_at<="+String(context.now()),
-      };
-      conditions.push(`${not}(${map[term.value]??'1=0'})`);
-    }else if(term.field==='prop'&&term.key){
-      const column:Record<string,string>={ivl:"COALESCE(json_extract(r.state,'$.scheduledDays'),0)",reps:"COALESCE(json_extract(r.state,'$.reps'),0)",lapses:"COALESCE(json_extract(r.state,'$.lapses'),0)",ease:"COALESCE(json_extract(r.state,'$.difficulty'),0)",due:'r.due_at'};
-      const expr=column[term.key];
-      if(expr){conditions.push(`${not}(${expr} ${term.op??'='} ?)`);args.push(Number(term.value));}
-    }else if(term.field==='rated'){
-      const [daysText,ratingText]=term.value.split(':');
-      const days=Math.max(1,Math.floor(Number(daysText)||1));
-      const rating=ratingText?Number(ratingText):null;
-      conditions.push(`${not}EXISTS(SELECT 1 FROM review_log rl WHERE rl.node_id=n.id AND rl.undone_at IS NULL AND rl.reviewed_at>=?${rating?' AND rl.rating=?':''})`);
-      args.push(context.dayStartNow()-(days-1)*86400000);
-      if(rating)args.push(rating);
-    }else if(term.field==='added'||term.field==='edited'){
-      const days=Math.max(1,Math.floor(Number(term.value)||1));
-      const column=term.field==='added'?'n.created_at':'n.updated_at';
-      conditions.push(`${not}${column}>=?`);
-      args.push(context.dayStartNow()-(days-1)*86400000);
-    }
+  const terms:SearchTerm[]=parsed.error
+    ?(prefix.text.trim()?[{field:'',value:prefix.text.trim(),negated:false}]:[])
+    :parsed.terms;
+  const groups:SearchTerm[][]=[];
+  let pending:SearchTerm[]=[];
+  for(const term of terms){
+    if(term.value==='__OR__'){if(pending.length)groups.push(pending);pending=[];continue;}
+    pending.push(term);
   }
-  for(const term of freeText){
-    const characters=Array.from(term);
-    if(characters.length>=3){
-      const grams=new Set(Array.from({length:characters.length-2},(_,index)=>characters.slice(index,index+3).join('')));
-      conditions.push('n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH ?)');
-      args.push([...grams].map(gram=>'"'+gram.replaceAll('"','""')+'"').join(' AND '));
+  if(pending.length)groups.push(pending);
+  const compiled=groups.map(group=>{
+    const parts:string[]=[],values:any[]=[];
+    const freeText:string[]=[];
+    for(const term of group){
+      if(term.field===''){freeText.push(term.value);continue;}
+      const not=term.negated?'NOT ':'';
+      if(term.field==='deck'){
+        parts.push(`${not}n.folder_id IN(WITH RECURSIVE d(id) AS(SELECT id FROM nodes WHERE kind='folder' AND deleted_at IS NULL AND title LIKE ? ESCAPE '\\'
+          UNION ALL SELECT c.id FROM nodes c JOIN d p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL) SELECT id FROM d)`);
+        values.push(escapeLike(term.value));
+      }else if(term.field==='tag'){
+        parts.push(`${not}EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`);
+        values.push(escapeLike(term.value));
+      }else if(term.field==='is'){
+        const now=context.now();
+        const map:Record<string,{sql:string;args?:number[]}>={
+          new:{sql:"n.kind='cloze' AND r.stage=0"},
+          learning:{sql:"n.kind='cloze' AND r.stage IN(1,3)"},
+          review:{sql:"n.kind='cloze' AND r.stage=2"},
+          suspended:{sql:"n.kind='cloze' AND r.enabled=0"},
+          buried:{sql:'COALESCE(r.buried_until,0)>?',args:[now]},
+          due:{sql:"n.kind='cloze' AND r.due_at<=?",args:[now]},
+        };
+        const entry=map[term.value];
+        parts.push(`${not}(${entry?.sql??'1=0'})`);
+        if(entry?.args)values.push(...entry.args);
+      }else if(term.field==='prop'&&term.key){
+        const column:Record<string,string>={ivl:"COALESCE(json_extract(r.state,'$.scheduledDays'),0)",reps:"COALESCE(json_extract(r.state,'$.reps'),0)",lapses:"COALESCE(json_extract(r.state,'$.lapses'),0)",ease:"COALESCE(json_extract(r.state,'$.difficulty'),0)",due:'r.due_at'};
+        const expr=column[term.key];
+        if(expr){parts.push(`${not}(${expr} ${term.op??'='} ?)`);values.push(Number(term.value));}
+      }else if(term.field==='review'){
+        parts.push(`${not}(n.kind='cloze' AND COALESCE(json_extract(r.state,'$.reps'),0) ${term.op??'<='} ?)`);
+        values.push(Number(term.value));
+      }else if(term.field==='rated'){
+        const [daysText,ratingText]=term.value.split(':');
+        const days=Math.max(1,Math.floor(Number(daysText)||1));
+        const rating=ratingText?Number(ratingText):null;
+        parts.push(`${not}EXISTS(SELECT 1 FROM review_log rl WHERE rl.node_id=n.id AND rl.undone_at IS NULL AND rl.reviewed_at>=?${rating?' AND rl.rating=?':''})`);
+        values.push(context.dayStartNow()-(days-1)*86400000);
+        if(rating)values.push(rating);
+      }else if(term.field==='added'||term.field==='edited'){
+        const days=Math.max(1,Math.floor(Number(term.value)||1));
+        const column=term.field==='added'?'n.created_at':'n.updated_at';
+        parts.push(`${not}${column}>=?`);
+        values.push(context.dayStartNow()-(days-1)*86400000);
+      }
     }
-    conditions.push("(n.title LIKE ? ESCAPE '\\' OR n.content LIKE ? ESCAPE '\\' OR n.answer LIKE ? ESCAPE '\\' OR n.id LIKE ? ESCAPE '\\' OR EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\'))");
-    const value=escapeLike(term);args.push(value,value,value,value,value);
+    for(const term of freeText){
+      const characters=Array.from(term);
+      const value=escapeLike(term);
+      const like=`(n.title LIKE ? ESCAPE '\\' OR n.content LIKE ? ESCAPE '\\' OR n.answer LIKE ? ESCAPE '\\' OR n.id LIKE ? ESCAPE '\\')`;
+      const tagged=`EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`;
+      if(characters.length>=3){
+        const grams=new Set(Array.from({length:characters.length-2},(_,index)=>characters.slice(index,index+3).join('')));
+        parts.push(`((n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH ?) AND ${like}) OR ${tagged})`);
+        values.push([...grams].map(gram=>'"'+gram.replaceAll('"','""')+'"').join(' AND '),value,value,value,value,value);
+        continue;
+      }
+      parts.push(`(${like} OR ${tagged})`);
+      values.push(value,value,value,value,value);
+    }
+    return {clause:parts.join(' AND '),values};
+  }).filter(group=>group.clause);
+  if(compiled.length===1){
+    conditions.push(compiled[0].clause);
+    args.push(...compiled[0].values);
+  }else if(compiled.length>1){
+    conditions.push('('+compiled.map(group=>'('+group.clause+')').join(' OR ')+')');
+    for(const group of compiled)args.push(...group.values);
   }
+
   if(!conditions.length)throw Error(t('筛选条件无效。'));
   return {where:'WHERE '+conditions.join(' AND '),args};
 }

@@ -1,5 +1,6 @@
-import {cpSync,mkdirSync,renameSync,readdirSync,realpathSync} from 'node:fs';
+import {mkdirSync,renameSync,readdirSync,realpathSync} from 'node:fs';
 import {resolve,join} from 'node:path';
+import {copyTree} from './copy-tree.mjs';
 import {copyNativeDependencies,pruneForeignPlatforms} from './native-dependencies.mjs';
 import {copyLicenses} from './licenses.mjs';
 import {writeWindowsChecksums} from './windows-checksums.mjs';
@@ -7,7 +8,7 @@ import {copyApplication,productName} from './application-files.mjs';
 const output=resolve(process.argv[2]||join('release',productName+'-Windows'));
 mkdirSync(output,{recursive:true});
 if(readdirSync(output).length)throw Error('请选择空的发布目录：'+output);
-cpSync(realpathSync('node_modules/electron/dist'),output,{recursive:true});
+copyTree(realpathSync('node_modules/electron/dist'),output);
 const app=join(output,'resources','app');
 copyApplication(app);
 copyNativeDependencies(app);
