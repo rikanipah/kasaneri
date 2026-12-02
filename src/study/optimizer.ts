@@ -13,11 +13,22 @@ export interface OptimizeResult {
   currentEvaluation:{logLoss:number;rmseBins:number}|null;
 }
 
-export const validRecall=`l.rating BETWEEN 1 AND 4 AND
+export const validRecall=`l.rating IN (1,2,3,4) AND
   COALESCE(json_extract(l.details,'$.anki.type'),-1) NOT IN (4,5) AND NOT (
     COALESCE(json_extract(l.details,'$.anki.type'),-1)=3 AND
     COALESCE(json_extract(l.details,'$.anki.factor'),-1)=0
   )`;
+
+const trainingHistory=`l.undone_at IS NULL AND n.deleted_at IS NULL AND ${validRecall}
+  AND n.id<>'' AND n.id NOT GLOB '*[^0-9]*' AND l.reviewed_at>0 AND l.reviewed_at<1e999`;
+
+export function listOptimizationDecks(repository:Repository):Array<{folderId:string;title:string;count:number}>{
+  return repository.query(`SELECT f.id AS folderId,f.title,count(*) AS count
+    FROM review_log l JOIN nodes n ON n.id=l.node_id JOIN nodes f ON f.id=n.folder_id
+    WHERE ${trainingHistory} AND f.kind='folder' AND f.deleted_at IS NULL
+    GROUP BY f.id HAVING count(*)>=? ORDER BY count DESC,f.id`)
+    .all(MIN_OPTIMIZATION_REVIEWS) as Array<{folderId:string;title:string;count:number}>;
+}
 
 export async function optimizeParameters(repository:Repository,input:{
   folderId:string|null;
@@ -35,9 +46,9 @@ export async function optimizeParameters(repository:Repository,input:{
   let binding:any;
   try{binding=require('node:module').createRequire(__filename)('@open-spaced-repetition/binding');}
   catch{throw Error(t('未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。'));}
-  const tz=input.timezone??'Asia/Shanghai',startAt=input.nextDayStartsAt??4;
+  const tz=input.timezone??Intl.DateTimeFormat().resolvedOptions().timeZone,startAt=input.nextDayStartsAt??4;
   const limit=input.maxRows===undefined?-1:Math.max(8,Math.floor(Number(input.maxRows)||8));
-  const conditions=["l.undone_at IS NULL","n.deleted_at IS NULL",validRecall],args:any[]=[];
+  const conditions=[trainingHistory],args:any[]=[];
   if(input.folderId){
     conditions.push(input.includeDescendants===false?'n.folder_id=?':
       `n.folder_id IN(WITH RECURSIVE decks(id) AS(SELECT id FROM nodes WHERE id=? AND kind='folder' AND deleted_at IS NULL
@@ -60,7 +71,6 @@ export async function optimizeParameters(repository:Repository,input:{
   const cards=new Set<string>();
   for(const row of rows){
     const id=String(row.node_id),rating=Number(row.rating),time=Number(row.reviewed_at);
-    if(!/^[0-9]+$/.test(id)||![1,2,3,4].includes(rating)||!Number.isFinite(time)||time<=0)continue;
     let details:any;
     try{details=JSON.parse(String(row.details||'{}'));}catch{}
     const ankiTime=details?.anki?.time;

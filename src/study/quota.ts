@@ -1,6 +1,7 @@
 import type {Repository} from '../data/database';
 import type {DeckProfiles} from '../folders/decks';
 import type {StudySettings} from '../core/settings';
+import {dayStartMs,nextDayStartMs,studyDayInterval} from '../core/study-day';
 
 export type DailySlots={new:number;review:number;reading:number};
 
@@ -12,10 +13,20 @@ export interface QuotaContext{
   active():{mode:'cards'|'reading';folderId:string|null};
 }
 
-export function dayStartMs(now:number,hour:number):number{
-  const date=new Date(now);date.setHours(hour,0,0,0);
-  if(date.getTime()>now)date.setDate(date.getDate()-1);
-  return date.getTime();
+export function scheduledIntervalDays(state:{
+  finalIntervalDays?:number;scheduledDays?:number;state?:number;dayLearning?:number;lastReviewAt?:string|Date|null;dueAt?:string|Date|null;
+},queueDueAt:number,hour:number):number{
+  if(typeof state.finalIntervalDays==='number'&&Number.isFinite(state.finalIntervalDays))return state.finalIntervalDays;
+  const last=state.lastReviewAt instanceof Date?state.lastReviewAt.getTime():Date.parse(state.lastReviewAt??'');
+  const scheduled=state.dueAt instanceof Date?state.dueAt.getTime():Date.parse(state.dueAt??'');
+  const dueAt=Number.isFinite(scheduled)?scheduled:queueDueAt;
+  if(Number.isFinite(last)&&Number.isFinite(dueAt)){
+    const interday=state.dayLearning===1||(state.dayLearning===undefined&&
+      (state.state===1||state.state===3)&&dueAt>=nextDayStartMs(last,hour));
+    return state.state===2||interday?studyDayInterval(last,dueAt,hour):(dueAt-last)/86400000;
+  }
+  const original=Number(state.scheduledDays??0);
+  return Number.isFinite(original)?original:0;
 }
 
 export function deckChain(profiles:DeckProfiles,folderId:string|null):string[]{
@@ -69,9 +80,9 @@ export function quotaChain(context:QuotaContext,folderId:string|null,slots:Map<s
 }
 
 export function hasDailyQuota(context:QuotaContext,folderId:string|null,stage:number,
-  slots?:Map<string|null,DailySlots>,dueAt=0,dayLearning=0):boolean{
-  const interday=(stage===1||stage===3)&&(dayLearning===1||
-    (dueAt>0&&dueAt>=dayStartMs(context.now(),context.settings.dayStartHour)+86400000));
+  slots?:Map<string|null,DailySlots>,dueAt=0,dayLearning?:number):boolean{
+  const interday=(stage===1||stage===3)&&(dayLearning===undefined
+    ?dueAt>0&&dueAt>=nextDayStartMs(context.now(),context.settings.dayStartHour):dayLearning===1);
   const kind=context.active().mode==='reading'?'reading':stage===0?'new':stage===2||interday?'review':null;
   return !kind||quotaChain(context,folderId,slots??dailySlots(context)).every(remaining=>remaining[kind]>0);
 }

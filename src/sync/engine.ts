@@ -1,10 +1,12 @@
+import {rememberScheduleConflict} from './conflict-store';
 import { t } from '../core/i18n';
 import type {Repository} from '../data/database';
-import {dayStartMs} from '../study/quota';
-import {applyStudyChange,readSchedule,studyChangeFromRow,studyChangePrefix,studyChangeRows,studyChangeSession} from './study-changes';
+import {applyStudyChange,readSchedule,studyChangeFromRow,studyChangePrefix,studyChangeRows,studyChangeSession,syncedDayLearning} from './study-changes';
+import {MEMORY_EVENT_PREFIX,applyMemoryOp,memoryEventIds,memoryEventOps,retiredMemoryEventIds} from './memory-ops';
+import {EventIdSet,eventIdsDigest,readEventIds} from './event-index';
 
 export interface SyncOp {
-  id:string;kind:'fsrs'|'reading'|'schedule';nodeId:string;reviewedAt:number;
+  id:string;kind:'fsrs'|'reading'|'schedule'|'memory';nodeId:string;reviewedAt:number;
   rating:number|null;action:string|null;algorithmVersion:string|null;
   beforeState:string;afterState:string;details:string;undoneAt:number|null;
 }
@@ -28,18 +30,21 @@ export function collectSyncOps(repository:Repository,ids:string[]):SyncOp[]{
   const result:SyncOp[]=[];
   if(!ids.length)return result;
   const unique=[...new Set(ids.map(String))].slice(0,5000);
-  const placeholders=unique.map(()=>'?').join(',');
-  for(const row of repository.query(`SELECT * FROM review_log WHERE event_id IN(${placeholders})`).all(...unique) as any[])
+  const payload=JSON.stringify(unique);
+  for(const row of repository.query('SELECT * FROM review_log WHERE event_id IN(SELECT value FROM json_each(?))').all(payload) as any[])
     result.push(opRow('review_log',row));
-  for(const row of repository.query(`SELECT * FROM reading_log WHERE event_id IN(${placeholders})`).all(...unique) as any[])
+  for(const row of repository.query('SELECT * FROM reading_log WHERE event_id IN(SELECT value FROM json_each(?))').all(payload) as any[])
     result.push(opRow('reading_log',row));
   const scheduleIds=unique.filter(id=>id.startsWith(studyChangePrefix));
   if(scheduleIds.length)result.push(...studyChangeRows(repository,scheduleIds).map(studyChangeFromRow));
+  const memoryIds=unique.filter(id=>id.startsWith(MEMORY_EVENT_PREFIX));
+  if(memoryIds.length)result.push(...memoryEventOps(repository,memoryIds));
   const order=new Map(unique.map((id,index)=>[id,index]));
   return result.sort((a,b)=>order.get(a.id)!-order.get(b.id)!);
 }
-export function collectSyncIds(repository:Repository,includeStudyChanges=false):string[]{
-  if(includeStudyChanges)return repository.query(`
+function collectScheduleIds(repository:Repository,includeStudyChanges:boolean):string[]{
+  if(includeStudyChanges){
+    const ordered=repository.query(`
     WITH events AS (
       SELECT event_id,reviewed_at FROM review_log UNION ALL
       SELECT event_id,reviewed_at FROM reading_log
@@ -49,21 +54,197 @@ export function collectSyncIds(repository:Repository,includeStudyChanges=false):
         FROM events e LEFT JOIN study_operations s ON s.event_id=e.event_id
       UNION ALL
       SELECT event_id,reviewed_at,rowid FROM study_operations WHERE session_id=?
-    ) ORDER BY reviewed_at,sequence,event_id`).all(studyChangeSession)
-    .map(row=>String(row.event_id));
-  const ids=new Set<string>();
-  for(const row of repository.query('SELECT event_id FROM review_log').all() as any[])ids.add(String(row.event_id));
-  for(const row of repository.query('SELECT event_id FROM reading_log').all() as any[])ids.add(String(row.event_id));
+    ) ORDER BY reviewed_at,sequence,event_id`);
+    return readEventIds(ordered,studyChangeSession);
+  }
+  const review=readEventIds(repository.query('SELECT event_id FROM review_log'));
+  const reading=readEventIds(repository.query('SELECT event_id FROM reading_log'));
+  return review.concat(reading);
+}
+
+function mergeEventIds(history:string[],memory:string[],includeStudyChanges:boolean):string[]{
+  const first=includeStudyChanges?history:memory,second=includeStudyChanges?memory:history;
+  const ids=new Set(first);
+  for(const id of second)ids.add(id);
   return [...ids];
+}
+
+export function collectSyncIds(repository:Repository,includeStudyChanges=false):string[]{
+  const history=collectScheduleIds(repository,includeStudyChanges);
+  return mergeEventIds(history,memoryEventIds(repository),includeStudyChanges);
+}
+
+let eventReaderSerial=0;
+
+export function createEventIndexReader(repository:Repository){
+  repository.db.exec(`
+    CREATE TEMP TABLE IF NOT EXISTS sync_event_index_revision(
+      history INTEGER NOT NULL,memory INTEGER NOT NULL,retired INTEGER NOT NULL);
+    INSERT INTO temp.sync_event_index_revision SELECT 0,0,0
+      WHERE NOT EXISTS(SELECT 1 FROM temp.sync_event_index_revision);
+  `);
+  const serial=++eventReaderSerial;
+  const delta=`sync_event_delta_${serial}`;
+  repository.db.exec(`
+    CREATE TEMP TABLE IF NOT EXISTS ${delta}(
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      source TEXT NOT NULL,
+      old_id TEXT,
+      new_id TEXT,
+      old_session TEXT,
+      new_session TEXT);
+  `);
+  const indexColumns={
+    review_log:{source:'history',delta:'history',columns:['event_id','reviewed_at']},
+    reading_log:{source:'history',delta:'history',columns:['event_id','reviewed_at']},
+    study_operations:{source:'history',delta:'study',columns:['event_id','session_id','reviewed_at','rowid']},
+    memory_events:{source:'memory',delta:'memory',columns:['event_id']},
+    retired_memory_events:{source:'retired',delta:'retired',columns:['event_id']},
+  };
+  for(const [table,{source,delta:deltaSource,columns}] of Object.entries(indexColumns)){
+    const changed=columns.map(column=>`NEW.${column} IS NOT OLD.${column}`).join(' OR ');
+    for(const action of ['INSERT','DELETE','UPDATE']){
+      const condition=action==='UPDATE'?`WHEN ${changed}`:'';
+      repository.db.exec(`
+        CREATE TEMP TRIGGER IF NOT EXISTS index_revision_${table}_${action}
+        AFTER ${action} ON main.${table} ${condition} BEGIN
+          UPDATE sync_event_index_revision SET ${source}=${source}+1;
+        END;
+      `);
+      const sessionColumn=table==='study_operations';
+      const deltaCondition=action==='UPDATE'
+        ?`WHEN NEW.event_id IS NOT OLD.event_id${sessionColumn?' OR NEW.session_id IS NOT OLD.session_id':''}`
+        :'';
+      const values=action==='INSERT'
+        ?`NULL,NEW.event_id,NULL,${sessionColumn?'NEW.session_id':'NULL'}`
+        :action==='DELETE'
+          ?`OLD.event_id,NULL,${sessionColumn?'OLD.session_id':'NULL'},NULL`
+          :`OLD.event_id,NEW.event_id,${sessionColumn?'OLD.session_id':'NULL'},${sessionColumn?'NEW.session_id':'NULL'}`;
+      repository.db.exec(`
+        CREATE TEMP TRIGGER IF NOT EXISTS index_delta_${serial}_${table}_${action}
+        AFTER ${action} ON main.${table} ${deltaCondition} BEGIN
+          INSERT INTO temp.${delta}(source,old_id,new_id,old_session,new_session)
+          VALUES('${deltaSource}',${values});
+        END;
+      `);
+    }
+  }
+
+  type Source={version:number;ids:string[]};
+  type Listing={ids:string[];retiredIds?:string[]};
+  let dataVersion:number|undefined;
+  let history:Source&{studyChanges:boolean}|undefined;
+  let memory:Source|undefined;
+  let retired:Source|undefined;
+  let available:Listing|undefined;
+  let withReceipts:Listing|undefined;
+
+  function read(studyChanges:boolean,includeReceipts=false):Listing{
+    if(repository.db.isTransaction){
+      const ids=collectSyncIds(repository,studyChanges);
+      if(!includeReceipts)return {ids};
+      const retiredIds=retiredMemoryEventIds(repository);
+      return {ids:ids.concat(retiredIds),retiredIds};
+    }
+    const external=Number(repository.query('PRAGMA main.data_version').get()!.data_version);
+    if(dataVersion!==external){
+      dataVersion=external;
+      history=undefined;memory=undefined;retired=undefined;
+      available=undefined;withReceipts=undefined;
+    }
+    const versions=repository.query('SELECT history,memory,retired FROM temp.sync_event_index_revision').get()!;
+    if(history?.version!==versions.history||history.studyChanges!==studyChanges){
+      history={studyChanges,version:Number(versions.history),ids:collectScheduleIds(repository,studyChanges)};
+      available=undefined;
+    }
+    if(memory?.version!==versions.memory){
+      memory={version:Number(versions.memory),ids:memoryEventIds(repository)};
+      available=undefined;
+    }
+    if(!available){
+      available={ids:mergeEventIds(history.ids,memory.ids,studyChanges)};
+      withReceipts=undefined;
+    }
+    if(!includeReceipts)return available;
+    if(retired?.version!==versions.retired){
+      retired={version:Number(versions.retired),ids:retiredMemoryEventIds(repository)};
+      withReceipts=undefined;
+    }
+    return withReceipts??={
+      ids:retired.ids.length?available.ids.concat(retired.ids):available.ids,
+      retiredIds:retired.ids,
+    };
+  }
+
+  type DeltaRow={seq:number;source:string;old_id:string|null;new_id:string|null;old_session:string|null;new_session:string|null};
+  type DigestCache={studyChanges:boolean;receipts:boolean;set:EventIdSet;seq:number};
+  const digestCaches=new Map<string,DigestCache>();
+  let digestDataVersion:number|undefined;
+
+  function maxDeltaSeq():number{
+    return Number((repository.query(`SELECT MAX(seq) AS seq FROM temp.${delta}`).get() as {seq:number|null}|undefined)?.seq??0);
+  }
+  function applyDelta(cache:DigestCache,row:DeltaRow):void{
+    if(row.source==='retired'&&!cache.receipts)return;
+    if(row.source==='study'){
+      if(!cache.studyChanges)return;
+      if(row.old_id!==null&&row.old_session===studyChangeSession)cache.set.remove(row.old_id);
+      if(row.new_id!==null&&row.new_session===studyChangeSession)cache.set.add(row.new_id);
+      return;
+    }
+    if(row.old_id!==null)cache.set.remove(row.old_id);
+    if(row.new_id!==null)cache.set.add(row.new_id);
+  }
+  function consumeDeltas():void{
+    if(!digestCaches.size)return;
+    let oldest=Infinity;
+    for(const cache of digestCaches.values())oldest=Math.min(oldest,cache.seq);
+    if(!Number.isFinite(oldest))return;
+    const rows=repository.query(`SELECT seq,source,old_id,new_id,old_session,new_session
+      FROM temp.${delta} WHERE seq>? ORDER BY seq`).all(oldest) as unknown as DeltaRow[];
+    if(!rows.length)return;
+    for(const row of rows)for(const cache of digestCaches.values()){
+      if(row.seq<=cache.seq)continue;
+      applyDelta(cache,row);
+      cache.seq=row.seq;
+    }
+    let applied=Infinity;
+    for(const cache of digestCaches.values())applied=Math.min(applied,cache.seq);
+    repository.query(`DELETE FROM temp.${delta} WHERE seq<=?`).run(applied);
+  }
+
+  return {
+    ids:(studyChanges:boolean):readonly string[]=>read(studyChanges).ids,
+    listing:(studyChanges:boolean)=>{
+      const {ids,retiredIds}=read(studyChanges,true);
+      return {ids,retiredIds};
+    },
+    digest:(studyChanges:boolean,includeReceipts=false):string=>{
+      if(repository.db.isTransaction)return eventIdsDigest(read(studyChanges,includeReceipts).ids);
+      const external=Number(repository.query('PRAGMA main.data_version').get()!.data_version);
+      if(digestDataVersion!==external){
+        digestDataVersion=external;
+        digestCaches.clear();
+        const latest=maxDeltaSeq();
+        if(latest)repository.query(`DELETE FROM temp.${delta} WHERE seq<=?`).run(latest);
+      }
+      const key=`${studyChanges?'s':'l'}${includeReceipts?'r':'-'}`;
+      let cache=digestCaches.get(key);
+      if(!cache){
+        cache={studyChanges,receipts:includeReceipts,set:new EventIdSet(read(studyChanges,includeReceipts).ids),seq:maxDeltaSeq()};
+        digestCaches.set(key,cache);
+      }
+      consumeDeltas();
+      return cache.set.digest();
+    },
+  };
 }
 
 const stageOf=(state:any)=>Number(state?.state??0);
 export function syncedReviewColumns(repository:Repository,after:any,referenceNow:number,dueAt:number){
   const stage=stageOf(after);
   const learningStep=Math.max(0,Math.floor(Number(after?.learningStep??0)))||0;
-  const rawHour=Number((repository.getSetting('studySettings') as any)?.dayStartHour??4);
-  const hour=Number.isFinite(rawHour)&&rawHour>=0&&rawHour<=23?Math.round(rawHour):4;
-  const dayLearning=(stage===1||stage===3)&&dueAt>=dayStartMs(referenceNow,hour)+86400000?1:0;
+  const dayLearning=syncedDayLearning(repository,stage,after,referenceNow,dueAt);
   return {stage,learningStep,dayLearning};
 }
 export function applyLeechEffect(repository:Repository,op:SyncOp,side:'previous'|'after'='after'):void{
@@ -78,6 +259,12 @@ export function applyLeechEffect(repository:Repository,op:SyncOp,side:'previous'
     repository.query('UPDATE review_cards SET enabled=?,revision=revision+1 WHERE node_id=?').run(value.reviewEnabled,op.nodeId);
     repository.query('UPDATE reading_state SET enabled=?,due_at=?,revision=revision+1 WHERE node_id=?')
       .run(value.pushEnabled,value.pushDueAt,op.nodeId);
+    if(Number.isFinite(value.pushIntervalMs)&&value.pushIntervalMs>=0&&
+      Number.isInteger(value.pushReps)&&value.pushReps>=0&&
+      (value.pushLastReadAt===null||Number.isFinite(value.pushLastReadAt))){
+      repository.query('UPDATE reading_state SET interval_ms=?,reps=?,last_read_at=? WHERE node_id=?')
+        .run(value.pushIntervalMs,value.pushReps,value.pushLastReadAt,op.nodeId);
+    }
   }
 }
 function previousOperationAt(op:SyncOp):number|null{
@@ -109,8 +296,13 @@ export function applySyncOps(repository:Repository,ops:SyncOp[],options:{clockTo
     for(const incoming of ops){
       if(typeof incoming?.id!=='string'||!/^[\w:-]{8,80}$/.test(incoming.id)||
         typeof incoming.nodeId!=='string'||!incoming.nodeId||!Number.isFinite(incoming.reviewedAt)||
-        !['fsrs','reading','schedule'].includes(incoming.kind)||
-        (incoming.kind==='schedule'&&!incoming.id.startsWith(studyChangePrefix))){skipped++;continue;}
+        !['fsrs','reading','schedule','memory'].includes(incoming.kind)||
+        (incoming.kind==='schedule'&&!incoming.id.startsWith(studyChangePrefix))||
+        (incoming.kind==='memory'&&!incoming.id.startsWith(MEMORY_EVENT_PREFIX))){skipped++;continue;}
+      if(incoming.kind==='memory'){
+        if(applyMemoryOp(repository,incoming)==='applied')applied++;else skipped++;
+        continue;
+      }
       const key=pendingKey(incoming.id);
       const op=(repository.getSetting(key) as SyncOp|null)??incoming;
       const table=op.kind==='fsrs'?'review_cards':'reading_state';
@@ -186,6 +378,7 @@ export function applySyncOps(repository:Repository,ops:SyncOp[],options:{clockTo
         }
       }
     }
+    for(const conflict of conflicts)rememberScheduleConflict(repository,conflict);
   });
   return {applied,skipped,deferred,conflicts};
 }

@@ -1,3 +1,5 @@
+import {eventBucketReply,eventIndexDigestReply,type EventIndexListing} from './event-index';
+import type {BuildIdentity} from '../core/build-identity';
 import { t } from '../core/i18n';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { gzipSync } from 'node:zlib';
@@ -14,6 +16,7 @@ type ServerDependencies = {
   waitForDatabase:()=>Promise<void>;
   call:(action:string, payload?:unknown)=>Promise<any>;
   getVersion:()=>string;
+  getBuild?:()=>BuildIdentity|null;
   deviceId:string;
   promoteLegacyDecisions:()=>Promise<void>;
   writeConflicts:(items:any[], peer:string)=>Promise<void>;
@@ -35,14 +38,14 @@ function syncJson(req:IncomingMessage,res:ServerResponse,payload:unknown){
 }
 
 export function createSyncHttpServer({
-  contentSync, passphrase, verify, waitForDatabase, call, getVersion, deviceId,
+  contentSync, passphrase, verify, waitForDatabase, call, getVersion, getBuild, deviceId,
   promoteLegacyDecisions, writeConflicts, requestSync, onError,
 }:ServerDependencies){
   const server=createServer(async(req,res)=>{
     res.setHeader(SYNC_PROTOCOL_HEADER,'2');
     try{
       const settingsPath=req.url==='/sync/settings';
-      const contentPath=req.url===CONTENT_IDS_PATH||req.url===CONTENT_READ_PATH||req.url===CONTENT_ASSET_PATH;
+      const contentPath=req.url==='/sync/content/ack'||req.url===CONTENT_IDS_PATH||req.url===CONTENT_READ_PATH||req.url===CONTENT_ASSET_PATH;
       const secret=passphrase();
       const allowContent=Boolean(contentSync&&secret&&req.headers[SYNC_PROTOCOL_HEADER]==='2');
       if(contentPath&&!allowContent){res.writeHead(contentSync&&secret?401:404).end();return;}
@@ -61,7 +64,13 @@ export function createSyncHttpServer({
       await waitForDatabase();
       if(contentPath){
         if(!payload||typeof payload!=='object'||Array.isArray(payload)){res.writeHead(400).end();return;}
-        if(req.url===CONTENT_IDS_PATH){
+        if(req.url==='/sync/content/ack'){
+          const {deviceId,indexId,seq}=payload;
+          if(typeof deviceId!=='string'||typeof indexId!=='string'||!Number.isSafeInteger(seq)){
+            res.writeHead(400).end();return;
+          }
+          syncJson(req,res,{ok:await call('syncContentAcknowledge',{deviceId,indexId,seq})});
+        }else if(req.url===CONTENT_IDS_PATH){
           const since=payload.since;
           if(since!==undefined){
             if(!Number.isSafeInteger(since)||since<0){res.writeHead(400).end();return;}
@@ -88,8 +97,8 @@ export function createSyncHttpServer({
         syncJson(req,res,{app:'leafloop',now:Date.now()});
       }
       else if(req.url==='/sync/ping'){
-        syncJson(req,res,{app:'leafloop',version:getVersion(),deviceId:deviceId,now:Date.now(),studyChanges:1,settingsSync:1,nudge:1,
-          ...(allowContent?{contentVersions:1,contentAssets:1,contentAnchorRanges:1,contentSeq:1}:{})});}
+        syncJson(req,res,{app:'leafloop',version:getVersion(),build:getBuild?.()??undefined,deviceId:deviceId,now:Date.now(),studyChanges:1,settingsSync:1,nudge:1,eventBuckets:1,eventReceipts:1,
+          ...(allowContent?{contentVersions:1,contentAssets:1,contentAnchorRanges:1,contentSeq:1,contentAck:1}:{})});}
       else if(req.url==='/sync/notify'){requestSync?.();syncJson(req,res,{ok:true});}
       else if(req.url==='/sync/settings'){
         if(!payload||typeof payload!=='object'||Array.isArray(payload)||!Array.isArray(payload.snapshots)){
@@ -100,7 +109,16 @@ export function createSyncHttpServer({
         const snapshots=await call('syncSettingsExport',{deviceId});
         syncJson(req,res,{snapshots,received});
       }
-      else if(req.url==='/sync/ids')syncJson(req,res,{ids:await call('syncIdsAll',{studyChanges:payload.studyChanges}),scheduleChoices:2});
+      else if(req.url==='/sync/ids'){
+        const request={studyChanges:payload.studyChanges,eventReceipts:payload.eventReceipts===1?1:undefined};
+        if(typeof payload.knownDigest==='string'){
+          const digest=await call('syncIdsAll',{...request,digestOnly:true});
+          const reply=eventIndexDigestReply(digest,payload.knownDigest,payload.requestBuckets===1);
+          if(reply){syncJson(req,res,reply);return;}
+        }
+        const listing:EventIndexListing=request.eventReceipts?await call('syncIdsAll',request):{ids:await call('syncIdsAll',request)};
+        syncJson(req,res,eventBucketReply(listing.ids,payload.knownBuckets,listing.retiredIds)??{...listing,scheduleChoices:2});
+      }
       else if(req.url==='/sync/decisions'){
         await promoteLegacyDecisions();
         if(payload.decisions===undefined){

@@ -1,3 +1,6 @@
+import {randomUUID} from 'node:crypto';
+import type {CardPickOptions,CatalogPage,Material} from '../core/model';
+import {parseBuildIdentity} from '../core/build-identity';
 import { app, BrowserWindow, ClipboardItem, clipboard, dialog, ipcMain, protocol, shell, type WebContents } from 'electron';
 import { Worker } from 'node:worker_threads';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -7,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import sharp from 'sharp';
 import type { Asset, EditorSlot } from '../core/model';
-import { assetHandler, importAttachments, type IncomingAttachment } from './assets';
+import { assetHandler, importAttachments, readWebImage, type IncomingAttachment } from './assets';
 import { createBackupService, defaultBackupConfig } from './backup';
 import { DatabaseClient } from './database-client';
 import { installApplicationLogging } from './logging';
@@ -19,6 +22,10 @@ import { existingLibrary, readStartupConfiguration, saveStartupConfiguration, sh
 import { LocalUiState } from './local-state';
 import { DEFAULT_LOCALE, getLocale, parseLocale, setLocale, t } from '../core/i18n';
 import { ACTION_NAMES } from '../data/action-names';
+import type {TrashActions} from '../data/trash-contracts';
+import type {ImageOcclusionPublication} from '../data/image-occlusion-contracts';
+import type {HighlightMovePublication} from '../data/highlight-move-contracts';
+import {DIRECTORY_MOVE_ACTIONS,type DirectoryMoveActions} from '../data/directory-moves';
 
 app.commandLine.appendSwitch('disable-features','OverlayScrollbar');
 if(process.platform==='linux'){
@@ -69,6 +76,18 @@ function broadcastMain(channel:string,...args:unknown[]):void{for(const target o
 function broadcastOthers(sender:WebContents,channel:string,...args:unknown[]):void{
   for(const target of mainWindows())if(target.webContents!==sender)target.webContents.send(channel,...args);
 }
+const studyViewActions=new Set([
+  'reviewGrade','reviewUndo','recordForgotten','resetMemory','clearMemoryHistory','reviewAgainDependents',
+  'pauseCard','undoPauseCard','setStudyEnabled','setStudyEnabledBatch','restoreStudyEnabledBatch',
+  'enrollReadingCard','undoReadingEnrollment',
+  'setPushEnabled','readingUnqueue','buryCard','undoBuryCard','setCardHold','setPriority',
+  'setPrerequisite','configSave','deckConfigSave','optimizeDeckApply','addCardTag','removeCardTag',
+]);
+const relationViewActions=new Set([
+  'setAnchor','setDirectedHighlight','removeHighlight','addRelatedCard','addMemoryChild',
+  'moveMemoryChild','dropMemoryChild','dropMemoryParent','relateMemoryCards','restoreMemoryEdges',
+  'removeCurrentCardRelations','restoreCardRelations','removeAllCardRelations','removeCardRelation',
+]);
 const isOurWindow=(sender:WebContents)=>Boolean(windowOf(sender));
 let database:DatabaseClient|undefined;
 let contentRequestId=0, window:BrowserWindow, shuttingDown=false;
@@ -84,10 +103,16 @@ async function call<T=any>(action:string,payload?:unknown):Promise<T> {
   const client=activeDatabase();
   if(action!=='syncContentApply'){
     const result=await client.request<T>(action,payload);
-    if(['syncApplyOps','syncReplayPending','syncApplyDecisions','syncSettingsReceive','syncSettingsResolve'].includes(action)){
+    if(['syncApplyOps','syncReplayPending','syncApplyDecisions','syncSettingsReceive','syncSettingsResolve','syncResolveConflict'].includes(action)){
       const update=result as {applied?:number|unknown[];conflicts?:unknown[]};
       const hasApplied=Array.isArray(update?.applied)?update.applied.length>0:Boolean(update?.applied);
-      if(hasApplied||update?.conflicts?.length||action==='syncSettingsResolve')broadcastMain('reading:synced-content',false);
+      const settings=action==='syncSettingsReceive'||action==='syncSettingsResolve';
+      if(update?.conflicts?.length)broadcastMain('reading:synced-content',false);
+      if(hasApplied||action==='syncSettingsResolve'||action==='syncResolveConflict')broadcastMain('reading:study-changed',settings);
+    }
+    if((action==='syncChooseContent'||action==='syncDiscardContent')&&(result as {status?:string}|null)?.status==='applied'){
+      broadcastMain('reading:synced-content',true);
+      broadcastMain('reading:study-changed',false);
     }
     return result;
   }
@@ -242,6 +267,9 @@ ipcMain.handle('reading:request',async(event,action,payload)=>{
     return;
   }
   const result=await call(action,payload);
+  if((action==='assetTrashUnused'&&Number((result as {moved:number}).moved)>0)||
+    ((action==='assetRestore'||action==='assetPurge')&&result===true))
+    broadcastOthers(event.sender,'reading:asset-trash-changed');
   if(action==='save'){
     const input=payload as {id?:string;content?:string;answer?:string;documents?:unknown};
     broadcastOthers(event.sender,'reading:card-saved',{
@@ -251,19 +279,80 @@ ipcMain.handle('reading:request',async(event,action,payload)=>{
       documents:input?.documents,
     });
   }
-  notifyLocalChange(action);
-  if(action==='create')
-    broadcastOthers(event.sender,'reading:synced-content',true,String((payload as any)?.parentId||'')||null,String((result as any)?.node?.id||'')||null);
+  if(action==='changeKind'){
+    const card=result as Material;
+    broadcastOthers(event.sender,'reading:card-saved',{
+      id:card.id,revision:card.revision,content:card.content,answer:card.answer,
+      documents:card.documents,kind:card.kind,
+    });
+    broadcastOthers(event.sender,'reading:study-changed',false,true);
+    return result;
+  }
+  if(action==='pasteHighlight'||action==='undoHighlightPaste'){
+    const {saved,parents,response}=result as HighlightMovePublication;
+    broadcastOthers(event.sender,'reading:card-saved',saved);
+    broadcastOthers(event.sender,'reading:directory-moved',parents);
+    notifyLocalChange(action);
+    return response;
+  }
+  if(action==='saveImageOcclusion'||action==='undoImageOcclusion'){
+    const {undo,saved,parents}=result as ImageOcclusionPublication;
+    for(const card of saved)broadcastOthers(event.sender,'reading:card-saved',card);
+    for(const parentId of parents){
+      if(action==='undoImageOcclusion')broadcastOthers(event.sender,'reading:node-removed',parentId,parentId);
+      else broadcastOthers(event.sender,'reading:synced-content',true,parentId);
+    }
+    if(saved.length||parents.length)notifyLocalChange(action);
+    return undo;
+  }
+  if(DIRECTORY_MOVE_ACTIONS.some(moveAction=>moveAction===action)){
+    const {affectedParents}=result as DirectoryMoveActions['move']['output'];
+    if(affectedParents.length){
+      broadcastOthers(event.sender,'reading:directory-moved',affectedParents);
+      notifyLocalChange(action);
+    }
+    return result;
+  }
+  if(action!=='trashCleanup'||(result as TrashActions['trashCleanup']['output']).purged>0)notifyLocalChange(action);
+  const relationsChanged=relationViewActions.has(action);
+  if(studyViewActions.has(action)||action==='trashRestore'||relationsChanged)
+    broadcastOthers(event.sender,'reading:study-changed',action==='configSave',relationsChanged);
+  if(action==='convertHighlight'&&result)broadcastOthers(event.sender,'reading:synced-content',true);
+  if(action==='create'||action==='createMemoryChild'){
+    const created=(result as {node?:Material}).node;
+    if(!created)return result;
+    const requestedParent=(payload as {parentId?:string|null}).parentId;
+    const nodeId=action==='createMemoryChild'?created.id:(payload as {wrapId?:string}).wrapId?null:created.id;
+    broadcastMain('reading:synced-content',true,requestedParent||created.parentId||null,nodeId||null);
+    broadcastOthers(event.sender,'reading:study-changed',false,true);
+  }
+  if(action==='rename'){
+    const {id,title}=payload as {id:string;title:string};
+    for(const target of [...workspaceWindows,...cardWindows]){
+      if(!target.isDestroyed()&&target.webContents!==event.sender)
+        target.webContents.send('reading:node-renamed',id,title.trim());
+    }
+  }
   if(action==='remove'){
-    const {parentId,destinationId}=result as {parentId:string|null;destinationId:string|null};
+    const {parentId,destinationId}=result as TrashActions['remove']['output'];
     broadcastOthers(event.sender,'reading:node-removed',parentId,destinationId);
   }
+  if(action==='undoCreation'){
+    const {parentId,removedFromId}=result as TrashActions['undoCreation']['output'];
+    broadcastOthers(event.sender,'reading:node-removed',removedFromId,parentId);
+  }
+  if(action==='trashRestore')broadcastOthers(event.sender,'reading:synced-content',true);
   return result;
 });
 ipcMain.handle('reading:import-files',async(event,files:IncomingAttachment[])=>{
   if(!isOurWindow(event.sender)||!Array.isArray(files)||files.length>100)throw Error(t('无效附件。'));
   await waitForDatabase();
   return importAttachments(dataDir,files,call);
+});
+ipcMain.handle('reading:import-web-image',async(event,source:unknown)=>{
+  if(!isOurWindow(event.sender))throw Error(t('无效附件。'));
+  await waitForDatabase();
+  return importAttachments(dataDir,[await readWebImage(source)],call);
 });
 ipcMain.on('reading:window',(event,action)=>{
   const target=windowOf(event.sender);if(!target)return;
@@ -313,6 +402,46 @@ function openBrowserWindow(status?:'conflict',cardId?:string|null){
 function openAddCardWindow(folderId:string|null){
   openChildWindow('IR-add',{add:'1',...(folderId?{folderId}:{})},{width:760,height:640,minWidth:560,minHeight:460});
 }
+const cardPickRequests=new Map<number,{options:CardPickOptions;finish:(id:string|null)=>void}>();
+ipcMain.handle('reading:pick-card',async(event,payload:CardPickOptions)=>{
+  if(!isOurWindow(event.sender)||!payload||typeof payload.sourceId!=='string'||
+      !['related','memory'].includes(payload.kind)||!['all','parent','child','sibling'].includes(payload.scope))throw Error(t('无效请求。'));
+  const options={sourceId:payload.sourceId,kind:payload.kind,scope:payload.scope};
+  const child=openChildWindow('IR-picker-'+randomUUID(),{browser:'1',picker:'1'},{width:1280,height:840,minWidth:880,minHeight:520});
+  if(!child)return null;
+  child.maximize();
+  return new Promise<string|null>(resolve=>{
+    const key=child.webContents.id;
+    const ownerClosed=()=>{finish(null);if(!child.isDestroyed())child.close();};
+    const finish=(id:string|null)=>{
+      if(!cardPickRequests.delete(key))return;
+      event.sender.removeListener('destroyed',ownerClosed);
+      resolve(id);
+    };
+    cardPickRequests.set(key,{options,finish});
+    event.sender.once('destroyed',ownerClosed);
+    child.once('closed',()=>finish(null));
+  });
+});
+ipcMain.handle('reading:picker-options',event=>cardPickRequests.get(event.sender.id)?.options??null);
+ipcMain.handle('reading:picker-finish',async(event,payload)=>{
+  const pending=cardPickRequests.get(event.sender.id);
+  if(!pending)return false;
+  const id=payload?.id;
+  if(id!==null){
+    if(typeof id!=='string')throw Error(t('无效请求。'));
+    const eligible=await call<CatalogPage>('catalog',{pick:pending.options,nodeIds:[id],limit:1});
+    if(!eligible.items.some(node=>node.id===id)){
+      if(pending.options.kind==='memory'){
+        const node=await call<Material|null>('get',{id});
+        if(node&&node.kind!=='cloze')throw Error(t('请选择检测卡。'));
+      }
+      throw Error(t('卡片不存在。'));
+    }
+  }
+  pending.finish(id);
+  return true;
+});
 function createWorkspaceWindow(load=true):BrowserWindow{
   const win=new BrowserWindow({
     width:1440,height:920,minWidth:760,minHeight:500,frame:false,backgroundColor:'#1e1e1e',
@@ -455,8 +584,12 @@ else{
       await call('settingSet',{key:'syncSettings',value:{enabled:sync,startEnabled:sync,port:38641,peers:[]}});
       saveStartupConfiguration(startupFile,{dataDir});
     }
+    const buildIdentity=(()=>{
+      try{return parseBuildIdentity(JSON.parse(readFileSync(join(__dirname,'manifest.json'),'utf8')));}
+      catch{return null;}
+    })();
     const syncService=createSyncService({
-      contentSync:true,call,waitForDatabase,dataDir,stateDir,writeLog,getVersion:()=>app.getVersion(),
+      contentSync:true,call,waitForDatabase,dataDir,stateDir,writeLog,getVersion:()=>app.getVersion(),getBuild:()=>buildIdentity,
       isDatabaseRunning:()=>Boolean(database?.available)&&!librarySwitching,
       isMainWindow:sender=>{const owner=windowOf(sender);return !!owner&&workspaceWindows.has(owner);},
       isOurWindow,
@@ -475,7 +608,11 @@ else{
     backupService.registerIpc(ipcMain);
     await backupService.loadSettings();
     backupService.start();
-    const runTrashCleanup=()=>{void call('trashCleanup').catch(()=>{});};
+    const runTrashCleanup=()=>{
+      void call<TrashActions['trashCleanup']['output']>('trashCleanup').then(result=>{
+        if(result.purged>0)notifyLocalChange('trashCleanup');
+      }).catch(()=>{});
+    };
     runTrashCleanup();setInterval(runTrashCleanup,6*3600*1000);
     protocol.handle('reading-asset',assetHandler(libraryDir,call));
     window=createWorkspaceWindow(false);

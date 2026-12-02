@@ -1,4 +1,17 @@
 import type { AttachmentDocument } from '../core/attachment-document';
+import type { AnchorRangeUpdate } from '../core/model';
+
+export type TextAnchorEdit = Required<Pick<AnchorRangeUpdate, 'id' | 'directed' | 'ranges' | 'expected'>>;
+
+export function mergeTextAnchorEdits(edits: readonly TextAnchorEdit[]): TextAnchorEdit[] {
+  const merged=new Map<string,TextAnchorEdit>();
+  for(const edit of edits){
+    const key=JSON.stringify([edit.directed,edit.id]);
+    const previous=merged.get(key);
+    merged.set(key,previous?{...edit,ranges:previous.ranges}:edit);
+  }
+  return [...merged.values()];
+}
 
 export interface TextSnapshot {
   id: string;
@@ -6,7 +19,9 @@ export interface TextSnapshot {
   before: string;
   beforeDocument: AttachmentDocument;
   after: string;
+  anchors: TextAnchorEdit[];
   typedAt: number;
+  composition?: string;
 }
 
 export interface UndoEntry {
@@ -20,7 +35,7 @@ export interface UndoStack {
   size(): number;
   remove(entry: UndoEntry): void;
   clear(): void;
-  coalesceText(next: { id: string; section: 'question' | 'answer'; previous: string; value: string; now: number }): boolean;
+  coalesceText(next: { id: string; section: 'question' | 'answer'; previous: string; value: string; now: number; composition?: string; anchors: TextAnchorEdit[] }): boolean;
 }
 
 const DEFAULT_LIMIT = 100;
@@ -52,8 +67,10 @@ export function createUndoStack(limit = DEFAULT_LIMIT): UndoStack {
       if (!last.typedAt) return false;
       if (last.id !== next.id || last.section !== next.section) return false;
       if (last.after !== next.previous) return false;
-      if (next.now - last.typedAt >= TYPING_WINDOW_MS) return false;
+      if(last.composition!==next.composition)return false;
+      if (!next.composition && next.now - last.typedAt >= TYPING_WINDOW_MS) return false;
       last.after = next.value;
+      if(next.anchors.length)last.anchors=mergeTextAnchorEdits([...last.anchors,...next.anchors]);
       last.typedAt = next.now;
       return true;
     },

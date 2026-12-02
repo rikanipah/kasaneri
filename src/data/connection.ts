@@ -2,6 +2,8 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
+const MAX_CACHED_STATEMENTS = 128;
+
 export class SqlCore {
   readonly db: DatabaseSync;
   private statements = new Map<string, StatementSync>();
@@ -9,14 +11,22 @@ export class SqlCore {
   constructor(readonly dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, 'library.sqlite'));
+    this.db.exec('PRAGMA cache_size=-16384');
   }
 
   query(sql: string): StatementSync {
-    let statement = this.statements.get(sql);
-    if (!statement) {
-      statement = this.db.prepare(sql);
-      this.statements.set(sql, statement);
+    const cached = this.statements.get(sql);
+    if (cached) {
+      this.statements.delete(sql);
+      this.statements.set(sql, cached);
+      return cached;
     }
+    const statement = this.db.prepare(sql);
+    if (this.statements.size >= MAX_CACHED_STATEMENTS) {
+      const oldest = this.statements.keys().next().value;
+      if (oldest !== undefined) this.statements.delete(oldest);
+    }
+    this.statements.set(sql, statement);
     return statement;
   }
 

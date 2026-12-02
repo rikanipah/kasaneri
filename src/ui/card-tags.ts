@@ -20,10 +20,12 @@ export function mountCardTags(deps:CardTagsDeps):CardTagsPanel{
   const list=document.getElementById('card-tags-list') as HTMLElement;
   const input=document.getElementById('card-tags-input') as HTMLInputElement;
   const render=async():Promise<void>=>{
-    const id=deps.currentCardId();list.replaceChildren();
-    if(!id)return;
+    const id=deps.currentCardId();
+    if(!id){list.replaceChildren();return;}
     const tags=await deps.request<string[]>('cardTags',{id});
     const leechCount=tags.includes('leech')?await deps.request<number>('leechCount',{id}):0;
+    if(deps.currentCardId()!==id)return;
+    list.replaceChildren();
     for(const tag of tags){
       const chip=document.createElement('span');chip.className='card-tag';
       const flags=deps.flags(id);
@@ -35,13 +37,17 @@ export function mountCardTags(deps:CardTagsDeps):CardTagsPanel{
     }
   };
   const toggle=(show?:boolean):void=>{
-    const open=show??panel.hidden;
+    const open=(show??panel.hidden)&&!!deps.currentCardId();
     panel.hidden=!open;
-    if(open){void render();input.value='';input.focus();}
+    if(open){
+      if(show!==true||document.activeElement!==input)input.value='';
+      input.focus();
+      void render();
+    }
   };
   document.getElementById('card-tags')!.onclick=event=>{event.stopPropagation();toggle();};
   input.onkeydown=event=>{
-    if(event.key!=='Enter')return;event.preventDefault();
+    if(event.isComposing||event.key!=='Enter')return;event.preventDefault();
     const tags=splitTags(input.value),id=deps.currentCardId();
     if(!tags.length||!id)return;
     input.value='';
@@ -53,5 +59,5 @@ export function mountCardTags(deps:CardTagsDeps):CardTagsPanel{
   document.addEventListener('pointerdown',event=>{
     if(!(event.target as HTMLElement).closest('#card-tags,#card-tags-panel'))panel.hidden=true;
   });
-  return {render,toggle,refreshIfOpen:()=>{if(!panel.hidden)void render();}};
+  return {render,toggle,refreshIfOpen:()=>{if(!deps.currentCardId())panel.hidden=true;else if(!panel.hidden)void render();}};
 }

@@ -73,6 +73,13 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     row(t('设备名'), next.deviceName || state.name || t('（未设置）'));
     row(t('本机 ID'), next.deviceId.slice(0, 8) + '…');
     row(t('对端'), peers.length ? peers.map((peer: any) => peer.name === peer.address ? peer.name : peer.name + '（' + peer.address + '）').join('、') : t('未添加'));
+    const syncState: any = next.status;
+    const peerVersions: Record<string, string> = syncState.peerVersions || {};
+    const localVersion = String(syncState.version || '—');
+    const localText=localVersion+(syncState.build?.commit?' · '+syncState.build.commit.slice(0,8):'');
+    const remoteText = Object.entries(peerVersions).map(([address, version]) => address + '=' + version+(syncState.peerBuilds?.[address]?.commit?' · '+syncState.peerBuilds[address].commit.slice(0,8):'')).join(' · ');
+    row(t('版本'), remoteText ? localText + ' · ' + remoteText : t('{0}（还没有连过对端）', localText),
+      (Object.values(peerVersions).some((version) => version && version !== localVersion)||Object.values(syncState.peerBuilds||{}).some((build:any)=>syncState.build&&(build.commit!==syncState.build.commit||build.digest!==syncState.build.digest))) ? 'error' : '');
     row(t('累计'), t('拉取 {0} 条 · 推送 {1} 条', next.status.pulled, next.status.pushed));
     const failures = next.status.failures;
     if (failures && failures.total) {

@@ -4,8 +4,9 @@ import type {Repository} from '../data/database';
 import type {DeckProfiles} from '../folders/decks';
 import type {StudySettings,ReviewSettings} from '../core/settings';
 import type {DailySlots} from './quota';
-import {dayStartMs} from './quota';
-import {deckScope,inDeck,unlocked} from './queue';
+import {dayStartMs} from '../core/study-day';
+import {scheduledIntervalDays} from './quota';
+import {deckScope,inDeck,readingDue,readingEligible,readingReleaseAt,unlocked} from './queue';
 import {validRecall} from './optimizer';
 import {profileKey} from '../folders/decks';
 import {DefaultScheduler,Rating} from 'ts-fsrs';
@@ -39,15 +40,15 @@ export function computeCounts(context:StatsContext):CountsSnapshot{
   const now=context.now();
   const result:Record<string,FolderCounts>={},direct=new Map<string,DailySlots>();
   const rows=repository.query(`SELECT n.folder_id,
-    SUM(CASE WHEN n.kind='cloze' AND n.study_ready=1 AND r.enabled=1 AND COALESCE(r.buried_until,0)<=? AND r.stage=0 THEN 1 ELSE 0 END) AS fresh,
+    SUM(CASE WHEN n.kind='cloze' AND n.study_ready=1 AND r.enabled=1 AND COALESCE(r.buried_until,0)<=? AND r.stage=0 AND r.due_at<=? THEN 1 ELSE 0 END) AS fresh,
     SUM(CASE WHEN n.kind='cloze' AND n.study_ready=1 AND r.enabled=1 AND COALESCE(r.buried_until,0)<=? AND r.stage IN(1,3) AND r.due_at<=? THEN 1 ELSE 0 END)
     + SUM(CASE WHEN n.kind='cloze' AND n.study_ready=1 AND r.enabled=1 AND COALESCE(r.buried_until,0)<=? AND r.stage IN(1,3) AND r.due_at>=? AND r.due_at<=? THEN 1 ELSE 0 END) AS learning,
     SUM(CASE WHEN n.kind='cloze' AND n.study_ready=1 AND r.enabled=1 AND COALESCE(r.buried_until,0)<=? AND r.stage=2 AND r.due_at<=? THEN 1 ELSE 0 END) AS review,
-    SUM(CASE WHEN n.push_ready=1 AND(n.kind!='cloze' OR r.enabled=0) AND s.enabled=1 AND COALESCE(s.buried_until,0)<=? AND s.due_at<=? THEN 1 ELSE 0 END) AS readingDue,
+    SUM(CASE WHEN ${readingDue} THEN 1 ELSE 0 END) AS readingDue,
     SUM(CASE WHEN n.kind='cloze' AND n.study_ready=1 AND r.enabled=1 AND COALESCE(r.buried_until,0)<=? AND r.due_at<=? THEN 1 ELSE 0 END) AS fsrsDue
     FROM nodes n LEFT JOIN review_cards r ON r.node_id=n.id LEFT JOIN reading_state s ON s.node_id=n.id
     WHERE n.kind!='folder' AND n.deleted_at IS NULL AND(n.study_ready=1 OR n.push_ready=1) AND ${unlocked}
-    GROUP BY n.folder_id`).all(now,now,now+context.learnAheadMs(),now,now+86400000,now+2*86400000,now,now,now,now,now,now,context.blockedJson());
+    GROUP BY n.folder_id`).all(now,now,now,now+context.learnAheadMs(),now,now+86400000,now+2*86400000,now,now,now,now,now,now,context.blockedJson());
   const zero=():FolderCounts=>({new:0,learning:0,review:0,readingDue:0,fsrsDue:0}),total=zero();
   for(const folder of profiles.folders.values())result[folder.id]=zero();
   for(const row of rows){const count={new:Number(row.fresh),learning:Number(row.learning),review:Number(row.review),readingDue:Number(row.readingDue),fsrsDue:Number(row.fsrsDue)};
@@ -141,7 +142,7 @@ export function cardInfo(context:StatsContext,input:{id:string;offset?:number;ho
     }
     const details=JSON.parse(String(row.details)),after=JSON.parse(String(row.after_state)),before=JSON.parse(String(row.before_state));
     const original=details.anki,ivl=original?.ivl;
-    return {id:String(row.id),at:Number(row.at),kind:'review' as const,label:null,rating:Number(row.rating),intervalDays:original?(ivl<0?-ivl/86400:ivl):(after?.scheduledDays??null),
+    return {id:String(row.id),at:Number(row.at),kind:'review' as const,label:null,rating:Number(row.rating),intervalDays:original?(ivl<0?-ivl/86400:ivl):(after?.finalIntervalDays??after?.scheduledDays??null),
 type:typeof before?.state==='number'?before.state:(typeof original?.type==='number'?original.type:null),
 stability:after?.stability??null,difficulty:after?.difficulty??null,elapsedDays:after?.lastReviewAt&&before?.lastReviewAt?(new Date(after.lastReviewAt).getTime()-new Date(before.lastReviewAt).getTime())/86400000:null,
       seconds:original?Number(original.time||0)/1000:details.durationMs===undefined?null:details.durationMs/1000,undone:!!row.undone_at};
@@ -164,10 +165,10 @@ stability:after?.stability??null,difficulty:after?.difficulty??null,elapsedDays:
     if(timeline?.ms!==null&&timeline?.ms!==undefined)totalSeconds=Number(timeline.ms)/1000;
   }catch{totalSeconds=null;}
   const liveCount=Number(aggregate.live||0);
-  const intervalDays=r?.due_at&&state?.lastReviewAt?(Number(r.due_at)-new Date(state.lastReviewAt).getTime())/86400000:null;
+  const intervalDays=r&&state?.lastReviewAt?scheduledIntervalDays(state,Number(r.due_at),context.settings.dayStartHour):null;
   const elapsedDays=state?.lastReviewAt?(now-new Date(state.lastReviewAt).getTime())/86400000:null;
   return {id:node.id,title:node.title,kind:node.kind,path:context.repository.path(node.id).map(n=>n.title).join(' / '),
-    prerequisites:node.kind==='cloze'?context.prerequisites(node.id):null,
+    prerequisites:context.prerequisites(node.id),
     tags:context.repository.query('SELECT tag FROM node_tags WHERE node_id=? ORDER BY tag').all(node.id).map(row=>String(row.tag)),
     leechCount:context.leechLapses(node.id),
     settings:profile,reviewEnabled:node.kind==='cloze'&&!!r?.enabled,pushEnabled:!!push?.enabled,dueAt:r?.due_at??null,pushDueAt:push?.due_at??null,
@@ -205,11 +206,11 @@ export function statistics(context:StatsContext,input:{folderId?:string;days?:nu
   const intervalBuckets=intervalLabels.map(label=>({label,count:0}));
   const stabilityBuckets=intervalLabels.map(label=>({label,count:0}));
   const difficultyBuckets=Array.from({length:10},(_,index)=>({label:String(index+1),count:0}));
-  const cardRows=context.repository.query(`SELECT r.state AS state FROM review_cards r JOIN nodes n ON n.id=r.node_id
-    WHERE ${scope} AND n.kind='cloze' AND r.enabled=1`).all(...args) as Array<{state:string}>;
+  const cardRows=context.repository.query(`SELECT r.state AS state,r.due_at AS dueAt FROM review_cards r JOIN nodes n ON n.id=r.node_id
+    WHERE ${scope} AND n.kind='cloze' AND r.enabled=1`).all(...args) as Array<{state:string;dueAt:number}>;
   for(const row of cardRows){
     let state:any=null;try{state=JSON.parse(String(row.state));}catch{continue;}
-    const scheduled=Number(state?.scheduledDays);
+    const scheduled=state?scheduledIntervalDays(state,Number(row.dueAt),context.settings.dayStartHour):0;
     if(Number.isFinite(scheduled))intervalBuckets[Math.max(0,bucketsOf(scheduled,intervalEdges))]!.count++;
     const stability=Number(state?.stability);
     if(Number.isFinite(stability)&&stability>0)stabilityBuckets[Math.max(0,bucketsOf(stability,intervalEdges))]!.count++;
@@ -251,17 +252,20 @@ export function readingStatistics(context:StatsContext,input:{folderId?:string;d
     SUM(CASE WHEN n.kind!='cloze' AND COALESCE(s.enabled,0)=0 THEN 1 ELSE 0 END) stopped,
     SUM(CASE WHEN n.kind!='cloze' AND COALESCE(s.enabled,0)=0 AND (
       SELECT l.action FROM reading_log l WHERE l.node_id=n.id AND l.undone_at IS NULL ORDER BY l.reviewed_at DESC,l.event_id DESC LIMIT 1)='dismiss' THEN 1 ELSE 0 END) completed,
-    SUM(CASE WHEN n.kind!='cloze' AND s.enabled=1 AND s.due_at<=? THEN 1 ELSE 0 END) dueToday
-    FROM nodes n LEFT JOIN reading_state s ON s.node_id=n.id WHERE ${scope}`).get(now,...args)!;
+    COUNT(CASE WHEN ${readingEligible} AND ${unlocked} THEN 1 END) eligible,
+    COUNT(CASE WHEN ${readingDue} AND ${unlocked} THEN 1 END) dueToday
+    FROM nodes n LEFT JOIN reading_state s ON s.node_id=n.id LEFT JOIN review_cards r ON r.node_id=n.id
+    WHERE ${scope}`).get(context.blockedJson(),now,now,context.blockedJson(),...args)!;
   const actions=context.repository.query(`SELECT l.action,count(*) count FROM reading_log l JOIN nodes n ON n.id=l.node_id
     WHERE ${scope} AND l.undone_at IS NULL AND l.reviewed_at>=? GROUP BY l.action`).all(...args,from) as Array<{action:string;count:number}>;
   const daily=context.repository.query(`SELECT date(l.reviewed_at/1000,'unixepoch','localtime') day,count(*) actions,
     SUM(CASE WHEN l.action='read' THEN 1 ELSE 0 END) reads,SUM(CASE WHEN l.action='dismiss' THEN 1 ELSE 0 END) done
     FROM reading_log l JOIN nodes n ON n.id=l.node_id WHERE ${scope} AND l.undone_at IS NULL AND l.reviewed_at>=?
     GROUP BY day ORDER BY day`).all(...args,from) as Array<{day:string;actions:number;reads:number;done:number}>;
-  const forecast=context.repository.query(`SELECT date(MAX(s.due_at,?)/1000,'unixepoch','localtime') day,count(*) count
-    FROM reading_state s JOIN nodes n ON n.id=s.node_id WHERE ${scope} AND n.kind!='cloze' AND s.enabled=1 AND s.due_at<=?
-    GROUP BY day ORDER BY day`).all(now,...args,now+3650*86400000) as Array<{day:string;count:number}>;
+  const forecast=context.repository.query(`SELECT date(MAX(${readingReleaseAt},?)/1000,'unixepoch','localtime') day,count(*) count
+    FROM reading_state s JOIN nodes n ON n.id=s.node_id LEFT JOIN review_cards r ON r.node_id=n.id
+    WHERE ${scope} AND ${readingEligible} AND ${unlocked} AND ${readingReleaseAt}<=?
+    GROUP BY day ORDER BY day`).all(now,...args,context.blockedJson(),now+3650*86400000) as Array<{day:string;count:number}>;
   const studiedDays=new Set(daily.map(row=>String(row.day))).size;
   const countOf=(action:string)=>Number(actions.find(row=>row.action===action)?.count||0);
   return {title:input.folderId?context.profiles.configuration(input.folderId).path:t('全部牌组'),days,summary,actions,

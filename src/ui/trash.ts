@@ -1,4 +1,5 @@
 import { t, getLocale } from '../core/i18n';
+import type {TrashRequest} from '../data/trash-contracts';
 const el=(tag:string,text='',className='')=>{const node=document.createElement(tag);node.textContent=text;node.className=className;return node;};
 
 export interface TrashItem{
@@ -13,7 +14,8 @@ export class TrashDialog{
   private note=el('p','','preference-hint');
   private sequence=0;
 
-  constructor(private request:(action:string,payload?:any)=>Promise<any>,private onRestore:(id:string,parentId:string|null)=>void){
+  constructor(private change:TrashRequest,private request:(action:'trashList',payload:{limit:number})=>Promise<TrashItem[]>,
+    private onRestore:(id:string,parentId:string|null)=>void){
     this.dialog.id='trash';
     this.body.className='trash-body';
     const header=el('div','','statistics-heading');
@@ -42,7 +44,7 @@ export class TrashDialog{
     const cleanup=el('button',t('立即清理')) as HTMLButtonElement;
     cleanup.onclick=()=>void (async()=>{
       cleanup.disabled=true;
-      try{const result=await this.request('trashCleanup',{});this.note.textContent=t('清理完成：永久删除 {0} 项。',(result.purged+result.thinned));}
+      try{const result=await this.change('trashCleanup');this.note.textContent=t('清理完成：永久删除 {0} 项。',result.purged);}
       catch(reason){this.note.textContent=reason instanceof Error?reason.message:String(reason);}
       finally{cleanup.disabled=false;await this.render(sequence);}
     })();
@@ -53,7 +55,7 @@ export class TrashDialog{
       emptyAll.disabled=true;cleanup.disabled=true;
       let done=0;
       try{
-        for(const item of items){await this.request('trashPurge',{id:item.nodeId});done++;}
+        for(const item of items){await this.change('trashPurge',{id:item.nodeId});done++;}
         this.note.textContent=t('已清空垃圾桶：永久删除 {0} 项。',done);
       }catch(reason){this.note.textContent=t('已删除 {0} 项后出错：{1}',done,(reason instanceof Error?reason.message:String(reason)));}
       finally{emptyAll.disabled=false;cleanup.disabled=false;await this.render(sequence);}
@@ -76,7 +78,7 @@ export class TrashDialog{
       const restore=el('button',t('恢复')) as HTMLButtonElement;restore.className='primary';
       restore.onclick=()=>void (async()=>{
         restore.disabled=true;
-        try{const restored=await this.request('trashRestore',{id:item.nodeId});this.note.textContent=t('已恢复「{0}」。',item.title);this.onRestore(item.nodeId,restored.parentId);}
+        try{const restored=await this.change('trashRestore',{id:item.nodeId});this.note.textContent=t('已恢复「{0}」。',item.title);this.onRestore(item.nodeId,restored.parentId);}
         catch(reason){this.note.textContent=reason instanceof Error?reason.message:String(reason);}
         finally{await this.render(sequence);}
       })();
@@ -91,7 +93,7 @@ export class TrashDialog{
       purge.onclick=()=>void (async()=>{
         if(!window.confirm(t('彻底删除「{0}」？内容与复习记录都会被删除，无法恢复。',item.title)))return;
         purge.disabled=true;
-        try{await this.request('trashPurge',{id:item.nodeId});this.note.textContent=t('已彻底删除「{0}」。',item.title);}
+        try{await this.change('trashPurge',{id:item.nodeId});this.note.textContent=t('已彻底删除「{0}」。',item.title);}
         catch(reason){this.note.textContent=reason instanceof Error?reason.message:String(reason);}
         finally{await this.render(sequence);}
       })();

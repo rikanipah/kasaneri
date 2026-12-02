@@ -3,6 +3,14 @@ import type { Anchor } from '../core/model';
 
 export type AnchorRange = { start: number; end: number };
 
+export function highlightOfKind(kind: string, fallback?: string): 'topic' | 'extract' | 'cloze' | 'related' {
+  if (fallback === 'related') return 'related';
+  if (kind === 'topic') return 'topic';
+  if (kind === 'cloze') return 'cloze';
+  if (kind === 'material') return 'extract';
+  return fallback === 'topic' || fallback === 'extract' || fallback === 'cloze' ? fallback : 'extract';
+}
+
 export function documentStamp(text: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < text.length; index++) {
@@ -50,6 +58,25 @@ function splitLines(text: string): Array<{ start: number; text: string }> {
   return lines;
 }
 
+const LINE_LCS_LIMIT = 400;
+
+function lineStartAt(lines: Array<{ start: number; text: string }>, index: number, end: number): number {
+  return index < lines.length ? lines[index].start : end;
+}
+
+function mapLine(
+  map: Int32Array,
+  oldText: string,
+  newText: string,
+  oldLine: { start: number; text: string },
+  newLine: { start: number; text: string },
+): void {
+  const from = oldLine.start, to = newLine.start;
+  for (let offset = 0; offset < oldLine.text.length; offset++) map[from + offset] = to + offset;
+  const oldTail = from + oldLine.text.length, newTail = to + newLine.text.length;
+  if (oldText[oldTail] === '\n' && newText[newTail] === '\n') map[oldTail] = newTail;
+}
+
 function buildCharMap(oldText: string, newText: string): Int32Array {
   const map = new Int32Array(oldText.length).fill(-1);
   if (oldText === newText) {
@@ -57,10 +84,67 @@ function buildCharMap(oldText: string, newText: string): Int32Array {
     return map;
   }
   const oldLines = splitLines(oldText), newLines = splitLines(newText);
-  if (oldLines.length > 400 || newLines.length > 400) {
-    mapBlock(map, oldText, 0, oldText.length, newText, 0, newText.length);
-    return map;
+  const shared = Math.min(oldLines.length, newLines.length);
+  let prefixLines = 0;
+  while (prefixLines < shared && oldLines[prefixLines].text === newLines[prefixLines].text) prefixLines++;
+  let suffixLines = 0;
+  while (suffixLines < shared - prefixLines
+    && oldLines[oldLines.length - 1 - suffixLines].text === newLines[newLines.length - 1 - suffixLines].text) suffixLines++;
+  for (let index = 0; index < prefixLines; index++) mapLine(map, oldText, newText, oldLines[index], newLines[index]);
+  for (let index = 0; index < suffixLines; index++)
+    mapLine(map, oldText, newText, oldLines[oldLines.length - suffixLines + index], newLines[newLines.length - suffixLines + index]);
+  mapLines(
+    map, oldText, newText,
+    oldLines.slice(prefixLines, oldLines.length - suffixLines),
+    newLines.slice(prefixLines, newLines.length - suffixLines),
+    lineStartAt(oldLines, oldLines.length - suffixLines, oldText.length),
+    lineStartAt(newLines, newLines.length - suffixLines, newText.length),
+  );
+  return map;
+}
+
+function mapLines(
+  map: Int32Array,
+  oldText: string,
+  newText: string,
+  oldLines: Array<{ start: number; text: string }>,
+  newLines: Array<{ start: number; text: string }>,
+  oldEnd: number,
+  newEnd: number,
+): void {
+  if (!oldLines.length || !newLines.length) return;
+  if (oldLines.length <= LINE_LCS_LIMIT && newLines.length <= LINE_LCS_LIMIT) {
+    mapLinesByLcs(map, oldText, newText, oldLines, newLines, oldEnd, newEnd);
+    return;
   }
+  const anchors = uniqueLineAnchors(oldLines, newLines);
+  if (!anchors.length) {
+    mapBlock(map, oldText, oldLines[0].start, oldEnd, newText, newLines[0].start, newEnd);
+    return;
+  }
+  let oldAt = 0, newAt = 0;
+  for (const [oldIndex, newIndex] of anchors) {
+    mapLines(
+      map, oldText, newText,
+      oldLines.slice(oldAt, oldIndex), newLines.slice(newAt, newIndex),
+      lineStartAt(oldLines, oldIndex, oldEnd), lineStartAt(newLines, newIndex, newEnd),
+    );
+    mapLine(map, oldText, newText, oldLines[oldIndex], newLines[newIndex]);
+    oldAt = oldIndex + 1;
+    newAt = newIndex + 1;
+  }
+  mapLines(map, oldText, newText, oldLines.slice(oldAt), newLines.slice(newAt), oldEnd, newEnd);
+}
+
+function mapLinesByLcs(
+  map: Int32Array,
+  oldText: string,
+  newText: string,
+  oldLines: Array<{ start: number; text: string }>,
+  newLines: Array<{ start: number; text: string }>,
+  oldEnd: number,
+  newEnd: number,
+): void {
   const rows = oldLines.length, columns = newLines.length;
   const table = new Uint16Array((rows + 1) * (columns + 1));
   for (let i = rows - 1; i >= 0; i--) {
@@ -73,19 +157,16 @@ function buildCharMap(oldText: string, newText: string): Int32Array {
   let i = 0, j = 0;
   let blockOldStart = 0, blockNewStart = 0;
   const flushBlock = (oldLineIndex: number, newLineIndex: number) => {
-    const oldFrom = oldLines[blockOldStart]?.start ?? oldText.length;
-    const oldTo = oldLineIndex < oldLines.length ? oldLines[oldLineIndex].start : oldText.length;
-    const newFrom = newLines[blockNewStart]?.start ?? newText.length;
-    const newTo = newLineIndex < newLines.length ? newLines[newLineIndex].start : newText.length;
+    const oldFrom = lineStartAt(oldLines, blockOldStart, oldEnd);
+    const oldTo = lineStartAt(oldLines, oldLineIndex, oldEnd);
+    const newFrom = lineStartAt(newLines, blockNewStart, newEnd);
+    const newTo = lineStartAt(newLines, newLineIndex, newEnd);
     if (oldFrom !== oldTo || newFrom !== newTo) mapBlock(map, oldText, oldFrom, oldTo, newText, newFrom, newTo);
   };
   while (i < rows && j < columns) {
     if (oldLines[i].text === newLines[j].text) {
       flushBlock(i, j);
-      const from = oldLines[i].start, to = newLines[j].start;
-      for (let offset = 0; offset < oldLines[i].text.length; offset++) map[from + offset] = to + offset;
-      if (oldText[from + oldLines[i].text.length] === '\n' && newText[to + newLines[j].text.length] === '\n')
-        map[from + oldLines[i].text.length] = to + newLines[j].text.length;
+      mapLine(map, oldText, newText, oldLines[i], newLines[j]);
       i++; j++;
       blockOldStart = i; blockNewStart = j;
       continue;
@@ -94,11 +175,49 @@ function buildCharMap(oldText: string, newText: string): Int32Array {
     else j++;
   }
   flushBlock(rows, columns);
-  return map;
+}
+
+function uniqueLineAnchors(
+  oldLines: Array<{ start: number; text: string }>,
+  newLines: Array<{ start: number; text: string }>,
+): Array<[number, number]> {
+  const oldCount = new Map<string, number>(), newCount = new Map<string, number>();
+  for (const line of oldLines) oldCount.set(line.text, (oldCount.get(line.text) ?? 0) + 1);
+  for (const line of newLines) newCount.set(line.text, (newCount.get(line.text) ?? 0) + 1);
+  const newAt = new Map<string, number>();
+  for (let index = 0; index < newLines.length; index++) {
+    const text = newLines[index].text;
+    if (newCount.get(text) === 1) newAt.set(text, index);
+  }
+  const pairs: Array<[number, number]> = [];
+  for (let index = 0; index < oldLines.length; index++) {
+    const text = oldLines[index].text;
+    if (oldCount.get(text) !== 1) continue;
+    const at = newAt.get(text);
+    if (at !== undefined) pairs.push([index, at]);
+  }
+  const pileTops: number[] = [];
+  const previous = new Int32Array(pairs.length).fill(-1);
+  for (let index = 0; index < pairs.length; index++) {
+    const value = pairs[index][1];
+    let low = 0, high = pileTops.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (pairs[pileTops[mid]][1] < value) low = mid + 1;
+      else high = mid;
+    }
+    if (low > 0) previous[index] = pileTops[low - 1];
+    if (low === pileTops.length) pileTops.push(index);
+    else pileTops[low] = index;
+  }
+  const anchors: Array<[number, number]> = [];
+  for (let at = pileTops.length ? pileTops[pileTops.length - 1] : -1; at >= 0; at = previous[at]) anchors.push(pairs[at]);
+  return anchors.reverse();
 }
 
 function mapBlock(map: Int32Array, oldText: string, oldFrom: number, oldTo: number, newText: string, newFrom: number, newTo: number): void {
   const oldBlock = oldText.slice(oldFrom, oldTo), newBlock = newText.slice(newFrom, newTo);
+  if (!oldBlock.length || !newBlock.length) return;
   const limit = Math.min(oldBlock.length, newBlock.length);
   let prefix = 0;
   while (prefix < limit && oldBlock[prefix] === newBlock[prefix]) prefix++;

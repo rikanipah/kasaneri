@@ -25,7 +25,7 @@ export function migrateMemoryPrerequisites(repository:Repository):void{
     WHERE r.kind='memory' AND o.mode='ignore'
   `).all() as unknown as Dependency[];
   const remove=repository.query("DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=? AND mode='ignore'");
-  const ignore=repository.query("INSERT OR IGNORE INTO card_dependency_overrides VALUES(?,?,'ignore')");
+  const ignore=repository.query("INSERT OR IGNORE INTO card_dependency_overrides(prerequisite_id,dependent_id,mode) VALUES(?,?,'ignore')");
   for(const {prerequisiteId,dependentId} of ignored)remove.run(dependentId,prerequisiteId);
   for(const {prerequisiteId,dependentId} of ignored)ignore.run(prerequisiteId,dependentId);
 

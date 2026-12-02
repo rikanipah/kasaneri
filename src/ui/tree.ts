@@ -9,10 +9,18 @@ export interface TreeActions {
   select:(node:TreeNode)=>void;
   context:(node:TreeNode|null,event:MouseEvent)=>void;
   move:(nodes:TreeNode[],parentId:string|null,peerId?:string,allowCardParent?:boolean,afterPeer?:boolean)=>void;
+  moveAsParent:(nodes:TreeNode[],target:TreeNode)=>void;
   rename:(node:TreeNode)=>void;
   deselect?:()=>void;
+  dropOutside?:(ids:string[],x:number,y:number)=>boolean;
 }
 
+export interface DirectoryTreeOptions {
+  request?:(action:string,payload:any)=>Promise<any>;
+  open?:(node:TreeNode)=>void;
+  selectionChanged?:()=>void;
+  parentFor?:(node:TreeNode)=>string|null;
+}
 export class DirectoryTree {
   private cache=new Map<string,Branch>();
   private expanded=new Set<string>();
@@ -24,11 +32,11 @@ export class DirectoryTree {
   private dragged:TreeNode[]=[];
   private pointer:{x:number;y:number;node:TreeNode;dragging:boolean;pointerId:number}|null=null;
   private rendered=new Map<string,{element:HTMLElement;signature:string}>();
+  private countsMode: "fsrs" | "reading" = "fsrs";
   private counts:Record<string,FolderCounts>={};
-  private topSticky=document.createElement('div');
-  private bottomSticky=document.createElement('div');
-  private indexByNode=new Map<string,number>();
-  private branchEnds=new Map<string,number>();
+  private maxRowWidth=0;
+  private titleWidths=new Map<string,number>();
+  private measureContext:CanvasRenderingContext2D|null=null;
   private types:TreeType[]=[];
   private sort:TreeSort='position';
   private generation=0;
@@ -38,24 +46,11 @@ export class DirectoryTree {
   readonly rowHeight=28;
   readonly nodes=new Map<string,TreeNode>();
 
-  constructor(readonly host:HTMLElement,readonly actions:TreeActions,private readonly expandButton:HTMLButtonElement){
+  constructor(readonly host:HTMLElement,readonly actions:TreeActions,private readonly expandButton:HTMLButtonElement,private readonly options:DirectoryTreeOptions={}){
     this.spacer=document.createElement('div');this.spacer.className='tree-spacer';
     this.layer=document.createElement('div');this.layer.className='tree-layer';
     host.append(this.spacer,this.layer);
-    this.topSticky.className='tree-sticky tree-sticky-top';this.bottomSticky.className='tree-sticky tree-sticky-bottom';
-    host.parentElement!.append(this.topSticky,this.bottomSticky);
-    const scrollFromSticky=(event:WheelEvent)=>{
-      if(event.ctrlKey||!event.deltaY)return;
-      const unit=event.deltaMode===WheelEvent.DOM_DELTA_LINE?this.rowHeight:
-        event.deltaMode===WheelEvent.DOM_DELTA_PAGE?host.clientHeight:1;
-      event.preventDefault();
-      host.scrollTop+=event.deltaY*unit;
-    };
-    this.topSticky.addEventListener('wheel',scrollFromSticky,{passive:false});
-    this.bottomSticky.addEventListener('wheel',scrollFromSticky,{passive:false});
-    host.addEventListener('scroll',()=>{
-      if(!this.pendingFrame)this.pendingFrame=requestAnimationFrame(()=>{this.pendingFrame=0;this.render();});
-    });
+    host.addEventListener('scroll',()=>this.scheduleRender());
     host.addEventListener('click',event=>{
       if((event.target as HTMLElement).closest('.tree-row'))return;
       this.clearSelection();
@@ -68,8 +63,6 @@ export class DirectoryTree {
       if(node)this.rowClick(node,event);
     };
     this.layer.addEventListener('click',clickRow);
-    this.topSticky.addEventListener('click',clickRow);
-    this.bottomSticky.addEventListener('click',clickRow);
     host.oncontextmenu=event=>{
       if((event.target as HTMLElement).closest('.tree-row'))return;
       event.preventDefault();actions.context(null,event);
@@ -77,9 +70,15 @@ export class DirectoryTree {
     document.addEventListener('pointermove',event=>this.dragMove(event));
     document.addEventListener('pointerup',event=>this.dragEnd(event));
     document.addEventListener('pointercancel',()=>this.dragCancel());
-    new ResizeObserver(()=>this.render()).observe(host);
+    new ResizeObserver(()=>this.scheduleRender()).observe(host);
   }
 
+  private scheduleRender():void{
+    if(!this.pendingFrame)this.pendingFrame=requestAnimationFrame(()=>{this.pendingFrame=0;this.layout();this.render();});
+  }
+
+  private request<T=any>(action:string,payload:any):Promise<T>{return (this.options.request??window.reading.request)(action,payload);}
+  selectionIds():string[]{return [...this.nodes.keys()].filter(id=>this.selection.includes(id));}
   private key(parentId:string|null):string{return parentId||'$root';}
 
   async initialize():Promise<void>{await this.load(null);this.flatten();}
@@ -104,6 +103,11 @@ export class DirectoryTree {
     return this.flattened.some(({node})=>node!==null&&this.expanded.has(node.id));
   }
   setCounts(counts:Record<string,FolderCounts>):void{this.counts=counts;this.render();}
+  setCountsMode(mode:"fsrs"|"reading"):void{
+    if(this.countsMode===mode)return;
+    this.countsMode=mode;
+    this.render();
+  }
   setSort(sort:TreeSort):void{this.sort=sort;this.flatten();}
   async setTypes(types:TreeType[]):Promise<void>{
     this.types=[...new Set(types.filter(type=>['topic','material','cloze'].includes(type)))];
@@ -136,15 +140,20 @@ export class DirectoryTree {
 
   private async loadAllBranches():Promise<boolean>{
     const generation=this.generation;
-    const branches=await window.reading.request<DirectoryBranch[]>('directoryBranches',{types:this.types});
+    const branches=await this.request<DirectoryBranch[]>('directoryBranches',{types:this.types});
     if(generation!==this.generation)return false;
     this.generation++;
+    const previousNodes=new Map(this.nodes);
     this.cache.clear();
     this.nodes.clear();
     this.cache.set(this.key(null),{items:[],cursor:null,loaded:true,loading:false});
     for(const {parentId,items} of branches){
       this.cache.set(this.key(parentId),{items,cursor:null,loaded:true,loading:false});
-      for(const node of items)this.nodes.set(node.id,node);
+      for(const node of items){
+        const previous=previousNodes.get(node.id);
+        if(previous&&!previous.hasChildren&&node.hasChildren)this.expanded.add(node.id);
+        this.nodes.set(node.id,node);
+      }
     }
     return true;
   }
@@ -154,17 +163,19 @@ export class DirectoryTree {
       this.lastClick={id:'',at:0};
       if(this.selection.extend(this.flattened.flatMap(row=>row.node?[row.node.id]:[]),node.id)){
         this.render();
+        this.options.selectionChanged?.();
         return;
       }
     }
     if(event.ctrlKey||event.metaKey){
-      this.lastClick={id:'',at:0};this.selection.toggle(node.id);this.render();return;
+      this.lastClick={id:'',at:0};this.selection.toggle(node.id);this.render();this.options.selectionChanged?.();return;
     }
     const now=Date.now();
     const sameRow=this.lastClick.id===node.id&&now-this.lastClick.at<DirectoryTree.doubleClickDelay;
     this.lastClick={id:node.id,at:now};
     const twice=sameRow&&event.detail>=2&&event.detail%2===0;
     if(!twice){this.focusRow(node);return;}
+    if(this.options.open){this.options.open(node);return;}
     if(this.lastToggle.id===node.id&&now-this.lastToggle.at<250)return;
     this.lastToggle={id:node.id,at:now};
     if(node.kind==='folder'||node.hasChildren)void this.toggle(node);
@@ -186,7 +197,7 @@ export class DirectoryTree {
       const merged=new Map((more?branch.items:[]).map(node=>[node.id,node]));
       let cursor=more?branch.cursor:null;
       do{
-        const page:ChildrenPage=await window.reading.request('children',{parentId,cursor,limit:250,types:this.types});
+        const page:ChildrenPage=await this.request('children',{parentId,cursor,limit:250,types:this.types});
         if(generation!==this.generation)return;
         for(const node of page.items)merged.set(node.id,node);
         cursor=page.cursor;
@@ -213,6 +224,8 @@ export class DirectoryTree {
       if(node)branches.add(node.parentId);
     }
     for(const parentId of branches){
+      const cachedParent=typeof parentId==='string'?this.nodes.get(parentId):undefined;
+      if(parentId&&cachedParent&&!cachedParent.hasChildren)this.expanded.add(parentId);
       const branch=this.cache.get(this.key(parentId));
       if(branch)branch.loaded=false;
       await this.load(parentId);
@@ -222,7 +235,7 @@ export class DirectoryTree {
 
   async reveal(id:string):Promise<void>{
     const generation=this.generation;
-    const path=await window.reading.request<TreeNode[]>('directoryPath',{id,types:this.types});
+    const path=await this.request<TreeNode[]>('directoryPath',{id,types:this.types});
     if(generation!==this.generation)return;
     let parentId:string|null=null;
     for(const node of path){
@@ -245,6 +258,8 @@ export class DirectoryTree {
       const centered=rowTop-this.host.clientHeight/2+this.rowHeight/2;
       const max=Math.max(0,this.host.scrollHeight-this.host.clientHeight);
       this.host.scrollTop=Math.max(0,Math.min(centered,max));
+      const maxLeft=Math.max(0,this.host.scrollWidth-this.host.clientWidth);
+      this.host.scrollLeft=Math.max(0,Math.min(this.flattened[at].depth*20,maxLeft));
       this.render();
       requestAnimationFrame(()=>this.render());
     }
@@ -256,26 +271,50 @@ export class DirectoryTree {
     this.flatten();
   }
 
+  private measureTitle(text:string):number{
+    const cached=this.titleWidths.get(text);
+    if(cached!==undefined)return cached;
+    this.measureContext??=document.createElement('canvas').getContext('2d');
+    const ctx=this.measureContext;
+    if(!ctx)return text.length*14;
+    ctx.font='600 14px Inter,"Microsoft YaHei UI","Noto Sans CJK SC",sans-serif';
+    const width=Math.ceil(ctx.measureText(text).width);
+    this.titleWidths.set(text,width);
+    return width;
+  }
+
   private flatten():void{
     const result:Row[]=[];
-    this.indexByNode.clear();this.branchEnds.clear();
+
     const branchRows=(id:string|null)=>sortTreeRows(this.cache.get(this.key(id))?.items??[],this.sort,id===null?'folder:unfiled':null);
     const stack=[{parentId:null as string|null,depth:0,ancestors:[] as boolean[],index:0,items:branchRows(null)}];
     while(stack.length){
       const frame=stack[stack.length-1],branch=this.cache.get(this.key(frame.parentId)),items=frame.items;
-      if(frame.index>=items.length){
-
-        if(frame.parentId)this.branchEnds.set(frame.parentId,result.length);stack.pop();continue;
-      }
+      if(frame.index>=items.length){stack.pop();continue;}
       const node=items[frame.index++],last=frame.index===items.length&&!branch?.cursor;
-      this.indexByNode.set(node.id,result.length);result.push({node,parentId:frame.parentId,depth:frame.depth,last,ancestors:frame.ancestors});
+      result.push({node,parentId:frame.parentId,depth:frame.depth,last,ancestors:frame.ancestors});
       if(node.kind!=='folder'&&!node.hasChildren)this.expanded.delete(node.id);
       if(this.expanded.has(node.id))stack.push({parentId:node.id,depth:frame.depth+1,ancestors:[...frame.ancestors,last],index:0,items:branchRows(node.id)});
     }
     this.flattened=result;
-    updateTreeToggle(this.expandButton,!!this.host.closest('details')?.open&&this.hasExpandedBranches());
+    updateTreeToggle(this.expandButton,(this.host.closest('details')?.open??true)&&this.hasExpandedBranches());
+    this.maxRowWidth=0;
+    for(const row of result){
+      if(!row.node)continue;
+      const titleWidth=Math.min(420,Math.max(200,this.measureTitle(row.node.title)));
+      const countsWidth=row.node.kind==='folder'?48:0;
+      this.maxRowWidth=Math.max(this.maxRowWidth,row.depth*20+titleWidth+52+countsWidth);
+    }
     this.spacer.style.height=(result.length*this.rowHeight)+'px';
+    this.layout();
     this.render();
+  }
+
+  private layout():void{
+    const viewportWidth=Math.max(0,this.host.clientWidth-16);
+    const width=Math.max(viewportWidth,this.maxRowWidth);
+    this.spacer.style.width=width+'px';
+    this.layer.style.width=width+'px';
   }
 
   private render():void{
@@ -287,7 +326,7 @@ export class DirectoryTree {
       const key=row.node?'node:'+row.node.id:'more:'+row.parentId;
       const selected=!!row.node&&this.selection.includes(row.node.id);
       const signature=JSON.stringify([index,row.depth,row.last,row.ancestors,row.parentId,row.node?.title,row.node?.kind,
-        row.node?.hasChildren,row.node?.sourceId,row.node?.parentId,this.expanded.has(row.node?.id||''),row.node?.kind==='folder'?this.counts[row.node.id]:null]);
+        row.node?.hasChildren,row.node?.sourceId,row.node?.parentId,this.expanded.has(row.node?.id||''),row.node?.kind==='folder'?[this.countsMode,this.counts[row.node.id]]:null]);
       keep.add(key);
       const previous=this.rendered.get(key);
       if(previous?.signature===signature){
@@ -335,6 +374,19 @@ export class DirectoryTree {
       badge.setAttribute('aria-hidden','true');
       const text=document.createElement('span');text.className='tree-name';text.textContent=node.title;
       label.append(badge,text);
+      if(node.kind==='folder'){
+        const counts=this.counts[node.id]??{new:0,learning:0,review:0,readingDue:0};
+        const group=document.createElement('span');group.className='folder-counts';
+        const reading=this.countsMode==='reading';
+        group.setAttribute('aria-label',reading?t('待办可出 {0}',counts.readingDue):
+          t('新卡 {0}，学习中 {1}，到期复习 {2}',counts.new,counts.learning,counts.review));
+        const entries=reading?[['reading',counts.readingDue]] as const:
+          [['new',counts.new],['learning',counts.learning],['review',counts.review]] as const;
+        for(const [name,value] of entries){
+          const item=document.createElement('span');item.className='count-'+name+(value===0?' is-zero':'');item.textContent=String(value);group.append(item);
+        }
+        label.append(group);
+      }
       label.onkeydown=event=>{
         if(event.key==='ArrowRight'&&expandable&&!this.expanded.has(node.id))void this.toggle(node);
         if(event.key==='ArrowLeft'&&this.expanded.has(node.id))void this.toggle(node);
@@ -342,14 +394,6 @@ export class DirectoryTree {
       this.bindDragSource(element,node);
       element.oncontextmenu=event=>{event.preventDefault();event.stopPropagation();this.actions.context(node,event);};
       element.append(toggle,label);
-      if(node.kind==='folder'){
-        const counts=this.counts[node.id]||{new:0,learning:0,review:0};
-        const group=document.createElement('span');group.className='folder-counts';group.setAttribute('aria-label',t('新卡 {0}，学习中 {1}，到期复习 {2}',counts.new,counts.learning,counts.review));
-        for(const [name,value] of [['new',counts.new],['learning',counts.learning],['review',counts.review]] as const){
-          const badge=document.createElement('span');badge.className='count-'+name+(value===0?' is-zero':'');badge.textContent=String(value);group.append(badge);
-        }
-        element.append(group);
-      }
       elements.push(element);
     }
     for(const [key,record] of this.rendered)if(!keep.has(key)){
@@ -362,7 +406,6 @@ export class DirectoryTree {
       if(element===reference)reference=reference.nextSibling;
       else this.layer.insertBefore(element,reference);
     }
-    this.renderSticky();
   }
   private bindDragSource(row:HTMLElement,node:TreeNode):void{
     row.addEventListener('pointerdown',event=>{
@@ -394,8 +437,13 @@ export class DirectoryTree {
     const drop=this.dropAt(event.clientX,event.clientY);
     const nodes=this.dragged;
     this.dragged=[];
-    if(!drop||!nodes.length)return;
-    this.actions.move(nodes,drop.parentId,drop.peerId,drop.allowCardParent,drop.after);
+    if(!drop||!nodes.length){
+      const cards=nodes.filter(node=>node.kind!=='folder').map(node=>node.id);
+      if(cards.length)this.actions.dropOutside?.(cards,event.clientX,event.clientY);
+      return;
+    }
+    if(drop.zone==='parent'&&drop.target)this.actions.moveAsParent(nodes,drop.target);
+    else this.actions.move(nodes,drop.parentId,drop.peerId,drop.allowCardParent,drop.after);
   }
 
   private dragCancel():void{
@@ -405,22 +453,42 @@ export class DirectoryTree {
     document.body.classList.remove('is-dragging-tree');
   }
 
-  private dropTargetAt(x:number,y:number):{parentId:string|null;peerId?:string;after:boolean;allowCardParent:boolean;row?:HTMLElement}|null{
+  private dropTargetAt(x:number,y:number):{zone:'parent'|'sibling'|'child';target:TreeNode;parentId:string|null;peerId?:string;after:boolean;allowCardParent:boolean;row?:HTMLElement}|null{
     const element=document.elementFromPoint(x,y) as HTMLElement|null;
     const row=element?.closest('.tree-row') as HTMLElement|null;
-    if(!row||!row.dataset.id)return null;
+    if(!row||!row.dataset.id||!this.host.contains(row))return null;
     const target=this.nodes.get(row.dataset.id);
     if(!target)return null;
     if(!this.dragged.length||this.dragged.some(node=>node.id===target.id))return null;
+    if(this.isDraggedBranch(target))return null;
     const folder=target.kind==='folder';
     const bounds=row.getBoundingClientRect();
-    const offset=(y-bounds.top)/bounds.height;
-    const sameGroup=this.dragged.every(node=>(node.kind==='folder')===folder);
-    if(this.sort==='position'&&sameGroup&&(offset<.25||offset>.75))
-      return {parentId:target.parentId,peerId:target.id,after:offset>.75,allowCardParent:false};
-    if(folder||this.dragged.every(node=>node.kind!=='folder'))
-      return {parentId:target.id,after:false,allowCardParent:!folder,row};
-    return null;
+    const offset=bounds.height?(y-bounds.top)/bounds.height:.5;
+    let zone:'parent'|'sibling'|'child'=offset<.25?'parent':offset>.75?'child':'sibling';
+    if(zone==='parent'&&(this.dragged.length!==1||(folder&&this.dragged[0].kind!=='folder')))zone='sibling';
+    if(zone==='sibling'){
+      const parent=target.parentId?this.nodes.get(target.parentId):null;
+      if(parent&&parent.kind!=='folder'&&this.dragged.some(node=>node.kind==='folder'))return null;
+      return this.sort==='position'
+        ?{zone,target,parentId:target.parentId,peerId:target.id,after:false,allowCardParent:false,row}
+        :{zone,target,parentId:target.parentId,after:false,allowCardParent:false,row};
+    }
+    if(zone==='child'){
+      if(!folder&&this.dragged.some(node=>node.kind==='folder'))return null;
+      return {zone,target,parentId:target.id,after:false,allowCardParent:!folder,row};
+    }
+    return {zone,target,parentId:target.parentId,peerId:target.id,after:false,allowCardParent:false,row};
+  }
+
+  private isDraggedBranch(target:TreeNode):boolean{
+    const ids=new Set(this.dragged.map(node=>node.id));
+    let cursor:TreeNode|undefined=target;
+    while(cursor){
+      if(ids.has(cursor.id))return true;
+      const parentId:string|null=this.options.parentFor?this.options.parentFor(cursor):cursor.parentId;
+      cursor=parentId?this.nodes.get(parentId):undefined;
+    }
+    return false;
   }
 
   private paintDropTarget(x:number,y:number):void{
@@ -431,22 +499,17 @@ export class DirectoryTree {
         this.host.classList.add('drop-root');
       return;
     }
-    const row=drop.row??this.rowElement(drop.peerId);
+    const row=drop.row;
     if(!row)return;
-    row.classList.add(drop.peerId?(drop.after?'is-list-drop-target':'is-before-drop-target'):'is-drop-target');
+    row.classList.add(drop.zone==='parent'?'is-before-drop-target':drop.zone==='child'?'is-list-drop-target':'is-drop-target');
   }
 
-  private dropAt(x:number,y:number):{parentId:string|null;peerId?:string;after:boolean;allowCardParent:boolean}|null{
+  private dropAt(x:number,y:number):{zone:'parent'|'sibling'|'child';target?:TreeNode;parentId:string|null;peerId?:string;after:boolean;allowCardParent:boolean}|null{
     const drop=this.dropTargetAt(x,y);
     if(drop)return drop;
     if(this.dragged.length&&this.dragged.every(node=>node.kind==='folder')&&this.overHost(x,y))
-      return {parentId:null,after:false,allowCardParent:false};
+      return {zone:'sibling',parentId:null,after:false,allowCardParent:false};
     return null;
-  }
-
-  private rowElement(id:string|undefined):HTMLElement|null{
-    if(!id)return null;
-    return this.layer.querySelector<HTMLElement>(`.tree-row[data-id="${id}"]`);
   }
 
   private overHost(x:number,y:number):boolean{
@@ -456,99 +519,8 @@ export class DirectoryTree {
 
   private clearDropPaint():void{
     this.host.classList.remove('drop-root');
-    for(const row of Array.from(this.layer.querySelectorAll('.is-drop-target,.is-before-drop-target,.is-list-drop-target')))
+    for(const row of Array.from(this.layer.querySelectorAll<HTMLElement>('.is-drop-target,.is-before-drop-target,.is-list-drop-target')))
       row.classList.remove('is-drop-target','is-before-drop-target','is-list-drop-target');
   }
 
-  private rootIndex(index:number):number{
-    let parent=this.flattened[index].parentId;
-    while(parent){
-      const parentIndex=this.indexByNode.get(parent);
-      if(parentIndex===undefined)break;
-      index=parentIndex;
-      parent=this.flattened[index].parentId;
-    }
-    return index;
-  }
-
-  private renderSticky():void{
-    if(!this.host.clientHeight||!this.flattened.length){
-      this.topSticky.replaceChildren();this.bottomSticky.replaceChildren();
-      return;
-    }
-    const last=Math.min(this.flattened.length-1,
-      Math.ceil((this.host.scrollTop+this.host.clientHeight)/this.rowHeight)-1);
-    const branchIndex=this.rootIndex(last);
-    const branch=this.flattened[branchIndex].node;
-    const below:number[]=[];
-    for(let index=(branch&&this.branchEnds.get(branch.id))??(last+1);index<this.flattened.length;){
-      const node=this.flattened[index].node;
-      if(node?.kind==='folder'){
-        below.push(index);
-        break;
-      }
-      index=(node&&this.branchEnds.get(node.id))??(index+1);
-    }
-    this.renderStickyRows(this.topSticky,this.topAncestorIndices(below.length),'top');
-    this.renderStickyRows(this.bottomSticky,below,'bottom');
-  }
-
-  private topAncestorIndices(bottomRows:number):number[]{
-    const {scrollTop,clientHeight}=this.host;
-    const limit=Math.floor(clientHeight/this.rowHeight)-bottomRows-1;
-    const ancestors:number[]=[];
-    let parentId:string|null=null;
-    for(let depth=0;depth<limit;depth++){
-      const slot=scrollTop+depth*this.rowHeight;
-      let index=Math.floor(slot/this.rowHeight);
-      let row=this.flattened[index];
-      while(row&&row.depth>depth){
-        const parentIndex=row.parentId?this.indexByNode.get(row.parentId):undefined;
-        if(parentIndex===undefined)break;
-        index=parentIndex;row=this.flattened[index];
-      }
-      if(!row?.node||row.depth!==depth||row.parentId!==parentId||index*this.rowHeight>=slot)break;
-      const end=this.branchEnds.get(row.node.id);
-      if(end===undefined||end*this.rowHeight<=slot+this.rowHeight)break;
-      ancestors.push(index);parentId=row.node.id;
-    }
-    return ancestors;
-  }
-
-  private renderStickyRows(container:HTMLElement,indices:number[],side:'top'|'bottom'):void{
-    const previous=new Map(Array.from(container.children,child=>{
-      const row=child as HTMLElement;
-      return [row.dataset.id!,row] as const;
-    }));
-    let next=container.firstElementChild;
-    for(const index of indices){
-      const row=this.flattened[index],node=row.node!;
-      const signature=JSON.stringify([row.depth,node.title,node.kind,node.parentId,this.expanded.has(node.id),this.counts[node.id]]);
-      const existing=previous.get(node.id);
-      const element=existing?.dataset.stickySignature===signature?existing:this.stickyRow(index,side);
-      element.dataset.stickySignature=signature;
-      element.classList.toggle('is-active',this.selection.includes(node.id));
-      element.style.paddingLeft=Math.min(row.depth*20+3,Math.max(3,this.host.clientWidth-105))+'px';
-      if(element===next)next=element.nextElementSibling;
-      else container.insertBefore(element,next);
-      if(existing===element)previous.delete(node.id);
-    }
-    for(const element of previous.values())element.remove();
-  }
-  private stickyRow(index:number,side:'top'|'bottom'){
-    const row=this.flattened[index],node=row.node!,element=document.createElement('div');
-    element.className='tree-row sticky-row'+(this.selection.includes(node.id)?' is-active':'');
-    element.dataset.id=node.id;element.dataset.kind=node.kind;element.dataset.side=side;
-    const open=this.expanded.has(node.id);
-    const toggle=document.createElement('button');toggle.className='tree-toggle';toggle.textContent=open?'−':'+';
-    toggle.setAttribute('aria-label',t('收展 {0}',node.title));toggle.setAttribute('aria-expanded',String(open));
-    toggle.onclick=event=>{event.stopPropagation();void this.toggle(node);};
-    const label=document.createElement('button');label.className='tree-label';label.title=node.title;
-    const badge=document.createElement('span');badge.className='tree-type tree-type-'+node.kind;if(node.kind==='folder')setIcon(badge,'folder');else badge.textContent=node.kind==='cloze'?'L':'T';
-    const text=document.createElement('span');text.className='tree-name';text.textContent=node.title;label.append(badge,text);
-    this.bindDragSource(element,node);
-    element.append(toggle,label);
-    if(node.kind==='folder'){const group=document.createElement('span');group.className='folder-counts';const counts=this.counts[node.id]||{new:0,learning:0,review:0};for(const key of ['new','learning','review'] as const){const count=document.createElement('span');count.className='count-'+key+(counts[key]===0?' is-zero':'');count.textContent=String(counts[key]);group.append(count);}element.append(group);}
-    element.oncontextmenu=event=>{event.preventDefault();this.actions.context(node,event);};return element;
-  }
 }

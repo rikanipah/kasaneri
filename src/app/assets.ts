@@ -3,6 +3,9 @@ import {createReadStream,existsSync} from 'node:fs';
 import {mkdir,mkdtemp,rm,stat,writeFile} from 'node:fs/promises';
 import {basename,dirname,join,resolve} from 'node:path';
 import {Readable} from 'node:stream';
+import sharp from 'sharp';
+import {ProxyAgent,fetch as proxyFetch} from 'undici';
+import {webImageUrl} from '../core/web-image';
 import type {Asset} from '../core/model';
 
 type RequestDatabase=<T>(action:string,payload:unknown)=>Promise<T>;
@@ -25,6 +28,61 @@ export async function importAttachments(dataDir:string,files:IncomingAttachment[
     }
   }
   return imported;
+}
+
+const maxWebImageBytes=20*1024*1024;
+let webImageProxy:ProxyAgent|undefined;
+
+function fetchWebImage(url:URL,options:Parameters<typeof proxyFetch>[1]){
+  const proxy=process.env.KASANERI_WEB_IMAGE_PROXY;
+  if(!proxy)return proxyFetch(url,options);
+  webImageProxy??=new ProxyAgent(proxy);
+  return proxyFetch(url,{...options,dispatcher:webImageProxy});
+}
+
+export async function readWebImage(source:unknown):Promise<IncomingAttachment>{
+  try{
+    if(typeof source!=='string')throw Error();
+    let bytes:Buffer;
+    if(source.startsWith('data:')){
+      if(source.length>Math.ceil(maxWebImageBytes/3)*4+64)throw Error();
+      const match=/^data:image\/(?:png|jpeg|webp|gif|avif);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(source);
+      if(!match)throw Error();
+      bytes=Buffer.from(match[1],'base64');
+    }else{
+      if(source.length>16384)throw Error();
+      const url=webImageUrl(source);
+      if(!url)throw Error();
+      const response=await fetchWebImage(url,{redirect:'error',credentials:'omit',headers:{'User-Agent':'Kasaneri (desktop image attachment)'},signal:AbortSignal.timeout(15000)});
+      if(!response.body)throw Error();
+      if(!response.ok||!/^image\//i.test(response.headers.get('content-type')||'')||
+        Number(response.headers.get('content-length'))>maxWebImageBytes){
+        await response.body.cancel();
+        throw Error();
+      }
+      const chunks:Uint8Array[]=[];
+      let size=0;
+      for await(const chunk of Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0])){
+        size+=chunk.length;
+        if(size>maxWebImageBytes)throw Error();
+        chunks.push(chunk);
+      }
+      bytes=Buffer.concat(chunks,size);
+    }
+    if(!bytes.length||bytes.length>maxWebImageBytes)throw Error();
+    const image=sharp(bytes,{limitInputPixels:40_000_000});
+    const {format}=await image.metadata();
+    if(format==='svg'&&typeof source==='string'&&webImageUrl(source)?.hostname.endsWith('.wikimedia.org')){
+      const png=await image.resize(2048,2048,{fit:'inside',withoutEnlargement:true}).png().toBuffer();
+      if(png.length>maxWebImageBytes)throw Error();
+      return {name:'web-image.png',bytes:png};
+    }
+    const extension=format==='heif'?'avif':format;
+    if(!extension||!['png','jpeg','webp','gif','avif'].includes(extension))throw Error();
+    return {name:'web-image.'+extension,bytes};
+  }catch{
+    throw Error(t('无法读取网页图片，请下载后拖入或复制图片后粘贴。'));
+  }
 }
 
 export function assetHandler(libraryDir:string,call:RequestDatabase){

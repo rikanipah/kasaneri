@@ -1,13 +1,13 @@
 import { t } from '../core/i18n';
 import {createHash,randomUUID} from 'node:crypto';
 import type {Repository} from '../data/database';
-import {dayStartMs} from '../study/quota';
+import {nextDayStartMs} from '../core/study-day';
 import type {SyncOp} from './engine';
 
 export const studyChangeSession='sync-schedule-v1';
 export const studyChangePrefix='schedule:';
 type Reading={enabled:number;due_at:number;interval_ms:number;reps:number;last_read_at:number|null};
-type Review={enabled:number;due_at:number;stage:number;state:string;algorithm_version:string};
+type Review={enabled:number;due_at:number;stage:number;state:string;algorithm_version:string;day_learning?:number};
 export type Schedule={reading:Reading;review:Review|null;leech:boolean;hold?:boolean;buried?:boolean};
 type UndoTarget={id:string;kind:'fsrs'|'reading';at:number};
 type Change={action:'queue'|'undo'|'snapshot'|'tags';target?:UndoTarget};
@@ -16,22 +16,35 @@ export function readSchedule(db:Repository,id:string):Schedule|null{
   const reading=db.query(`SELECT enabled,due_at,interval_ms,reps,last_read_at FROM reading_state
     WHERE node_id=?`).get(id) as Reading|undefined;
   if(!reading)return null;
-  const review=db.query('SELECT enabled,due_at,stage,state,algorithm_version FROM review_cards WHERE node_id=?').get(id) as Review|undefined;
+  const review=db.query('SELECT enabled,due_at,stage,state,algorithm_version,day_learning FROM review_cards WHERE node_id=?').get(id) as Review|undefined;
   const tag=(name:string)=>!!db.query('SELECT 1 FROM node_tags WHERE node_id=? AND tag=?').get(id,name);
   return {reading,review:review??null,leech:tag('leech'),hold:tag('hold'),buried:tag('buried')};
 }
 
 function finite(value:unknown):value is number{return typeof value==='number'&&Number.isFinite(value);}
 export function parseSchedule(text:string):Schedule{
-  const value=JSON.parse(text) as Schedule;
+  return validateSchedule(JSON.parse(text));
+}
+export function validateSchedule(input:unknown):Schedule{
+  const value=input as Schedule;
   const reading=value?.reading,review=value?.review;
   if(!reading||![0,1].includes(reading.enabled)||![reading.due_at,reading.interval_ms,reading.reps].every(finite)||
     !(reading.last_read_at===null||finite(reading.last_read_at))||typeof value.leech!=='boolean'||
     (value.hold!==undefined&&typeof value.hold!=='boolean')||(value.buried!==undefined&&typeof value.buried!=='boolean')||
     (review!==null&&(!review||![0,1].includes(review.enabled)||![0,1,2,3].includes(review.stage)||!finite(review.due_at)||
-      typeof review.state!=='string'||typeof review.algorithm_version!=='string'||!JSON.parse(review.state))))
+      typeof review.state!=='string'||typeof review.algorithm_version!=='string'||!JSON.parse(review.state)||
+      (review.day_learning!==undefined&&![0,1].includes(review.day_learning)))))
     throw Error(t('同步中的排程状态无效。'));
   return value;
+}
+
+export function syncedDayLearning(db:Repository,stage:number,state:{dayLearning?:unknown}|null|undefined,reviewedAt:number,dueAt:number,known?:unknown):number{
+  if(stage!==1&&stage!==3)return 0;
+  if(state?.dayLearning===0||state?.dayLearning===1)return state.dayLearning;
+  if(known===0||known===1)return known;
+  const configured=Number((db.getSetting('studySettings') as {dayStartHour?:number}|null)?.dayStartHour??4);
+  const hour=Number.isFinite(configured)&&configured>=0&&configured<=23?Math.round(configured):4;
+  return Number.isFinite(reviewedAt)&&dueAt>=nextDayStartMs(reviewedAt,hour)?1:0;
 }
 
 export function writeSchedule(db:Repository,id:string,value:Schedule):void{
@@ -42,10 +55,15 @@ export function writeSchedule(db:Repository,id:string,value:Schedule):void{
     const c=value.review;
     let parsed:any=null;try{parsed=JSON.parse(c.state);}catch{}
     const learningStep=Math.max(0,Math.floor(Number(parsed?.learningStep??0)))||0;
-    const refNow=parsed?.lastReviewAt?new Date(parsed.lastReviewAt).getTime():Date.now();
-    const rawHour=Number((db.getSetting('studySettings') as any)?.dayStartHour??4);
-    const hour=Number.isFinite(rawHour)&&rawHour>=0&&rawHour<=23?Math.round(rawHour):4;
-    const dayLearning=(c.stage===1||c.stage===3)&&Number.isFinite(refNow)&&c.due_at>=dayStartMs(refNow,hour)+86400000?1:0;
+    let known:unknown=c.day_learning;
+    if(known===undefined&&(c.stage===1||c.stage===3)&&parsed?.dayLearning!==0&&parsed?.dayLearning!==1){
+      known=db.query('SELECT day_learning FROM review_cards WHERE node_id=? AND stage=? AND state=?')
+        .get(id,c.stage,c.state)?.day_learning;
+    }
+    const savedDue=new Date(parsed?.dueAt??parsed?.due??NaN).getTime();
+    const reviewedAt=parsed?.lastReviewAt?new Date(parsed.lastReviewAt).getTime():Date.now();
+    const dayLearning=syncedDayLearning(db,c.stage,parsed,reviewedAt,
+      Number.isFinite(savedDue)?savedDue:c.due_at,known);
     db.query('UPDATE review_cards SET enabled=?,due_at=?,stage=?,day_learning=?,learning_step=?,state=?,algorithm_version=?,updated_at=?,revision=revision+1 WHERE node_id=?')
       .run(c.enabled,c.due_at,c.stage,dayLearning,learningStep,c.state,c.algorithm_version,Date.now(),id);
   }
@@ -155,7 +173,9 @@ export function applyStudyChange(db:Repository,op:SyncOp,current:Schedule){
     store(db,local);
     return {status:'conflict' as const,local};
   }
-  if(!sameSchedule(current,after)||details.action==='undo')writeSchedule(db,op.nodeId,after);
+  const dayLearning=after.review?.day_learning;
+  if(!sameSchedule(current,after)||details.action==='undo'||
+    (dayLearning!==undefined&&current.review?.day_learning!==dayLearning))writeSchedule(db,op.nodeId,after);
   if(details.target)setUndo(db,op,details.target,true);
   return {status:'applied' as const};
 }

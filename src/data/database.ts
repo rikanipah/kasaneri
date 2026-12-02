@@ -13,7 +13,7 @@ import type { Anchor, Asset, ChildrenPage, CreateInput, DirectedHighlightInput, 
 import type {SettingsConflict,SettingsReceiveResult,SettingsSnapshot} from '../settings/sync';
 import type {StudySettings} from '../settings';
 
-export {metadataColumns} from './repositories/node-repo';
+export {metadataColumns,nodeColumns} from './repositories/node-repo';
 
 export class Repository {
   private readonly sql:SqlCore;
@@ -67,7 +67,7 @@ export class Repository {
   getNode(id: string, includeDeleted=false): Material | null { return this.nodes.getNode(id, includeDeleted); }
   getNodeForEditor(id:string):Material|null { return this.nodes.getNodeForEditor(id); }
   path(id: string): TreeNode[] { return this.nodes.path(id); }
-  setAnchor(input:{id:string;from:number;to:number;sourceId?:string;sourceRevision?:number}):{quote:string;start:number} { return this.nodes.setAnchor(input); }
+  setAnchor(input:{id:string;from:number;to:number;sourceId?:string;sourceRevision?:number;section?: 'question' | 'answer'; directoryScope?: 'parent' | 'child' | 'sibling' }):{quote:string;start:number} { return this.nodes.setAnchor(input); }
   pasteHighlight(input:Parameters<NodeRepository['pasteHighlight']>[0]){return this.nodes.pasteHighlight(input);}
   undoHighlightPaste(input:Parameters<NodeRepository['undoHighlightPaste']>[0]){return this.nodes.undoHighlightPaste(input);}
   anchors(id: string): {id:string;anchor:Anchor}[] { return this.nodes.anchors(id); }
@@ -87,7 +87,7 @@ export class Repository {
   removeSyncedNode(node:Material):void{this.trash.removeSyncedNode(node);}
   remove(id:string,mode?:'single'|'branch'){return this.trash.remove(id,mode);}
 
-  undoCreation(id:string): {parentId:string|null;anchor:Anchor|null} {
+  undoCreation(id:string): {parentId:string|null;removedFromId:string|null;anchor:Anchor|null} {
     return this.transaction(()=>{
       const node=this.getNode(id);
       const operation=this.query('SELECT * FROM creation_undo WHERE node_id=? AND undone_at IS NULL').get(id);
@@ -101,7 +101,7 @@ export class Repository {
       this.query('UPDATE creation_undo SET undone_at=? WHERE node_id=?').run(now,id);
       this.query('UPDATE review_cards SET enabled=0 WHERE node_id=?').run(id);
       this.query('UPDATE reading_state SET enabled=0 WHERE node_id=?').run(id);
-      return {parentId:operation.parent_id===null?null:String(operation.parent_id),anchor:operation.anchor?JSON.parse(String(operation.anchor)):null};
+      return {parentId:operation.parent_id===null?null:String(operation.parent_id),removedFromId:node.parentId,anchor:operation.anchor?JSON.parse(String(operation.anchor)):null};
     });
   }
 
@@ -150,7 +150,7 @@ export class Repository {
   trashUnusedAssets(){ return this.assets.trashUnusedAssets(); }
   trashedAssets(){ return this.assets.trashedAssets(); }
   restoreAsset(id:string){ return this.assets.restoreAsset(id); }
-  purgeTrashedAsset(id:string){ this.assets.purgeTrashedAsset(id); }
+  purgeTrashedAsset(id:string){ return this.assets.purgeTrashedAsset(id); }
 
   info():Record<string,unknown> {
     return {count:this.query('SELECT count(*) AS n FROM nodes WHERE deleted_at IS NULL').get()!.n,

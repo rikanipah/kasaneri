@@ -1,4 +1,4 @@
-import {cpSync,mkdirSync,writeFileSync,readFileSync,renameSync,chmodSync,existsSync,createWriteStream,rmSync} from 'node:fs';
+import {mkdirSync,writeFileSync,readFileSync,renameSync,chmodSync,existsSync,createWriteStream,rmSync} from 'node:fs';
 import {resolve,join,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
@@ -8,6 +8,7 @@ import {pipeline} from 'node:stream/promises';
 import {copyNativeDependencies,pruneForeignPlatforms} from './native-dependencies.mjs';
 import {copyLicenses} from './licenses.mjs';
 import {copyApplication} from './application-files.mjs';
+import {copyTree} from './copy-tree.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 process.chdir(root);
@@ -53,7 +54,7 @@ if(!existsSync(join(unpack,'electron'))){
 }
 
 const output=resolve('release/Kasaneri-Linux');rmSync(output,{recursive:true,force:true});mkdirSync(output,{recursive:true});
-cpSync(unpack,output,{recursive:true});
+copyTree(unpack,output);
 const app=join(output,'resources/app');copyApplication(app);
 copyNativeDependencies(app);
 pruneForeignPlatforms(app,'linux');

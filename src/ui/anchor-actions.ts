@@ -1,10 +1,10 @@
 import { t } from '../core/i18n';
-import { anchorSpans } from '../content/anchors';
+import { anchorSpans, highlightOfKind } from '../content/anchors';
 import { readLegacyDocument } from '../core/attachment-document';
-import type { Anchor, Material, TreeNode } from '../core/model';
+import type { Anchor, Material } from '../core/model';
 import type { Draft } from './draft';
 import {cardChoiceKind,cardChoiceLabel,cardChoiceRow} from './card-choice';
-import { positionMenu as positionContextMenu } from './context-menu';
+import { applyMenuTone, markMenuTones, positionMenu as positionContextMenu, type MenuTone } from './context-menu';
 
 export type AnchorActionsDeps = {
   request: <T = any>(action: string, payload?: unknown) => Promise<T>;
@@ -16,6 +16,7 @@ export type AnchorActionsDeps = {
   editorFor: (section: 'question' | 'answer') => { view: any; sourcePosition: (offset: number) => number } | null;
   forgetDraft: (id: string) => void;
   refreshAnchors: () => Promise<void>;
+  refreshRelations: () => Promise<void>;
   refreshCounts: () => Promise<void>;
   browser: {
     visible: () => boolean;
@@ -30,9 +31,10 @@ export type AnchorActionsDeps = {
     section: 'question' | 'answer',
     from: number,
     to: number,
+    prerequisite?: 'parent' | 'child',
   ) => Promise<void>;
   isDirected: (id: string) => boolean;
-  pickRelatedCard: (draft: Draft, section: 'question' | 'answer', from: number, to: number) => void;
+  pickRelatedCard: (draft: Draft, section: 'question' | 'answer', from: number, to: number, relation: 'parent' | 'sibling' | 'child') => void;
   focusInMemoryTree: (id: string) => void;
 };
 
@@ -51,13 +53,19 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
     reselection = null;
   }
 
-  function menuItem(label: string, action: () => void, container = menuElement(), danger = false): void {
+  function showMenu(menu: HTMLElement, event: MouseEvent): void {
+    markMenuTones(menu);
+    positionContextMenu(menu, event);
+  }
+
+  function menuItem(label: string, action: () => void, container = menuElement(), danger = false, toneLabel = label): void {
     const menu = menuElement();
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = label;
     button.setAttribute('role', 'menuitem');
     button.classList.toggle('danger', danger);
+    applyMenuTone(button, toneLabel);
     button.onmousedown = event => event.preventDefault();
     button.onclick = () => {
       menu.hidden = true;
@@ -66,7 +74,7 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
     container.append(button);
   }
 
-  function menuStep(label: string, run: () => void): void {
+  function menuStep(label: string, run: () => void, tone?: MenuTone): void {
     const menu = menuElement();
     const button = document.createElement('button');
     button.type = 'button';
@@ -74,30 +82,45 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
     button.setAttribute('role', 'menuitem');
     button.onmousedown = event => event.preventDefault();
     button.onclick = run;
+    applyMenuTone(button, label, tone);
     menu.append(button);
   }
 
-  async function showAnchorMenu(event: MouseEvent, ids: string[], section: 'question' | 'answer'): Promise<void> {
+  function showAnchorMenu(event: MouseEvent, ids: string[], section: 'question' | 'answer'): void {
     cancelReselection();
     const draft = deps.current();
     const editor = deps.editorFor(section);
     if (!draft || !editor) return;
-    const selection = editor.view.state.selection.main;
-    const from = editor.sourcePosition(selection.from), to = editor.sourcePosition(selection.to);
     const menu = menuElement();
     const actions = (id: string) => {
       menu.replaceChildren();
       const directed = deps.isDirected(id);
       menuItem(t('重新选择高亮区域'), () => reselectAnchor(draft, section, id, directed));
+      menuStep('转为关联卡片', () => {
+        menu.replaceChildren();
+        for (const [label, relation] of [
+          ['转为关联父卡', 'parent'], ['转为关联同级卡', 'sibling'], ['转为关联子卡', 'child'],
+        ] as const) {
+          menuItem(t(label), () => void deps.enqueue(async () => {
+            if (deps.current() !== draft) return;
+            await deps.save();
+            const changed = await deps.request<boolean>('convertHighlight', {
+              sourceId: draft.note.id, targetId: id, section, revision: draft.note.revision, relation, directed,
+            });
+            if (!changed) return;
+            await Promise.all([deps.refreshAnchors(), deps.refreshRelations(), deps.refreshCounts()]);
+          }), menu, false, label);
+        }
+        showMenu(menu, event);
+      });
       if (!directed) menuItem(t('同步至子卡片'), () => void deps.enqueue(() => syncAnchorToChild(draft, id)));
-      if (to > from) menuStep('新增高亮区', () => void openDirectedMenu(draft, section, from, to, event));
       menuItem(t('在记忆树聚焦'), () => deps.focusInMemoryTree(id));
       menuItem(t('删除高亮'), () => void deps.enqueue(async () => {
         await deps.save();
         await deps.request('removeHighlight', directed ? { id, sourceId: draft.note.id } : { id });
         await deps.refreshAnchors();
       }), menu, true);
-      positionContextMenu(menu, event);
+      showMenu(menu, event);
     };
     const showCardList = (list: string[]) => {
       menu.replaceChildren();
@@ -110,27 +133,11 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
           if (!child || !row.button.isConnected) return;
           row.setKind(cardChoiceKind(child, deps.isDirected(id)));
           row.setLabel(cardChoiceLabel(child));
-          positionContextMenu(menu, event);
+          showMenu(menu, event);
         }).catch(() => {});
       }
-      positionContextMenu(menu, event);
+      showMenu(menu, event);
     };
-    const listInSelection = async (): Promise<string[]> => {
-      try {
-        const anchors = await deps.request<Array<{ id: string; anchor: Anchor }>>('anchors', { id: draft.note.id });
-        const source = section === 'answer' ? draft.answer : draft.content;
-        const inside = anchors.filter(entry => anchorSpans(source, entry.anchor)
-          .some(span => span.start < to && span.end > from)).map(entry => entry.id);
-        return inside.length ? inside : ids;
-      } catch { return ids; }
-    };
-    if (to > from) {
-      menu.replaceChildren();
-      menuStep('选择高亮卡片', () => void listInSelection().then(showCardList));
-      menuStep('新增高亮区', () => void openDirectedMenu(draft, section, from, to, event));
-      positionContextMenu(menu, event);
-      return;
-    }
     if (ids.length === 1) {
       actions(ids[0]);
       return;
@@ -141,13 +148,13 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
   function showNewCardMenu(draft: Draft, section: 'question' | 'answer', from: number, to: number, event: MouseEvent): void {
     const menu = menuElement();
     menu.replaceChildren();
-    menuStep('新建父卡片', () => showNewCardTypeMenu('parent', draft, section, from, to));
-    menuStep('新建同级卡片', () => showNewCardTypeMenu('sibling', draft, section, from, to));
-    menuStep('新建子卡片', () => showNewCardTypeMenu('child', draft, section, from, to));
-    positionContextMenu(menu, event);
+    menuStep('新建父卡片', () => showNewCardTypeMenu('parent', draft, section, from, to, event));
+    menuStep('新建同级卡片', () => showNewCardTypeMenu('sibling', draft, section, from, to, event));
+    menuStep('新建子卡片', () => showNewCardTypeMenu('child', draft, section, from, to, event));
+    showMenu(menu, event);
   }
 
-  function showNewCardTypeMenu(relation: 'parent' | 'sibling' | 'child', draft: Draft, section: 'question' | 'answer', from: number, to: number): void {
+  function showNewCardTypeMenu(relation: 'parent' | 'sibling' | 'child', draft: Draft, section: 'question' | 'answer', from: number, to: number, event: MouseEvent): void {
     const menu = menuElement();
     menu.replaceChildren();
     for (const [label, kind] of [['主题', 'topic'], ['检测卡', 'cloze'], ['提取', 'material']] as const) {
@@ -156,63 +163,91 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
         void deps.createRelativeCard(relation, kind, draft, section, from, to);
       });
     }
+    showMenu(menu, event);
+  }
+
+  const prerequisiteKinds: ReadonlyArray<'topic' | 'material' | 'cloze'> = ['cloze'];
+  const prerequisiteTones = new Set(prerequisiteKinds.map(kind => highlightOfKind(kind)));
+  const prerequisiteTone = prerequisiteTones.size === 1 ? highlightOfKind(prerequisiteKinds[0]) : 'white';
+
+  function showPrerequisiteMenu(draft: Draft, section: 'question' | 'answer', from: number, to: number, event: MouseEvent): void {
+    const menu = menuElement();
+    menu.replaceChildren();
+    for (const [label, relation] of [['新建先修子卡', 'child'], ['新建先修父卡', 'parent']] as const) {
+      const create = (kind: 'topic' | 'material' | 'cloze') => {
+        menu.hidden = true;
+        void deps.createRelativeCard(relation, kind, draft, section, from, to, relation);
+      };
+      menuStep(label, () => {
+        if (prerequisiteKinds.length === 1) {
+          create(prerequisiteKinds[0]);
+          return;
+        }
+        menu.replaceChildren();
+        const labels = {topic: '主题', cloze: '检测卡', material: '提取'};
+        for (const kind of prerequisiteKinds) menuStep(labels[kind], () => create(kind), highlightOfKind(kind));
+        showMenu(menu, event);
+      }, prerequisiteTone);
+    }
+    showMenu(menu, event);
   }
 
   async function showSelectionAnchorMenu(event: MouseEvent, section: 'question' | 'answer', from: number, to: number): Promise<void> {
     const draft = deps.current();
     if (!draft || from >= to) return;
-    const [page, anchors] = await Promise.all([
-      deps.request<{ items: TreeNode[] }>('children', { parentId: draft.note.id }),
-      deps.request<Array<{ id: string; anchor: Anchor }>>('anchors', { id: draft.note.id }).catch(() => []),
-    ]);
-    if (deps.current() !== draft) return;
-    const anchored = new Set(anchors.map(entry => entry.id));
-    const children = page.items.filter(node => node.kind !== 'folder');
+    cancelReselection();
     const menu = menuElement();
     menu.replaceChildren();
-    menuStep('新建…卡片', () => showNewCardMenu(draft, section, from, to, event));
-    menuStep('新增高亮区', () => showDirectedMenu(draft, section, from, to, event, children, anchored));
-    positionContextMenu(menu, event);
-  }
-
-  async function openDirectedMenu(draft: Draft, section: 'question' | 'answer', from: number, to: number, event: MouseEvent): Promise<void> {
-    if (from >= to) return;
-    const [page, anchors] = await Promise.all([
-      deps.request<{ items: TreeNode[] }>('children', { parentId: draft.note.id }),
-      deps.request<Array<{ id: string; anchor: Anchor }>>('anchors', { id: draft.note.id }).catch(() => []),
-    ]);
-    if (deps.current() !== draft) return;
-    showDirectedMenu(draft, section, from, to, event,
-      page.items.filter(node => node.kind !== 'folder'),
-      new Set(anchors.map(entry => entry.id)));
-  }
-
-  function showDirectedMenu(draft: Draft, section: 'question' | 'answer', from: number, to: number, event: MouseEvent,
-    children: TreeNode[], anchored: ReadonlySet<string>): void {
-    const menu = menuElement();
-    menu.replaceChildren();
-    menuStep('定向相关卡片', () => {
-      menu.hidden = true;
-      deps.pickRelatedCard(draft, section, from, to);
-    });
-    if (children.length) menuStep('定向子卡片', () => showDirectedChildMenu(draft, section, from, to, children, anchored));
-    positionContextMenu(menu, event);
-  }
-
-  function showDirectedChildMenu(draft: Draft, section: 'question' | 'answer', from: number, to: number,
-    children: TreeNode[], anchored: ReadonlySet<string>): void {
-    const menu = menuElement();
-    menu.replaceChildren();
-    for (const child of children.slice(0, 40)) {
-      const label = anchored.has(child.id)
-        ? t('重新选择作为「{0}」的高亮区域', child.title)
-        : t('作为「{0}」的高亮区域', child.title);
-      menuItem(label, () => void deps.enqueue(async () => {
-        await deps.save();
-        await deps.request('setAnchor', { id: child.id, from, to, section, sourceId: draft.note.id, sourceRevision: draft.note.revision });
-        await deps.refreshAnchors();
-      }));
+    menuStep('新建直属卡片', () => showNewCardMenu(draft, section, from, to, event));
+    if (draft.note.kind === 'cloze') {
+      menuStep('新建先修卡片', () => showPrerequisiteMenu(draft, section, from, to, event), prerequisiteTone);
     }
+    menuStep('新建关联卡片', () => showRelatedMenu(draft, section, from, to, event));
+    menuStep('定向直属卡片', () => showDirectTargetMenu(draft, section, from, to, event));
+    showMenu(menu, event);
+  }
+
+  function showRelatedMenu(draft: Draft, section: 'question' | 'answer', from: number, to: number, event: MouseEvent): void {
+    const menu = menuElement();
+    menu.replaceChildren();
+    for (const [label, relation] of [
+      ['新建父级关联卡片', 'parent'],
+      ['新建同级关联卡片', 'sibling'],
+      ['新建子级关联卡片', 'child'],
+    ] as const) {
+      menuStep(label, () => {
+        menu.hidden = true;
+        deps.pickRelatedCard(draft, section, from, to, relation);
+      });
+    }
+    showMenu(menu, event);
+  }
+
+  function showDirectTargetMenu(draft: Draft, section: 'question' | 'answer', from: number, to: number,
+    event: MouseEvent): void {
+    const selectedSource = section === 'answer' ? draft.answer : draft.content;
+    const menu = menuElement();
+    menu.replaceChildren();
+    for (const [label, scope] of [
+      ['定向直属父卡片', 'parent'], ['定向直属子卡片', 'child'], ['定向直属同级卡片', 'sibling'],
+    ] as const) {
+      menuItem(t(label), () => void window.reading.pickCard({ sourceId: draft.note.id, kind: 'related', scope })
+        .then(id => {
+          if (!id) return;
+          return deps.enqueue(async () => {
+            if (deps.current() !== draft) return;
+            await deps.save();
+            if ((section === 'answer' ? draft.answer : draft.content) !== selectedSource)
+              throw Error(t('来源正文已改变，请重新选择。'));
+            await deps.request('setAnchor', {
+              id, from, to, section, sourceId: draft.note.id, sourceRevision: draft.note.revision, directoryScope: scope,
+            });
+            await deps.refreshAnchors();
+            await deps.refreshRelations();
+          });
+        }).catch(error => void deps.enqueue(async () => { throw error; })), menu, false, label);
+    }
+    showMenu(menu, event);
   }
 
   function reselectAnchor(draft: Draft, section: 'question' | 'answer', id: string, directed = false): void {
@@ -247,12 +282,12 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
             if (directed) await deps.request('setDirectedHighlight', {
               sourceId: draft.note.id, targetId: id, from: start, to: end, section, revision: draft.note.revision,
             });
-            else await deps.request('setAnchor', { id, from: start, to: end, sourceId: draft.note.id, sourceRevision: draft.note.revision });
+            else await deps.request('setAnchor', { id, from: start, to: end, section, sourceId: draft.note.id, sourceRevision: draft.note.revision });
             await deps.refreshAnchors();
           });
         }, actions);
         menuItem(t('取消'), cancelReselection, actions);
-        positionContextMenu(menu, event);
+        showMenu(menu, event);
       });
     }, { signal, capture: true });
   }

@@ -1,3 +1,4 @@
+import {archiveScheduleConflict} from './conflict-store';
 import { t } from '../core/i18n';
 import type { Repository } from '../data/database';
 import { applyLeechEffect,collectSyncOps,syncedReviewColumns, type SyncConflict, type SyncOp } from './engine';
@@ -204,6 +205,7 @@ export function resolveSyncConflict(repository:Repository,file:string,conflict:S
     if(!previous||reselect)applySelection(repository,incoming,local,selected);
     const result=!reselect&&previous?previous:{choice,at:Date.now(),operationId:selected.id};
     repository.setSetting(key,result);
+    archiveScheduleConflict(repository,file,'已选择');
     repository.setSetting(sharedKey,{pair,operationId:selected.id,at:result.at,round:shared?roundOf(shared)+1:0});
     return result;
   });

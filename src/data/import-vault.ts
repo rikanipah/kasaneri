@@ -1,6 +1,6 @@
 import { t } from '../core/i18n';
 import { createHash } from 'node:crypto';
-import { existsSync, copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, openSync, readSync, closeSync, fstatSync } from 'node:fs';
+import { constants, existsSync, copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, openSync, readSync, closeSync, fstatSync } from 'node:fs';
 import { basename, extname, join, relative, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
 import { cardParts, readAnchor } from '../core/card';
@@ -18,7 +18,7 @@ export function mimeType(filename:string):string {
   return types[extname(filename).toLowerCase()]||'application/octet-stream';
 }
 
-export function importAsset(repository:Repository,source:string):Asset {
+export function importAsset(repository:Repository,source:string,copiedFiles?:Set<string>):Asset {
   const path=realpathSync(source);
   const hash=createHash('sha256'),descriptor=openSync(path,'r'),buffer=Buffer.allocUnsafe(1024*1024);
   let mime=mimeType(path);
@@ -35,23 +35,32 @@ export function importAsset(repository:Repository,source:string):Asset {
     }
   }finally{closeSync(descriptor);}
   const id=hash.digest('hex');
-  const existing=repository.getAsset(id);
-  if(existing){
-    if(existing.mime==='application/octet-stream'&&mime==='image/webp'){
-      repository.query('UPDATE assets SET mime=? WHERE id=?').run(mime,id);
-      return {...existing,mime};
+  return repository.transaction(()=>{
+    const existing=repository.getAsset(id);
+    if(existing){
+      if(existing.mime==='application/octet-stream'&&mime==='image/webp'){
+        repository.query('UPDATE assets SET mime=? WHERE id=?').run(mime,id);
+        return {...existing,mime};
+      }
+      return existing;
     }
-    return existing;
-  }
-  const extension=extname(path).toLowerCase().replace(/[^a-z0-9.]/g,'').slice(0,12);
-  const relativePath=id+extension;
-  const directory=join(repository.dataDir,'assets');
-  mkdirSync(directory,{recursive:true});
-  const target=join(directory,relativePath);
-  if(!existsSync(target))copyFileSync(path,target);
-  const asset={id,filename:basename(path),mime,size,relativePath};
-  repository.registerAsset(asset);
-  return asset;
+    const extension=extname(path).toLowerCase().replace(/[^a-z0-9.]/g,'').slice(0,12);
+    const relativePath=id+extension;
+    const directory=join(repository.dataDir,'assets');
+    mkdirSync(directory,{recursive:true});
+    const target=join(directory,relativePath);
+    if(!existsSync(target)){
+      try{
+        copyFileSync(path,target,constants.COPYFILE_EXCL);
+        copiedFiles?.add(relativePath);
+      }catch(error){
+        if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
+      }
+    }
+    const asset={id,filename:basename(path),mime,size,relativePath};
+    repository.registerAsset(asset);
+    return asset;
+  });
 }
 
 function idValue(value:unknown):string|null {

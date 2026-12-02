@@ -18,6 +18,15 @@ export interface Anchor {
   nodeId?: string;
 }
 
+export interface ConvertHighlightInput {
+  sourceId: string;
+  targetId: string;
+  section: 'question' | 'answer';
+  revision: number;
+  relation: 'parent' | 'sibling' | 'child';
+  directed: boolean;
+}
+
 export interface TreeNode {
   id: string;
   parentId: string | null;
@@ -64,13 +73,21 @@ export interface ChildrenPage {
   cursor: { position: number; id: string } | null;
 }
 
+export type AnchorRangeUpdate = {
+  id: string;
+  section?: Anchor['section'];
+  directed?: boolean;
+  ranges: NonNullable<Anchor['ranges']>;
+  expected?: NonNullable<Anchor['ranges']>;
+};
+
 export interface SaveInput {
   id: string;
   revision: number;
   content: string;
   answer: string;
   documents?: CardDocuments;
-  anchors?: Array<{ id: string; section?: 'question' | 'answer'; ranges: Array<{ start: number; end: number }> }>;
+  anchors?: AnchorRangeUpdate[];
 }
 
 export type CardRelationKind='memory'|'related';
@@ -100,6 +117,8 @@ export interface HighlightPasteInput {
   expectedDocument:AttachmentDocument;
 }
 
+export interface HighlightAnchorChange {id:string;before:string;after:string|null}
+
 export interface HighlightPasteUndo {
   childId:string;
   sourceId:string;
@@ -110,7 +129,8 @@ export interface HighlightPasteUndo {
   before:AttachmentDocument;
   after:AttachmentDocument;
   anchor:Anchor;
-  changes:Array<{id:string;before:string;after:string|null}>;
+  changes:HighlightAnchorChange[];
+  directedChanges:HighlightAnchorChange[];
 }
 
 export interface HighlightPasteResult {revision:number;document:AttachmentDocument;undo:HighlightPasteUndo}
@@ -129,7 +149,22 @@ export interface MemoryTreeCard {
   memoryChildren:string[];
   related:MemoryTreeLink[];
 }
-export interface MemoryTreeSnapshot {roots:string[];cards:MemoryTreeCard[]}
+export interface MemoryTreeRowItem {
+  key:string;
+  id:string;
+  title:string;
+  kind:Exclude<NodeKind,'folder'>;
+  role:'parent'|'current'|'sibling'|'child'|'related';
+  depth:number;
+  arrow:boolean;
+  relation:CardRelationKey|null;
+}
+export interface MemoryTreeSnapshot {
+  roots:string[];
+  cards:MemoryTreeCard[];
+  rows:MemoryTreeRowItem[];
+  prerequisites:string[];
+}
 
 export type DependencyOverride='require'|'ignore'|null;
 export interface PrerequisiteEntry {
@@ -156,11 +191,14 @@ export interface CreateInput {
   title?: string;
   content?: string;
   answer?: string;
+  documents?: CardDocuments;
   from?: number;
   to?: number;
   section?: 'question' | 'answer';
   revision?: number;
   sourceId?: string;
+  prerequisite?: 'parent' | 'child';
+  wrapId?: string;
 }
 
 export interface Asset {
@@ -207,6 +245,7 @@ export interface CardSavedBroadcast {
   content:string;
   answer:string;
   documents?:CardDocuments;
+  kind?:NodeKind;
 }
 
 export interface ReadingBridge {
@@ -216,19 +255,27 @@ export interface ReadingBridge {
   getLanguage(): Promise<Locale>;
   setLanguage(value: Locale): Promise<void>;
   importFiles(files: File[]): Promise<Asset[]>;
+  importWebImage(source: string): Promise<Asset[]>;
   mediaUrl(id: string): string;
   windowAction(action: 'minimize' | 'maximize' | 'close' | 'new'): void;
   platform: NodeJS.Platform;
   openCardWindow(id: string): Promise<boolean>;
   openBrowserWindow(status?:'conflict',cardId?:string|null): Promise<boolean>;
+  pickCard(options:CardPickOptions):Promise<string|null>;
+  cardPickerOptions():Promise<CardPickOptions|null>;
+  finishCardSelection(id:string|null):Promise<boolean>;
   openAddCardWindow(folderId:string|null): Promise<boolean>;
   closeCardWindow(): void;
   onCloseRequested(callback: () => void): void;
   confirmClose(): void;
   readEditorCard(slot:EditorSlot,id:string,light?:boolean):Promise<OpenedCard|null>;
   setEditorCard(slot:EditorSlot,id:string|null):void;
+  onNodeRenamed(callback:(id:string,title:string)=>void):void;
+  onDirectoryMoved(callback:(parentIds:Array<string|null>)=>void):void;
   onNodeRemoved(callback:(parentId:string|null,destinationId:string|null)=>void):void;
   onCardSaved(callback:(saved:CardSavedBroadcast)=>void):void;
+  onAssetTrashChanged(callback:()=>void):()=>void;
+  onStudyChanged(callback:(settings:boolean,relationsChanged?:boolean)=>void):void;
   onSyncedContent(callback:(applied:boolean,parentId?:string|null,nodeId?:string|null)=>void):void;
   launch(request: LaunchRequest): Promise<LaunchResult>;
   terminalNew(request: TerminalRequest): Promise<{ id: string; pid: number }>;
@@ -277,7 +324,7 @@ export interface SyncState {
   deviceName?: string;
   hasPassphrase?: boolean;
   logs?: Array<{ at: number; peer: string; ok: boolean; pulled: number; pushed: number; ms: number; message: string }>;
-  status: { at: number; pulled: number; pushed: number; error: string; running?: boolean; connected?: boolean; lastOk?: number; lastCheck?: number;
+  status: { version?:string;build?:import('./build-identity').BuildIdentity|null;peerVersions?:Record<string,string>;peerBuilds?:Record<string,import('./build-identity').BuildIdentity>; at: number; pulled: number; pushed: number; error: string; running?: boolean; connected?: boolean; lastOk?: number; lastCheck?: number;
     okPeers?: number; failedPeers?: number;
     activePeer?: string;
     peers?: Array<{ name: string; address: string; ok: boolean; at: number; message: string }>;
@@ -322,7 +369,10 @@ export interface OptimizeResult {
 
 export type CatalogState='new'|'learning'|'review'|'hold'|'buried'|'suspended'|'empty'|'push'|'leech';
 export type CatalogStatus=CatalogState|'due'|'conflict';
+export interface CardPickOptions {sourceId:string;kind:'related'|'memory';scope:'all'|'parent'|'child'|'sibling'}
 export interface CatalogQuery {
+  pick?:CardPickOptions;
+  nodeIds?:string[];
   query?:string;folderId?:string|null;kind?:'all'|'topic'|'material'|'cloze';
   status?:'all'|CatalogStatus;conflictIds?:string[];
   kinds?:NodeKind[];statuses?:CatalogStatus[];
@@ -334,6 +384,8 @@ export interface CatalogRow {
   state:CatalogState;dueAt:number|null;reps:number;createdAt:string;updatedAt:string;
   reviewEnabled:boolean;pushEnabled:boolean;reviewReady:boolean;
 }
+export interface CatalogTreeNode extends TreeNode {deletedAt:string|null;reviewEnabled:boolean;pushEnabled:boolean;reviewReady:boolean}
+export interface CatalogTreeBranch {parentId:string|null;items:CatalogTreeNode[]}
 export interface CatalogPage {items:CatalogRow[];total:number;offset:number;limit:number}
 
 declare global {

@@ -15,10 +15,14 @@ const bridge:ReadingBridge={
     }
     return ipcRenderer.invoke('reading:import-files',entries);
   },
+  importWebImage:source=>ipcRenderer.invoke("reading:import-web-image",source),
   mediaUrl:id=>'reading-asset://local/'+id,
   windowAction:action=>ipcRenderer.send('reading:window',action),
   platform:process.platform,
   openCardWindow:id=>ipcRenderer.invoke('reading:card-window',{id}),
+  pickCard:options=>ipcRenderer.invoke('reading:pick-card',options),
+  cardPickerOptions:()=>ipcRenderer.invoke('reading:picker-options'),
+  finishCardSelection:id=>ipcRenderer.invoke('reading:picker-finish',{id}),
   openBrowserWindow:(status,cardId)=>ipcRenderer.invoke('reading:browser-window',{status,cardId}),
   openAddCardWindow:folderId=>ipcRenderer.invoke('reading:add-card-window',{folderId}),
   closeCardWindow:()=>ipcRenderer.send('reading:card-window-close'),
@@ -26,8 +30,16 @@ const bridge:ReadingBridge={
   confirmClose:()=>ipcRenderer.send('reading:close-ready'),
   readEditorCard:(slot,id)=>ipcRenderer.invoke('reading:editor-card',slot,id),
   setEditorCard:(slot,id)=>ipcRenderer.send('reading:editor-active',slot,id),
+  onNodeRenamed:callback=>ipcRenderer.on('reading:node-renamed',(_event,id,title)=>callback(id,title)),
+  onDirectoryMoved:callback=>ipcRenderer.on('reading:directory-moved',(_event,parentIds)=>callback(parentIds)),
   onNodeRemoved:callback=>ipcRenderer.on('reading:node-removed',(_event,parentId,destinationId)=>callback(parentId,destinationId)),
   onCardSaved:callback=>ipcRenderer.on('reading:card-saved',(_event,input)=>callback(input)),
+  onAssetTrashChanged:callback=>{
+    const listener=()=>callback();
+    ipcRenderer.on('reading:asset-trash-changed',listener);
+    return ()=>ipcRenderer.removeListener('reading:asset-trash-changed',listener);
+  },
+  onStudyChanged:callback=>ipcRenderer.on('reading:study-changed',(_event,settings,relationsChanged)=>callback(settings,relationsChanged)),
   onSyncedContent:callback=>ipcRenderer.on('reading:synced-content',(_event,applied,parentId,nodeId)=>callback(applied,parentId,nodeId)),
   launch:request=>ipcRenderer.invoke('reading:launch',request),
   terminalNew:request=>ipcRenderer.invoke('reading:terminal:new',request),

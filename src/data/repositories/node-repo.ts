@@ -3,14 +3,16 @@ import { createHash, randomBytes } from 'node:crypto';
 import { titleFrom } from '../../core/card';
 
 import { studyReady } from '../../core/image-occlusion';
-import { makeAnchor } from '../../content/anchors';
-import type { AttachmentDocument } from '../../core/attachment-document';
+import { highlightOfKind, makeAnchor } from '../../content/anchors';
+import type { AttachmentDocument, CardDocuments } from '../../core/attachment-document';
 import { projectStoredDocuments, readDocuments, storeDocuments, type StoredDocuments } from '../../content/document';
 import { AnchorRepository } from './anchor-repo';
+import { recordMemoryEvent } from '../../sync/memory-ops';
 import type { Anchor, ChildrenPage, CreateInput, DirectedHighlightInput, HighlightPasteInput, HighlightPasteResult, HighlightPasteUndo, Material, NodeInput, SaveInput, TreeNode } from '../../core/model';
 import type { SqlCore } from '../connection';
 
-export const metadataColumns = `n.id, n.parent_id AS parentId, n.folder_id AS folderId,n.priority,n.source_id AS sourceId, n.kind, n.title, n.position, n.metadata,
+export const nodeColumns = `n.id, n.parent_id AS parentId, n.folder_id AS folderId,n.priority,n.source_id AS sourceId, n.kind, n.title, n.position, n.metadata`;
+export const metadataColumns = `${nodeColumns},
  EXISTS(SELECT 1 FROM nodes c WHERE c.parent_id=n.id AND c.deleted_at IS NULL) AS hasChildren`;
 
 export function material(row: any): Material | null {
@@ -38,7 +40,7 @@ export class NodeRepository {
     });
   }
 
-  setAnchor(input: { id: string; from: number; to: number; sourceId?: string; sourceRevision?: number; section?: 'question' | 'answer' }) {
+  setAnchor(input: { id: string; from: number; to: number; sourceId?: string; sourceRevision?: number; section?: 'question' | 'answer'; directoryScope?: 'parent' | 'child' | 'sibling' }) {
     return this.anchorRepo.setAnchor(input);
   }
   anchors(id: string) {
@@ -57,9 +59,9 @@ export class NodeRepository {
     return this.anchorRepo.undoHighlightPaste(undo);
   }
 
-  insert(node: NodeInput): void {
+  insert(node: NodeInput,documents?:CardDocuments): void {
     const now = new Date().toISOString();
-    const body=storeDocuments(node.content,node.answer);
+    const body=storeDocuments(node.content,node.answer,documents);
     this.sql.query(`INSERT INTO nodes(id,parent_id,source_id,kind,title,content,answer,content_objects,answer_objects,anchor,position,metadata,created_at,updated_at,folder_id,priority,study_ready,push_ready)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(node.id,node.parentId,node.sourceId,node.kind,node.title,
       body.content,body.answer,body.content_objects,body.answer_objects,node.anchor ? JSON.stringify(node.anchor) : null,node.position,
@@ -191,22 +193,22 @@ export class NodeRepository {
 
 
   save(input: SaveInput): {revision:number} {
-    if(typeof input.content!=='string'||typeof input.answer!=='string')throw Error(t('无效正文。'));
-    const previous=this.getNode(input.id);
-    const body=storeDocuments(input.content,input.answer,input.documents);
-    const {content,answer}=projectStoredDocuments(body);
-    const result = this.sql.query(`UPDATE nodes SET content=?,answer=?,content_objects=?,answer_objects=?,revision=revision+1,updated_at=?,
-      study_ready=CASE WHEN kind='cloze' THEN ? ELSE ? END,push_ready=${pushReadySql}
-      WHERE id=? AND revision=? AND kind!='folder' AND deleted_at IS NULL`)
-      .run(body.content,body.answer,body.content_objects,body.answer_objects,new Date().toISOString(),studyReady('cloze',content,answer),studyReady('topic',content,answer),
-        content,answer,input.id,input.revision);
-    if(!result.changes) throw Error(t('这篇卡片已在其他位置修改。当前编辑仍在窗口里，请复制内容后重新打开。'));
-    const applied=input.anchors?.length?this.anchorRepo.applyAnchorRanges(previous?.content??'',content,answer,input.anchors):new Set<string>();
-    if(previous)this.anchorRepo.remapChildAnchors(input.id,previous.content,content,previous.answer,answer,applied);
-    return {revision:input.revision+1};
+    return this.sql.transaction(()=>{
+      if(typeof input.content!=='string'||typeof input.answer!=='string')throw Error(t('无效正文。'));
+      const previous=this.getNode(input.id);
+      const body=storeDocuments(input.content,input.answer,input.documents);
+      const {content,answer}=projectStoredDocuments(body);
+      const result = this.sql.query(`UPDATE nodes SET content=?,answer=?,content_objects=?,answer_objects=?,revision=revision+1,updated_at=?,
+        study_ready=CASE WHEN kind='cloze' THEN ? ELSE ? END,push_ready=${pushReadySql}
+        WHERE id=? AND revision=? AND kind!='folder' AND deleted_at IS NULL`)
+        .run(body.content,body.answer,body.content_objects,body.answer_objects,new Date().toISOString(),studyReady('cloze',content,answer),studyReady('topic',content,answer),
+          content,answer,input.id,input.revision);
+      if(!result.changes) throw Error(t('这篇卡片已在其他位置修改。当前编辑仍在窗口里，请复制内容后重新打开。'));
+      const applied=previous&&input.anchors?.length?this.anchorRepo.applyAnchorRanges(previous,content,answer,input.anchors):new Set<string>();
+      if(previous)this.anchorRepo.remapChildAnchors(input.id,previous.content,content,previous.answer,answer,applied);
+      return {revision:input.revision+1};
+    });
   }
-
-
 
   writeSyncedNode(node:NodeInput, current:Material|null, restore=false):void {
     if(!current){
@@ -267,8 +269,8 @@ export class NodeRepository {
         const selected=source.slice(from,to);
         if(!selected.trim())throw Error(t('选区为空。'));
         anchor={...makeAnchor(source,from,to,origin.kind==='cloze'||section==='answer'?section:undefined),
-          highlight:input.kind==='cloze'?'cloze':input.kind==='topic'?'topic':'extract'};
-        if(origin.kind!=='cloze')sourceId=origin.id;
+          highlight:highlightOfKind(input.kind)};
+        if(origin.kind!=='cloze'||input.prerequisite)sourceId=origin.id;
         else anchor=null;
         content=selected;
       }
@@ -277,9 +279,9 @@ export class NodeRepository {
       const plain=content.replace(/!\[[^\]]*\]\([^)]*\)/g,' ').replace(/\[[^\]]*asset:[^\]]*\]/g,' ');
       const fromText=titleFrom(plain);
       const fallback=input.kind==='material'?t('未命名提取'):input.kind==='cloze'?t('未命名检测卡'):t('未命名主题');
-      const title=input.title?.trim() || (input.kind==='cloze'?(answer?t('检测 · {0}',titleFrom(answer)):fallback):(fromText===t('未命名')?fallback:fromText));
+      const title=input.title?.trim() || (fromText===t('未命名')?fallback:fromText);
       const node=this.insertNew({parentId:parent?.id||null,sourceId,kind:input.kind,title,
-        content,answer,anchor,folderId:input.kind==='folder'?null:parent!.kind==='folder'?parent!.id:parent!.folderId});
+        content,answer,anchor,folderId:input.kind==='folder'?null:parent!.kind==='folder'?parent!.id:parent!.folderId},input.documents);
       onCreated?.(node);
       return {node,undoable:true};
     });
@@ -289,10 +291,10 @@ export class NodeRepository {
     return this.insertNew({parentId:source.id,sourceId:source.id,kind:'cloze',title,content,answer:'',anchor:source.kind==='cloze'?null:anchor,folderId:source.folderId});
   }
 
-  private insertNew(input:Omit<NodeInput,'id'|'position'>):Material {
+  private insertNew(input:Omit<NodeInput,'id'|'position'>,documents?:CardDocuments):Material {
     const id=String(Date.now())+randomBytes(5).readUIntBE(0,5).toString().padStart(13,'0');
     const position=Number(this.sql.query('SELECT COALESCE(MAX(position),0)+1 AS next FROM nodes').get()!.next);
-    this.insert({...input,id,position});
+    this.insert({...input,id,position},documents);
     if(input.kind!=='folder')this.sql.setSetting('studySeededV3',false);
     this.sql.query('INSERT INTO creation_undo VALUES(?,?,?,?,NULL)')
       .run(id,input.parentId,fingerprint(input.content,input.answer),input.anchor?JSON.stringify(input.anchor):null);
@@ -315,8 +317,7 @@ export class NodeRepository {
       if(target&&target.kind!=='folder'&&(node.kind==='folder'||!restore&&!peer&&!allowCardParent))throw Error(t('只能移动到文件夹里。'));
       if(id===parentId||parentId&&this.path(parentId).some(ancestor=>ancestor.id===id))throw Error(t('无法移动到自身或自己的下级。'));
       this.sql.query('UPDATE nodes SET parent_id=?,updated_at=? WHERE id=?').run(parentId,new Date().toISOString(),id);
-      if(node.kind!=='folder')this.updateBranchFolder(id,target?.kind==='folder'?target.id:target?.folderId??null);
-    });
+      if(node.kind!=='folder')this.updateBranchFolder(id,target?.kind==='folder'?target.id:target?.folderId??null);    });
   }
 
   placeSiblings(parentId:string|null,ids:string[],peerId:string,after:boolean):Array<{id:string;before:number;after:number}>{

@@ -37,8 +37,8 @@ export function restoreOperation(repository:Repository,event:Row,now:number):voi
   const previousSchedule=readSchedule(repository,node.id)!;
   if(event.kind==='fsrs'&&before._leech!==undefined){
     if(!before._leech)repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='leech'").run(node.id);
-    if(before._push)repository.query('UPDATE reading_state SET enabled=?,due_at=?,revision=revision+1 WHERE node_id=? AND (enabled!=? OR due_at!=?)')
-      .run(before._push.enabled,before._push.due_at,node.id,before._push.enabled,before._push.due_at);
+    if(before._push)repository.query('UPDATE reading_state SET enabled=?,due_at=?,interval_ms=?,reps=?,last_read_at=?,revision=revision+1 WHERE node_id=?')
+      .run(before._push.enabled,before._push.due_at,before._push.interval_ms,before._push.reps,before._push.last_read_at,node.id);
   }
   if(fsrs)repository.query('UPDATE review_cards SET state=?,due_at=?,stage=?,enabled=?,day_learning=?,learning_step=?,algorithm_version=?,revision=revision+1,updated_at=? WHERE node_id=?')
     .run(before.state,before.due_at,before.stage,before.enabled,Number(before.day_learning??0),Number(before.learning_step??0),before.algorithm_version,now,node.id);

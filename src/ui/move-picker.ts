@@ -1,6 +1,6 @@
 import { t } from '../core/i18n';
 import { arrangeContextMenu } from './context-menu-settings';
-import { positionMenu } from './context-menu';
+import { applyMenuTone, markMenuTones, positionMenu } from './context-menu';
 import { folderPaths, type FolderNode } from './folder-paths';
 import type { Material, StudySnapshot, TreeNode } from '../core/model';
 import type { UndoEntry } from './undo-stack';
@@ -191,6 +191,7 @@ export function openSelectionMenu(deps: MovePickerDeps, nodes: TreeNode[], event
     button.setAttribute('role', 'menuitem');
     button.textContent = t(label);
     if (danger) button.className = 'danger';
+    applyMenuTone(button, label);
     button.onclick = () => {
       menu.hidden = true;
       run();
@@ -204,6 +205,8 @@ export function openSelectionMenu(deps: MovePickerDeps, nodes: TreeNode[], event
   menu.append(title);
   item('移至…', () => void openMovePicker(deps, nodes[0]!));
   item('删除所有卡片', () => void removeMany(deps, nodes), true);
-  if (arrangeContextMenu(menu, 'selection')) positionMenu(menu, event);
-  else menu.hidden = true;
+  if (arrangeContextMenu(menu, 'selection')) {
+    markMenuTones(menu);
+    positionMenu(menu, event);
+  } else menu.hidden = true;
 }

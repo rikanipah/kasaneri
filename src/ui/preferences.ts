@@ -1,26 +1,48 @@
 import {contextMenuPreferences} from './context-menu-settings';
-import {renderSync} from '../features/sync';
+import {renderSync,SyncPanelState} from '../features/sync';
 import {createHint,createSection,preferenceHint} from './preference-kit';
 import { getLocale, parseLocale, t } from '../core/i18n';
 import { renderHelp } from '../features/help';
-import { SyncPanelState } from '../features/sync/panel-state';
 import { renderBackup } from '../features/backup';
-import {COMMANDS,DAILY_LIMIT_KEYS,REVIEW_KEYS,shortcutFromEvent,type DailyLimit,type DailyLimitKey,type Shortcuts,type StudySettings,type ReviewSettings} from '../core/settings';
+import {COMMANDS,DAILY_LIMIT_KEYS,REVIEW_KEYS,TRASH_RETENTION_RANGE,shortcutFromEvent,type DailyLimit,type DailyLimitKey,type Shortcuts,type StudySettings,type ReviewSettings} from '../core/settings';
 import type {TreeNode,DeckConfiguration,OptimizeResult} from '../core/model';
 import type {SettingsConflict} from '../settings/sync';
+import type {TrashRequest} from '../data/trash-contracts';
+import type {AssetTrashRequest} from '../data/asset-trash-contracts';
+import {errorText} from '../core/errors';
 import {icon,type IconName} from './icons';
 
 const formatBytes=(value:number)=>value>=1024*1024?(Math.round(value/1024/1024*10)/10)+' MB':value>=1024?Math.round(value/1024)+' KB':value+' B';
 async function openAttachmentManager():Promise<void>{
- const existing=document.querySelector<HTMLDialogElement>('#attachment-manager');if(existing){existing.remove();return;}
+ if(document.querySelector('#attachment-manager'))return;
  const dialog=document.createElement('dialog');dialog.id='attachment-manager';document.body.append(dialog);
- const body=document.createElement('div');body.className='attachment-manager';dialog.append(body);
- const close=()=>dialog.close();
+ const body=document.createElement('div');body.className='attachment-manager';
+ const status=preferenceHint('');status.setAttribute('role','status');status.hidden=true;
+ dialog.append(status,body);
+ const close=()=>dialog.close(),request:AssetTrashRequest=window.reading.request;
+ let busy=false,renderVersion=0;
+ const report=(message:string)=>{status.hidden=false;status.textContent=message;};
+ const fail=(reason:unknown)=>report(errorText(reason).replace(/^Error invoking remote method 'reading:request': Error: /,''));
+ const writeButton=(button:HTMLButtonElement)=>{
+  button.dataset.assetWrite='';button.disabled=busy;
+ };
+ const mutate=async(action:()=>Promise<void>)=>{
+  if(busy)return;
+  busy=true;status.hidden=true;
+  for(const button of body.querySelectorAll<HTMLButtonElement>('[data-asset-write]'))button.disabled=true;
+  try{await action();await render();}
+  catch(error){fail(error);}
+  finally{
+   busy=false;
+   for(const button of body.querySelectorAll<HTMLButtonElement>('[data-asset-write]'))button.disabled=false;
+  }
+ };
  const render=async()=>{
+  const version=++renderVersion;
+  const usage=await request('assetUsage',{limit:200}),trashed=usage.trashedItems;
+  if(version!==renderVersion||!dialog.open)return;
   body.replaceChildren();
   const title=document.createElement('h3');title.textContent=t('附件管理');body.append(title);
-  const usage=await window.reading.request<any>('assetUsage',{limit:200});
-  const trashed=await window.reading.request<any[]>('assetTrashList');
   const note=document.createElement('p');note.className='preference-hint';
   note.textContent=t('附件 {0} 个 · 占用 {1}；未被正文引用 {2} 个（{3}）；回收站 {4} 个',usage.count,formatBytes(usage.bytes),usage.unused,formatBytes(usage.unusedBytes),trashed.length);
   body.append(note);
@@ -37,11 +59,13 @@ async function openAttachmentManager():Promise<void>{
    body.append(list);
    const actions=document.createElement('div');actions.className='dialog-actions';
    const clean=document.createElement('button');clean.type='button';clean.textContent=t('全部移入附件回收站');
-   clean.onclick=async()=>{
+   writeButton(clean);
+   clean.onclick=()=>{
     if(!confirm(t('把未引用附件移到回收站？可从回收站恢复。')))return;
-    clean.disabled=true;const result=await window.reading.request<any>('assetTrashUnused');
-    note.textContent=t('已移入回收站 {0} 个（{1}）{2}',result.moved,formatBytes(result.bytes),result.missing?t('，{0} 个文件缺失已跳过',result.missing):'');
-    await render();
+    void mutate(async()=>{
+     const result=await request('assetTrashUnused');
+     report(t('已移入回收站 {0} 个（{1}）{2}',result.moved,formatBytes(result.bytes),result.missing?t('，{0} 个文件缺失已跳过',result.missing):''));
+    });
    };
    actions.append(clean);body.append(actions);
   }
@@ -54,9 +78,11 @@ async function openAttachmentManager():Promise<void>{
     const name=document.createElement('span');name.textContent=item.filename;name.title=item.filename;
     const size=document.createElement('small');size.textContent=formatBytes(item.size);
     const restore=document.createElement('button');restore.type='button';restore.textContent=t('恢复');
-    restore.onclick=()=>void window.reading.request('assetRestore',{id:item.id}).then(render);
+    writeButton(restore);
+    restore.onclick=()=>void mutate(async()=>{await request('assetRestore',{id:item.id});});
     const purge=document.createElement('button');purge.type='button';purge.textContent=t('彻底删除');
-    purge.onclick=()=>{if(confirm(t('彻底删除这个附件？不可恢复。')))void window.reading.request('assetPurge',{id:item.id}).then(render);};
+    writeButton(purge);
+    purge.onclick=()=>{if(confirm(t('彻底删除这个附件？不可恢复。')))void mutate(async()=>{await request('assetPurge',{id:item.id});});};
     row.append(name,size,restore,purge);list.append(row);
    }
    body.append(list);
@@ -64,9 +90,14 @@ async function openAttachmentManager():Promise<void>{
   const footer=document.createElement('div');footer.className='dialog-actions';
   const done=document.createElement('button');done.type='button';done.textContent=t('关闭');done.onclick=close;footer.append(done);body.append(footer);
  };
+ const unsubscribe=window.reading.onAssetTrashChanged(()=>void render().catch(fail));
+ dialog.addEventListener('close',()=>{unsubscribe();dialog.remove();},{once:true});
  dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
  dialog.showModal();
- await render();
+ await render().catch(error=>{
+  fail(error);
+  const done=document.createElement('button');done.type='button';done.textContent=t('关闭');done.onclick=close;body.append(done);
+ });
 }
 
 export interface Configuration {settings:StudySettings;shortcuts:Shortcuts;algorithm:string}
@@ -305,7 +336,7 @@ export class PreferencesDialog {
         limitField(t('每天最多新卡'),'newPerDay');
         limitField(t('每天最多复习'),'reviewPerDay');
         if(!this.deck){
-          field(t('新的一天从几点开始'),'dayStartHour','number',undefined,[0,23,1]);
+          field(t('待办和记忆的学习日'),'dayStartHour','number',undefined,[0,23,1]);
           hint(t('「新的一天」默认凌晨 4 点：每日上限从这里重新计数，搁置也是挪到下一个这个时间点。'));
           hint(t('0 张不出新卡或复习卡。已进入短期学习或重学的卡片不占用这两种额度。'));
         }else hint(t('0 张不出卡。子牌组仍受各级父牌组的剩余额度限制。'));
@@ -326,8 +357,8 @@ export class PreferencesDialog {
         field(t('搁置跨日学习中的关联卡片到次日'),'buryLearning','checkbox');
         hint(t('关联卡片＝记忆树里与这张卡相连的父/子检测卡。有子卡被搁置时父卡会一起搁置，其它没被搁置的子卡不受影响；搁置只是挪到明天零点，不改记忆状态。'));
         section(t('先修解锁'));
-        field(t('先修卡连续几次「良好」才解锁'),'masteryReps','number',undefined,[1,9,1]);
-        hint(t('默认 4：先修卡最近连续 4 次评价都达到「良好/简单」才解锁依赖卡；设为 1 就退回原来的「最近一次良好」。中间有一次「困难/重来」会重新累计。'));
+        field(t('记忆先修间隔（天）'),'prerequisiteReviewDays','number',undefined,[1,36500,1]);
+        field(t('待办先修间隔（天）'),'prerequisiteReadingDays','number',undefined,[1,36500,1]);
         if(!this.deck){
           hint(t('忘记次数达到阈值就按上面的方式处理；阈值 0 表示不判定。默认 8 次。'));
           section(t('展示顺序'));
@@ -563,8 +594,8 @@ export class PreferencesDialog {
       }else if(this.tab==='reading'){
         limitField(t('每天最多待办'),'readingPerDay');
         hint(t('读完、稍后和完成各占一张额度，置于末尾不占额度。每日额度在设置的日切时间重置。'));
-        field(t('首次阅读间隔（天）'),'readingInitialDays','number',undefined,[.001,3650,.1]);
-        field(t('「稍后」固定延期（天）'),'readingLaterDays','number',undefined,[0,36500,1]);
+        field(t('首次阅读间隔（天）'),'readingInitialDays','number',undefined,[0,3650,.1]);
+        field(t('「稍后」固定延期（天）'),'readingLaterDays','number',undefined,[1,36500,1]);
         hint(t('填 0 时沿用间隔增长。填正数时按固定天数延期，保留原阅读间隔和次数。'));
         field(t('默认优先级（1 高，9 低）'),'defaultPriority','number',undefined,[1,9,1]);field(t('高低优先级的待办权重比'),'priorityRatio','number',undefined,[1,100,.1]);
       if(this.node&&this.node.kind!=='folder'&&this.node.kind!=='cloze'){
@@ -609,7 +640,7 @@ export class PreferencesDialog {
         select.onchange=()=>void window.reading.request('settingSet',{key:'defaultTopicFolder',value:select.value?{folderId:select.value}:null});
         hint(t('「移至…」：右键任意卡片/文件夹 →「移至…」，输入或用 ↑↓ 选父级目录（输入框里可用 / 逐级定位，例如 Anime/1），回车即移动，之后目录树会自动展开并选中这张卡片。'));      }else if(this.tab==='trash'){
         hint(t('删除的卡片先放进垃圾桶，可以恢复或彻底删除。超过保留天数后自动永久删除；启动时与每 6 小时检查一次。'));
-        field(t('垃圾桶保留天数'),'trashRetentionDays','number',undefined,[7,3650,1]);
+        field(t('垃圾桶保留天数'),'trashRetentionDays','number',undefined,[...TRASH_RETENTION_RANGE,1]);
         const trashGroup=section(t('当前垃圾桶'));
         const trashRow=document.createElement('div');trashRow.className='preference-optimize';
         const trashNote=preferenceHint(t('正在统计…'));
@@ -620,8 +651,10 @@ export class PreferencesDialog {
           trashNote.textContent=items.length?(t('共 ')+items.length+t(' 项，最早的删除于 ')+new Date(Math.min(...items.map(item=>Number(item.deletedAt)))).toLocaleString(getLocale())+'。'):t('垃圾桶是空的。');}
           catch(reason){trashNote.textContent=reason instanceof Error?reason.message:String(reason);}};
         cleanButton.onclick=()=>void (async()=>{cleanButton.disabled=true;
-          try{const result=await window.reading.request<any>('trashCleanup',{retentionDays:Number((this.draft.settings as any).trashRetentionDays)||30});
-            trashNote.textContent=t('清理完成：永久删除 {0} 项。',(result.purged||0));}
+          try{
+            const trashRequest:TrashRequest=window.reading.request;
+            const {purged}=await trashRequest('trashCleanup',{retentionDays:this.draft.settings.trashRetentionDays});
+            trashNote.textContent=t('清理完成：永久删除 {0} 项。',purged);}
           catch(reason){trashNote.textContent=reason instanceof Error?reason.message:String(reason);}
           finally{cleanButton.disabled=false;void refreshTrash();}})();
         trashRow.append(openButton,cleanButton,trashNote);trashGroup.append(trashRow);

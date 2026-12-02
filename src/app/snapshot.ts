@@ -84,6 +84,15 @@ export async function restoreSnapshot(folder:string,libraryDir:string,closeLibra
       if(existsSync(from))await cp(from,join(prepared,entry),{recursive:true});
     }
     await validateSnapshot(stage);
+    const restored=new DatabaseSync(join(prepared,'library.sqlite'));
+    try{
+      restored.exec('BEGIN IMMEDIATE');
+      restored.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+        .run('syncContentIndexId',JSON.stringify(randomUUID()));
+      restored.prepare("DELETE FROM settings WHERE key GLOB 'syncContentAck:*'").run();
+      restored.exec('COMMIT');
+    }catch(error){if(restored.isTransaction)restored.exec('ROLLBACK');throw error;}
+    finally{restored.close();}
     await closeLibrary();
     const stamp=new Date().toISOString().replace(/[:.]/g,'-');
     const previous=join(parent,`import-backup-${stamp}-${randomUUID().slice(0,8)}`);

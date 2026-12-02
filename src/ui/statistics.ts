@@ -1,5 +1,6 @@
 import { t, getLocale } from '../core/i18n';
-import type {PrerequisiteChange,PrerequisiteState} from '../core/model';
+import type {PrerequisiteChange} from '../core/model';
+import type {StudyRequest} from '../study/contracts';
 import {tagLabel} from '../core/tags';
 import {prerequisiteSection} from './prerequisites';
 
@@ -14,15 +15,22 @@ const number=(value:any)=>typeof value==='number'&&Number.isFinite(value)?Number
 export class StatisticsDialog {
  private dialog=document.createElement('dialog');private sequence=0;
  private content=document.createElement('div');private footer=document.createElement('div');
- constructor(private request:(action:string,payload?:any)=>Promise<any>,private prerequisiteChanged:(change:PrerequisiteChange)=>void){
+ private historyCleanup:(()=>void)|null=null;
+ private collapsed=new Set<string>();
+ private activeCard:{id:string;horizon:number}|null=null;
+ private readonly studyRequest:StudyRequest;
+ constructor(private request:(action:string,payload?:any)=>Promise<any>,private prerequisiteChanged:(change:PrerequisiteChange)=>void,private embedded?:HTMLElement){
+  this.studyRequest=request;
+  if(embedded){this.content.className='statistics-body browser-card-info';embedded.append(this.content);return;}
   this.dialog.id='statistics';
   this.content.className='statistics-body';
   this.footer.className='dialog-actions';
-  const close=el('button',t('关闭'));close.onclick=()=>{this.sequence++;this.dialog.close();};
+  const close=el('button',t('关闭'));close.onclick=()=>{this.clear();this.dialog.close();};
   this.footer.append(close);
   this.dialog.append(this.content,this.footer);document.body.append(this.dialog);
  }
- private begin(title:string){this.content.replaceChildren();const header=el('div','','statistics-heading'),heading=el('h3',title);header.append(heading);this.content.append(header);if(!this.dialog.open)this.dialog.showModal();}
+ clear(){this.activeCard=null;this.sequence++;this.historyCleanup?.();this.historyCleanup=null;this.content.replaceChildren();}
+ private begin(title:string){this.activeCard=null;this.historyCleanup?.();this.historyCleanup=null;this.content.replaceChildren();const header=el('div','','statistics-heading'),heading=el('h3',title);header.append(heading);this.content.append(header);if(!this.embedded&&!this.dialog.open)this.dialog.showModal();}
  private tabs(folderId:string|undefined,days:number,active:'review'|'reading'){
   const bar=el('div','','statistics-tabs');
   for(const [key,label] of [['review',t('复习统计')],['reading',t('待办统计')]] as const){
@@ -134,13 +142,20 @@ export class StatisticsDialog {
   section.append(el('p',t('说明：绿色柱＝当天到期需要复习的张数（左轴）；灰色折线与其阴影＝从今天起逐日累计的到期总量（右轴）；勾选「积压」时今天的柱子包含已逾期未复习的卡片。'),'preference-hint'));
   return section;
  }
- async openCard(id:string,horizon=180,offset=0){
-  const sequence=++this.sequence,data=await this.request('cardInfo',{id,horizon,offset});if(sequence!==this.sequence)return;
-  this.begin(t('卡片信息 · {0}',data.title));this.content.append(el('p',data.path,'preference-hint'));
+ async refreshCard(){
+  if(!this.dialog.open||!this.activeCard)return;
+  const {id,horizon}=this.activeCard,scroll=this.content.scrollTop;
+  const refresh=this.openCard(id,horizon,true),sequence=this.sequence;
+  await refresh;
+  if(sequence===this.sequence)this.content.scrollTop=scroll;
+ }
+ async openCard(id:string,horizon=180,refresh=false){
+  this.historyCleanup?.();this.historyCleanup=null;
+  const sequence=++this.sequence,data=await this.request('cardInfo',{id,horizon,offset:0});if(sequence!==this.sequence||refresh&&!this.dialog.open)return;
+  this.begin(t('卡片信息 · {0}',data.title));this.activeCard={id,horizon};this.content.append(el('p',data.path,'preference-hint'));
   if(data.prerequisites)this.content.append(prerequisiteSection(id,data.prerequisites,{
-    search:query=>this.request('searchPrerequisites',{id,query}),
     change:async input=>{
-      const result:PrerequisiteState=await this.request('setPrerequisite',input);
+      const result=await this.studyRequest('setPrerequisite',input);
       this.prerequisiteChanged(input);
       return result;
     },
@@ -150,30 +165,41 @@ export class StatisticsDialog {
   const status=(data.tags||[]).includes('buried')?t('已搁置'):data.reviewEnabled?t('FSRS 复习'):data.pushEnabled?((data.reviewCount??0)>0?t('待办暂停'):t('待办中')):t('已完成');
   const tagText=data.tags.map((tag:string)=>tag==='leech'&&data.leechCount?tag+'('+data.leechCount+')':tagLabel(tag)).join('，')||t('无');
   const pushDays=data.pushIntervalMs===null||data.pushIntervalMs===undefined?'—':number(Number(data.pushIntervalMs)/86400000);
-  const group=(title:string,rows:Array<[string,string]>)=>{
-    this.content.append(el('h4',title));
+  const section=(key:string,title:string)=>{
+    const wrapper=document.createElement(this.embedded?'details':'section');wrapper.className='card-info-section';wrapper.dataset.section=key;
+    const heading=el('h4',title);
+    if(wrapper instanceof HTMLDetailsElement){
+      wrapper.open=!this.collapsed.has(key);
+      const summary=document.createElement('summary');summary.append(heading);wrapper.append(summary);
+      wrapper.ontoggle=()=>{if(wrapper.open)this.collapsed.delete(key);else this.collapsed.add(key);};
+    }else wrapper.append(heading);
+    const body=el('div','','card-info-section-body');wrapper.append(body);this.content.append(wrapper);return body;
+  };
+  const group=(key:string,title:string,rows:Array<[string,string]>)=>{
+    const body=section(key,title);
     const grid=el('div','','statistics-metrics');
     for(const [label,value] of rows)this.metric(grid,label,value);
-    this.content.append(grid);
+    body.append(grid);
   };
-  group(t('待办'),[
+  group('reading',t('待办'),[
     [t('当前状态'),status],[t('待办优先级'),data.priority===null||data.priority===undefined?t('继承'):String(data.priority)],
     [t('下次推送'),date(data.pushDueAt)],[t('推送间隔（天）'),pushDays],
     [t('已推送次数'),data.pushReps===null||data.pushReps===undefined?'—':String(data.pushReps)],
     [t('上次阅读'),date(data.pushLastReadAt)],
   ]);
-  group(t('记忆'),[
+  group('memory',t('记忆'),[
     [t('FSRS 模型'),data.settings.fsrsVersion],[t('已学次数'),String(state?.reps??0)],[t('复习次数'),String(data.reviewCount??0)],
     [t('遗忘次数'),String(state?.lapses??0)],[t('稳定性（天）'),number(state?.stability)],
     [t('难度（1–10）'),number(state?.difficulty)],[t('当前可回忆率'),data.retrievability===null?'—':number(data.retrievability*100)+'%'],
     [t('目标记忆率'),number(data.settings.desiredRetention*100)+'%'],
-    [t('当前间隔（天）'),data.intervalDays===null?'—':number(data.intervalDays)],
+    [t('最终排程间隔（天）'),number(data.intervalDays)],
+    [t('FSRS 原始间隔（天）'),data.intervalDays===null?'—':number(state?.scheduledDays)],
     [t('距今距上次复习（天）'),data.elapsedDays===null?'—':number(data.elapsedDays)],
     [t('下次复习'),date(data.dueAt)],[t('上次复习'),date(state?.lastReviewAt)],
     [t('首次复习'),date(data.firstReviewAt)],[t('最近复习'),date(data.latestReviewAt)],
     [t('总用时'),seconds(data.totalSeconds)],[t('平均用时'),seconds(data.averageSeconds)],
   ]);
-  group(t('卡片'),[
+  group('card',t('卡片'),[
     [t('卡片编号'),data.id],[t('标签'),tagText],
     [t('创建时间'),date(data.createdAt)],[t('修改时间'),date(data.updatedAt)],
   ]);
@@ -186,11 +212,11 @@ export class StatisticsDialog {
     return value>=1?t('{0} 天',number(value)):t('{0} 分',number(value*24*60));
   };
 
-  this.content.append(el('h4',t('复习记录')));
+  const historySection=section('history',t('复习记录'));
   const scroll=el('div','','statistics-history'),table=document.createElement('table'),head=document.createElement('thead'),tr=document.createElement('tr');
   for(const name of [t('日期'),t('类型'),t('评价'),t('间隔'),'D',t('用时'),t('状态')])tr.append(el('th',name));
   head.append(tr);table.append(head);const tbody=document.createElement('tbody');
-  for(const row of data.history){
+  const appendHistory=(rows:typeof data.history)=>{for(const row of rows){
     const tr=document.createElement('tr');
     tr.append(el('td',date(row.at)));
     const typeCell=el('td',''),badge=document.createElement('span');
@@ -203,13 +229,16 @@ export class StatisticsDialog {
     tr.append(el('td',row.seconds===null?'—':t('{0} 秒',number(row.seconds))));
     tr.append(el('td',row.undone?t('已撤销'):''));
     tbody.append(tr);
-  }
-  table.append(tbody);scroll.append(table);this.content.append(scroll);
+  }};
+  appendHistory(data.history);
+  table.append(tbody);scroll.append(table);historySection.append(scroll);
+  const sentinel=el('div','','card-history-sentinel');historySection.append(sentinel);
+  const curveSection=section('curve',t('遗忘曲线'));
 
   let curveDays=30;
-  const ranges=el('div','','chart-range');this.content.append(ranges);
-  const chartHost=el('div','','');this.content.append(chartHost);
-  this.content.append(el('p',t('按每次复习时的稳定性推算遗忘曲线；绿色=复习时仍高于目标记忆率，蓝色=已低于目标。'),'preference-hint'));
+  const ranges=el('div','','chart-range');curveSection.append(ranges);
+  const chartHost=el('div','','');curveSection.append(chartHost);
+  curveSection.append(el('p',t('按每次复习时的稳定性推算遗忘曲线；绿色=复习时仍高于目标记忆率，蓝色=已低于目标。'),'preference-hint'));
 
   const drawCurve=()=>{
     ranges.replaceChildren();
@@ -270,16 +299,35 @@ export class StatisticsDialog {
   };
   drawCurve();
 
-  this.content.append(el('h4',t('未来预测')));
+  const forecastSection=section('forecast',t('未来预测'));
   const toolbar=el('div','','statistics-toolbar'),label=el('label',t('预测时间范围：')),select=document.createElement('select');
-  for(const days of [30,90,180,365,1825,3650])select.append(new Option(t('{0} 天',days),String(days)));select.value=String(horizon);select.onchange=()=>void this.openCard(id,Number(select.value),0);label.append(select);toolbar.append(label);this.content.append(toolbar);
-  this.content.append(this.chart(t('记忆曲线预测'),data.curve.map((p:any)=>({x:p.days,y:p.probability*100,label:t('{0} 天后',number(p.days))})),'line',100,data.settings.desiredRetention*100));
-  this.content.append(el('p',data.curve.length?t('按当前牌组参数预测，假设期间不再复习；虚线为目标记忆率。'):t('尚无已学习的记忆状态，完成复习后显示预测。'),'preference-hint'));
-  const pager=el('div','','statistics-toolbar'),previous=el('button',t('上一页')),next=el('button',t('下一页'));
-  (previous as HTMLButtonElement).disabled=offset===0;(next as HTMLButtonElement).disabled=offset+100>=data.total;
-  previous.onclick=()=>void this.openCard(id,horizon,Math.max(0,offset-100));next.onclick=()=>void this.openCard(id,horizon,offset+100);
-  pager.append(el('span',t('共 {0} 条 · {1} 页',data.total,(Math.floor(offset/100)+1))),previous,next);
-  this.content.append(pager);
+  for(const days of [30,90,180,365,1825,3650])select.append(new Option(t('{0} 天',days),String(days)));select.value=String(horizon);select.onchange=()=>void this.openCard(id,Number(select.value));label.append(select);toolbar.append(label);forecastSection.append(toolbar);
+  forecastSection.append(this.chart(t('记忆曲线预测'),data.curve.map((p:any)=>({x:p.days,y:p.probability*100,label:t('{0} 天后',number(p.days))})),'line',100,data.settings.desiredRetention*100));
+  forecastSection.append(el('p',data.curve.length?t('按当前牌组参数预测，假设期间不再复习；虚线为目标记忆率。'):t('尚无已学习的记忆状态，完成复习后显示预测。'),'preference-hint'));
+  const root=this.embedded??this.content;
+  let loaded=data.history.length,total=data.total,loading=false;
+  const observer=new IntersectionObserver(()=>void loadMore(),{root,rootMargin:'160px'});
+  const loadMore=async()=>{
+    if(loading||loaded>=total||sequence!==this.sequence||!sentinel.isConnected)return;
+    const bounds=root.getBoundingClientRect(),position=sentinel.getBoundingClientRect();
+    if(!sentinel.getClientRects().length||position.top>bounds.bottom+160||position.bottom<bounds.top)return;
+    loading=true;
+    try{
+      const next=await this.request('cardInfo',{id,horizon,offset:loaded});
+      if(sequence!==this.sequence)return;
+      total=next.total;
+      if(!next.history.length){observer.disconnect();return;}
+      appendHistory(next.history);data.history.push(...next.history);loaded+=next.history.length;
+      drawCurve();
+      observer.unobserve(sentinel);
+      if(loaded<total)observer.observe(sentinel);
+    }catch(error){console.error(error);}finally{loading=false;}
+  };
+  const onScroll=()=>void loadMore();
+  root.addEventListener('scroll',onScroll,{passive:true});
+  this.historyCleanup=()=>{observer.disconnect();root.removeEventListener('scroll',onScroll);};
+  if(loaded<total)observer.observe(sentinel);
+
 
  }
  async openOverview(folderId?:string,days=30){
@@ -369,7 +417,7 @@ export class StatisticsDialog {
   const sequence=++this.sequence,data=await this.request('readingStatistics',{folderId,days});if(sequence!==this.sequence)return;
   this.begin(t('统计 · {0}',data.title));this.tabs(folderId,days,'reading');
   const metrics=el('div','','statistics-metrics'),summary=data.summary||{};
-  for(const [key,label] of [['total',t('主题与提取')],['topics',t('主题')],['materials',t('提取')],['pushing',t('待办中')],['stopped',t('已停用待办')],['completed',t('已完成')],['dueToday',t('今天到期（含逾期）')]])this.metric(metrics,label,summary[key]);
+  for(const [key,label] of [['total',t('主题与提取')],['topics',t('主题')],['materials',t('提取')],['pushing',t('待办中')],['stopped',t('已停用待办')],['completed',t('已完成')],['eligible',t('符合待办条件')],['dueToday',t('今天到期（含逾期）')],['availableToday',t('今日待办可出')]])this.metric(metrics,label,summary[key]);
   const actions=Number(data.actions?.reduce?.((sum:number,row:any)=>sum+Number(row.count||0),0)||0);
   this.metric(metrics,t('期间阅读动作'),actions);
   this.metric(metrics,t('读完 / 稍后 / 完成'),(data.read??0)+' / '+(data.later??0)+' / '+(data.done??0));

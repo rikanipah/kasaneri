@@ -1,4 +1,6 @@
+import type {StudyActions,StudyRequest} from '../study/contracts';
 import { t } from '../core/i18n';
+import {positionMenu} from './context-menu';
 import { hasImageMask } from '../core/image-occlusion';
 import { cardPresentation, type Draft } from './draft';
 import { renderStudyBar, renderStudyToggles, type StudyAnswer } from './study-controls';
@@ -6,7 +8,6 @@ import type { CommandId } from '../core/settings';
 import type { Anchor, AgainChildCandidate, AgainChildSelection, HighlightVisibility, StudySnapshot, TreeNode } from '../core/model';
 import type { EditorMode, ReadingEditor } from './editor';
 import type { UndoEntry } from './undo-stack';
-import type { StudyService } from '../study/study';
 
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -20,6 +21,7 @@ export type SessionDeps = {
   message: (text: string) => void;
   hideStudyMenu: () => void;
   applyCardBadge: () => void;
+  onPresentationChange: () => void;
   scrollEditorTo: (position: number) => void;
   recordUndo: (entry: UndoEntry) => void;
   canUndo: () => boolean;
@@ -60,7 +62,8 @@ export class StudySession {
   editing = false;
   private againMenu: { choices: AgainChildCandidate[]; selected: Set<string> } | null = null;
 
-  constructor(private deps: SessionDeps) {}
+  private readonly studyRequest:StudyRequest;
+  constructor(private deps: SessionDeps) { this.studyRequest=deps.request.bind(deps); }
 
   presentationFor(draft: Draft) {
     return cardPresentation(draft, {
@@ -88,6 +91,7 @@ export class StudySession {
       card?.classList.toggle('is-mask-covered', coverMask);
       this.deps.editors()?.answer?.setMediaVisible(!hidden);
     }
+    this.deps.onPresentationChange();
     renderStudyToggles(this.study, this.deps.shortcutTitle);
     this.renderControls();
     const hint = (elementId: string, label: string, commandId: CommandId) => {
@@ -144,7 +148,7 @@ export class StudySession {
       revealAnswer: () => this.revealAnswer(),
       returnToCard: id => void this.deps.enqueue(() => this.deps.open(id, undefined, true)),
       refresh: () => void this.deps.enqueue(async () => {
-        this.study = await this.deps.request<StudySnapshot>('reviewRefresh');
+        this.study = await this.studyRequest('reviewRefresh');
         await this.present();
       }),
       enroll: id => void this.enroll(id),
@@ -152,21 +156,62 @@ export class StudySession {
   }
 
   enroll(id: string): void {
+    const snapshot=this.study,item=snapshot?.item;
+    if(this.busy||!snapshot||item?.kind!=='reading'||!item.isTest||item.id!==id||
+      this.deps.current()?.note.id!==id)return;
+    const menu=element('context-menu'),anchor=document.querySelector<HTMLElement>('[data-enroll-card="'+id+'"]');
+    if(!anchor)return;
+    menu.replaceChildren();
+    menu.classList.remove('has-tones');
+    for(const [label,mode] of [['保留原有记忆数据','preserve'],['作为新卡','new']] as const){
+      const button=document.createElement('button');
+      button.type='button';button.textContent=t(label);button.setAttribute('role','menuitem');
+      button.onmousedown=event=>event.preventDefault();
+      button.onclick=()=>{
+        menu.hidden=true;
+        if(this.study!==snapshot||this.deps.current()?.note.id!==id)return;
+        this.commitEnrollment({id,sessionId:snapshot.sessionId,token:item.token,revision:item.revision,memoryMode:mode});
+      };
+      button.onkeydown=event=>{
+        if(event.key==='Escape'){event.preventDefault();menu.hidden=true;anchor.focus();}
+        if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+          event.preventDefault();
+          const sibling=event.key==='ArrowDown'?button.nextElementSibling:button.previousElementSibling;
+          (sibling as HTMLElement|null)?.focus();
+        }
+      };
+      menu.append(button);
+    }
+    const rect=anchor.getBoundingClientRect();
+    positionMenu(menu,new MouseEvent('contextmenu',{clientX:rect.left,clientY:rect.top}));
+    menu.querySelector<HTMLButtonElement>('button')?.focus();
+  }
+
+  private commitEnrollment(input:StudyActions['enrollReadingCard']['input']):void {
+    this.busy=true;
+    this.renderControls();
     void this.deps.enqueue(async () => {
-      await this.deps.save();
-      await this.deps.request('setStudyEnabled', { id, enabled: true });
-      this.study = await this.deps.request<StudySnapshot>('reviewRefresh');
-      this.deps.recordUndo({
-        run: async applied => {
-          await this.deps.save();
-          await this.deps.request('setStudyEnabled', { id, enabled: false });
-          this.study = await this.deps.request<StudySnapshot>('reviewRefresh');
-          applied();
-          if (this.study) await this.present();
-          else await this.deps.refreshCounts();
-        },
-      });
-      await this.present();
+      try{
+        await this.deps.save();
+        const {change,study}=await this.studyRequest('enrollReadingCard',input);
+        this.study=study;
+        if(change)this.deps.recordUndo({
+          run:async applied=>{
+            await this.deps.save();
+            this.study=await this.studyRequest('undoReadingEnrollment',{change,sessionId:this.study?.sessionId});
+            applied();
+            if(this.study)await this.present();
+            else{
+              this.applyPresentation();
+              await this.deps.refreshCounts();
+            }
+          },
+        });
+        await this.present();
+      }finally{
+        this.busy=false;
+        this.renderControls();
+      }
     });
   }
 
@@ -205,13 +250,13 @@ export class StudySession {
       browser.hide();
     }
     if (!this.study) this.origin = this.deps.current()?.note.id || null;
-    this.study = await this.deps.request<StudySnapshot>('reviewStart', { mode, folderId });
+    this.study = await this.studyRequest('reviewStart', { mode, folderId });
     await this.present();
   }
 
   async stop(): Promise<void> {
     await this.deps.save();
-    await this.deps.request('reviewStop');
+    await this.studyRequest('reviewStop');
     this.study = null;
     this.answerShown = false;
     this.editing = false;
@@ -305,19 +350,19 @@ export class StudySession {
         const submission = { sessionId: snapshot.sessionId, token: item.token, revision: item.revision };
         let againChildren: AgainChildSelection[] | undefined = input.againChildren;
         if (item.kind === 'fsrs' && input.rating === 1 && !againChildren) {
-          const choices = await this.deps.request<AgainChildCandidate[]>('reviewAgainDependents', submission);
+          const choices = await this.studyRequest('reviewAgainDependents', submission);
           if (choices.length) {
             this.openAgainMenu(choices);
             return;
           }
         }
         const position = item.kind === 'reading' ? this.deps.currentReadingPosition() : undefined;
-        this.study = await this.deps.request<StudySnapshot>('reviewGrade', { ...submission, ...input, againChildren, ...(position === undefined ? {} : { position }) });
+        this.study = await this.studyRequest('reviewGrade', { ...submission, ...input, againChildren, ...(position === undefined ? {} : { position }) });
         if (input.action !== 'soon') {
           this.deps.recordUndo({
             run: async applied => {
               await this.deps.save();
-              this.study = await this.deps.request<StudySnapshot | null>('reviewUndo', { eventId: item.token });
+              this.study = await this.studyRequest('reviewUndo', { eventId: item.token });
               applied();
               if (this.study) await this.present();
               else await this.deps.refreshCounts();
@@ -327,7 +372,7 @@ export class StudySession {
           this.deps.recordUndo({
             run: async applied => {
               await this.deps.save();
-              this.study = await this.deps.request<StudySnapshot | null>('readingUnqueue', { id: item.id });
+              this.study = await this.studyRequest('readingUnqueue', { id: item.id });
               applied();
               if (this.study) await this.present();
               else await this.deps.refreshCounts();
@@ -336,7 +381,7 @@ export class StudySession {
         }
         await this.present();
         if (item.kind === 'fsrs' && input.rating) {
-          const state = await this.deps.request<{ reviewEnabled?: boolean; pushEnabled?: boolean } | null>('nodeStudy', { id: item.id });
+          const state = await this.studyRequest('nodeStudy', { id: item.id });
           if (state && state.reviewEnabled === false && state.pushEnabled === true) this.deps.flashCardNotice(t('上张卡片已进入待办暂停'));
         }
       } finally {
@@ -356,12 +401,12 @@ export class StudySession {
     void this.deps.enqueue(async () => {
       try {
         await this.deps.save();
-        const { change, study: next } = await this.deps.request<ReturnType<StudyService['buryActive']>>('buryCard', { sessionId, token: item.token, revision: item.revision });
+        const { change, study: next } = await this.studyRequest('buryCard', { sessionId, token: item.token, revision: item.revision });
         this.study = next;
         this.deps.recordUndo({
           run: async applied => {
             await this.deps.save();
-            this.study = await this.deps.request<StudySnapshot | null>('undoBuryCard', { change, sessionId });
+            this.study = await this.studyRequest('undoBuryCard', { change, sessionId });
             applied();
             this.deps.clearCardFlags(item.id);
             if (this.study) await this.present();
@@ -387,9 +432,9 @@ export class StudySession {
       const id = this.study?.item?.id || this.deps.current()?.note.id;
       if (!id) return;
       await this.deps.save();
-      const state = await this.deps.request<{ hold?: boolean } | null>('nodeStudy', { id });
+      const state = await this.studyRequest('nodeStudy', { id });
       const hold = !state?.hold;
-      await this.deps.request('setCardHold', { id, hold });
+      await this.studyRequest('setCardHold', { id, hold });
       this.deps.patchCardFlags(id, { hold, reviewEnabled: false, enabled: false });
       this.deps.applyCardBadge();
       this.deps.message(hold
@@ -397,7 +442,7 @@ export class StudySession {
         : t('已取消留存判定：卡片回到待办/复习流程。'));
       this.deps.recordUndo({
         run: async applied => {
-          await this.deps.request('setCardHold', { id, hold: !hold });
+          await this.studyRequest('setCardHold', { id, hold: !hold });
           applied();
           this.deps.patchCardFlags(id, { hold: !hold });
           this.deps.applyCardBadge();
@@ -413,11 +458,11 @@ export class StudySession {
       if (!this.study?.item || this.study.item.kind !== 'fsrs') return;
       await this.deps.save();
       const { sessionId, item } = this.study;
-      const { change, study: next } = await this.deps.request<{ change: { id: string; before: unknown; after: unknown } | null; study: StudySnapshot }>('pauseCard', { sessionId, token: item.token, revision: item.revision });
+      const { change, study: next } = await this.studyRequest('pauseCard', { sessionId, token: item.token, revision: item.revision });
       this.study = next;
       this.deps.recordUndo({
         run: async applied => {
-          const restored = await this.deps.request<StudySnapshot | null>('undoPauseCard', { change, sessionId });
+          const restored = await this.studyRequest('undoPauseCard', { change, sessionId });
           applied();
           this.study = restored;
           this.deps.patchCardFlags(item.id, { reviewEnabled: true, pushEnabled: true });
@@ -451,7 +496,7 @@ export class StudySession {
       await this.deps.open(this.study.item.id, undefined, true);
     } else {
       const previous = this.study.item.id;
-      this.study = await this.deps.request<StudySnapshot>('reviewRefresh');
+      this.study = await this.studyRequest('reviewRefresh');
       if (this.study.item?.id === previous) await this.deps.open(previous, undefined, true);
       else await this.present();
     }
@@ -466,7 +511,7 @@ export class StudySession {
       ? { sessionId: active.sessionId, token: item.token, revision: item.revision, position: this.deps.currentReadingPosition() }
       : undefined;
     if (reading) await this.deps.save();
-    const reordered = await this.deps.request<StudySnapshot | undefined>('setPriority', { id: node.id, priority, reading });
+    const reordered = await this.studyRequest('setPriority', { id: node.id, priority, reading });
     node.priority = priority;
     this.deps.tree().update(node);
     if (draft?.note.id === node.id) draft.note.priority = priority;
@@ -479,7 +524,7 @@ export class StudySession {
   async refreshAfterSettings(): Promise<void> {
     if (!this.study) return;
     const previous = this.study.item?.id;
-    this.study = await this.deps.request<StudySnapshot>('reviewRefresh');
+    this.study = await this.studyRequest('reviewRefresh');
     if (this.study.item?.id !== previous) await this.present();
     else this.applyPresentation();
   }

@@ -6,7 +6,7 @@
 
 # 注意
 
-> **本项目大部分代码是借助 ChatGPT、DeepSeek 等模型 vibe coding 写出来的，是实现本人一些想法的实验性尝试。**
+> **本项目大部分代码是 vibe coding 许愿而来，是实现本人一些想法的实验性尝试。**
 >
 > 应用面向的需求**高度个性化**，且目前仍需要在本人长期使用中测试和优化，虽然有安装包，但仅仅作为想法如何实现的参考，**没有考虑**其他用户的使用和体验！！Release中的Assets即为本人近期使用的版本。
 >
@@ -14,7 +14,7 @@
 
 ## 这是什么
 
-Kasaneri是一个以 [FSRS 记忆算法](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler)、[渐进阅读](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/) 等理论为基础，借鉴了 [SuperMemo](https://supermemo.guru/wiki/SuperMemo_Guru)、[Anki](https://apps.ankiweb.net)、[Syncthing](https://syncthing.net) 等项目功能的学习工具。
+Kasaneri是一个以 [FSRS 记忆算法](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler)、[渐进阅读](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/) 等理论为基础，借鉴了 [SuperMemo](https://supermemo.com)、[Anki](https://apps.ankiweb.net)、[Syncthing](https://syncthing.net) 等项目功能的学习工具。
 
 Kasaneri 的复习与推送二者是区别开的：Kasaneri 可以建立主题卡，通过待办机制不断将需要学习的内容主动推送，对其建立提取卡，不断修改并提炼知识点建立检测卡；检测卡创立后即进入复习机制，利用 FSRS 算法，随即可以复习检测卡，也可以让检测卡回到推送机制进行修改，直到能够掌握相应知识点。
 

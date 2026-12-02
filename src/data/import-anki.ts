@@ -1,5 +1,5 @@
 import { t } from '../core/i18n';
-import {readFileSync,existsSync,realpathSync} from 'node:fs';
+import {readFileSync,existsSync,realpathSync,rmSync} from 'node:fs';
 import {resolve,join,relative,isAbsolute} from 'node:path';
 import {createHash} from 'node:crypto';
 import {Repository} from './database';
@@ -19,7 +19,7 @@ export function importAnkiExport(repository:Repository,bundle:string,mediaRoot:s
  if(cards.length!==manifest.cards)throw Error(t('Anki 导出卡片数量不一致。'));
  const reviews=readFileSync(join(bundle,'reviews.jsonl'),'utf8').split('\n').filter(Boolean);
  if(reviews.length!==manifest.reviews)throw Error(t('Anki 导出历史数量不一致。'));
- const root=realpathSync(mediaRoot),media=new Map<string,string>(),missingMedia:string[]=[];
+ const root=realpathSync(mediaRoot),mediaPaths=new Map<string,string>(),media=new Map<string,string>(),missingMedia:string[]=[];
  for(const name of manifest.mediaNames as string[]){
    let decoded=name;try{decoded=decodeURIComponent(name);}catch{}
    const candidate=resolve(root,decoded),rel=relative(root,candidate);
@@ -27,7 +27,7 @@ export function importAnkiExport(repository:Repository,bundle:string,mediaRoot:s
    if(!existsSync(candidate)){missingMedia.push(name);continue;}
    const actual=realpathSync(candidate),actualRelative=relative(root,actual);
    if(isAbsolute(actualRelative)||actualRelative==='..'||actualRelative.startsWith('..\\')||actualRelative.startsWith('../'))throw Error(t('Anki 媒体链接超出了媒体目录。'));
-   media.set(name,importAsset(repository,actual).id);
+   mediaPaths.set(name,actual);
  }
  const rewrite=(value:string)=>value.replace(/!\[\[anki-media:([A-Za-z0-9_-]+)\]\]/g,(_,token:string)=>{
    const name=Buffer.from(token,'base64url').toString('utf8'),id=media.get(name);return id?'![[asset:'+id+']]':t('[缺失附件：{0}]',name);
@@ -38,13 +38,16 @@ export function importAnkiExport(repository:Repository,bundle:string,mediaRoot:s
  const configs=new Map<string,Row>(objects.deckConfigs.map((c:Row)=>[String(c.id),c])),decks:Row[]=objects.decks;
  const folderIds=new Map<string,string>(),deckNames=new Map<string,Row>();
  for(const deck of decks){folderIds.set(String(deck.id),existing.get('deck:'+deck.id)||'810'+String(deck.id));deckNames.set(deck.name,deck);}
- const report:AnkiImportReport={sourceKey,cards:cards.length,decks:decks.length,history:reviews.length,linkedHistory:0,unlinkedHistory:0,media:new Set(media.values()).size,missingMedia,reconstructedMemoryStates:manifest.reconstructedMemoryStates,skipped:false};
+ const report:AnkiImportReport={sourceKey,cards:cards.length,decks:decks.length,history:reviews.length,linkedHistory:0,unlinkedHistory:0,media:0,missingMedia,reconstructedMemoryStates:manifest.reconstructedMemoryStates,skipped:false};
  let position=Number(repository.query('SELECT COALESCE(MAX(position),0) p FROM nodes').get()!.p)+1;
  const add=repository.query(`INSERT INTO nodes(id,parent_id,source_id,kind,title,content,answer,anchor,position,metadata,created_at,updated_at,folder_id,priority,study_ready)
   VALUES(?,?,NULL,?,?,?,?,NULL,?,?,?,?,?,NULL,?)`);
  const link=repository.query('INSERT INTO external_links(node_id,system,external_id,details) VALUES(?,?,?,?)');
- const cardIds=new Map<string,string>();
- repository.transaction(()=>{
+ const cardIds=new Map<string,string>(),copiedFiles=new Set<string>();
+ try{
+  repository.transaction(()=>{
+   for(const [name,path] of mediaPaths)media.set(name,importAsset(repository,path,copiedFiles).id);
+   report.media=new Set(media.values()).size;
    if(!prior)repository.query('INSERT INTO anki_sources(source_key,imported_at,details) VALUES(?,?,?)').run(sourceKey,now,JSON.stringify({objects,report}));
    const ordered=decks.slice().sort((a,b)=>a.name.split('::').length-b.name.split('::').length||a.name.localeCompare(b.name));
    for(const deck of ordered){
@@ -103,6 +106,23 @@ export function importAnkiExport(repository:Repository,bundle:string,mediaRoot:s
    repository.query("INSERT OR IGNORE INTO reading_state(node_id,due_at,enabled) SELECT r.node_id,?,CASE WHEN r.enabled=0 THEN 1 ELSE 0 END FROM review_cards r JOIN external_links e ON e.node_id=r.node_id WHERE e.system=?").run(now,sourceKey);
    repository.query('UPDATE anki_sources SET details=? WHERE source_key=?').run(JSON.stringify({objects,report,mediaNames:{...prior?.mediaNames,...Object.fromEntries(media)}}),sourceKey);
    repository.setSetting('studySeededV3',true);
- });
+  });
+ }catch(error){
+  if(copiedFiles.size){
+   const cleanupErrors:unknown[]=[];
+   try{
+    repository.transaction(()=>{
+     const registered=repository.query('SELECT 1 FROM assets WHERE relative_path=?');
+     for(const path of copiedFiles){
+      if(registered.get(path))continue;
+      try{rmSync(join(repository.dataDir,'assets',path),{force:true});}
+      catch(cleanupError){cleanupErrors.push(cleanupError);}
+     }
+    });
+   }catch(cleanupError){cleanupErrors.push(cleanupError);}
+   if(cleanupErrors.length)throw Error([error,...cleanupErrors].map(String).join('\n'),{cause:error});
+  }
+  throw error;
+ }
  return report;
 }
