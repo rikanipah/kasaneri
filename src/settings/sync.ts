@@ -56,10 +56,6 @@ export function mergeAncestors(...lists:Array<readonly string[]|undefined>):stri
   return out;
 }
 export function isSyncSettingKey(key:string):boolean{return settingsKeySet.has(key);}
-export function projectSettings(settings:StudySettings):Record<string,unknown>{
-  const all=normalizeSettings(settings);
-  return Object.fromEntries(SYNC_SETTING_KEYS.map(key=>[key,(all as any)[key]]));
-}
 export function normalizeIncomingSetting(key:string,value:unknown):unknown{
   if(!settingsKeySet.has(key))throw Error('Setting is not synchronized');
   const normalized=normalizeSettings({...DEFAULT_SETTINGS,[key]:value});

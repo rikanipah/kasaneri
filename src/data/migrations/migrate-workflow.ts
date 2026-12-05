@@ -10,6 +10,7 @@ export function migrateWorkflow(repository:Repository){
  INSERT OR IGNORE INTO reading_state(node_id,due_at,enabled) SELECT n.id,${now},CASE WHEN r.enabled=0 THEN 1 ELSE 0 END
  FROM nodes n JOIN review_cards r ON r.node_id=n.id WHERE n.kind='cloze' AND n.deleted_at IS NULL;
  PRAGMA user_version=6;`);
+
  const settings=repository.getSetting('studySettings') as any;
  if(settings&&'enableShortTerm' in settings){const next={...settings};delete next.enableShortTerm;repository.setSetting('studySettings',next);}
  const imported=new Map<string,any>();

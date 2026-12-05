@@ -33,11 +33,13 @@ export function migrateContentSync(repository:Repository):void{
       INSERT INTO sync_content_dirty SELECT old.id WHERE NOT EXISTS(SELECT 1 FROM sync_content_dirty WHERE node_id=old.id);
     END;
   `);
+
   const versionColumns=repository.query('PRAGMA table_info(sync_content_versions)').all().map(row=>String(row.name));
   if(!versionColumns.includes('created_at')){
     db.exec(`ALTER TABLE sync_content_versions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
       UPDATE sync_content_versions SET created_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE created_at=0;`);
   }
+
   const localColumns=repository.query('PRAGMA table_info(sync_content_local)').all().map(row=>String(row.name));
   if(!localColumns.includes('applied_version_id')){
     db.exec(`ALTER TABLE sync_content_local ADD COLUMN applied_version_id TEXT REFERENCES sync_content_versions(version_id);

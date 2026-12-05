@@ -36,12 +36,12 @@ export const ONBOARDING_TOPICS: OnboardingTopic[] = [
   },
   {
     id: 'directory-tree',
-    title: {'zh-CN': '目录树', en: 'Directory Tree'},
+    title: {'zh-CN': '待办树', en: 'Directory Tree'},
     content: {'zh-CN': directoryTreeZh, en: directoryTreeEn},
   },
   {
     id: 'memory-tree',
-    title: {'zh-CN': '关于记忆树', en: 'Memory Tree and Prerequisites'},
+    title: {'zh-CN': '关于关联树', en: 'Relationship Tree and Prerequisites'},
     content: {'zh-CN': memoryTreeZh, en: memoryTreeEn},
   },
   {

@@ -7,18 +7,24 @@ export type ShortcutState = {
   answerShown: boolean;
   currentCardId: string | null;
   hasTaggableCard: boolean;
+  mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add';
   soloWindow: boolean;
   browserVisible: boolean;
 };
 
 export type ShortcutActions = {
   undoLatest(): void;
+
   editorCanUndo?: () => boolean;
   undoShortcut(): string;
+
   shortcutOf(id: CommandId): string;
+
   escape(): void;
   excerpt(kind: 'extract' | 'cloze'): void;
+
   newParent(kind: 'topic' | 'cloze' | 'material'): void;
+
   relatedCard(): void;
   toggleReading(): void;
   toggleDirectory(): void;
@@ -37,22 +43,26 @@ export type ShortcutActions = {
   revealInTree(): void;
   editCard(): void;
   wrap(kind: 'bold' | 'italic'): void;
-  addCard(): void;
   search(): void;
   cardTags(): void;
   save(): void;
   rename(): void;
   collapseAll(): void;
   deleteCurrentCard(): void;
+  toggleHighlightAll(): void;
   preferences(tab: 'settings' | 'shortcuts'): void;
 };
 
 export type ShortcutDeps = {
   state: () => ShortcutState;
+
   focusedEditor: () => { section: 'question' | 'answer' } | null;
+
   ignoreKeysOn: () => HTMLElement | null;
   actions: ShortcutActions;
 };
+
+const directoryCommands=new Set<CommandId>(['toggleReading','blank','extract','cloze','parentTopic','parentCloze','parentExtract']);
 
 export function installShortcuts(deps: ShortcutDeps): void {
   const { actions } = deps;
@@ -60,6 +70,7 @@ export function installShortcuts(deps: ShortcutDeps): void {
   document.addEventListener('keydown', event => {
     if (event.isComposing || document.querySelector('dialog[open]')) return;
     if ((event.target as Element)?.closest('input,textarea,select,.md-cell-input')) return;
+
     if ((event.target as Element)?.closest('.cm-editor') && actions.editorCanUndo?.()) return;
     const shortcut = actions.undoShortcut();
     if (!shortcut || shortcutFromEvent(event) !== shortcut) return;
@@ -85,8 +96,10 @@ export function installShortcuts(deps: ShortcutDeps): void {
     const isActual = state.study?.item?.id === state.currentCardId;
     const editable = (event.target as Element)?.closest('input,textarea,[contenteditable="true"]');
     const command = matching.find(candidate => {
+      if ((state.mode==='review'||state.mode==='system')&&directoryCommands.has(candidate.id)) return false;
       if (candidate.id === 'clearDirectorySelection') return !state.soloWindow && !state.browserVisible;
       if (candidate.scope === 'editor') return inTableCell ? candidate.id === 'bold' || candidate.id === 'italic' : !!deps.focusedEditor();
+
       if (candidate.scope === 'card') {
         if (candidate.id === 'editCard') return !!state.study && isActual && state.study.item?.kind === 'fsrs';
         if (candidate.id === 'buryCard' && (editable || event.repeat)) return false;
@@ -98,6 +111,7 @@ export function installShortcuts(deps: ShortcutDeps): void {
           && !inTableCell && !(event.target as Element)?.closest('input,textarea,select');
       }
       if (candidate.id === 'cardTags') return state.hasTaggableCard && !state.browserVisible;
+      if (candidate.id === 'toggleHighlightAll') return !!state.currentCardId && !state.browserVisible;
       if (candidate.id === 'undoReview') return false;
       return true;
     });
@@ -137,13 +151,13 @@ export function installShortcuts(deps: ShortcutDeps): void {
       case 'editCard': actions.editCard(); return;
       case 'bold': actions.wrap('bold'); return;
       case 'italic': actions.wrap('italic'); return;
-      case 'addCard': actions.addCard(); return;
       case 'search': actions.search(); return;
       case 'cardTags': if (!event.repeat) actions.cardTags(); return;
       case 'save': actions.save(); return;
       case 'rename': actions.rename(); return;
       case 'collapseAll': actions.collapseAll(); return;
       case 'deleteCurrentCard': if (!event.repeat) actions.deleteCurrentCard(); return;
+      case 'toggleHighlightAll': if (!event.repeat) actions.toggleHighlightAll(); return;
       case 'settings': actions.preferences('settings'); return;
       case 'shortcuts': actions.preferences('shortcuts'); return;
       default: return;

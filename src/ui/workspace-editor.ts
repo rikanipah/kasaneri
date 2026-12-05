@@ -1,30 +1,27 @@
 import {cardDocuments,type AttachmentDocument} from '../core/attachment-document';
 import {t} from '../core/i18n';
-import type {HighlightPasteInput,HighlightVisibility,OpenedCard,ReadingBridge} from '../core/model';
+import type {HighlightVisibility,OpenedCard,ReadingBridge} from '../core/model';
 import {isDirty,type Draft,type Presentation} from './draft';
 import {ReadingEditor,type EditorOptions,type EditorMode,type AttachmentTarget} from './editor';
 import type { TextAnchorEdit } from './undo-stack';
 
 type Section=EditorOptions['section'];
 type MountedEditors={question:ReadingEditor;answer?:ReadingEditor};
-type HighlightClipboard=Pick<HighlightPasteInput,'childId'|'sourceId'|'sourceSection'>&{token:string};
-type WorkspaceEditorDeps=Pick<EditorOptions,'onNavigate'|'onNavigateChoice'|'onAnchorContext'|'onSelectionContext'|'onInsertMenu'|'onAttachments'|'onError'> & {
+type WorkspaceEditorDeps=Pick<EditorOptions,'onNavigate'|'onNavigateChoice'|'onAnchorContext'|'onSelectionContext'|'onSelectionDrag'|'onInsertMenu'|'onAttachments'|'onError'> & {
   request:ReadingBridge['request'];
   onSaved:()=>void;
   onStructureChange:()=>void;
   onAutosave:()=>void;
   onChange:(draft:Draft,section:Section,value:string,typing:boolean,composition?:string,anchors?:TextAnchorEdit[])=>void;
-  onPasteHighlight:(draft:Draft,input:Omit<HighlightPasteInput,'targetRevision'>)=>void;
   onImageContext:(draft:Draft,section:Section,event:MouseEvent,image:AttachmentTarget)=>void;
 };
-type MountOptions={mode:EditorMode;audioAutoplay:boolean;presentation:(draft:Draft)=>Presentation};
+type MountOptions={mode:EditorMode;audioAutoplay:boolean;presentation:(draft:Draft)=>Presentation;effectiveHighlights?:(raw:HighlightVisibility)=>HighlightVisibility};
 
 export class WorkspaceEditor{
   private readonly drafts=new Map<string,Draft>();
   private activeDraft:Draft|null=null;
   private activeEditors:MountedEditors|null=null;
   private timer:ReturnType<typeof setTimeout>|undefined;
-  private highlightClipboard:HighlightClipboard|null=null;
 
   constructor(private readonly host:HTMLElement,private readonly deps:WorkspaceEditorDeps){}
 
@@ -45,6 +42,7 @@ export class WorkspaceEditor{
     let saved=false;
     while(isDirty(draft)){
       const {content,answer,documents}=draft;
+
       const anchors=[
         ...(this.activeEditors?.question.anchorRangesForSave()??[]),
         ...(this.activeEditors?.answer?.anchorRangesForSave()??[]),
@@ -57,6 +55,7 @@ export class WorkspaceEditor{
       draft.savedContent=content;draft.savedAnswer=answer;
       saved=true;
     }
+
     if(saved)this.deps.onSaved();
   };
 
@@ -83,7 +82,8 @@ export class WorkspaceEditor{
     const anchors=(opened.anchors??[]).map(entry=>entry.anchor);
     const storedHighlights=opened.highlights;
     const nextHighlights:HighlightVisibility={extract:storedHighlights?.extract??true,cloze:storedHighlights?.cloze??true,
-      topic:storedHighlights?.topic??true,related:storedHighlights?.related??true};
+      topic:storedHighlights?.topic??true,related:storedHighlights?.related??true,
+      prerequisite:storedHighlights?.prerequisite??storedHighlights?.related??true};
     const splitValue=Number(opened.cardSplit)||50;
     const presentation=options.presentation(draft);
     const stage=document.createElement('div');
@@ -94,30 +94,19 @@ export class WorkspaceEditor{
         value:section==='answer'?draft.answer:draft.content,
         document:section==='answer'?draft.documents.answer:draft.documents.content,
         label:note.kind==='cloze'?(section==='answer'?t('答案区'):t('编辑区')):t('笔记正文'),
-        section,anchors,highlights:nextHighlights,textOnlyCursor:note.kind==='cloze',
+        section,anchors,highlights:options.effectiveHighlights?options.effectiveHighlights(nextHighlights):nextHighlights,textOnlyCursor:note.kind==='cloze',
         readOnly:presentation.readOnly,mode:options.mode,
         audioAutoplay:options.audioAutoplay,
         snapshot:section==='answer'?draft.answerState:draft.questionState,
         onStructureChange:this.deps.onStructureChange,
         onChange:(value,typing,document,composition,anchors)=>this.change(draft,section,value,typing,document,composition,anchors),
         onNavigate:this.deps.onNavigate,
+
         onNavigateChoice:this.deps.onNavigateChoice,
         onInsertMenu:this.deps.onInsertMenu,
         onAnchorContext:this.deps.onAnchorContext,
-    onSelectionContext:this.deps.onSelectionContext,
-        onCopyHighlight:childId=>{
-          const token=crypto.randomUUID();
-          this.highlightClipboard={token,childId,sourceId:id,sourceSection:section};
-          return token;
-        },
-        onPasteHighlight:(token,document,expectedDocument,from,to)=>{
-          const copied=this.highlightClipboard;
-          if(!copied||copied.token!==token||copied.sourceId===id)return false;
-          this.highlightClipboard=null;
-          this.deps.onPasteHighlight(draft,{childId:copied.childId,sourceId:copied.sourceId,sourceSection:copied.sourceSection,
-            targetId:id,section,document,expectedDocument,from,to});
-          return true;
-        },
+        onSelectionContext:this.deps.onSelectionContext,
+        onSelectionDrag:this.deps.onSelectionDrag,
         onImageContext:(event,image)=>this.deps.onImageContext(draft,section,event,image),
         onAttachments:this.deps.onAttachments,
         onError:this.deps.onError,
@@ -129,11 +118,14 @@ export class WorkspaceEditor{
     this.host.append(stage);
     try{
       if(note.kind==='cloze'){
+
         const previewHidden=presentation.hideAnswer;
+
         const storedRatio=splitValue;
         const card=document.createElement('div');card.className='test-card';
         card.classList.toggle('answer-collapsed',previewHidden);
         card.classList.toggle('is-mask-covered',presentation.coverMask);stage.append(card);
+
         let ratio=storedRatio;
         const applySplit=()=>{
           ratio=Math.max(15,Math.min(85,ratio));
@@ -145,6 +137,7 @@ export class WorkspaceEditor{
           const area=document.createElement('section');area.className='card-pane '+section;
           if(section==='answer')area.dataset.answerHint=t('点击「显示答案」或按空格后显示');
           const host=document.createElement('div');host.className='card-editor';
+
           if(section==='answer'&&previewHidden){area.classList.add('is-answer-hidden');host.inert=true;host.setAttribute('aria-hidden','true');}
           area.append(host);card.append(area);
           return make(host,section);

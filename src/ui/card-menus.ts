@@ -2,7 +2,7 @@ import { t } from '../core/i18n';
 import { parseAssetEmbed, type ImageOcclusionUndo } from '../core/image-occlusion';
 import type { ImageOcclusionRequest } from '../data/image-occlusion-contracts';
 import type { Material, TreeNode } from '../core/model';
-import type { CardRelationKey } from '../core/model';
+import type { MemoryTreeRowItem } from '../core/model';
 import type {RelationRequest} from '../data/relation-contracts';
 import type { AttachmentTarget } from './editor';
 import type { Draft } from './draft';
@@ -22,6 +22,7 @@ export type CardMenusDeps = {
   save: () => Promise<void>;
   message: (text: string) => void;
   currentDraft: () => Draft | null;
+  pickDirectCard: (id:string,zone:'parent'|'sibling'|'child')=>void;
   recordUndo: (entry: UndoEntry) => void;
   browser: {
     visible: boolean;
@@ -33,24 +34,32 @@ export type CardMenusDeps = {
     refresh(ids: Array<string | null>, extra?: string): Promise<void>;
     reveal(id: string): Promise<void>;
   };
-  createMemoryChild: (id: string, kind: 'topic' | 'material' | 'cloze', title?: string) => void;
-  cancelPrerequisite: (targetId: string) => void;
-  relationsPanel: { openPicker(id: string, kind?: 'related' | 'memory', onPick?: (targetId: string) => void, scope?: 'all' | 'parent' | 'child' | 'sibling'): void };
+  cancelPrerequisite: (targetId: string, direction: NonNullable<MemoryTreeRowItem['prerequisiteDirection']>, focusId?:string|null) => void;
+  relationsPanel: { openPicker(id: string, kind: 'related' | 'memory', onPick: (targetId: string) => void, scope?: 'all' | 'parent' | 'child' | 'sibling'): void };
   openCardInfo: (id: string) => Promise<void>;
+
   openWorkspace: (id: string) => void;
   refreshAfterLink: (kind: 'memory' | 'related') => void;
+  refreshCardKinds: (cards: readonly TreeNode[]) => Promise<void>;
   refreshOcclusionViews: (sourceId: string, undo: ImageOcclusionUndo, undone?: boolean) => Promise<void>;
 };
 
 export interface CardMenus {
+
   showEditorInsertMenu(event: MouseEvent, attachment: () => void, fileLink: () => void): void;
+
   showAttachmentMenu(event: MouseEvent, attachment: AttachmentTarget, occlude?: () => Promise<void>): void;
+
   showWorkspaceAttachmentMenu(draft: Draft, section: 'question' | 'answer', event: MouseEvent, image: AttachmentTarget): void;
+
   createRelated(id: string, relation: 'parent' | 'child' | 'sibling'): void;
   convertToRelated(id: string): void;
-  memoryActions(id: string, kind: 'topic' | 'material' | 'cloze'): Array<readonly [string, () => void, MenuOptions?]>;
-  relationContext(targetId: string, kind: TreeNode['kind'], relation: CardRelationKey | null, event: MouseEvent, prerequisite?: boolean, role?: string): void;
+  prerequisiteItems(id: string): MenuEntry[];
+
+  relationContext(item: MemoryTreeRowItem, selected: MemoryTreeRowItem[], event: MouseEvent,focusId?:string|null,hasDirectParent?:boolean): void;
+
   openMemoryCard(id: string): void;
+
   openCard(id: string): void;
 }
 
@@ -130,21 +139,6 @@ export function mountCardMenus(deps: CardMenusDeps): CardMenus {
     }));
   };
 
-  const changeMemory = async (ids: string[], run: () => Promise<void>): Promise<void> => {
-    type Edge = { parentId: string; childId: string };
-    const before = await deps.request<Edge[]>('memoryEdges', { ids });
-    await run();
-    const after = await deps.request<Edge[]>('memoryEdges', { ids });
-    const key = (edge: Edge) => edge.parentId + '→' + edge.childId;
-    if (before.map(key).sort().join('|') === after.map(key).sort().join('|')) return;
-    deps.recordUndo({ run: async applied => {
-      await deps.save();
-      await deps.request('restoreMemoryEdges', { before, after });
-      applied();
-      await deps.refreshAfterLink('memory');
-    } });
-  };
-
   const createRelated: CardMenus['createRelated'] = (id, relation) => {
     deps.relationsPanel.openPicker(id, 'related', targetId => void deps.enqueue(async () => {
       await deps.request('addRelatedCard', {id, targetId, relation});
@@ -168,106 +162,201 @@ export function mountCardMenus(deps: CardMenusDeps): CardMenus {
         revision: source.revision, relation: 'child', directed: false,
       });
     } else {
-      await deps.request('addRelatedCard', {id: source.id, targetId: id});
+      await deps.request('addRelatedCard', {id: source.id, targetId: id, relation:'child'});
     }
     await deps.refreshAfterLink('memory');
   });
 
+  const pickPrerequisites = (id: string, role: 'parent' | 'child'): void => {
+    void window.reading.pickCard({ sourceId: id, kind: 'memory', scope: 'all', multiple: true, cardKind: 'cloze' }).then(targetIds => {
+      if (!targetIds?.length) return;
+      void deps.enqueue(async () => {
+        const relationRequest: RelationRequest = deps.request;
+        await relationRequest('addMemoryPrerequisites', { id, targetIds, role });
+        await deps.refreshAfterLink('memory');
+      });
+    }).catch(error => deps.message(String(error)));
+  };
   const prerequisiteItems = (id: string): MenuEntry[] => [
-    ['添加先修父卡片', () => deps.relationsPanel.openPicker(id, 'memory', targetId => void deps.enqueue(async () => {
-      await deps.request('addMemoryChild', { id: targetId, targetId: id, requireParentPrerequisite: true });
-      await deps.refreshAfterLink('memory');
-    })), { tone: 'white' }],
-    ['添加先修子卡片', () => deps.relationsPanel.openPicker(id, 'memory'), { tone: 'white' }],
+    ['添加先修父卡片', () => pickPrerequisites(id, 'parent')],
+    ['添加先修子卡片', () => pickPrerequisites(id, 'child')],
   ];
   const relatedItems = (id: string): MenuEntry[] => [
+    ['添加父级关联卡片', () => createRelated(id, 'parent'), { tone: 'related' }],
     ['添加同级关联卡片', () => createRelated(id, 'sibling'), { tone: 'related' }],
     ['添加子级关联卡片', () => createRelated(id, 'child'), { tone: 'related' }],
-    ['添加父级关联卡片', () => createRelated(id, 'parent'), { tone: 'related' }],
   ];
-  const memoryActions: CardMenus['memoryActions'] = (id) => [
-    ...prerequisiteItems(id),
-    ...relatedItems(id),
-  ];
-
   const openMemoryCard: CardMenus['openMemoryCard'] = id => {
     void deps.enqueue(async () => { await deps.save();await deps.request('cardWindow', { id }); });
   };
 
-  const relationContext: CardMenus['relationContext'] = (targetId, kind, relation, event, prerequisite, role) => {
+  const removeMemorySelection = (ids: string[]): void => void deps.enqueue(async () => {
+    await deps.save();
+    const relationRequest: RelationRequest = deps.request;
+    const undo = await relationRequest('removeCurrentCardRelations', { ids });
+    if (!undo.removed.length && !undo.prerequisites?.length) return;
+    deps.recordUndo({ run: async applied => {
+      await deps.save();
+      await relationRequest('restoreCardRelations', undo);
+      applied();
+      await deps.refreshAfterLink('memory');
+    } });
+    await deps.refreshAfterLink('memory');
+  });
+
+  const convertSelectionKinds = (ids: string[], kind: 'topic' | 'material' | 'cloze'): void => void deps.enqueue(async () => {
+    await deps.save();
+    const changed: TreeNode[] = [];
+    try {
+      for (const id of ids) {
+        const card = await deps.request<TreeNode | null>('get', { id });
+        if (!card || card.kind === kind || card.kind === 'folder') continue;
+        await deps.request('changeKind', { id, kind });
+        changed.push(card);
+      }
+    } finally {
+      if (changed.length) {
+        deps.recordUndo({ run: async applied => {
+          await deps.save();
+          const restored: TreeNode[] = [];
+          try {
+            for (const card of changed) {
+              await deps.request('changeKind', { id: card.id, kind: card.kind });
+              restored.push(card);
+            }
+            applied();
+          } finally {
+            if (restored.length) await deps.refreshCardKinds(restored);
+          }
+        } });
+        await deps.refreshCardKinds(changed);
+      }
+    }
+  });
+
+  const relationContext: CardMenus['relationContext'] = (row, selected, event,focusId,hasDirectParent) => {
+    const {id:targetId,relation,relatedRole,prerequisiteRole,prerequisiteDirection,role}=row;
+    const ids = [...new Set(selected.map(card => card.id))];
     const menu = menuElement();menu.replaceChildren();
     const button = (label: string, action: () => void, options?: MenuOptions) => {
       const item = document.createElement('button');item.type = 'button';item.textContent = t(label);item.dataset.action = label;
       item.setAttribute('role', 'menuitem');
       if (options?.danger) item.classList.add('danger');
-      if (options?.tone) item.classList.add('tone-' + options.tone);
-      applyMenuTone(item, label);
+      applyMenuTone(item, label, options?.tone);
       item.onclick = () => { menu.hidden = true;action(); };
       return item;
     };
+
     const show = (entries: MenuEntry[], arrange: boolean) => {
       menu.replaceChildren(...entries.map(([label, action, options]) => button(label, action, options)));
       if (arrange && !arrangeContextMenu(menu, 'relation')) { menu.hidden = true;return; }
       markMenuTones(menu);
       positionMenu(menu, event);
     };
+    const submenu = (label: string, tone: MenuTone, entries: MenuEntry[]): MenuEntry =>
+      [label, () => show(entries, false), { tone }];
+    const kinds: MenuEntry[] = ([['topic', '转换为主题'], ['material', '转换为提取'], ['cloze', '转换为检测卡']] as const)
+      .filter(([kind]) => selected.some(card => card.kind !== kind))
+      .map(([kind,label]) => [label, () => convertSelectionKinds(ids, kind)]);
+    const removeSelection: MenuEntry = ['仅移除当前关联', () => removeMemorySelection(ids), { danger: true }];
+    if (ids.length > 1) {
+      show([submenu('转换为…', 'white', kinds), removeSelection], false);
+      return;
+    }
     const items: MenuEntry[] = [
       ['打开', () => openMemoryCard(targetId)],
-      ['在目录树中聚焦', () => void deps.enqueue(async () => {
+
+      ['在待办树中聚焦', () => void deps.enqueue(async () => {
         await deps.tree.reveal(targetId);
         openCard(targetId);
       })],
       ['卡片信息', () => void deps.openCardInfo(targetId)],
     ];
-    if (prerequisite) {
-      const label = role === 'parent' ? '取消先修父卡关系' : role === 'child' ? '取消先修子卡关系' : '取消先修关系';
-      items.unshift([label, () => void deps.cancelPrerequisite(targetId)]);
+    if (prerequisiteDirection) {
+      const label = prerequisiteRole === 'parent' ? '取消先修父卡关系' : '取消先修子卡关系';
+      items.unshift([label, () => deps.cancelPrerequisite(targetId, prerequisiteDirection,focusId)]);
     }
-    if (kind !== 'folder') {
-      const submenu = (label: string, tone: MenuTone, entries: MenuEntry[]): MenuEntry =>
-        [label, () => show(entries, false), { tone }];
-      items.push(submenu('添加先修卡片', 'white', prerequisiteItems(targetId)));
-      items.push(submenu('定向关联卡片', 'related', [
-        ['定向关联父卡片', () => deps.relationsPanel.openPicker(targetId, 'related', parentId => void deps.enqueue(async () => {
-          await changeMemory([targetId, parentId], async () => {
-            await deps.request('addMemoryChild', { id: parentId, targetId });
-          });
-          await deps.refreshAfterLink('memory');
-        }), 'parent'), { tone: 'related' }],
-        ['定向关联子卡片', () => deps.relationsPanel.openPicker(targetId, 'related', childId => void deps.enqueue(async () => {
-          await changeMemory([targetId, childId], async () => {
-            await deps.request('addMemoryChild', { id: targetId, targetId: childId });
-          });
-          await deps.refreshAfterLink('memory');
-        }), 'child'), { tone: 'related' }],
-        ['定向关联同级卡片', () => deps.relationsPanel.openPicker(targetId, 'related', siblingId => void deps.enqueue(async () => {
-          const relations = await deps.request<Array<{ parentId: string; childId: string; kind: string }>>('cardRelations', { id: targetId });
-          const parentId = relations.find(relation => relation.kind === 'memory' && relation.childId === targetId)?.parentId;
-          if (!parentId) { deps.message(t('这张卡还没有记忆上级，先定向关联一个父卡片。')); return; }
-          await changeMemory([targetId, siblingId, parentId], async () => {
-            await deps.request('addMemoryChild', { id: parentId, targetId: siblingId });
-          });
-          await deps.refreshAfterLink('memory');
-        }), 'sibling'), { tone: 'related' }],
-      ]));
-      items.push(submenu('添加关联卡片', 'related', relatedItems(targetId)));
-      items.push(['仅移除当前关联', () => void deps.enqueue(async () => {
-        await deps.save();
-        const relationRequest:RelationRequest=deps.request;
-        const undo=await relationRequest('removeCurrentCardRelations',{id:targetId});
-        deps.recordUndo({ run: async applied => {
+
+    if (row.kind === 'cloze') {
+      items.push(submenu('添加先修卡片', 'prerequisite', prerequisiteItems(targetId)));
+    }
+    const focus=focusId??deps.currentDraft()?.note.id??targetId;
+    const directItems:MenuEntry[] = ([
+      ['定向直属父卡片','parent'],[hasDirectParent?'定向直属同级卡片':'定向直属并列卡片','sibling'],['定向直属子卡片','child'],
+    ] as const).map(([label,zone])=>[label,()=>deps.pickDirectCard(focus,zone)]);
+    items.push(submenu('定向直属卡片', 'white', directItems));
+    items.push(submenu('添加关联卡片', 'related', relatedItems(targetId)));
+    const currentId = focusId??deps.currentDraft()?.note.id ?? null;
+    const convertEntries: MenuEntry[] = [...kinds];
+    if (currentId && currentId !== targetId) {
+      if (!prerequisiteDirection && row.kind === 'cloze') {
+        convertEntries.push(['先修', () => void deps.enqueue(async () => {
           await deps.save();
-          await relationRequest('restoreCardRelations',undo);
-          applied();
+          const prereqRole: 'parent' | 'child' = role === 'parent' ? 'parent' : 'child';
+          const relationRequest: RelationRequest = deps.request;
+          const added = await relationRequest('addMemoryPrerequisites', { id: currentId, targetIds: [targetId], role: prereqRole });
+          if (relation?.kind === 'related')await relationRequest('removeCardRelation', { id: currentId, relation });
+          if (added || relation?.kind === 'related') {
+            const [prereqOwner, prereqCard] = prereqRole === 'child' ? [currentId, targetId] : [targetId, currentId];
+            deps.recordUndo({
+              run: async applied => {
+                await deps.save();
+                if (added) {
+                  await deps.request('setPrerequisite', { id: prereqOwner, prerequisiteId: prereqCard, mode: 'ignore', expected: 'require' });
+                }
+                if (relation?.kind === 'related') {
+                  await relationRequest('addRelatedCard', { id: currentId, targetId, relation: relatedRole });
+                }
+                applied();
+                await deps.refreshAfterLink('memory');
+              },
+            });
+          }
           await deps.refreshAfterLink('memory');
-        } });
-        await deps.refreshAfterLink('memory');
-      }), { danger: true }]);
+        }), { tone: 'white' }]);
+      }
+      if (relation?.kind !== 'related' || prerequisiteDirection) {
+        const choices: MenuEntry[] = ([
+          ['关联父级','parent'],['关联子级','child'],['关联同级','sibling'],
+        ] as const).map(([label,zone])=>[label,()=>void deps.enqueue(async()=>{
+          await deps.save();
+          const relationRequest: RelationRequest = deps.request;
+          const added=await relationRequest('addRelatedCard',{id:currentId,targetId,relation:zone});
+          if (prerequisiteDirection) {
+            const [id, prerequisiteId] = prerequisiteDirection === 'requires' ? [currentId, targetId] : [targetId, currentId];
+            await deps.request('setPrerequisite', { id, prerequisiteId, mode: 'ignore', expected: 'require' });
+          }
+          if(added||prerequisiteDirection)deps.recordUndo({
+            run: async applied => {
+              await deps.save();
+              if(added)await relationRequest('removeCardRelation', { id: currentId,
+                relation: { kind: 'related', parentId: currentId, childId: targetId } });
+              if (prerequisiteDirection) {
+                const [id, prerequisiteId] = prerequisiteDirection === 'requires' ? [currentId, targetId] : [targetId, currentId];
+                await deps.request('setPrerequisite', { id, prerequisiteId, mode: 'require', expected: 'ignore' });
+              }
+              applied();
+              await deps.refreshAfterLink('memory');
+            },
+          });
+          await deps.refreshAfterLink('memory');
+        }),{tone:'related'}]);
+        convertEntries.push(submenu('关联','related',choices));
+      }
     }
+    const addSubEntries: MenuEntry[] = [
+      submenu('定向直属卡片','white',directItems),
+      submenu('添加关联卡片','related',relatedItems(targetId)),
+    ];
+    if (row.kind === 'cloze') {
+      addSubEntries.unshift(submenu('添加先修卡片','prerequisite',prerequisiteItems(targetId)));
+    }
+    convertEntries.push(submenu('添加', 'white', addSubEntries));
+    items.push(submenu('转换为…','white',convertEntries),removeSelection);
     show(items, true);
   };
 
   const openCard: CardMenus['openCard'] = id => { void deps.enqueue(async () => { await deps.save();deps.openWorkspace(id); }); };
 
-  return { showEditorInsertMenu, showAttachmentMenu, showWorkspaceAttachmentMenu, memoryActions, createRelated, convertToRelated, relationContext, openMemoryCard, openCard };
+  return { showEditorInsertMenu, showAttachmentMenu, showWorkspaceAttachmentMenu, prerequisiteItems, createRelated, convertToRelated, relationContext, openMemoryCard, openCard };
 }

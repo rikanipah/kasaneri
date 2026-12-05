@@ -1,0 +1,160 @@
+import type { Anchor, FolderCounts, Material, TreeNode } from './model';
+
+export const ACTION_NAMES = [
+  'info',
+  'children',
+  'directoryBranches',
+  'zoneContainers',
+  'zoneChildren',
+  'zoneBranches',
+  'zonePath',
+  'zoneCreateContainer',
+  'zoneRenameContainer',
+  'zoneMoveContainer',
+  'zoneRemoveContainer',
+  'zoneRestoreContainer',
+  'zoneMoveCards',
+  'systemFolderCounts',
+  'get',
+  'removalRoots',
+  'path',
+  'anchors',
+  'setAnchor',
+  'setDirectedHighlight',
+  'convertHighlight',
+  'removeHighlight',
+  'pasteHighlight',
+  'undoHighlightPaste',
+  'save',
+  'create',
+  'rename',
+  'move',
+  'restoreMove',
+  'remove',
+  'simulateWorkload',
+  'moveCards',
+  'restoreMovedCards',
+  'moveAsParent',
+  'restoreParentMove',
+  'placeDirectCards',
+  'undoDirectCards',
+  'setStudyEnabledBatch',
+  'restoreStudyEnabledBatch',
+  'createMemoryChild',
+  'cardRelations',
+  'memoryTree',
+  'searchRelatedCards',
+  'addRelatedCard',
+  'addMemoryChild',
+  'addMemoryPrerequisites',
+  'addHighlightMemoryRelation',
+  'dropMemoryChild',
+  'dropMemoryParent',
+  'relateMemoryCards',
+  'restoreMemoryEdges',
+  'memoryEdges',
+  'moveMemoryChild',
+  'removeCardRelation',
+  'removeCurrentCardRelations',
+  'restoreCardRelations',
+  'removeAllCardRelations',
+  'searchPrerequisites',
+  'setPrerequisite',
+  'reviewAgainDependents',
+  'recordForgotten',
+  'resetMemory',
+  'clearMemoryHistory',
+  'saveImageOcclusion',
+  'undoImageOcclusion',
+  'undoCreation',
+  'cardTags',
+  'addCardTag',
+  'removeCardTag',
+  'search',
+  'settingGet',
+  'settingSet',
+  'asset',
+  'folders',
+  'configGet',
+  'configSave',
+  'folderCounts',
+  'reviewDeckCounts',
+  'nodeStudy',
+  'setPriority',
+  'setStudyEnabled',
+  'enrollReadingCard',
+  'undoReadingEnrollment',
+  'buryCard',
+  'undoBuryCard',
+  'setCardHold',
+  'pauseCard',
+  'undoPauseCard',
+  'reviewFocus',
+  'reviewStart',
+  'reviewStop',
+  'reviewRefresh',
+  'reviewGrade',
+  'reviewUndo',
+  'readingUnqueue',
+  'catalog',
+  'catalogTree',
+  'directoryPath',
+  'deckConfig',
+  'deckConfigSave',
+  'setPushEnabled',
+  'setReadingPosition',
+  'changeKind',
+  'cardInfo',
+  'statistics',
+  'readingStatistics',
+  'assetUsage',
+  'assetTrashUnused',
+  'assetTrashList',
+  'assetRestore',
+  'assetPurge',
+  'nodeMetadata',
+  'optimizeDeck',
+  'optimizeDeckApply',
+  'trashList',
+  'trashRestore',
+  'trashPurge',
+  'trashCleanup',
+  'retentionReport',
+  'optimizeDeckList',
+  'cardWindow',
+  'openPath',
+  'pickFileLink',
+  'openFileLink',
+  'openImageAsset',
+  'copyImageAsset',
+  'revealAttachment',
+  'importAnkiBundle',
+] as const;
+
+export type ActionName = typeof ACTION_NAMES[number];
+
+export interface CoreActionContracts {
+  get: { input: { id: string }; output: Material | null };
+  path: { input: { id: string }; output: TreeNode[] };
+  anchors: { input: { id: string }; output: Anchor[] };
+  search: { input: { query: string }; output: TreeNode[] };
+  folders: { input: undefined; output: TreeNode[] };
+  folderCounts: { input: undefined; output: Record<string, FolderCounts> };
+  reviewDeckCounts: { input: undefined; output: Record<string, FolderCounts> };
+  systemFolderCounts: { input: undefined; output: Record<string, FolderCounts> };
+  settingSet: { input: { key: string; value: unknown }; output: unknown };
+  openPath: { input: { path: string }; output: unknown };
+  openFileLink: { input: { url: string }; output: unknown };
+  cardWindow: { input: { id: string }; output: unknown };
+  rename: { input: { id: string; title: string }; output: unknown };
+}
+
+export interface BridgeRequest {
+  <K extends keyof CoreActionContracts>(
+    action: K,
+    ...args: undefined extends CoreActionContracts[K]['input']
+      ? [payload?: CoreActionContracts[K]['input']]
+      : [payload: CoreActionContracts[K]['input']]
+  ): Promise<CoreActionContracts[K]['output']>;
+  <T = any>(action: ActionName, payload?: unknown): Promise<T>;
+}

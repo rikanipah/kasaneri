@@ -1,20 +1,42 @@
+import type { BridgeRequest } from './action-contracts';
+export type { ActionName, BridgeRequest, CoreActionContracts } from './action-contracts';
 import type { Locale } from './i18n';
 import type { AttachmentDocument, CardDocuments } from './attachment-document';
 
 export type NodeKind = 'folder' | 'topic' | 'material' | 'cloze';
+export type ZoneKind = 'review' | 'system';
+export interface ZoneContainerRemoval {
+  containers: Array<{ id: string; parentId: string | null; title: string; position: number }>;
+  cards: Array<{ id: string; containerId: string; position: number | null }>;
+  deckSettings: Array<{ folderId: string; overrides: string; updatedAt: number }>;
+}
 
-export type HighlightKey = 'extract' | 'cloze' | 'topic' | 'related';
+export const DEFAULT_REVIEW_DECK_ID = 'review-deck:default';
+export const DEFAULT_SYSTEM_FOLDER_ID = 'system-folder:default';
+
+export function isReviewDeckId(id:string):boolean {
+  return id.startsWith('review-deck:');
+}
+
+export function isSystemFolderId(id:string):boolean {
+  return id.startsWith('system-folder:');
+}
+
+export type HighlightKey = 'extract' | 'cloze' | 'topic' | 'related' | 'prerequisite';
 export type HighlightVisibility = Record<HighlightKey, boolean>;
 
 export interface Anchor {
   quote: string;
+
   stamp?: string;
+
   ranges?: Array<{start:number;end:number}>;
   prefix: string;
   suffix: string;
   start?: number;
   section?: 'question' | 'answer';
   highlight?:HighlightKey;
+
   nodeId?: string;
 }
 
@@ -45,6 +67,7 @@ export interface Material extends TreeNode {
   documents?: CardDocuments;
   anchor: Anchor | null;
   revision: number;
+
   metadata?: Record<string, unknown>;
 }
 
@@ -76,7 +99,7 @@ export interface ChildrenPage {
 export type AnchorRangeUpdate = {
   id: string;
   section?: Anchor['section'];
-  directed?: boolean;
+  directed?: boolean|'prerequisite';
   ranges: NonNullable<Anchor['ranges']>;
   expected?: NonNullable<Anchor['ranges']>;
 };
@@ -87,15 +110,20 @@ export interface SaveInput {
   content: string;
   answer: string;
   documents?: CardDocuments;
+
   anchors?: AnchorRangeUpdate[];
 }
 
-export type CardRelationKind='memory'|'related';
+export type RelationRole='parent'|'child'|'sibling';
+export type MemoryBranch='memory'|'prerequisite'|'related';
+
+export type CardRelationKind='memory'|'related'|'sibling';
 export interface CardRelationKey {
   parentId:string;
   childId:string;
   kind:CardRelationKind;
 }
+
 export interface DirectedHighlightInput {
   sourceId:string;
   targetId:string;
@@ -103,6 +131,8 @@ export interface DirectedHighlightInput {
   to:number;
   section:'question'|'answer';
   revision:number;
+  relation?:RelationRole;
+  prerequisite?:'parent'|'child'|true;
 }
 export interface HighlightPasteInput {
   childId:string;
@@ -149,16 +179,27 @@ export interface MemoryTreeCard {
   memoryChildren:string[];
   related:MemoryTreeLink[];
 }
+
 export interface MemoryTreeRowItem {
+
   key:string;
   id:string;
   title:string;
   kind:Exclude<NodeKind,'folder'>;
-  role:'parent'|'current'|'sibling'|'child'|'related';
+  role:'parent'|'current'|'sibling'|'child'|'related'|'branch';
   depth:number;
+
+  parentId?:string;
+  relatedRole?:RelationRole;
+  prerequisiteRole?:'parent'|'child';
+  prerequisiteDirection?:'requires'|'requiredBy';
+  prerequisiteMastered?:boolean;
+
   arrow:boolean;
+
   relation:CardRelationKey|null;
 }
+
 export interface MemoryTreeSnapshot {
   roots:string[];
   cards:MemoryTreeCard[];
@@ -189,6 +230,7 @@ export interface CreateInput {
   parentId: string | null;
   kind: NodeKind;
   title?: string;
+
   content?: string;
   answer?: string;
   documents?: CardDocuments;
@@ -196,6 +238,7 @@ export interface CreateInput {
   to?: number;
   section?: 'question' | 'answer';
   revision?: number;
+
   sourceId?: string;
   prerequisite?: 'parent' | 'child';
   wrapId?: string;
@@ -213,11 +256,12 @@ export interface FolderCounts {new:number;learning:number;review:number;readingD
 export interface StudyItem {
   id:string;token:string;kind:'reading'|'fsrs';isTest:boolean;title:string;state:'new'|'learning'|'review';
   priority:number;revision:number;preview:Array<{rating:1|2|3|4;dueAt:number;days?:number}>;
-  pushPreview?:{read:number;later:number};
+  pushPreview?:{read:number;later:number;readDays?:number;laterDays?:number};
 }
 export interface StudySnapshot {
   sessionId:string;folderId:string|null;folderTitle:string;mode:'cards'|'reading';item:StudyItem|null;
   completed:number;canUndo:boolean;nextDueAt:number|null;
+
   pauseUndoStale?:boolean;
   postponed:number;
   counts:{new:number;learning:number;review:number;readingDue:number};
@@ -234,8 +278,11 @@ export type EditorSlot='workspace'|'browser';
 export interface OpenedCard {
   note: Material;
   anchors: Array<{ id: string; anchor: Anchor }>;
+
   highlights: Partial<HighlightVisibility> | null;
+
   cardSplit: number | null;
+
   flags: Record<string, unknown> | null;
 }
 
@@ -245,11 +292,15 @@ export interface CardSavedBroadcast {
   content:string;
   answer:string;
   documents?:CardDocuments;
+
   kind?:NodeKind;
 }
 
+export type ZoneActivation={deckId?:string;folderId?:string;cardId?:string};
+
 export interface ReadingBridge {
-  request<T = unknown>(action: string, payload?: unknown): Promise<T>;
+  request: BridgeRequest;
+
   uiStateGet(key: string): Promise<unknown>;
   uiStateSet(key: string, value: unknown): Promise<void>;
   getLanguage(): Promise<Locale>;
@@ -259,45 +310,65 @@ export interface ReadingBridge {
   mediaUrl(id: string): string;
   windowAction(action: 'minimize' | 'maximize' | 'close' | 'new'): void;
   platform: NodeJS.Platform;
+
   openCardWindow(id: string): Promise<boolean>;
-  openBrowserWindow(status?:'conflict',cardId?:string|null): Promise<boolean>;
-  pickCard(options:CardPickOptions):Promise<string|null>;
+
+  openBrowserWindow(status?:'conflict',cardId?:string|null,zone?:'main'|'review'|'system'): Promise<boolean>;
+  pickCard(options:CardPickOptions&{multiple:true}):Promise<string[]|null>;
+  pickCard(options:CardPickOptions&{multiple?:false}):Promise<string|null>;
   cardPickerOptions():Promise<CardPickOptions|null>;
-  finishCardSelection(id:string|null):Promise<boolean>;
-  openAddCardWindow(folderId:string|null): Promise<boolean>;
+  finishCardSelection(selection:string|string[]|null):Promise<boolean>;
+  openAddCardWindow(reviewDeckId?:string|null): Promise<boolean>;
+  openReviewWindow(deckId?:string|null):Promise<boolean>;
+  openSystemWindow(folderId?:string|null):Promise<boolean>;
+  focusTodoCard(cardId?:string|null):Promise<boolean>;
+  onFocusTodoCard(callback:(cardId:string)=>void):void;
+  onZoneActivate(callback:(target:ZoneActivation)=>void):void;
+
   closeCardWindow(): void;
   onCloseRequested(callback: () => void): void;
+  onStorageError(callback:(message:string)=>void):void;
   confirmClose(): void;
+
   readEditorCard(slot:EditorSlot,id:string,light?:boolean):Promise<OpenedCard|null>;
   setEditorCard(slot:EditorSlot,id:string|null):void;
   onNodeRenamed(callback:(id:string,title:string)=>void):void;
   onDirectoryMoved(callback:(parentIds:Array<string|null>)=>void):void;
   onNodeRemoved(callback:(parentId:string|null,destinationId:string|null)=>void):void;
+
   onCardSaved(callback:(saved:CardSavedBroadcast)=>void):void;
   onAssetTrashChanged(callback:()=>void):()=>void;
-  onStudyChanged(callback:(settings:boolean,relationsChanged?:boolean)=>void):void;
+  onStudyChanged(callback:(settings:boolean,relationsChanged?:boolean,zonesChanged?:boolean)=>void):void;
   onSyncedContent(callback:(applied:boolean,parentId?:string|null,nodeId?:string|null)=>void):void;
+
   launch(request: LaunchRequest): Promise<LaunchResult>;
+
   terminalNew(request: TerminalRequest): Promise<{ id: string; pid: number }>;
   terminalInput(id: string, data: string): void;
   terminalResize(id: string, cols: number, rows: number): void;
   terminalKill(id: string): void;
   onTerminalData(callback: (event: { id: string; data: string }) => void): void;
   onTerminalExit(callback: (event: { id: string }) => void): void;
+
   exportSnapshot(target?: string): Promise<{ ok: boolean; cancelled?: boolean; path?: string }>;
   importSnapshot(source?: string): Promise<{ ok: boolean; cancelled?: boolean }>;
+
   syncConfigure(config: Partial<SyncState['config']> & { passphrase?: string; name?: string }): Promise<SyncState>;
   syncNow(): Promise<SyncState>;
   syncFullContent(): Promise<SyncState & { prepared?: { queued: number; captured: number } }>;
   syncStatus(light?: boolean): Promise<SyncState>;
   syncTestPeer(address:string): Promise<{ok:boolean;message:string}>;
   syncConflicts(): Promise<{ count:number;items:SyncConflictItem[] }>;
+
   syncConflictHistory(): Promise<SyncConflictHistory>;
   syncResolveConflict(file:string,choice:SyncConflictChoice):Promise<SyncConflictResolution>;
   syncChooseContent(nodeId:string,heads:string[],selected:string):Promise<{status:string;reason?:string}>;
+
   syncDiscardContent(nodeId:string):Promise<{status:string;reason?:string}>;
+  syncResolveStructure(input:SyncStructureResolutionInput):Promise<{status:string;reason?:string}>;
   syncSettingsConflicts(): Promise<import('../settings/sync').SettingsConflict[]>;
   syncResolveSettingsConflict(key:string,choice:'local'|'remote'): Promise<import('../settings/sync').SettingsSnapshot>;
+
   backupStatus(): Promise<BackupState>;
   backupConfigure(config: Partial<BackupConfig>): Promise<BackupState>;
   backupChooseFolder(): Promise<BackupState>;
@@ -312,23 +383,73 @@ export interface SyncConflictResolution {choice:SyncConflictChoice;at:number;ope
 export type SyncConflictItem=
   |{kind:'schedule';file:string;nodeId:string;at:number;peer:string;detail?:unknown;selectable:boolean;
     resolution?:SyncConflictResolution|null;dispute?:unknown}
-  |{kind:'content';nodeId:string;localVersionId:string|null;versions:import('../sync/content-versions').ContentVersion[]};
+  |{kind:'content';nodeId:string;localVersionId:string|null;versions:import('../sync/content-versions').ContentVersion[]}
+  |SyncStructureConflict;
+export interface SyncStructureNodeRef {
+  id: string;
+  title: string;
+  kind?: NodeKind;
+}
+export interface SyncStructurePreview {
+  local: {
+    ancestors: SyncStructureNodeRef[];
+    node: SyncStructureNodeRef | null;
+    children: SyncStructureNodeRef[];
+  };
+  incoming: {
+    action: 'delete'|'update';
+    node: SyncStructureNodeRef | null;
+    targetAncestors: SyncStructureNodeRef[];
+    targetParentId: string | null;
+  };
+  promotePreview?: {
+    destinations: Array<{ target: SyncStructureNodeRef | null; children: SyncStructureNodeRef[] }>;
+  };
+}
+export interface SyncStructureConflict extends SyncPendingItem {
+  kind: 'structure';
+  reason: 'children'|'cycle'|'structure'|'restore';
+  headId: string;
+  canKeepLocal: boolean;
+  preview?: SyncStructurePreview;
+}
+export interface SyncStructureResolutionInput {
+  nodeId: string;
+  headId: string;
+  childIds: string[];
+  choice: SyncConflictChoice|'keep-deleted'|'recreate';
+}
+
 export interface SyncConflictHistory {
   content: Array<{ at: number; nodeId: string; choice: string; versionId: string; title: string }>;
   schedule: Array<{ file: string; at: number; peer: string; nodeId: string }>;
 }
+export interface SyncPendingItem {
+  nodeId: string;
+  reason: string;
+  title: string;
+  ids: string[];
+  blockingCards?: Array<{ id: string; title: string }>;
+}
+
 export interface SyncState {
-  pendingItems?: Array<{ nodeId: string; reason: string; title: string; ids: string[] }>;
+
   addresses?: Array<{ address: string; kind: string }>;
   port?: number;
+
   deviceName?: string;
   hasPassphrase?: boolean;
   logs?: Array<{ at: number; peer: string; ok: boolean; pulled: number; pushed: number; ms: number; message: string }>;
-  status: { version?:string;build?:import('./build-identity').BuildIdentity|null;peerVersions?:Record<string,string>;peerBuilds?:Record<string,import('./build-identity').BuildIdentity>; at: number; pulled: number; pushed: number; error: string; running?: boolean; connected?: boolean; lastOk?: number; lastCheck?: number;
+  status: { version?:string;build?:import('./build-identity').BuildIdentity|null;peerVersions?:Record<string,string>;peerBuilds?:Record<string,import('./build-identity').BuildIdentity>; at: number; pulled: number; pushed: number; error: string; running?: boolean; pendingPush?: boolean; connected?: boolean; lastOk?: number; lastCheck?: number; conflicts?: number; contentConflicts?: number; settingsConflicts?: number;
+    pendingItems?: SyncPendingItem[];
+
     okPeers?: number; failedPeers?: number;
+
     activePeer?: string;
+
     peers?: Array<{ name: string; address: string; ok: boolean; at: number; message: string }>;
     lastCycle?:{pulled:number;pushed:number;ms:number;failed:number};
+
     failures?:{total:number;counts:Partial<Record<string,number>>;recent:Array<{at:number;kind:string;peer:string;address:string;message:string}>};
     logs?: Array<{ at: number; peer: string; ok: boolean; pulled: number; pushed: number; ms: number; message: string }> };
   config: { enabled: boolean; startEnabled: boolean; port: number; peers: Array<{ name: string; address: string }> };
@@ -369,14 +490,16 @@ export interface OptimizeResult {
 
 export type CatalogState='new'|'learning'|'review'|'hold'|'buried'|'suspended'|'empty'|'push'|'leech';
 export type CatalogStatus=CatalogState|'due'|'conflict';
-export interface CardPickOptions {sourceId:string;kind:'related'|'memory';scope:'all'|'parent'|'child'|'sibling'}
+export interface CardPickOptions {sourceId:string;kind:'related'|'memory';scope:'all'|'parent'|'child'|'sibling';multiple?:boolean;cardKind?:'topic'|'material'|'cloze'}
 export interface CatalogQuery {
   pick?:CardPickOptions;
   nodeIds?:string[];
   query?:string;folderId?:string|null;kind?:'all'|'topic'|'material'|'cloze';
   status?:'all'|CatalogStatus;conflictIds?:string[];
+
   kinds?:NodeKind[];statuses?:CatalogStatus[];
   sort?:'created'|'updated'|'title'|'due'|'kind'|'folder'|'state'|'reps';direction?:'asc'|'desc';offset?:number;limit?:number;
+
   countTotal?:boolean;
 }
 export interface CatalogRow {

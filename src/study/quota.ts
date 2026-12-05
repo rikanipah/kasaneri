@@ -19,6 +19,7 @@ export function scheduledIntervalDays(state:{
   if(typeof state.finalIntervalDays==='number'&&Number.isFinite(state.finalIntervalDays))return state.finalIntervalDays;
   const last=state.lastReviewAt instanceof Date?state.lastReviewAt.getTime():Date.parse(state.lastReviewAt??'');
   const scheduled=state.dueAt instanceof Date?state.dueAt.getTime():Date.parse(state.dueAt??'');
+
   const dueAt=Number.isFinite(scheduled)?scheduled:queueDueAt;
   if(Number.isFinite(last)&&Number.isFinite(dueAt)){
     const interday=state.dayLearning===1||(state.dayLearning===undefined&&
@@ -38,6 +39,7 @@ export function deckChain(profiles:DeckProfiles,folderId:string|null):string[]{
 export function dailySlots(context:QuotaContext,mode:'cards'|'reading'|'all'=context.active().mode):Map<string|null,DailySlots>{
   const {repository,settings,profiles}=context;
   const start=dayStartMs(context.now(),settings.dayStartHour);
+
   const extraToday=Number(settings.todayExtraDay||0)===start;
   const extraNew=extraToday?Number(settings.todayExtraNew||0):0;
   const extraReview=extraToday?Number(settings.todayExtraReview||0):0;
@@ -47,14 +49,18 @@ export function dailySlots(context:QuotaContext,mode:'cards'|'reading'|'all'=con
     const baseNew=profile.newPerDay??Infinity,baseReview=profile.reviewPerDay??Infinity;
     slots.set(id,{new:baseNew===Infinity?baseNew:baseNew+extraNew,review:baseReview===Infinity?baseReview:baseReview+extraReview,reading:profile.readingPerDay??Infinity});
   }
+
   if([...slots.values()].every(slot=>(mode==='cards'||slot.reading===Infinity)&&
     (mode==='reading'||slot.new===Infinity&&slot.review===Infinity)))return slots;
-  const usage=repository.query(`SELECT n.folder_id,
+
+  const usage=repository.query(`SELECT r.review_deck_id AS folder_id,
     SUM(CASE WHEN json_extract(l.before_state,'$.state')=0 THEN 1 ELSE 0 END) AS newCount,
-    SUM(CASE WHEN json_extract(l.before_state,'$.state')=2 THEN 1 ELSE 0 END) AS reviewCount,
+    SUM(CASE WHEN json_extract(l.before_state,'$.state')=2 OR
+      (json_extract(l.before_state,'$.state') IN(1,3) AND json_extract(l.before_state,'$.dayLearning')=1)
+      THEN 1 ELSE 0 END) AS reviewCount,
     0 AS readingCount
-    FROM review_log l JOIN nodes n ON n.id=l.node_id
-    WHERE l.reviewed_at>=? AND l.undone_at IS NULL GROUP BY n.folder_id
+    FROM review_log l JOIN review_cards r ON r.node_id=l.node_id
+    WHERE l.reviewed_at>=? AND l.undone_at IS NULL GROUP BY r.review_deck_id
     UNION ALL
     SELECT n.folder_id,0,0,COUNT(*)
     FROM reading_log l JOIN nodes n ON n.id=l.node_id
@@ -68,6 +74,7 @@ export function dailySlots(context:QuotaContext,mode:'cards'|'reading'|'all'=con
       remaining.reading=Math.max(0,remaining.reading-Number(row.readingCount));
     }
   }
+
   if(!settings.newCardsIgnoreReviewLimit)
     for(const remaining of slots.values())remaining.new=Math.min(remaining.new,remaining.review);
   return slots;

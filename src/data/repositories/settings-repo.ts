@@ -76,6 +76,7 @@ export class SettingsRepository {
         const conflict=this.sql.getSetting(conflictKey) as SettingsConflict|null;
         if(conflict&&conflict.remote){
           if(conflict.remote.valueHash===nextHash){
+
             nextSnap.ancestors=mergeAncestors(nextSnap.ancestors,[settingVersionId(conflict.remote)],conflict.remote.ancestors);
             this.sql.query('DELETE FROM settings WHERE key=?').run(conflictKey);
           }else{
@@ -160,6 +161,7 @@ export class SettingsRepository {
             clearConflicts.add(key);
             continue;
           }
+
           const baseline:SettingsSnapshot={key,value:localValue,updatedAt:1,deviceId:dev,valueHash:localHash,ancestors:[]};
           baselineToPersist.push(baseline);
           meta={updatedAt:baseline.updatedAt,deviceId:baseline.deviceId,valueHash:baseline.valueHash,ancestors:baseline.ancestors};

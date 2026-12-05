@@ -5,7 +5,9 @@ import type { AttachmentObject } from '../core/attachment-document';
 
 
 const assets = new Map<string, Promise<Asset>>();
+
 export const discardedWidgets = new WeakSet<HTMLElement>();
+
 export const editorMedia = new WeakMap<EditorView, Map<string, HTMLMediaElement>>();
 const autoplayStarted = new WeakSet<HTMLMediaElement>();
 

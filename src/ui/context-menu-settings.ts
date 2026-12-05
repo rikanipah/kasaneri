@@ -2,23 +2,24 @@ import { t } from '../core/i18n';
 
 const common=['修改显示名','移至…'];
 const createCards=['新建提取','新建检测卡'];
-const cardGroups=['新建主题卡片','新建检测卡片','新建关联卡片','新建提取卡片','转换为…'];
+const oldCardCreateItems=['新建主题卡片','新建检测卡片','新建提取卡片'];
+const createCardGroup='新建…卡片';
 const tools=['运行启动命令','设置启动命令…','内嵌终端'];
 const review=['卡片信息','记录一次遗忘','重置记忆信息…','清空记忆记录…'];
-const folders=[...common,'进入复习','新建子文件夹','新建主题',...createCards,'牌组统计','设置','仅删除文件夹','删除整个文件夹'];
-const cards=(kind:string)=>[...common,...cardGroups,...(kind==='检测卡'?['添加先修卡片']:[]),...(kind==='检测卡'?review:['卡片信息']),
+const folders=[...common,'新建子文件夹','新建主题',...createCards,'牌组统计','设置','仅删除文件夹','删除整个文件夹'];
+const cards=(kind:string)=>[...common,createCardGroup,'转换为…','添加先修卡片','添加关联卡片',...(kind==='检测卡'?review:['卡片信息']),
   ...tools,...(kind==='检测卡'?['加入／暂停复习','搁置／恢复待办']:['搁置／恢复待办']),'仅删除此卡','删除全部卡片'];
 
 export const contextMenus={
-  blank:['目录树空白处','右键目录树里没有文件夹或卡片的地方。',['新建文件夹']],
-  folder:['目录树文件夹','右键目录树中的文件夹或牌组。',folders],
-  topic:['目录树主题','右键目录树中的主题。',cards('主题')],
-  material:['目录树提取','右键目录树中的提取卡片。',cards('提取')],
-  cloze:['目录树检测卡','右键目录树中的检测卡，包含记录遗忘和重置记忆。',cards('检测卡')],
+  blank:['待办树空白处','右键待办树里没有文件夹或卡片的地方。',['新建文件夹']],
+  folder:['待办树文件夹','右键待办树中的文件夹或牌组。',folders],
+  topic:['待办树主题','右键待办树中的主题。',cards('主题')],
+  material:['待办树提取','右键待办树中的提取卡片。',cards('提取')],
+  cloze:['待办树检测卡','右键待办树中的检测卡，包含记录遗忘和重置记忆。',cards('检测卡')],
   browser:['浏览卡片','右键浏览表格中的卡片。选项随卡片类型变化。',[...new Set([...cards('检测卡'),...cards('主题'),'冲突文件…','恢复卡片'])]],
-  selection:['多选','目录树里选中多张卡片后右键。',['移至…','删除所有卡片']],
-  relation:['记忆树','右键记忆树中的检测卡或关联卡片。',['打开','在目录树中聚焦','卡片信息','添加先修卡片','定向关联卡片','添加关联卡片','仅移除当前关联']],
-  editor:['正文或答案','在可编辑的正文或答案区域右键。',['新建直属卡片','插入附件…','插入外部文件链接…']],
+  selection:['多选','待办树里选中多张卡片后右键。',['移至…','删除所有卡片']],
+  relation:['关联树','右键关联树中的检测卡或关联卡片。',['打开','在待办树中聚焦','卡片信息','添加先修卡片','定向直属卡片','添加关联卡片','转换为…','仅移除当前关联']],
+  editor:['正文或答案','在可编辑的正文或答案区域右键。',['插入附件…','插入外部文件链接…']],
   image:['正文图片','在可编辑的库内图片上右键。',['打开原图','复制图片','在系统文件管理器中打开','图片遮挡…','移除图片引用','从正文移除附件']],
 } satisfies Record<string,[string,string,string[]]>;
 
@@ -31,8 +32,14 @@ export async function loadContextMenus(){
 
 function layout(kind:MenuKind):Layout{
   const defaults=contextMenus[kind][2],saved=layouts[kind];
-  const currentId=(id:string)=>kind==='editor'&&id==='新建…卡片'?'新建直属卡片':kind==='folder'?(id==='复习设置'?'设置':id==='删除文件夹'?'删除整个文件夹':id):id;
+  const groupedCreate=defaults.includes(createCardGroup);
+
+  const currentId=(id:string)=>id==='新建关联卡片'?'添加关联卡片'
+    :kind==='relation'&&id==='定向关联卡片'?'定向直属卡片'
+    :kind==='folder'?(id==='复习设置'?'设置':id==='删除文件夹'?'删除整个文件夹':id)
+    :groupedCreate&&oldCardCreateItems.includes(id)?createCardGroup:id;
   const order=Array.isArray(saved?.order)?saved.order.map(currentId).filter(id=>defaults.includes(id)):[];
+
   const merged=[...new Set(order)];
   defaults.forEach((id,index)=>{
     if(merged.includes(id))return;
@@ -40,7 +47,10 @@ function layout(kind:MenuKind):Layout{
     if(next)merged.splice(merged.indexOf(next),0,id);
     else merged.push(id);
   });
-  return {order:merged,hidden:Array.isArray(saved?.hidden)?saved.hidden.map(currentId):[]};
+  const hidden=Array.isArray(saved?.hidden)?saved.hidden:[];
+  const hiddenItems=hidden.filter(id=>!groupedCreate||!oldCardCreateItems.includes(id)).map(currentId);
+  if(groupedCreate&&oldCardCreateItems.every(id=>hidden.includes(id)))hiddenItems.push(createCardGroup);
+  return {order:merged,hidden:hiddenItems};
 }
 
 export function arrangeContextMenu(menu:HTMLElement,kind:MenuKind):boolean{

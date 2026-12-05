@@ -2,7 +2,7 @@ import { CardRelationsPanel } from './panel';
 
 export const manifest = {
   id: 'memory',
-  title: '记忆树',
+  title: '关联树',
   publicExports: ["manifest", "createMemoryTree"],
   provides: ['MemoryTree'],
   consumes: [],

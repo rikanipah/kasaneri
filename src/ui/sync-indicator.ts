@@ -1,8 +1,33 @@
+import { hasPeerBuildMismatch, type LooseBuildIdentity } from '../core/build-identity';
 import { t } from '../core/i18n';
+import type { SyncPendingItem } from '../core/model';
 
 export type SyncStatusSnapshot = {
-  status: { error?: string; lastOk?: number; lastCheck?: number; running?: boolean; connected?: boolean; okPeers?: number; failedPeers?: number; lastCycle?: { failed?: number } };
+  status: {
+    error?: string;
+    lastOk?: number;
+    lastCheck?: number;
+    running?: boolean;
+    pendingPush?: boolean;
+    connected?: boolean;
+    okPeers?: number;
+    failedPeers?: number;
+    conflicts?: number;
+    contentConflicts?: number;
+    settingsConflicts?: number;
+    pendingItems?: SyncPendingItem[];
+
+    dirtyContent?: number;
+    stagedOps?: number;
+    contentPending?: number;
+    version?: string;
+    build?: LooseBuildIdentity | null;
+    peerVersions?: Record<string, string>;
+    peerBuilds?: Record<string, LooseBuildIdentity | undefined>;
+    lastCycle?: { failed?: number };
+  };
   config: { enabled: boolean; peers: Array<{ name: string; address: string }> };
+  settingsConflicts?: number;
 };
 
 export type SyncIndicatorDeps = {
@@ -12,6 +37,7 @@ export type SyncIndicatorDeps = {
 };
 
 const STALE_MS = 10 * 60 * 1000;
+
 const POLL_MS = 5000;
 
 function clock(time: number): string {
@@ -19,30 +45,74 @@ function clock(time: number): string {
   return [date.getHours(), date.getMinutes()].map(value => String(value).padStart(2, '0')).join(':');
 }
 
-export type SyncIndicatorState = { state: 'ok' | 'running' | 'error' | 'off'; title: string };
+function isStructurePending(item: SyncPendingItem): boolean {
+  return item.reason === 'children' || item.reason === 'structure' || item.reason === 'cycle';
+}
+
+export type SyncIndicatorState = { state: 'ok' | 'running' | 'warning' | 'error' | 'off'; title: string };
 
 export function syncIndicatorState(snapshot: SyncStatusSnapshot, now = Date.now()): SyncIndicatorState {
   const { status, config } = snapshot;
   const peers = config?.peers?.length ?? 0;
   const lastOk = Number(status?.lastOk || 0);
-  const error = String(status?.error || '');
+  const error = String(status?.error || '').trim();
   const okPeers = Number(status?.okPeers || 0);
   const failedPeers = Number(status?.failedPeers || 0);
   const recentCheck = Number(status?.lastCheck || 0) > 0 && now - Number(status?.lastCheck) < STALE_MS;
+
   if (!config?.enabled || !peers) return { state: 'off', title: t('同步已停用') };
   if (status?.running) return { state: 'running', title: t('正在同步…') };
+  if (status?.pendingPush) return { state: 'running', title: t('有本地改动待同步…') };
+
   if (okPeers > 0 && recentCheck) {
+    const pendingItems = Array.isArray(status?.pendingItems) ? status.pendingItems : [];
+    const structureCount = pendingItems.filter(isStructurePending).length;
+
+    const contentPending = Number(status?.contentPending);
+    const waitingCount = Number.isFinite(contentPending)
+      ? Math.max(0, contentPending - structureCount)
+      : pendingItems.length - structureCount;
+    const dirtyContent = Number(status?.dirtyContent) || 0;
+    const stagedOps = Number(status?.stagedOps) || 0;
+    const conflictTotal =
+      (Number(status?.conflicts) || 0)
+      + (Number(status?.contentConflicts) || 0)
+      + (Number(status?.settingsConflicts ?? snapshot.settingsConflicts) || 0)
+      + structureCount;
+    const versionMismatch = hasPeerBuildMismatch(
+      String(status?.version || ''),
+      status?.build,
+      status?.peerVersions,
+      status?.peerBuilds,
+    );
+
+    const reasons: string[] = [];
+    if (conflictTotal > 0) reasons.push(t('{0} 项冲突待处理', String(conflictTotal)));
+    if (waitingCount > 0) reasons.push(t('{0} 张卡片待写回', String(waitingCount)));
+    if (dirtyContent > 0) reasons.push(t('{0} 项本地改动待同步', String(dirtyContent)));
+    if (stagedOps > 0) reasons.push(t('{0} 条暂存操作待重放', String(stagedOps)));
+    if (failedPeers > 0) reasons.push(t('{0} 台对端未连上', String(failedPeers)));
+    if (versionMismatch) reasons.push(t('两端版本不一致'));
+    if (error) reasons.push(error);
+
+    if (reasons.length > 0) {
+      return {
+        state: 'warning',
+        title: t('同步未完全完成：{0}', reasons.join('；')),
+      };
+    }
     return {
       state: 'ok',
-      title: failedPeers > 0
-        ? t('同步正常（最后成功 {0}），{1} 个地址未连上', clock(lastOk), String(failedPeers))
-        : t('同步正常（最后成功 {0}）', clock(lastOk)),
+      title: lastOk
+        ? t('同步已完成（最后同步 {0}）', clock(lastOk))
+        : t('同步已完成'),
     };
   }
-  if (!lastOk) return { state: 'error', title: error ? t('同步失败：{0}', error) : t('同步还没成功过') };
+
+  if (!lastOk) return { state: 'error', title: error ? t('同步未连接：{0}', error) : t('同步未连接') };
   return {
     state: 'error',
-    title: error ? t('同步失败：{0}', error) : t('同步超过 {0} 分钟没有成功', String(Math.round((now - lastOk) / 60000))),
+    title: error ? t('同步未连接：{0}', error) : t('同步超过 {0} 分钟未连接', String(Math.round((now - lastOk) / 60000))),
   };
 }
 
@@ -56,6 +126,7 @@ export function mountSyncIndicator(deps: SyncIndicatorDeps): void {
     button.dataset.state = state;
     button.title = title;
     button.setAttribute('aria-label', title);
+
     if (!warned && state === 'error') {
       warned = true;
       window.setTimeout(() => {

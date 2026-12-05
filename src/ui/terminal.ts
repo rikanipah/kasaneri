@@ -21,6 +21,7 @@ export class TerminalDialog{
     this.host.className='terminal-host';this.note.className='terminal-note';
     this.dialog.append(head,this.host,this.note);
     document.body.append(this.dialog);
+
     window.reading.onTerminalData(event=>{if(this.term&&event.id===this.id)this.term.write(event.data);});
     window.reading.onTerminalExit(event=>{
       if(event.id!==this.id)return;
@@ -32,6 +33,7 @@ export class TerminalDialog{
       if(this.id){window.reading.terminalKill(this.id);this.id=null;}
       this.host.replaceChildren();this.note.textContent='';
     });
+
     new ResizeObserver(()=>this.syncSize()).observe(this.host);
   }
   async open(cwd?:string){

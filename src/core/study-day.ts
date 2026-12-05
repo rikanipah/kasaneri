@@ -11,6 +11,7 @@ export function dayStartMs(now:number,hour:number):number{
 export function offsetStudyDayStart(now:number,hour:number,days:number):number{
   const date=new Date(dayStartMs(now,hour));
   date.setDate(date.getDate()+days);
+
   return date.setHours(hour,0,0,0);
 }
 

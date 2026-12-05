@@ -16,7 +16,7 @@ export type NodeActionsDeps = {
     reveal(id: string): Promise<void>;
     update(node: TreeNode): void;
   };
-  browser: { visible: boolean; close(): Promise<void>; refresh(): void };
+  browser: { visible: boolean; close(): Promise<void>; refresh(): void; showCreated(id:string):Promise<void> };
   session: { study: StudySnapshot | null; present(): Promise<void>; applyPresentation(): void };
   currentCardId: () => string | null;
   currentNote: () => Material | null;
@@ -31,13 +31,8 @@ export type NodeActionsDeps = {
   setActiveFolder: (id: string | null) => void;
 };
 
-export const untitledCard = () => ({
-  topic: t('未命名主题'),
-  material: t('未命名提取'),
-  cloze: t('未命名检测卡'),
-});
-
 async function safeParentId(deps: NodeActionsDeps, id: string | null | undefined, kind: 'folder' | 'topic' | 'material' | 'cloze'): Promise<string | null> {
+
   if (!id) return kind === 'folder' ? null : 'folder:unfiled';
   const parent = await deps.request<Material | null>('get', { id }).catch(() => null);
   if (parent && (kind !== 'folder' || parent.kind === 'folder')) return parent.id;
@@ -50,14 +45,17 @@ export async function newNode(
   parentId: string | null,
   content?: string|AttachmentDocument,
   anchor?: { from: number; to: number; section: 'question' | 'answer'; revision: number },
-  { wrapId }: { jump?: boolean; wrapId?: string } = {},
+  { wrapId,stayInBrowser }: { jump?: boolean; wrapId?: string; stayInBrowser?:boolean } = {},
 ): Promise<void> {
+
   const title = kind === 'folder' ? await deps.ask(t('新建文件夹'), '') : '';
   if (kind === 'folder' && !title) return;
-  if (kind !== 'folder' && deps.browser.visible) await deps.browser.close();
+  if (kind !== 'folder' && deps.browser.visible && !stayInBrowser) await deps.browser.close();
   await deps.enqueue(async () => {
     await deps.save();
+
     const target = await safeParentId(deps, parentId, kind);
+
     const useAnchor = anchor && target === parentId;
     const body=typeof content==='object'?{content:projectDocument(content),documents:{content,answer:{text:'',objects:[]}}}:{content};
     const { node } = await deps.request<{ node: Material }>('create', { parentId: target, kind, ...body, ...(title ? { title } : {}), ...(useAnchor ? anchor : {}), wrapId });
@@ -74,12 +72,15 @@ export async function newNode(
       }});
     }else recordCreation(deps, node);
     await deps.tree.refresh([target], parentId && parentId !== 'folder:unfiled' ? parentId : undefined);
-    const shouldJump = kind !== 'folder';
     if (kind === 'folder') {
       deps.setActiveFolder(node.id);
       await deps.tree.reveal(node.id);
-    } else if (shouldJump) {await deps.open(node.id);deps.focusEditor();}
-    else if (anchor) await deps.refreshAnchors();
+    } else if(stayInBrowser&&deps.browser.visible){
+      await deps.browser.showCreated(node.id);
+    } else {
+      await deps.open(node.id);
+      deps.focusEditor();
+    }
     await deps.refreshCounts();
     deps.session.applyPresentation();
   });
@@ -98,37 +99,30 @@ export async function createTopicInDefaultFolder(deps: NodeActionsDeps, content?
   await newNode(deps, 'topic', parentId ?? 'folder:unfiled', content);
 }
 
-export async function createMemoryChild(
-  deps: NodeActionsDeps,
-  id: string,
-  kind: 'topic' | 'material' | 'cloze',
-  title = kind === 'cloze' ? t('未命名检测子卡片') : untitledCard()[kind],
-): Promise<void> {
-  if (deps.browser.visible) await deps.browser.close();
-  await deps.enqueue(async () => {
-    await deps.save();
-    const { node } = await deps.request<{ node: Material }>('createMemoryChild', { id, kind, title });
-    recordCreation(deps, node);
-    await deps.tree.refresh([node.parentId]);
-    await deps.open(node.id);
-    deps.focusEditor();
-    await deps.refreshCounts();
-  });
-}
-
 export function saveName(deps: NodeActionsDeps, node: TreeNode, title: string): Promise<void> {
   return deps.enqueue(async () => {
     await deps.save();
     title = title.trim();
+    const live = await deps.request<TreeNode | null>('get', { id: node.id });
+    const previousTitle = live?.title ?? node.title;
+    if (previousTitle === title) return;
+    const refreshTitle = async (name: string) => {
+      deps.tree.update({ ...node, title: name });
+      const cached = deps.getDraft(node.id);
+      if (cached) cached.note.title = name;
+      const note = deps.currentNote();
+      if (note) await deps.breadcrumbs(note);
+      await deps.refreshRelations();
+      if (deps.browser.visible) void deps.browser.refresh();
+    };
     await deps.request('rename', { id: node.id, title });
-    node.title = title;
-    deps.tree.update(node);
-    const cached = deps.getDraft(node.id);
-    if (cached) cached.note.title = title;
-    const note = deps.currentNote();
-    if (note) await deps.breadcrumbs(note);
-    await deps.refreshRelations();
-    if (deps.browser.visible) void deps.browser.refresh();
+    deps.recordUndo({ run: async applied => {
+      await deps.save();
+      await deps.request('rename', { id: node.id, title: previousTitle });
+      applied();
+      await refreshTitle(previousTitle);
+    }});
+    await refreshTitle(title);
   });
 }
 
@@ -140,7 +134,7 @@ export function recordCreation(deps: NodeActionsDeps, node: TreeNode): void {
       applied();
       deps.forgetDraft(node.id);
       const wasOpen = deps.currentCardId() === node.id;
-      if (wasOpen) deps.emptyWorkspace(t('从目录树中选择卡片。'));
+      if (wasOpen) deps.emptyWorkspace(t('从待办树中选择卡片。'));
       if (deps.activeFolderId() === node.id) deps.setActiveFolder(null);
       await deps.tree.refresh([result.parentId]);
       const parent = result.parentId ? await deps.request<Material | null>('get', { id: result.parentId }) : null;

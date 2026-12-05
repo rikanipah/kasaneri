@@ -20,11 +20,13 @@ export interface TextSnapshot {
   beforeDocument: AttachmentDocument;
   after: string;
   anchors: TextAnchorEdit[];
+
   typedAt: number;
   composition?: string;
 }
 
 export interface UndoEntry {
+
   run: (applied: () => void) => Promise<void>;
   text?: TextSnapshot;
 }
@@ -33,8 +35,10 @@ export interface UndoStack {
   push(entry: UndoEntry): void;
   latest(): UndoEntry | null;
   size(): number;
+
   remove(entry: UndoEntry): void;
   clear(): void;
+
   coalesceText(next: { id: string; section: 'question' | 'answer'; previous: string; value: string; now: number; composition?: string; anchors: TextAnchorEdit[] }): boolean;
 }
 

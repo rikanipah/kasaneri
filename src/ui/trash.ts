@@ -21,6 +21,7 @@ export class TrashDialog{
     const header=el('div','','statistics-heading');
     header.append(el('h3',t('垃圾桶')));
     this.body.append(header,this.list,this.note);
+
     const footer=el('div','','dialog-actions');
     const closeButton=el('button',t('关闭')) as HTMLButtonElement;
     closeButton.onclick=()=>{this.sequence++;this.dialog.close();};
@@ -48,7 +49,8 @@ export class TrashDialog{
       catch(reason){this.note.textContent=reason instanceof Error?reason.message:String(reason);}
       finally{cleanup.disabled=false;await this.render(sequence);}
     })();
-    const emptyAll=el('button',t('清空垃圾桶')) as HTMLButtonElement;
+
+    const emptyAll=el('button',t('清空垃圾桶'),'danger') as HTMLButtonElement;
     emptyAll.onclick=()=>void (async()=>{
       if(!items.length)return;
       if(!window.confirm(t('清空垃圾桶？将立即永久删除全部 {0} 项，内容与复习历史都会删除，无法恢复。',items.length)))return;
@@ -69,8 +71,13 @@ export class TrashDialog{
       const kindLabel=item.kind==='folder'?t('文件夹'):item.kind==='cloze'?t('检测卡'):item.kind==='topic'?t('主题'):t('提取');
       head.append(el('span',kindLabel,'trash-kind trash-kind-'+item.kind));
       head.append(el('span',item.title||t('（无标题）'),'trash-item-title'));
-      const contained=Number(item.childCount)>0?t(' · 含 {0} 项',item.childCount):'';
-      head.append(el('span',t('{0} · 原位置：{1} · {2}',contained,item.parentTitle||t('未归类'),new Date(Number(item.deletedAt)).toLocaleString(getLocale())),'trash-item-meta'));
+
+      const metaParts=[
+        Number(item.childCount)>0?t('含 {0} 项',item.childCount):'',
+        t('原位置：{0}',item.parentTitle||t('未归类')),
+        new Date(Number(item.deletedAt)).toLocaleString(getLocale()),
+      ].filter(Boolean);
+      head.append(el('span',metaParts.join(' · '),'trash-item-meta'));
       row.append(head);
       const preview=(item.content||'').trim().slice(0,160);
       if(preview)row.append(el('p',preview,'trash-item-preview'));
@@ -82,6 +89,7 @@ export class TrashDialog{
         catch(reason){this.note.textContent=reason instanceof Error?reason.message:String(reason);}
         finally{await this.render(sequence);}
       })();
+
       const view=el('button',t('查看')) as HTMLButtonElement;
       const full=el('pre','','trash-item-full');full.hidden=true;
       view.onclick=()=>{
@@ -89,7 +97,7 @@ export class TrashDialog{
         full.textContent=text||t('（这张卡片没有正文）');
         full.hidden=!full.hidden;view.textContent=full.hidden?t('查看'):t('收起');
       };
-      const purge=el('button',t('彻底删除')) as HTMLButtonElement;
+      const purge=el('button',t('彻底删除'),'danger') as HTMLButtonElement;
       purge.onclick=()=>void (async()=>{
         if(!window.confirm(t('彻底删除「{0}」？内容与复习记录都会被删除，无法恢复。',item.title)))return;
         purge.disabled=true;

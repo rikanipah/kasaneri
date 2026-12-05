@@ -8,7 +8,7 @@ export class DeckProfiles {
   private overrides=new Map<string,Partial<ReviewSettings>>();
   private effective=new Map<string,ReviewSettings>();
   constructor(repository:Repository,settings:StudySettings,proposed?:{folderId:string;overrides:Partial<ReviewSettings>|null}){
-    this.global=reviewSettings(settings);this.folders=new Map(repository.folders().map(folder=>[folder.id,folder]));
+    this.global=reviewSettings(settings);this.folders=new Map([...repository.folders(),...repository.reviewDecks()].map(folder=>[folder.id,folder]));
     for(const row of repository.query('SELECT folder_id,overrides FROM deck_settings').all()){
       if(this.folders.has(String(row.folder_id)))this.overrides.set(String(row.folder_id),normalizeReviewOverrides(JSON.parse(String(row.overrides)))||{});
     }

@@ -4,8 +4,11 @@ import {tagFromLabel} from './tags';
 const PREFIX_KINDS:Record<string,NodeKind>={z:'topic',j:'cloze',t:'material'};
 
 export interface CardSearchQuery{
+
   kinds:NodeKind[]|null;
+
   tag:string|null;
+
   text:string;
 }
 
@@ -19,6 +22,7 @@ export function parseCardSearch(query:string):CardSearchQuery{
     const letter=match[1].toLowerCase();
     text=text.slice(match[0].length).trim();
     if(letter==='b'){
+
       const [first,...rest]=text.split(/\s+/u);
       tag=first?tagFromLabel(first):'';
       text=rest.join(' ');
@@ -41,6 +45,7 @@ export function tagPattern(tag:string|null):string|null{
 }
 
 export interface SearchClauses{
+
   clauses:string[];
   args:any[];
 }

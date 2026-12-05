@@ -1,5 +1,5 @@
 import {t} from '../core/i18n';
-import type {SyncConflictChoice,SyncConflictResolution} from '../core/model';
+import type {SyncConflictChoice,SyncConflictResolution,SyncStructureResolutionInput} from '../core/model';
 import {isSyncSettingKey,type SettingsSnapshot} from '../settings/sync';
 import type {ContentJournal} from '../sync/content-journal';
 import {isVersionId} from '../sync/content-versions';
@@ -16,6 +16,7 @@ export interface SyncContentCursorInput{deviceId:string;indexId:string;seq:numbe
 export interface SyncConflictActions{
   syncChooseContent:{input:SyncChooseContentInput;output:ReturnType<ContentJournal['apply']>};
   syncDiscardContent:{input:SyncDiscardContentInput;output:ReturnType<ContentJournal['discard']>};
+  syncResolveStructure:{input:SyncStructureResolutionInput;output:ReturnType<ContentJournal['resolveStructure']>};
   syncResolveConflict:{input:SyncResolveConflictInput;output:SyncConflictResolution};
   syncSettingsResolve:{input:SyncSettingsResolveInput;output:SettingsSnapshot};
   syncRememberConflict:{input:SyncRememberConflictInput;output:true};
@@ -55,6 +56,13 @@ export function readSyncChooseContent(input:unknown):SyncChooseContentInput{
   const selected=value.selected;
   if(!isVersionId(selected)||!heads.includes(selected))invalid();
   return {nodeId,heads,selected};
+}
+export function readSyncResolveStructure(input:unknown):SyncStructureResolutionInput{
+  const value=record(input),nodeId=text(value.nodeId),{headId,choice}=value;
+  if(!isVersionId(headId)||(choice!=='local'&&choice!=='incoming'&&choice!=='keep-deleted'&&choice!=='recreate')||!Array.isArray(value.childIds))invalid();
+  const childIds=value.childIds.map(text);
+  if(new Set(childIds).size!==childIds.length||childIds.includes(nodeId))invalid();
+  return {nodeId,headId,choice,childIds};
 }
 export function readSyncDiscardContent(input:unknown):SyncDiscardContentInput{
   const value=record(input);

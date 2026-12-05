@@ -19,6 +19,7 @@ export type ContentVersion={
   nodeId:string;
   parents:string[];
   value:CardContent|null;
+
   createdAt?:number;
 };
 
@@ -132,6 +133,7 @@ export function inspectContentVersions(nodeId:string,versions:readonly ContentVe
   const superseded=new Set<string>();
   for(const version of versions){
     const expected=makeContentVersion(nodeId,version.parents,version.value,version.createdAt);
+
     if(version.nodeId!==nodeId||(expected.id!==version.id&&!contentVersionCandidates(nodeId,version.parents,version.value).includes(version.id)))
       throw Error(t('卡片版本与校验值不一致。'));
     known.set(version.id,expected.id===version.id?expected:{...expected,id:version.id});

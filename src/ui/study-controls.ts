@@ -11,11 +11,14 @@ type ShortcutTitle=(label:string,command:CommandId)=>string;
 interface StudyControlsState {
   study:StudySnapshot|null;
   current:Pick<TreeNode,'id'|'kind'>|null;
+  canFocusTodoCard:boolean;
+  pinnedReturnCardId:string|null;
   answerShown:boolean;
   busy:boolean;
   editing:boolean;
   canUndo:boolean;
   highlights:HighlightVisibility;
+  systemZone?:boolean;
 }
 
 interface StudyControlsActions {
@@ -24,11 +27,14 @@ interface StudyControlsActions {
   grade(answer:StudyAnswer):void;
   revealAnswer():void;
   returnToCard(id:string):void;
+  returnToPinnedCard(id:string):void;
+  clearPinnedReturnCard():void;
   refresh():void;
   enroll(id:string):void;
 }
 
 function intervalText(dueAt:number,days?:number):string{
+
   if(days!==undefined)return t('{0} 天',days);
   const minutes=Math.max(1,Math.round((dueAt-Date.now())/60000));
   if(minutes<60)return t('{0} 分',minutes);
@@ -36,19 +42,21 @@ function intervalText(dueAt:number,days?:number):string{
   return t('{0} 天',+(minutes/1440).toFixed(1));
 }
 
-export function renderStudyToggles(study:StudySnapshot|null,shortcutTitle:ShortcutTitle):void{
+export function renderStudyToggles(study:StudySnapshot|null,shortcutTitle:ShortcutTitle,opensReviewZone:boolean):void{
+
   for(const [id,mode,label,start,exit,graphic,command] of [
-    ['toggle-review','cards',t('复习'),t('进入复习'),t('退出复习'),'play',null],
+    ['toggle-review','cards',t('复习'),t('开始复习'),t('退出复习'),'play',null],
     ['toggle-reading','reading',t('待办'),t('进入待办'),t('退出待办'),'book-open','toggleReading'],
   ] as const){
-    const button=element(id),active=study?.mode===mode;
-    const action=active?exit:start;
-    const title=active&&study.folderId?action+' · '+study.folderTitle:label;
-    button.setAttribute('aria-pressed',String(active));
+    const button=element(id),opensZone=mode==='cards'&&opensReviewZone,active=!opensZone&&study?.mode===mode;
+    const action=opensZone?t('进入复习区'):active?exit:start;
+    const title=active&&study.folderId?action+' · '+study.folderTitle:mode==='cards'?action:label;
+    if(opensZone)button.removeAttribute('aria-pressed');
+    else button.setAttribute('aria-pressed',String(active));
     button.setAttribute('aria-label',action);
     button.title=command?shortcutTitle(title,command):title;
     button.classList.toggle('is-active',active);
-    setIcon(button,active?'square':graphic);
+    setIcon(button,opensZone?'graduation-cap':active?'square':graphic);
   }
 }
 
@@ -77,22 +85,29 @@ export function renderStudyCounts(study:StudySnapshot|null,answerShown:boolean):
 }
 
 export function renderStudyBar(state:StudyControlsState,actions:StudyControlsActions):void{
-  const {study,current,answerShown,busy,editing,canUndo,highlights}=state;
+  const {study,current,canFocusTodoCard,pinnedReturnCardId,answerShown,busy,editing,canUndo,highlights}=state;
   const item=study?.item;
-  element('study-controls').hidden=!study&&!current;
+  const returnCardId=!study&&pinnedReturnCardId!==current?.id?pinnedReturnCardId:null;
+  element('study-controls').hidden=!study&&!current&&!returnCardId;
   const filters=element('highlight-controls');
   const hasCard=!!current&&current.kind!=='folder';
   filters.hidden=!hasCard;
   element('card-tags').hidden=!hasCard;
+  const focusTodo=document.getElementById('focus-todo-card') as HTMLButtonElement|null;
+  if(focusTodo){focusTodo.hidden=!canFocusTodoCard||!hasCard;focusTodo.disabled=busy;}
+  const systemZone=Boolean(state.systemZone)||document.body.dataset.zone==='system';
   for(const button of filters.querySelectorAll<HTMLButtonElement>('button')){
     const key=button.dataset.highlight as 'all'|HighlightKey;
-    button.setAttribute('aria-pressed',String(key==='all'?highlights.extract&&highlights.cloze&&highlights.topic&&highlights.related:highlights[key]));
+    if(key==='all')button.title=actions.shortcutTitle(t('全部高亮开关'),'toggleHighlightAll');
+    button.hidden=systemZone&&key!=='related'&&key!=='all';
+    button.setAttribute('aria-pressed',String(key==='all'?(systemZone?Boolean(highlights.related):Object.values(highlights).every(Boolean)):highlights[key]));
   }
   document.body.classList.toggle('study-cards-mode',study?.mode==='cards');
   document.body.classList.toggle('study-reading-mode',study?.mode==='reading');
   const buttons=element('study-buttons');buttons.replaceChildren();
   element('study-more').hidden=!study;
   element<HTMLButtonElement>('study-bury').disabled=!item||item.id!==current?.id||busy||editing;
+
   element<HTMLButtonElement>('study-bury').textContent=t(item?.kind==='reading'?'待办搁置':'记忆搁置');
   const priority=element<HTMLButtonElement>('study-priority');
   priority.hidden=item?.kind!=='reading';
@@ -104,8 +119,7 @@ export function renderStudyBar(state:StudyControlsState,actions:StudyControlsAct
   if(pause){pause.hidden=item?.kind!=='fsrs';pause.disabled=busy;}
   element<HTMLButtonElement>('study-undo').disabled=busy||!canUndo;
   renderStudyCounts(study,answerShown);
-  if(!study)return;
-  element('study-status-text').textContent=t('{0} · {1} · 本次已处理 {2}',study.folderTitle,t(item?(item.kind==='fsrs'?'检测卡':'材料'):'当前已完成'),study.completed);
+  if(study)element('study-status-text').textContent=t('{0} · {1} · 本次已处理 {2}',study.folderTitle,t(item?(item.kind==='fsrs'?'检测卡':'材料'):'当前已完成'),study.completed);
 
   function addChoice(label:string,run:()=>void,style='',command?:CommandId,dueAt?:number,days?:number):HTMLButtonElement{
     const choice=document.createElement('div');choice.className='study-choice';
@@ -119,6 +133,16 @@ export function renderStudyBar(state:StudyControlsState,actions:StudyControlsAct
     return button;
   }
 
+  if(!study){
+    if(returnCardId){
+      addChoice(t('返回该卡片'),()=>actions.returnToPinnedCard(returnCardId),'primary').id='return-pinned-card';
+      const clear=addChoice('×',actions.clearPinnedReturnCard);
+      clear.id='clear-pinned-card';
+      clear.setAttribute('aria-label',t('清除返回卡片'));
+      clear.title=t('清除返回卡片');
+    }
+    return;
+  }
   if(!item){
     const check=addChoice(t('检查到期卡片'),actions.refresh);
     if(study.nextDueAt&&study.nextDueAt>Date.now())check.title=t('下次到期：{0}',new Date(study.nextDueAt).toLocaleString(getLocale()));
@@ -126,9 +150,10 @@ export function renderStudyBar(state:StudyControlsState,actions:StudyControlsAct
   }
   if(item.id!==current?.id){addChoice(t('返回当前复习卡片'),()=>actions.returnToCard(item.id),'primary');return;}
   if(item.kind==='reading'){
+
     const days=(dueAt?:number)=>dueAt===undefined?undefined:Math.max(1,Math.round((dueAt-Date.now())/86400000));
-    addChoice(t('读完'),()=>actions.grade({action:'read'}),'grade-good','readDone',item.pushPreview?.read,days(item.pushPreview?.read));
-    addChoice(t('稍后'),()=>actions.grade({action:'later'}),'','readLater',item.pushPreview?.later,days(item.pushPreview?.later));
+    addChoice(t('读完'),()=>actions.grade({action:'read'}),'grade-good','readDone',item.pushPreview?.read,item.pushPreview?.readDays??days(item.pushPreview?.read));
+    addChoice(t('稍后'),()=>actions.grade({action:'later'}),'','readLater',item.pushPreview?.later,item.pushPreview?.laterDays??days(item.pushPreview?.later));
     addChoice(t('置于末尾'),()=>actions.grade({action:'soon'}),'','readSoon');
     addChoice(t('完成'),()=>actions.grade({action:'dismiss'}),'','readDismiss');
     if(item.isTest)addChoice(t('加入复习'),()=>actions.enroll(item.id),'','enrollCard').dataset.enrollCard=item.id;

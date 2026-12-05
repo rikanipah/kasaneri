@@ -20,7 +20,14 @@ type ServerDependencies = {
   deviceId:string;
   promoteLegacyDecisions:()=>Promise<void>;
   writeConflicts:(items:any[], peer:string)=>Promise<void>;
+
   requestSync?:()=>void;
+
+  peerSeen?:(peer:{remoteIp:string;deviceId?:string;name?:string;port?:number;nudge:boolean})=>void;
+
+  settingsChanged?:()=>void;
+
+  stateChanged?:()=>void;
   onError:(error:unknown)=>void;
 };
 
@@ -39,7 +46,7 @@ function syncJson(req:IncomingMessage,res:ServerResponse,payload:unknown){
 
 export function createSyncHttpServer({
   contentSync, passphrase, verify, waitForDatabase, call, getVersion, getBuild, deviceId,
-  promoteLegacyDecisions, writeConflicts, requestSync, onError,
+  promoteLegacyDecisions, writeConflicts, requestSync, peerSeen, settingsChanged, stateChanged, onError,
 }:ServerDependencies){
   const server=createServer(async(req,res)=>{
     res.setHeader(SYNC_PROTOCOL_HEADER,'2');
@@ -70,7 +77,9 @@ export function createSyncHttpServer({
             res.writeHead(400).end();return;
           }
           syncJson(req,res,{ok:await call('syncContentAcknowledge',{deviceId,indexId,seq})});
+          stateChanged?.();
         }else if(req.url===CONTENT_IDS_PATH){
+
           const since=payload.since;
           if(since!==undefined){
             if(!Number.isSafeInteger(since)||since<0){res.writeHead(400).end();return;}
@@ -80,6 +89,7 @@ export function createSyncHttpServer({
             if(after!==null&&!isVersionId(after)){res.writeHead(400).end();return;}
             syncJson(req,res,await call('syncContentList',{after}));
           }
+          stateChanged?.();
         }else if(req.url===CONTENT_ASSET_PATH){
           const {id,offset}=payload;
           if(!isVersionId(id)||!Number.isSafeInteger(offset)||offset<0){res.writeHead(400).end();return;}
@@ -93,13 +103,29 @@ export function createSyncHttpServer({
         }
         return;
       }
+
       if(req.url==='/sync/health'){
+
         syncJson(req,res,{app:'leafloop',now:Date.now()});
       }
       else if(req.url==='/sync/ping'){
-        syncJson(req,res,{app:'leafloop',version:getVersion(),build:getBuild?.()??undefined,deviceId:deviceId,now:Date.now(),studyChanges:1,settingsSync:1,nudge:1,eventBuckets:1,eventReceipts:1,
+        const remoteIp=String(req.socket.remoteAddress||'').replace(/^::ffff:/i,'');
+        const peerDeviceId=typeof payload?.deviceId==='string'&&payload.deviceId.trim()?payload.deviceId.trim():undefined;
+        const peerName=typeof payload?.name==='string'&&payload.name.trim()?payload.name.trim():undefined;
+        const peerPort=Number.isSafeInteger(payload?.port)&&payload.port>0?Number(payload.port):undefined;
+        peerSeen?.({remoteIp,deviceId:peerDeviceId,name:peerName,port:peerPort,nudge:false});
+        syncJson(req,res,{app:'leafloop',version:getVersion(),build:getBuild?.()??undefined,deviceId:deviceId,now:Date.now(),studyChanges:1,settingsSync:1,nudge:1,eventBuckets:1,eventReceipts:1,discardReceipts:1,
           ...(allowContent?{contentVersions:1,contentAssets:1,contentAnchorRanges:1,contentSeq:1,contentAck:1}:{})});}
-      else if(req.url==='/sync/notify'){requestSync?.();syncJson(req,res,{ok:true});}
+
+      else if(req.url==='/sync/notify'){
+        const remoteIp=String(req.socket.remoteAddress||'').replace(/^::ffff:/i,'');
+        const peerDeviceId=typeof payload?.deviceId==='string'&&payload.deviceId.trim()?payload.deviceId.trim():undefined;
+        const peerName=typeof payload?.name==='string'&&payload.name.trim()?payload.name.trim():undefined;
+        const peerPort=Number.isSafeInteger(payload?.port)&&payload.port>0?Number(payload.port):undefined;
+        peerSeen?.({remoteIp,deviceId:peerDeviceId,name:peerName,port:peerPort,nudge:true});
+        requestSync?.();
+        syncJson(req,res,{ok:true});
+      }
       else if(req.url==='/sync/settings'){
         if(!payload||typeof payload!=='object'||Array.isArray(payload)||!Array.isArray(payload.snapshots)){
           res.writeHead(400).end();return;
@@ -107,10 +133,11 @@ export function createSyncHttpServer({
         const peerLabel=typeof payload.peer==='string'&&payload.peer.trim()?payload.peer.trim().slice(0,80):(req.socket.remoteAddress||t('未知对端'));
         const received=await call('syncSettingsReceive',{snapshots:payload.snapshots,peer:peerLabel,deviceId});
         const snapshots=await call('syncSettingsExport',{deviceId});
+        if(received?.applied?.length||received?.conflicts?.length)settingsChanged?.();
         syncJson(req,res,{snapshots,received});
       }
       else if(req.url==='/sync/ids'){
-        const request={studyChanges:payload.studyChanges,eventReceipts:payload.eventReceipts===1?1:undefined};
+        const request={studyChanges:payload.studyChanges,eventReceipts:payload.eventReceipts===1?1:undefined,discardReceipts:payload.discardReceipts===1?1:undefined};
         if(typeof payload.knownDigest==='string'){
           const digest=await call('syncIdsAll',{...request,digestOnly:true});
           const reply=eventIndexDigestReply(digest,payload.knownDigest,payload.requestBuckets===1);
@@ -140,6 +167,7 @@ export function createSyncHttpServer({
         const result=await call('syncApplyOps',{ops});
         if(result.conflicts?.length)await writeConflicts(result.conflicts,req.socket.remoteAddress||t('未知对端'));
         syncJson(req,res,result);
+        stateChanged?.();
       }
       else{res.writeHead(404);res.end();}
     }catch(error){onError(error);res.writeHead(500);res.end(String(error));}

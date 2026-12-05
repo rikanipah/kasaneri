@@ -1,5 +1,6 @@
 import { t } from '../core/i18n';
 import type {Repository} from '../data/database';
+import {inReviewDeck} from './queue';
 
 export const MIN_OPTIMIZATION_REVIEWS=50;
 
@@ -19,14 +20,17 @@ export const validRecall=`l.rating IN (1,2,3,4) AND
     COALESCE(json_extract(l.details,'$.anki.factor'),-1)=0
   )`;
 
-const trainingHistory=`l.undone_at IS NULL AND n.deleted_at IS NULL AND ${validRecall}
+const reviewHistoryFrom=`FROM review_log l JOIN nodes n ON n.id=l.node_id
+  JOIN review_cards r ON r.node_id=n.id JOIN review_decks d ON d.id=r.review_deck_id`;
+const activeReviewHistory="n.kind='cloze' AND n.deleted_at IS NULL AND d.deleted_at IS NULL";
+
+const trainingHistory=`l.undone_at IS NULL AND ${activeReviewHistory} AND ${validRecall}
   AND n.id<>'' AND n.id NOT GLOB '*[^0-9]*' AND l.reviewed_at>0 AND l.reviewed_at<1e999`;
 
 export function listOptimizationDecks(repository:Repository):Array<{folderId:string;title:string;count:number}>{
-  return repository.query(`SELECT f.id AS folderId,f.title,count(*) AS count
-    FROM review_log l JOIN nodes n ON n.id=l.node_id JOIN nodes f ON f.id=n.folder_id
-    WHERE ${trainingHistory} AND f.kind='folder' AND f.deleted_at IS NULL
-    GROUP BY f.id HAVING count(*)>=? ORDER BY count DESC,f.id`)
+  return repository.query(`SELECT d.id AS folderId,d.title,count(*) AS count
+    ${reviewHistoryFrom} WHERE ${trainingHistory}
+    GROUP BY d.id HAVING count(*)>=? ORDER BY count DESC,d.id`)
     .all(MIN_OPTIMIZATION_REVIEWS) as Array<{folderId:string;title:string;count:number}>;
 }
 
@@ -43,21 +47,23 @@ export async function optimizeParameters(repository:Repository,input:{
 }):Promise<OptimizeResult>{
   const begin=Date.now();
   if(!['FSRS-6','FSRS-7'].includes(input.modelVersion))throw Error(t('FSRS 模型无效。'));
+
   let binding:any;
   try{binding=require('node:module').createRequire(__filename)('@open-spaced-repetition/binding');}
   catch{throw Error(t('未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。'));}
   const tz=input.timezone??Intl.DateTimeFormat().resolvedOptions().timeZone,startAt=input.nextDayStartsAt??4;
+
   const limit=input.maxRows===undefined?-1:Math.max(8,Math.floor(Number(input.maxRows)||8));
+
   const conditions=[trainingHistory],args:any[]=[];
   if(input.folderId){
-    conditions.push(input.includeDescendants===false?'n.folder_id=?':
-      `n.folder_id IN(WITH RECURSIVE decks(id) AS(SELECT id FROM nodes WHERE id=? AND kind='folder' AND deleted_at IS NULL
-      UNION ALL SELECT c.id FROM nodes c JOIN decks p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL) SELECT id FROM decks)`);
+    conditions.push(input.includeDescendants===false?'r.review_deck_id=?':inReviewDeck);
     args.push(String(input.folderId));
   }
   const rows=repository.query(`SELECT l.node_id,l.reviewed_at,l.rating,l.before_state,l.details
-    FROM review_log l JOIN nodes n ON n.id=l.node_id WHERE ${conditions.join(' AND ')}
+    ${reviewHistoryFrom} WHERE ${conditions.join(' AND ')}
     ORDER BY l.reviewed_at DESC,l.event_id DESC LIMIT ?`).all(...args,limit) as Record<string,any>[];
+
   const stateOf=(row:Record<string,any>,type:unknown):number=>{
     if(type===0)return 1;
     if(type===1||type===3)return 2;
@@ -80,11 +86,14 @@ export async function optimizeParameters(repository:Repository,input:{
     cards.add(id);
   }
   if(lines.length-1<MIN_OPTIMIZATION_REVIEWS)throw Error(t('可用复习记录太少（至少 {0} 条），暂不优化。',MIN_OPTIMIZATION_REVIEWS));
+
   const converted=binding.convertCsvToFsrsItemsWithCardIds(new TextEncoder().encode(lines.join('\n')),startAt,tz,input.modelVersion) as {items:any[];cardIds:number[]};
   if(!converted.items.length)throw Error(t('没有可用的训练记录。'));
   const options={modelVersion:input.modelVersion,cardIds:converted.cardIds,enableShortTerm:!!input.enableShortTerm,
+
     numRelearningSteps:input.enableShortTerm?1:0,timeout:100};
   const weights=(await binding.computeParameters(converted.items,options)) as number[];
+
   let evaluation:OptimizeResult['evaluation']|null=null,currentEvaluation:OptimizeResult['currentEvaluation']=null;
   if(input.evaluate){
     evaluation=await binding.evaluateWithTimeSeriesSplits(converted.items,options);
@@ -102,24 +111,26 @@ export interface RetentionReport{
   overall:RetentionRow;
   periods:RetentionRow[];
   byDifficulty:{hard:RetentionRow;easy:RetentionRow};
+
   byInterval:{young:RetentionRow;mature:RetentionRow};
   durationMs:number;
 }
 export function retentionReport(repository:Repository,input:{folderId?:string|null;now?:number}={}):RetentionReport{
   const begin=Date.now(),now=Number(input.now)||Date.now(),day=86400000;
-  const conditions=["l.undone_at IS NULL","n.deleted_at IS NULL",validRecall],args:any[]=[];
+  const conditions=["l.undone_at IS NULL",activeReviewHistory,validRecall],args:any[]=[];
   if(input.folderId){
-    conditions.push(`n.folder_id IN(WITH RECURSIVE decks(id) AS(SELECT id FROM nodes WHERE id=? AND kind='folder' AND deleted_at IS NULL
-      UNION ALL SELECT c.id FROM nodes c JOIN decks p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL) SELECT id FROM decks)`);
+    conditions.push(inReviewDeck);
     args.push(String(input.folderId));
   }
+
   const rows=repository.query(`SELECT l.reviewed_at AS at,l.rating AS rating,
       json_extract(l.before_state,'$.lastReviewAt') AS lastReview,
       CAST(json_extract(l.details,'$.anki.lastIvl') AS REAL) AS ankiLastIvl,
       json_extract(l.details,'$.anki.type') AS ankiType,
       CAST(json_extract(l.after_state,'$.difficulty') AS REAL) AS difficulty
-    FROM review_log l JOIN nodes n ON n.id=l.node_id
+    ${reviewHistoryFrom}
     WHERE ${conditions.join(' AND ')}`).all(...args) as Array<Record<string,any>>;
+
   const startOfDay=(daysAgo:number)=>{
     const date=new Date(now);
     date.setHours(0,0,0,0);
@@ -151,6 +162,7 @@ export function retentionReport(repository:Repository,input:{folderId?:string|nu
     }
     const d=Number(row.difficulty);
     if(Number.isFinite(d)&&d>0){(d>5?hard:easy).total++;if(pass)(d>5?hard:easy).pass++;}
+
     const elapsed=last?(at-last)/day:Number.isFinite(interval)?(interval<0?-interval/86400:interval):NaN;
     if(Number.isFinite(elapsed)&&elapsed>0){(elapsed<21?young:mature).total++;if(pass)(elapsed<21?young:mature).pass++;}
   }

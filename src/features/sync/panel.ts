@@ -1,3 +1,4 @@
+import { hasPeerBuildMismatch } from '../../core/build-identity';
 import { getLocale, t } from '../../core/i18n';
 import { preferenceHint } from '../../ui/preference-kit';
 import { createConflictList } from './conflicts';
@@ -6,10 +7,15 @@ import type { SyncDraft, SyncPanelState, SyncStatus } from './panel-state';
 import { errorText } from '../../core/errors';
 
 export type SyncPanelDeps = {
+
   hint: (text: string) => void;
+
   section: (name: string) => HTMLElement;
+
   rerender: () => void;
+
   openConflicts: (nodeId?: string) => void;
+
   reloadDraft: (isActive: () => boolean) => Promise<void>;
 };
 
@@ -40,6 +46,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   let enableInput: HTMLInputElement | null = null;
   const renderStatus = (next: SyncStatus): void => {
     state.status = next;
+    conflictManager.renderPending(next.status.pendingItems ?? []);
     if (enableInput) enableInput.checked = !!next.config.enabled;
     const lines = document.createDocumentFragment();
     const row = (label: string, value: string, cls = '') => {
@@ -54,6 +61,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
       line.append(name, val);
       lines.append(line);
     };
+
     if (next.status.running) row(t('进度'), t('正在同步…'), 'info');
     const ago = (time: number) => {
       if (!time) return '—';
@@ -73,14 +81,16 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     row(t('设备名'), next.deviceName || state.name || t('（未设置）'));
     row(t('本机 ID'), next.deviceId.slice(0, 8) + '…');
     row(t('对端'), peers.length ? peers.map((peer: any) => peer.name === peer.address ? peer.name : peer.name + '（' + peer.address + '）').join('、') : t('未添加'));
+
     const syncState: any = next.status;
     const peerVersions: Record<string, string> = syncState.peerVersions || {};
     const localVersion = String(syncState.version || '—');
     const localText=localVersion+(syncState.build?.commit?' · '+syncState.build.commit.slice(0,8):'');
     const remoteText = Object.entries(peerVersions).map(([address, version]) => address + '=' + version+(syncState.peerBuilds?.[address]?.commit?' · '+syncState.peerBuilds[address].commit.slice(0,8):'')).join(' · ');
     row(t('版本'), remoteText ? localText + ' · ' + remoteText : t('{0}（还没有连过对端）', localText),
-      (Object.values(peerVersions).some((version) => version && version !== localVersion)||Object.values(syncState.peerBuilds||{}).some((build:any)=>syncState.build&&(build.commit!==syncState.build.commit||build.digest!==syncState.build.digest))) ? 'error' : '');
+      hasPeerBuildMismatch(String(syncState.version || ''), syncState.build, peerVersions, syncState.peerBuilds) ? 'error' : '');
     row(t('累计'), t('拉取 {0} 条 · 推送 {1} 条', next.status.pulled, next.status.pushed));
+
     const failures = next.status.failures;
     if (failures && failures.total) {
       const ranked = Object.entries(failures.counts)
@@ -95,6 +105,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     }
     if (next.settingsConflicts) row(t('设置冲突'), t('{0} 项待选择', next.settingsConflicts), 'error');
     const logsAll: any[] = next.status.logs || [];
+
     const results: any[] = (next.status as any).peers || [];
     for (const peer of peers) {
       const result = results.find((item: any) => item.address === peer.address);
@@ -171,6 +182,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     refreshing = true;
     const currentVersion = version;
     try {
+
       const [nextState, nextConflicts] = await Promise.allSettled([
         window.reading.syncStatus(), window.reading.syncSettingsConflicts(),
       ]);
@@ -187,6 +199,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     if (!isActive()) { clearInterval(timer); return; }
     void refresh();
   }, 3000);
+
   const apply = async (changes: Partial<SyncDraft> & { passphrase?: string; name?: string } = {}): Promise<boolean | undefined> => update(async () => {
     try {
       const next = await window.reading.syncConfigure({ ...state.draft, ...changes });
@@ -237,7 +250,20 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     }),
   });
   conflictList.render(state.conflicts);
-  createConflictManager({ section, openConflicts: nodeId => deps.openConflicts(nodeId) });
+
+  const conflictManager = createConflictManager({
+    section,
+    openConflicts: nodeId => deps.openConflicts(nodeId),
+    retryPending: async () => {
+      const next = await window.reading.syncNow();
+      if (isActive()) renderStatus(next);
+    },
+    fullSync: async () => {
+      const next = await window.reading.syncFullContent();
+      if (isActive()) renderStatus(next);
+    },
+  });
+
   const fullSyncConfirm = document.createElement('div');
   fullSyncConfirm.className = 'sync-confirm';
   fullSyncConfirm.hidden = true;
@@ -273,6 +299,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   const statusGroup = section(t('状态'));
   statusGroup.append(status);
   renderStatus(initialSync);
+
   const addressBox = document.createElement('div');
   const addressTitle = document.createElement('p');
   addressTitle.className = 'preference-hint';
@@ -305,6 +332,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   enableText.textContent = t('启用同步');
   const enable = document.createElement('input');
   enable.type = 'checkbox';
+
   enable.checked = state.status?.config.enabled ?? state.draft.startEnabled;
   enable.onchange = async () => {
     enable.disabled = true;
@@ -354,6 +382,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   keyControls.append(key, clearKey);
   keyRow.append(keyText, keyControls);
   connection.append(keyRow);
+
   const nameRow = document.createElement('label');
   nameRow.className = 'setting-row';
   const nameText = document.createElement('span');
@@ -368,6 +397,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   connection.append(nameRow);
 
   const peers = section(t('对端设备'));
+
   type DeviceGroup = { name: string; peers: Array<{ name: string; address: string }> };
   const groups: DeviceGroup[] = [];
   for (const peer of state.draft.peers) {
@@ -379,6 +409,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     state.draft.peers = next;
     void apply().then(saved => { if (saved && isActive()) deps.rerender(); });
   };
+
   const rebuild = (target: DeviceGroup, name: string, addresses: string[]) => {
     const next: Array<{ name: string; address: string }> = [];
     for (const group of groups) {
@@ -442,6 +473,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     save.className = 'primary';
     save.textContent = t('保存');
     save.onclick = () => {
+
       list.querySelectorAll('input').forEach((input, index) => { if (index < draft.length) draft[index] = input.value; });
       const addresses = draft.map(address => address.trim()).filter(Boolean);
       if (!addresses.length) return;
@@ -518,6 +550,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     card.append(head, addresses, editor);
     peers.append(card);
   }
+
   const addDeviceButtonRow = document.createElement('div');
   addDeviceButtonRow.className = 'sync-peer-add';
   const newDeviceName = document.createElement('input');

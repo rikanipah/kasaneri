@@ -15,6 +15,7 @@ export interface SettingActions{
 export type SettingRequest=<K extends keyof SettingActions>(action:K,payload:SettingActions[K]['input'])=>Promise<SettingActions[K]['output']>;
 
 const MAX_SETTING_LENGTH=65536;
+
 const KEY_PATTERN=/^[A-Za-z0-9:._-]{1,160}$/u;
 const MAX_PEERS=50,MAX_NAME=80;
 
@@ -52,6 +53,7 @@ export function readSyncSettingsSave(input:unknown):SyncSettingsSave{
     return {address,name:peer.name??address};
   });
   const pass=secret.pass;
+
   if(typeof pass!=='string')invalid();
   const name=text(value.name);
   if(name.length>MAX_NAME)invalid();

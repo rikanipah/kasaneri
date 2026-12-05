@@ -10,7 +10,7 @@ export function prerequisiteSection(id:string,state:PrerequisiteState,actions:Ac
   const header=document.createElement('div');header.className='prerequisite-heading';
   const title=document.createElement('h4');title.textContent=t('先修卡片');
   const status=document.createElement('span');status.className='prerequisite-status';status.setAttribute('role','status');
-  const add=document.createElement('button');add.type='button';add.textContent=t('添加先修');
+  const add=document.createElement('button');add.type='button';add.textContent=t('添加先修子卡片');
   header.append(title,status,add);
   const list=document.createElement('ul');list.className='prerequisite-list';
   const feedback=document.createElement('p');feedback.className='prerequisite-error';feedback.setAttribute('role','alert');feedback.hidden=true;
@@ -52,7 +52,7 @@ export function prerequisiteSection(id:string,state:PrerequisiteState,actions:Ac
   add.onclick=()=>{
     if(busy||choosing)return;
     choosing=true;add.disabled=true;
-    void window.reading.pickCard({sourceId:id,kind:'memory',scope:'all'}).then(async target=>{
+    void window.reading.pickCard({sourceId:id,kind:'memory',scope:'all',cardKind:'cloze'}).then(async target=>{
       if(target&&section.isConnected&&!state.cards.some(card=>card.id===target))await change(target,'require',null);
     }).catch(fail).finally(()=>{choosing=false;add.disabled=false;});
   };

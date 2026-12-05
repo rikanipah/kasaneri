@@ -20,6 +20,7 @@ async function databaseHash(file:string):Promise<string>{
 async function copyDatabase(source:string,target:string):Promise<void>{
   const live=new DatabaseSync(source,{readOnly:true,timeout:5000});
   try{
+
     live.exec('BEGIN');
     live.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
     await backup(live,target);
@@ -84,6 +85,7 @@ export async function restoreSnapshot(folder:string,libraryDir:string,closeLibra
       if(existsSync(from))await cp(from,join(prepared,entry),{recursive:true});
     }
     await validateSnapshot(stage);
+
     const restored=new DatabaseSync(join(prepared,'library.sqlite'));
     try{
       restored.exec('BEGIN IMMEDIATE');

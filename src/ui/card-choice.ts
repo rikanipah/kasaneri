@@ -1,7 +1,7 @@
 import { t } from '../core/i18n';
 import type { Material } from '../core/model';
 
-export type CardChoiceKind = 'topic' | 'extract' | 'cloze' | 'related';
+export type CardChoiceKind = 'topic' | 'extract' | 'cloze' | 'related' | 'prerequisite';
 
 export type CardChoiceRow = {
   button: HTMLButtonElement;

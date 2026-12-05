@@ -1,13 +1,15 @@
 import { t } from '../core/i18n';
+import type { SyncPendingItem } from '../core/model';
 import { CONTENT_BATCH_SIZE, isVersionId, type ContentVersion } from './content-versions';
 import { CONTENT_ASSET_CHUNK, CONTENT_ASSET_PATH } from './content-assets';
 
 export const CONTENT_IDS_PATH='/sync/content/ids';
 export const CONTENT_READ_PATH='/sync/content/read';
+
 export const ASSET_PARALLEL_CHUNKS=3;
 
 type ApplyReport={applied:number;merged:number;conflicts:number;pending:number;missingAssets:string[];
-  waiting?:Array<{nodeId:string;reason:string;ids:string[];title:string}>};
+  waiting?:SyncPendingItem[]};
 
 type AssetChunk={filename:string;mime:string;size:number;offset:number;data:string};
 
@@ -20,6 +22,7 @@ export async function pullAsset(
   try{offset=Number((await call<{offset:number}|null>('syncContentAssetResume',{id}))?.offset)||0;}catch{offset=0;}
   const inflight=new Map<number,Promise<{chunk:AssetChunk|null}|{error:unknown}>>();
   try{
+
     const first=await post(CONTENT_ASSET_PATH,{id,offset});
     if(!first?.chunk)return false;
     const size=Number(first.chunk.size);
@@ -31,6 +34,7 @@ export async function pullAsset(
     const prefetch=()=>{
       while(inflight.size<ASSET_PARALLEL_CHUNKS&&next<offsets.length){
         const at=offsets[next++];
+
         inflight.set(at,post(CONTENT_ASSET_PATH,{id,offset:at}).then(
           (payload:{chunk:AssetChunk|null}|undefined)=>({chunk:payload?.chunk??null}),
           (error:unknown)=>({error}),
@@ -43,6 +47,7 @@ export async function pullAsset(
       inflight.delete(at);
       if('error' in result)throw result.error;
       const {chunk}=result;
+
       if(!chunk)return false;
       const step=await call<{nextOffset:number;done:boolean}>('syncContentAssetReceive',{id,chunk});
       if(step.done)return true;
@@ -79,7 +84,7 @@ export async function pullContentVersions(
   seqDeviceId?:string,
   acknowledgeAsDeviceId?:string,
 ):Promise<{received:number;applied:number;merged:number;conflicts:number;pending:number;attachments:number;
-  waiting:Array<{nodeId:string;reason:string;ids:string[];title:string}>}>{
+  waiting:SyncPendingItem[]}>{
   let received=0;
   let indexId='';
   let since=0;
@@ -91,15 +96,19 @@ export async function pullContentVersions(
   if(indexId){
     for(;;){
       const page=await post(CONTENT_IDS_PATH,{since});
-      if(String(page?.indexId||'')!==indexId)throw Error(t('对端的卡片版本索引已重建，请再同步一次。'));
+      if(page?.indexId!==indexId)throw Error(t('对端的卡片版本索引已重建，请再同步一次。'));
       const entries:unknown=page?.entries;
       if(!Array.isArray(entries)||entries.length>CONTENT_BATCH_SIZE||
           entries.some((entry,index)=>!entry||!isVersionId(entry.id)||!Number.isSafeInteger(entry.seq)||
-            entry.seq<=since||(index>0&&entry.seq<=entries[index-1].seq))){
+            entry.seq<=since||(index>0&&entry.seq<=entries[index-1].seq))||
+          typeof page.more!=='boolean'||(!entries.length&&page.more)||
+          page.lastSeq!==(entries.length?entries[entries.length-1].seq:since)){
         throw Error(t('对端返回的卡片版本分页无效。'));
       }
+      if(!entries.length)break;
       received+=await pullVersions(entries.map((entry:{id:string})=>entry.id),post,call);
-      since=Number(page.lastSeq)||since;
+
+      since=entries[entries.length-1].seq;
       await call('syncContentPeerSeqSave',{deviceId:seqDeviceId,indexId,seq:since});
       if(!page.more)break;
     }

@@ -8,8 +8,10 @@ export const studyChangeSession='sync-schedule-v1';
 export const studyChangePrefix='schedule:';
 type Reading={enabled:number;due_at:number;interval_ms:number;reps:number;last_read_at:number|null};
 type Review={enabled:number;due_at:number;stage:number;state:string;algorithm_version:string;day_learning?:number};
+
 export type Schedule={reading:Reading;review:Review|null;leech:boolean;hold?:boolean;buried?:boolean};
 type UndoTarget={id:string;kind:'fsrs'|'reading';at:number};
+
 type Change={action:'queue'|'undo'|'snapshot'|'tags';target?:UndoTarget};
 
 export function readSchedule(db:Repository,id:string):Schedule|null{
@@ -57,6 +59,7 @@ export function writeSchedule(db:Repository,id:string,value:Schedule):void{
     const learningStep=Math.max(0,Math.floor(Number(parsed?.learningStep??0)))||0;
     let known:unknown=c.day_learning;
     if(known===undefined&&(c.stage===1||c.stage===3)&&parsed?.dayLearning!==0&&parsed?.dayLearning!==1){
+
       known=db.query('SELECT day_learning FROM review_cards WHERE node_id=? AND stage=? AND state=?')
         .get(id,c.stage,c.state)?.day_learning;
     }
@@ -69,6 +72,7 @@ export function writeSchedule(db:Repository,id:string,value:Schedule):void{
   }
   if(value.leech)db.query("INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,'leech')").run(id);
   else db.query("DELETE FROM node_tags WHERE node_id=? AND tag='leech'").run(id);
+
   const tag=(name:string,on:boolean|undefined)=>{
     if(on===undefined)return;
     if(on)db.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)').run(id,name);
@@ -162,6 +166,7 @@ export function applyStudyChange(db:Repository,op:SyncOp,current:Schedule){
   if(!!current.review!==!!after.review||!!before.review!==!!after.review)return {status:'skipped' as const};
   if(!store(db,op)||details.action==='snapshot')return {status:'skipped' as const};
   if(!sameSchedule(current,before)&&!sameSchedule(current,after)){
+
     let target:UndoTarget|undefined;
     if(details.target){
       const table=details.target.kind==='fsrs'?'review_log':'reading_log';
@@ -183,6 +188,7 @@ export function applyStudyChange(db:Repository,op:SyncOp,current:Schedule){
 export function selectStudyChange(db:Repository,left:SyncOp,right:SyncOp,selected:SyncOp):void{
   const current=readSchedule(db,selected.nodeId);
   const a=parseSchedule(left.afterState),b=parseSchedule(right.afterState);
+
   const known=current&&[a,b].some(value=>value.leech===current.leech)&&
     [a,b].some(value=>sameTag(value.hold,current.hold)&&sameTag(value.buried,current.buried))&&
     [a,b].some(value=>value.review?.enabled===current.review?.enabled&&value.reading.enabled===current.reading.enabled)&&

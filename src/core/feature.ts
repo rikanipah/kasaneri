@@ -1,10 +1,17 @@
 export type FeatureManifest = {
+
   id: string;
+
   title: string;
+
   publicExports?: readonly string[];
+
   provides: readonly string[];
+
   consumes?: readonly string[];
+
   emits?: readonly string[];
+
   listens?: readonly string[];
 };
 
@@ -15,7 +22,7 @@ export function registerFeature(manifest: FeatureManifest): void {
   features.set(manifest.id, manifest);
 }
 
-export function listFeatures(): FeatureManifest[] {
+function listFeatures(): FeatureManifest[] {
   return [...features.values()].sort((left, right) => left.id.localeCompare(right.id));
 }
 
@@ -35,8 +42,4 @@ export function validateFeatures(): string[] {
     }
   }
   return problems;
-}
-
-export function resetFeatures(): void {
-  features.clear();
 }

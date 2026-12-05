@@ -7,13 +7,13 @@ import type { UndoEntry } from './undo-stack';
 
 const menuElement = () => document.getElementById('context-menu') as HTMLElement;
 
-export type MenuTone = 'topic' | 'extract' | 'cloze' | 'related' | 'neutral' | 'white';
+export type MenuTone = 'topic' | 'extract' | 'cloze' | 'related' | 'prerequisite' | 'neutral' | 'white';
 
 const MENU_TONES: Readonly<Record<string, MenuTone>> = {
   '主题': 'topic',
   '提取': 'extract',
   '检测卡': 'cloze',
-  '新建直属卡片': 'white',
+  '新建…卡片': 'white',
   '新建父卡片': 'neutral',
   '新建同级卡片': 'neutral',
   '新建子卡片': 'neutral',
@@ -23,10 +23,11 @@ const MENU_TONES: Readonly<Record<string, MenuTone>> = {
   '新建提取卡片': 'extract',
   '转换为…': 'white',
   '转换为关联': 'related',
-  '定向直属卡片': 'neutral',
-  '定向直属父卡片': 'neutral',
-  '定向直属同级卡片': 'neutral',
-  '定向直属子卡片': 'neutral',
+  '定向直属卡片': 'white',
+  '定向直属父卡片': 'white',
+  '定向直属同级卡片': 'white',
+  '定向直属并列卡片': 'white',
+  '定向直属子卡片': 'white',
   '转为关联卡片': 'related',
   '转为关联父卡': 'related',
   '转为关联同级卡': 'related',
@@ -42,11 +43,14 @@ const MENU_TONES: Readonly<Record<string, MenuTone>> = {
   '新建检测子卡片(空)': 'cloze',
   '先修检测子卡片': 'cloze',
   '添加检测子卡片(空)': 'cloze',
-  '添加先修子卡片': 'cloze',
-  '添加先修父卡片': 'cloze',
+  '添加先修卡片': 'prerequisite',
+  '添加先修子卡片': 'prerequisite',
+  '添加先修父卡片': 'prerequisite',
   '添加主题子卡片': 'topic',
+  '添加关联卡片': 'related',
   '添加同级关联卡片': 'related',
   '添加父级关联卡片': 'related',
+  '添加子级关联卡片': 'related',
   '转换为检测卡': 'cloze',
   '新建同级关联卡片': 'related',
   '新建父级关联卡片': 'related',
@@ -67,9 +71,13 @@ export type ContextMenuDeps = {
     study: StudySnapshot | null;
     start(mode: 'cards' | 'reading', folderId?: string): Promise<void>;
     present(): Promise<void>;
+    applyPresentation(): void;
     renderControls(): void;
+    refreshSnapshot(): Promise<StudySnapshot | null>;
   };
   tree: { selectedForMove(node: TreeNode): TreeNode[] };
+
+  focusInTree: { label: string; run(id: string): Promise<void> } | null;
   treeRefresh(parentId: string | null): Promise<void>;
   browser: { visible: boolean; refresh(): void; hasConflict(id: string): boolean; openConflict(id: string): void };
   showSelectionMenu(nodes: TreeNode[], event: MouseEvent): void;
@@ -80,17 +88,15 @@ export type ContextMenuDeps = {
     parentId: string | null,
     content?: string,
     anchor?: { from: number; to: number; section: 'question' | 'answer'; revision: number },
-    options?: { jump?: boolean; wrapId?: string },
+    options?: { jump?: boolean; wrapId?: string; stayInBrowser?: boolean },
   ): Promise<void>;
   rename(node: TreeNode): Promise<void>;
   openStatistics(folderId?: string): Promise<void>;
   openDeckSettings(folderId: string): Promise<void>;
   openCardInfo(id: string): Promise<void>;
-  createMemoryChild(id: string, kind: 'topic' | 'material' | 'cloze', title?: string): Promise<void>;
-  memoryActions(id: string, kind: 'topic' | 'material' | 'cloze'): ReadonlyArray<readonly [string, () => void, { tone?: MenuTone }?]>;
+  prerequisiteItems(id: string): ReadonlyArray<readonly [string, () => void, { tone?: MenuTone }?]>;
   createRelated(id: string, relation: 'parent' | 'child' | 'sibling'): void;
   convertToRelated(id: string): void;
-  untitledCard: { topic: string; material: string; cloze: string };
   launchCurrent(id: string): Promise<void>;
   setLaunch(id: string): Promise<void>;
   loadLaunch(id: string): Promise<LaunchRequest | undefined>;
@@ -124,6 +130,7 @@ export function showContextMenu(
   inBrowser = false,
   extra: Array<[string, () => void]> = [],
 ): void {
+
   if (node && !inBrowser) {
     const selected = deps.tree.selectedForMove(node);
     if (selected.length > 1 && selected.some(item => item.id === node.id)) {
@@ -152,32 +159,43 @@ export function showContextMenu(
     item('新建文件夹', () => void deps.newNode('folder', null));
   } else {
     item(t('修改显示名'), () => void deps.rename(node), false, '修改显示名');
+
     item('移至…', () => deps.showMovePicker(node));
+
     if (inBrowser && node.kind !== 'folder') {
       item('留存判定 / 取消', () => void deps.enqueue(async () => {
         const state = await deps.studyRequest('nodeStudy', { id: node.id });
         const hold = !state?.hold;
-        await deps.studyRequest('setCardHold', { id: node.id, hold });
-        if (deps.currentCardId() === node.id) {
-          deps.patchCardFlags(node.id, { hold });
-          deps.applyCardBadge();
-        }
+        const applyHold = async (next: boolean) => {
+          await deps.studyRequest('setCardHold', { id: node.id, hold: next });
+          if (deps.currentCardId() === node.id) {
+            deps.patchCardFlags(node.id, { hold: next });
+            deps.applyCardBadge();
+          }
+          if (deps.browser.visible) void deps.browser.refresh();
+        };
+        await applyHold(hold);
+        deps.recordUndo({ run: async applied => { await applyHold(!hold); applied(); } });
         deps.message(hold ? t('已加入留存判定。') : t('已取消留存判定。'));
       }));
     }
+
+    if (deps.focusInTree && node.kind !== 'folder') {
+      const focus = deps.focusInTree;
+      item(focus.label, () => void deps.enqueue(async () => {
+        await deps.save();
+        await focus.run(node.id);
+      }), false, focus.label);
+    }
     if (node.kind === 'folder') {
       deps.setActiveFolder(node.id);
-      item('进入复习', () => void deps.enqueue(() => deps.session.start('cards', node.id)));
       item('新建子文件夹', () => void deps.newNode('folder', node.id));
-      item('新建主题', () => void deps.newNode('topic', node.id, undefined, undefined, { jump: true }));
-      item('新建提取', () => void deps.newNode('material', node.id));
-      item('新建检测卡', () => void deps.newNode('cloze', node.id));
-      item('牌组统计', () => void deps.openStatistics(node.id));
+      item('新建主题', () => void deps.newNode('topic', node.id, undefined, undefined, { stayInBrowser: inBrowser }));
+      item('新建提取', () => void deps.newNode('material', node.id, undefined, undefined, { stayInBrowser: inBrowser }));
+      item('新建检测卡', () => void deps.newNode('cloze', node.id, undefined, undefined, { stayInBrowser: inBrowser }));
+      item('待办统计', () => void deps.openStatistics(node.id));
       item('设置', () => void deps.openDeckSettings(node.id));
     } else {
-      const createChild = (kind: 'topic' | 'material' | 'cloze') => inBrowser
-        ? deps.newNode(kind, node.id, undefined, undefined, kind === 'topic' ? { jump: true } : {})
-        : deps.createMemoryChild(node.id, kind, deps.untitledCard[kind]);
       const submenu = (label: string, populate: () => void, tone?: MenuTone) => {
         const button = item(label, () => {
           menu.replaceChildren();
@@ -187,45 +205,63 @@ export function showContextMenu(
         }, false, label, tone);
         button.setAttribute('aria-haspopup', 'menu');
       };
-      const directions = [['新建父卡片', 'parent'], ['新建子卡片', 'child'], ['新建同级卡片', 'sibling']] as const;
-      for (const [label, kind, tone] of [
-        ['新建主题卡片', 'topic', 'topic'],
-        ['新建检测卡片', 'cloze', 'cloze'],
-        ['新建关联卡片', 'related', 'related'],
-        ['新建提取卡片', 'material', 'extract'],
-      ] as const) {
-        submenu(label, () => {
-          for (const [name, relation] of directions) item(name, () => {
-            if (kind === 'related') deps.createRelated(node.id, relation);
-            else if (relation === 'child') void createChild(kind);
-            else void deps.newNode(kind, node.parentId, undefined, undefined, relation === 'parent' ? {wrapId: node.id} : {});
-          }, false, name, tone);
-        });
-      }
+      const directions = [['新建父卡片', 'parent'], ['新建同级卡片', 'sibling'], ['新建子卡片', 'child']] as const;
+      submenu('新建…卡片', () => {
+        for (const [label, kind, tone] of [
+          ['新建主题卡片', 'topic', 'topic'],
+          ['新建检测卡片', 'cloze', 'cloze'],
+          ['新建提取卡片', 'material', 'extract'],
+        ] as const) {
+          submenu(label, () => {
+            for (const [name, relation] of directions) item(name, () => {
+              void deps.newNode(kind, relation === 'child' ? node.id : node.parentId, undefined, undefined, {
+                stayInBrowser: inBrowser,
+                wrapId: relation === 'parent' ? node.id : undefined,
+              });
+            }, false, name, tone);
+          });
+        }
+      });
       submenu('转换为…', () => {
-        for (const [kind, label] of [['topic', '转换为主题'], ['cloze', '转换为检测卡']] as const) {
+        for (const [kind, label] of [['topic', '转换为主题'], ['material', '转换为提取'], ['cloze', '转换为检测卡']] as const) {
           if (node.kind === kind) continue;
           item(label, () => void deps.enqueue(async () => {
-            await deps.save();
-            await deps.request('changeKind', { id: node.id, kind });
-            await deps.treeRefresh(node.parentId);
-            if (deps.currentCardId() === node.id) await deps.open(node.id, undefined, true);
-            if (deps.browser.visible) void deps.browser.refresh();
-            await deps.refreshRelations();
-            if (deps.session.study) {
-              deps.session.study = await deps.studyRequest('reviewRefresh');
-              await deps.session.present();
-            }
-            await deps.refreshCounts();
+            const previousKind = node.kind as 'topic' | 'material' | 'cloze';
+            const applyKind = async (targetKind: 'topic' | 'material' | 'cloze') => {
+              await deps.save();
+              await deps.request('changeKind', { id: node.id, kind: targetKind });
+              await deps.treeRefresh(node.parentId);
+              if (deps.currentCardId() === node.id) await deps.open(node.id, undefined, true);
+              if (deps.browser.visible) void deps.browser.refresh();
+              await deps.refreshRelations();
+              if (deps.session.study) {
+                await deps.session.refreshSnapshot();
+                deps.session.applyPresentation();
+              }
+              await deps.refreshCounts();
+            };
+            await applyKind(kind);
+            deps.recordUndo({ run: async applied => { await applyKind(previousKind); applied(); } });
           }));
         }
         item('转换为关联', () => deps.convertToRelated(node.id));
       });
-      if (node.kind === 'cloze') submenu('添加先修卡片', () => {
-        for (const [label, action, options] of deps.memoryActions(node.id, 'cloze')) {
-          if (label === '添加先修父卡片' || label === '添加先修子卡片') item(label, action, false, label, options?.tone);
+      if (node.kind === 'cloze') {
+        submenu('添加先修卡片', () => {
+          for (const [label, action, options] of deps.prerequisiteItems(node.id)) {
+            item(label, action, false, label, options?.tone);
+          }
+        });
+      }
+      submenu('添加关联卡片', () => {
+        for (const [name, relation] of [
+          ['添加父级关联卡片', 'parent'],
+          ['添加同级关联卡片', 'sibling'],
+          ['添加子级关联卡片', 'child'],
+        ] as const) {
+          item(name, () => deps.createRelated(node.id, relation), false, name, 'related');
         }
-      }, 'cloze');
+      }, 'related');
       item('卡片信息', () => void deps.openCardInfo(node.id));
       if (node.kind === 'cloze') {
         item('记录一次遗忘', () => void deps.enqueue(async () => {
@@ -243,8 +279,9 @@ export function showContextMenu(
           });
           if (deps.session.study) {
             const previous = deps.session.study.item?.id;
-            deps.session.study = await deps.studyRequest('reviewRefresh');
-            if (previous !== deps.session.study.item?.id || previous === node.id && deps.currentCardId() === node.id) await deps.session.present();
+            const next = await deps.session.refreshSnapshot();
+            if (!next) await deps.refreshCounts();
+            else if (previous !== next.item?.id || previous === node.id && deps.currentCardId() === node.id) await deps.session.present();
             else deps.session.renderControls();
           }
           await deps.refreshCounts();
@@ -285,6 +322,7 @@ export function showContextMenu(
           deps.message(t('已清空评价记录，这张卡按新卡进入复习。'));
         }));
       }
+
       const launchRun = item('运行启动命令', () => void deps.launchCurrent(node.id));
       launchRun.hidden = true;
       const launchSet = item('设置启动命令…', () => void deps.setLaunch(node.id));
@@ -292,32 +330,43 @@ export function showContextMenu(
         launchRun.hidden = !launch;
         launchSet.textContent = launch ? t('修改启动命令…') : t('设置启动命令…');
       });
+
       item('内嵌终端', () => void deps.enqueue(async () => {
         const launch = await deps.loadLaunch(node.id);
         deps.openTerminal(launch?.cwd);
       }));
       let state = { enabled: true, reviewEnabled: false, pushEnabled: true };
       const toggle = item(node.kind === 'cloze' ? '加入复习' : '搁置', () => void deps.enqueue(async () => {
-        await deps.save();
-        await deps.studyRequest('setStudyEnabled', { id: node.id, enabled: node.kind === 'cloze' ? !state.reviewEnabled : !state.pushEnabled });
-        await deps.refreshCounts();
-        if (deps.session.study) {
-          deps.session.study = await deps.studyRequest('reviewRefresh');
-          await deps.session.present();
-        }
-        if (deps.browser.visible) void deps.browser.refresh();
-      }));
-      toggle.dataset.action = node.kind === 'cloze' ? '加入／暂停复习' : '搁置／恢复待办';
-      const push = node.kind === 'cloze'
-        ? item('搁置', () => void deps.enqueue(async () => {
+        const previous = node.kind === 'cloze' ? state.reviewEnabled : state.pushEnabled;
+        const applyEnabled = async (next: boolean) => {
           await deps.save();
-          await deps.studyRequest('setPushEnabled', { id: node.id, enabled: !state.pushEnabled });
+          await deps.studyRequest('setStudyEnabled', { id: node.id, enabled: next });
           await deps.refreshCounts();
           if (deps.session.study) {
             deps.session.study = await deps.studyRequest('reviewRefresh');
             await deps.session.present();
           }
           if (deps.browser.visible) void deps.browser.refresh();
+        };
+        await applyEnabled(!previous);
+        deps.recordUndo({ run: async applied => { await applyEnabled(previous); applied(); } });
+      }));
+      toggle.dataset.action = node.kind === 'cloze' ? '加入／暂停复习' : '搁置／恢复待办';
+      const push = node.kind === 'cloze'
+        ? item('搁置', () => void deps.enqueue(async () => {
+          const previous = state.pushEnabled;
+          const applyPush = async (next: boolean) => {
+            await deps.save();
+            await deps.studyRequest('setPushEnabled', { id: node.id, enabled: next });
+            await deps.refreshCounts();
+            if (deps.session.study) {
+              deps.session.study = await deps.studyRequest('reviewRefresh');
+              await deps.session.present();
+            }
+            if (deps.browser.visible) void deps.browser.refresh();
+          };
+          await applyPush(!previous);
+          deps.recordUndo({ run: async applied => { await applyPush(previous); applied(); } });
         }))
         : null;
       if (push) push.dataset.action = '搁置／恢复待办';
@@ -331,6 +380,7 @@ export function showContextMenu(
         }
       });
     }
+
     for (const [label, action] of extra) item(label, action);
     menu.append(document.createElement('hr'));
     if (node.kind === 'folder') {
@@ -375,6 +425,7 @@ export function showBrowserTrashContext(
     deps.message(t('已从垃圾桶恢复这张卡片。'));
   }));
   if (arrangeContextMenu(menu, 'browser')) {
+
     markMenuTones(menu);
     positionMenu(menu, event);
   } else menu.hidden = true;

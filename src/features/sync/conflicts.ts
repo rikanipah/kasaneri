@@ -6,6 +6,7 @@ import type { SyncPanelState } from './panel-state';
 import { errorText } from '../../core/errors';
 
 export type ConflictListDeps = {
+
   section: (name: string) => HTMLElement;
   state: SyncPanelState;
   resolve: (key: SettingsConflict['key'], choice: 'local' | 'remote') => Promise<void>;

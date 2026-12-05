@@ -6,6 +6,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {migrateLibrary} from './migrations';
 import {SqlCore} from './connection';
 import {SettingsRepository} from './repositories/settings-repo';
+import {ZoneContainersRepository} from './repositories/zone-containers-repo';
 import {NodeRepository,metadataColumns,fingerprint} from './repositories/node-repo';
 import {TrashStore} from './trash-store';
 import {AssetRepository} from './repositories/asset-repo';
@@ -17,9 +18,13 @@ export {metadataColumns,nodeColumns} from './repositories/node-repo';
 
 export class Repository {
   private readonly sql:SqlCore;
+
   private readonly nodes:NodeRepository;
+
   private readonly assets:AssetRepository;
+
   readonly settings:SettingsRepository;
+  readonly zones:ZoneContainersRepository;
 
   readonly trashDir: string;
   private readonly trash:TrashStore;
@@ -27,6 +32,7 @@ export class Repository {
     this.sql=new SqlCore(dataDir);
     this.trashDir = trashDir || join(dataDir, '..', 'trash');
     mkdirSync(this.trashDir, { recursive: true });
+
     this.nodes=new NodeRepository(this.sql);
     this.assets=new AssetRepository(this.sql, dataDir, this.trashDir);
     try{migrateLibrary(this);}
@@ -35,6 +41,7 @@ export class Repository {
       throw error;
     }
     this.settings=new SettingsRepository(this.sql);
+    this.zones=new ZoneContainersRepository(this.sql);
     this.trash=new TrashStore(this);
   }
 
@@ -45,7 +52,6 @@ export class Repository {
   getSetting(key: string): unknown { return this.sql.getSetting(key); }
 
   setSetting(key: string, value: unknown): void { this.sql.setSetting(key, value); }
-
 
   localSettingsDeviceId(preferred?:string):string{return this.settings.localSettingsDeviceId(preferred);}
   recordSyncedSettingChanges(previous:StudySettings,next:StudySettings,now=Date.now(),deviceId?:string):string[]{
@@ -72,7 +78,7 @@ export class Repository {
   undoHighlightPaste(input:Parameters<NodeRepository['undoHighlightPaste']>[0]){return this.nodes.undoHighlightPaste(input);}
   anchors(id: string): {id:string;anchor:Anchor}[] { return this.nodes.anchors(id); }
   setDirectedHighlight(input: DirectedHighlightInput): {quote:string;start:number} { return this.nodes.setDirectedHighlight(input); }
-  removeHighlight(input:{id:string;sourceId?:string}):boolean { return this.nodes.removeHighlight(input); }
+  removeHighlight(input:{id:string;sourceId?:string;prerequisite?:true}):boolean { return this.nodes.removeHighlight(input); }
   save(input: SaveInput): {revision:number} { return this.nodes.save(input); }
   writeSyncedNode(node:NodeInput, current:Material|null, restore=false):void { this.nodes.writeSyncedNode(node, current, restore); }
   resetStudyForKindChange(id:string):void { this.nodes.resetStudyForKindChange(id); }
@@ -111,32 +117,54 @@ export class Repository {
   trashPurge(id:string):void{this.trash.purge(id);}
   trashCleanup(now?:number,retentionDays?:number){return this.trash.cleanup(now,retentionDays);}
 
-  search(query:string): TreeNode[] {
+  search(query:string,kind?:'cloze'|'material'): TreeNode[] {
     const parsed=parseCardSearch(query);
+    if(kind)parsed.kinds=[kind];
     const keyword=parsed.text.toLowerCase();
     const limit=40;
     const {clauses,args:filterArgs}=prefixClauses(parsed,'n');
     if(!keyword&&!clauses.length)return [];
     const toNodes=(rows:any[])=>rows.map(row=>({...row,hasChildren:Boolean(row.hasChildren)})) as unknown as TreeNode[];
     const filter=clauses.map(clause=>' AND '+clause).join('');
+
     if(!keyword)return toNodes(this.query(`SELECT ${metadataColumns} FROM nodes n
       WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
       ORDER BY n.position,n.id LIMIT ?`).all(...filterArgs,limit));
-    const terms=keyword.split(/\s+/u);
+    const terms=keyword.split(/\s+/u).filter(Boolean);
+    const termsJson=JSON.stringify(terms);
     const rows=this.query(`SELECT ${metadataColumns} FROM nodes n
       WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
         AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(n.title),value)=0)
       ORDER BY (lower(n.title)=?) DESC,(instr(lower(n.title),?)=1) DESC,n.position,n.id LIMIT ?`)
-      .all(...filterArgs,JSON.stringify(terms),keyword,keyword,limit);
-    const tokens=terms.filter(term=>/[\p{L}\p{N}_]/u.test(term));
-    if(tokens.length&&rows.length<limit){
-      const expression=tokens.map(term=>'"'+term.replace(/"/g,'""')+'"*').join(' AND ');
-      rows.push(...this.query(`SELECT ${metadataColumns} FROM nodes_fts f JOIN nodes n ON n.rowid=f.rowid
-        WHERE nodes_fts MATCH ? AND n.deleted_at IS NULL AND n.kind<>'folder'${filter}
-          AND n.id NOT IN(SELECT value FROM json_each(?)) ORDER BY rank LIMIT ?`)
-        .all(expression,...filterArgs,JSON.stringify(rows.map(row=>row.id)),limit-rows.length));
+      .all(...filterArgs,termsJson,keyword,keyword,limit);
+    if(terms.length&&rows.length<limit){
+      const grams=new Set<string>();
+      for(const term of terms){
+        const chars=Array.from(term);
+        for(let i=0;i<=chars.length-3;i++)grams.add(chars.slice(i,i+3).join(''));
+      }
+      const seenJson=JSON.stringify(rows.map(row=>row.id));
+      const exactMatch=`AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(n.title),value)=0 AND instr(lower(n.content),value)=0 AND instr(lower(n.answer),value)=0)`;
+      if(grams.size){
+        const expression=[...grams].map(gram=>'"'+gram.replaceAll('"','""')+'"').join(' AND ');
+        rows.push(...this.query(`SELECT ${metadataColumns} FROM nodes_substrings f JOIN nodes n ON n.rowid=f.rowid
+          WHERE nodes_substrings MATCH ? AND n.deleted_at IS NULL AND n.kind<>'folder'${filter}
+            ${exactMatch}
+            AND n.id NOT IN(SELECT value FROM json_each(?)) ORDER BY n.position,n.id LIMIT ?`)
+          .all(expression,...filterArgs,termsJson,seenJson,limit-rows.length));
+      }else{
+        rows.push(...this.query(`SELECT ${metadataColumns} FROM nodes n
+          WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
+            ${exactMatch}
+            AND n.id NOT IN(SELECT value FROM json_each(?)) ORDER BY n.position,n.id LIMIT ?`)
+          .all(...filterArgs,termsJson,seenJson,limit-rows.length));
+      }
     }
     return toNodes(rows);
+  }
+
+  reviewDecks():Array<{id:string;title:string;parentId:string|null}> {
+    return this.zones.listContainers('review').map(({id,title,parentId})=>({id,title,parentId}));
   }
 
   folders():Array<{id:string;title:string;parentId:string|null}> {

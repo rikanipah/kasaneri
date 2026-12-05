@@ -1,9 +1,11 @@
 import { t } from '../core/i18n';
+import { DEFAULT_REVIEW_DECK_ID } from '../core/model';
 import { splitTags, tagLabel } from '../core/tags';
 import { folderPaths, type FolderNode } from './folder-paths';
 
 export type AddCardDeps = {
-  folderId: string | null;
+
+  reviewDeckId: string | null;
   request: <T = any>(action: string, payload?: unknown) => Promise<T>;
   enqueue: (action: () => Promise<void>) => Promise<void>;
   message: (text: string) => void;
@@ -14,8 +16,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
   document.body.classList.add('solo-add');
   const workspace = document.getElementById('workspace') as HTMLElement;
   workspace.replaceChildren();
-  const raw = await deps.request<Array<FolderNode>>('folders');
-  const folders = folderPaths(raw);
+  let folders = folderPaths(await deps.request<FolderNode[]>('zoneContainers', { zone: 'review' }));
   const form = document.createElement('form');
   form.id = 'add-card-form';
   form.autocomplete = 'off';
@@ -37,14 +38,11 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
   kindBox.append(kindSelect, kindSearch);
   const folderSelect = document.createElement('select');
   folderSelect.name = 'folder';
-  for (const folder of folders) {
-    const option = document.createElement('option');
-    option.value = folder.id;
-    option.textContent = folder.path;
-    folderSelect.append(option);
-  }
-  const preferred = deps.folderId && folders.some(folder => folder.id === deps.folderId) ? deps.folderId : folders[0]?.id;
-  if (preferred) folderSelect.value = preferred;
+  const renderFolders = (preferred: string | null) => {
+    folderSelect.replaceChildren(...folders.map(folder => new Option(folder.path, folder.id)));
+    folderSelect.value = [preferred, DEFAULT_REVIEW_DECK_ID].find(id => folders.some(folder => folder.id === id)) ?? folders[0]?.id ?? '';
+  };
+  renderFolders(deps.reviewDeckId);
   const column = (label: string, control: HTMLElement) => {
     const wrapper = document.createElement('label');
     wrapper.className = 'add-column';
@@ -116,6 +114,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     }
   };
   const commitTag = (value: string) => {
+
     let added = false;
     for (const tag of splitTags(value)) {
       if (tags.includes(tag)) continue;
@@ -166,6 +165,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
   const footer = document.createElement('div');
   footer.className = 'add-actions';
   footer.append(submit, cancel);
+
   const bottom = document.createElement('div');
   bottom.className = 'add-bottom';
   bottom.append(tagsSection, footer);
@@ -184,6 +184,15 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     deps.message(t('还没有文件夹：请回主窗口右键目录空白处新建文件夹，再回来添加卡片。'));
     submit.disabled = true;
   }
+  window.reading.onStudyChanged((_settings, _relations, zonesChanged) => {
+    if(!zonesChanged)return;
+    void deps.enqueue(async () => {
+      folders = folderPaths(await deps.request<FolderNode[]>('zoneContainers', { zone: 'review' }));
+      renderFolders(folderSelect.value);
+      submit.disabled = !folders.length;
+    });
+  });
+
   const allKinds = [...kindSelect.options].map(option => ({ value: option.value, label: option.textContent || '' }));
   const applyKindFilter = (query: string) => {
     const text = query.trim().toLowerCase();
@@ -225,7 +234,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
   const add = async () => {
     if (busy || !folders.length) return;
     const kind = kindSelect.value as 'topic' | 'material' | 'cloze';
-    const parentId = folderSelect.value || null;
+    const reviewDeckId = folderSelect.value || DEFAULT_REVIEW_DECK_ID;
     const content = contentInput.value;
     const answer = kind === 'cloze' ? answerInput.value : '';
     const title = titleInput.value.trim();
@@ -237,9 +246,15 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     busy = true;
     try {
       await deps.enqueue(async () => {
-        const created = await deps.request<any>('create', { parentId, kind, ...(title ? { title } : {}), content, answer });
+        const created = await deps.request<any>('create', { parentId: 'folder:unfiled', kind, ...(title ? { title } : {}), content, answer });
         const id = created?.node?.id;
-        if (id) for (const tag of tags) await deps.request('addCardTag', { id, tag });
+        if (id) {
+          if (kind === 'cloze') {
+            await deps.request('zoneMoveCards', { zone: 'review', cardIds: [id], containerId: reviewDeckId });
+            await deps.request('setStudyEnabled', { id, enabled: true });
+          }
+          for (const tag of tags) await deps.request('addCardTag', { id, tag });
+        }
         contentInput.value = '';
         answerInput.value = '';
         titleInput.value = '';
