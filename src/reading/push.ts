@@ -33,7 +33,11 @@ export function pushSchedule(context:PushContext,id:string,row:Row,action:'read'
   const initial=settings.readingInitialDays*DAY;
   const reps=Number(row.reps);
   const previous=Number(row.interval_ms);
+
   const base=previous>0?previous:DAY;
   const interval=Math.round(reps<=0?initial:Math.max(initial,base*readingGrowth(context,id)));
-  return {dueAt:now+interval,interval,reps:reps+1};
+  const dueAt=interval>=DAY
+    ?offsetStudyDayStart(now,settings.dayStartHour,Math.max(1,Math.round(interval/DAY)))
+    :now+interval;
+  return {dueAt,interval,reps:reps+1};
 }

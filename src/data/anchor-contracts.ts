@@ -12,7 +12,7 @@ export interface AnchorSetRequest{
   section?:AnchorSection;
   directoryScope?:DirectoryScope;
 }
-export interface HighlightRemovalRequest{id:string;sourceId?:string}
+export interface HighlightRemovalRequest{id:string;sourceId?:string;prerequisite?:true}
 
 export interface AnchorActions{
   setAnchor:{input:AnchorSetRequest;output:{quote:string;start:number}};
@@ -65,13 +65,18 @@ export function readAnchorSet(input:unknown):AnchorSetRequest{
 }
 export function readDirectedHighlight(input:unknown):DirectedHighlightInput{
   const value=record(input),from=offset(value.from),to=offset(value.to);
-  if(to<=from)invalid();
+  const {relation,prerequisite}=value;
+  if(prerequisite!==undefined&&(relation!==undefined||
+     (prerequisite!==true&&prerequisite!=='parent'&&prerequisite!=='child')))invalid();
+  if(to<=from||(relation!==undefined&&relation!=='parent'&&relation!=='sibling'&&relation!=='child'))invalid();
   return {
     sourceId:id(value.sourceId),targetId:id(value.targetId),from,to,
-    section:section(value.section),revision:offset(value.revision),
+    section:section(value.section),revision:offset(value.revision),...(relation===undefined?{}:{relation}),
+    ...(prerequisite===undefined?{}:{prerequisite}),
   };
 }
 export function readHighlightRemoval(input:unknown):HighlightRemovalRequest{
   const value=record(input);
-  return {id:id(value.id),sourceId:optionalId(value.sourceId)};
+  if(value.prerequisite!==undefined&&(value.prerequisite!==true||value.sourceId===undefined))invalid();
+  return {id:id(value.id),sourceId:optionalId(value.sourceId),...(value.prerequisite===true?{prerequisite:true}:{})};
 }

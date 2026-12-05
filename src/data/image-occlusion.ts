@@ -51,6 +51,7 @@ export function saveImageOcclusion(repository:Repository,input:ImageOcclusionInp
       for(const row of rows){
         const id=String(row.id);
         if(row.box!==null){linked.set(String(row.box),id);continue;}
+
         const card=repository.getNode(id);
         for(const match of card?.content.matchAll(assetEmbeds)??[]){
           const masked=parseAssetEmbed(match[0]);

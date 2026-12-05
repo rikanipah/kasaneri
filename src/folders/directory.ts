@@ -10,12 +10,15 @@ export class DirectoryProjection {
     if(!Array.isArray(input))return false;
     const types=[...new Set(input)];if(types.some(type=>!['topic','material','cloze'].includes(type)))throw Error(t('目录筛选无效。'));
     if(types.length===3)return false;
+
     const key=types.sort().join(',')||'none';if(this.key===key)return true;
     const db=this.repository;
+
     db.db.exec(`CREATE TEMP TABLE IF NOT EXISTS directory_projection(filter_key TEXT NOT NULL,id TEXT NOT NULL,parent_id TEXT,position INTEGER NOT NULL,PRIMARY KEY(filter_key,id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS directory_projection_parent ON directory_projection(filter_key,parent_id,position,id);`);
     if(db.query('SELECT 1 FROM directory_projection WHERE filter_key=? LIMIT 1').get(key)){this.key=key;return true;}
     db.transaction(()=>{
+
       const skeleton=db.query(`SELECT
         (SELECT json_group_array(json_array(id,parent_id,position)) FROM nodes INDEXED BY nodes_parent_order WHERE deleted_at IS NULL) AS hierarchy,
         (SELECT json_group_array(json_array(id,folder_id,kind)) FROM nodes INDEXED BY nodes_folder WHERE deleted_at IS NULL) AS kinds`).get()!;
@@ -48,6 +51,7 @@ export class DirectoryProjection {
             if(ancestor.visible)break;
             const cached=hiddenParents.get(ancestorId);
             if(cached!==undefined){ancestorId=cached;break;}
+
             hiddenParents.set(ancestorId,null);
             chain.push(ancestorId);
             ancestorId=ancestor.parentId;
@@ -79,6 +83,7 @@ export class DirectoryProjection {
   branches(types?:DirectoryType[]):DirectoryBranch[] {
     const db=this.repository.db;
     const limit=256*1024*1024;
+
     const filtered=Array.isArray(types)&&new Set(types).size<3;
     const mmapSize=filtered&&process.platform==='win32'?Number(this.repository.query('PRAGMA mmap_size').get()?.mmap_size??limit):limit;
     if(mmapSize<limit)db.exec(`PRAGMA mmap_size=${limit}`);
@@ -105,6 +110,23 @@ export class DirectoryProjection {
     }
     return [...groups].map(([parentId,items])=>({parentId,items}));
   }
+
+  removalRoots(ids:string[]):{selected:number;roots:TreeNode[]} {
+    const rows=this.repository.query(`WITH RECURSIVE selected(id,parent_id) AS (
+      SELECT id,parent_id FROM nodes WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
+    ), ancestors(origin,id) AS (
+      SELECT id,parent_id FROM selected WHERE parent_id IS NOT NULL
+      UNION
+      SELECT a.origin,n.parent_id FROM ancestors a JOIN nodes n ON n.id=a.id
+      WHERE n.parent_id IS NOT NULL AND a.id NOT IN (SELECT id FROM selected)
+    ), covered(origin) AS (
+      SELECT DISTINCT a.origin FROM ancestors a JOIN selected s ON s.id=a.id WHERE a.origin<>a.id
+    )
+    SELECT ${metadataColumns},c.origin IS NULL AS isRoot FROM selected s JOIN nodes n ON n.id=s.id
+    LEFT JOIN covered c ON c.origin=s.id ORDER BY n.position,n.id`).all(JSON.stringify(ids)) as unknown as Array<TreeNode&{isRoot:number}>;
+    return {selected:rows.length,roots:rows.flatMap(({isRoot,...node})=>isRoot?[node]:[])};
+  }
+
   path(id:string,types?:DirectoryType[]):TreeNode[] {
     if(!this.prepare(types))return this.repository.path(id);
     const node=this.repository.query('SELECT folder_id FROM nodes WHERE id=? AND deleted_at IS NULL').get(id);if(!node)return [];

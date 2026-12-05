@@ -17,7 +17,7 @@ const orderOf=(sort:CatalogSort):string=>({
   created:'n.position',updated:'n.updated_at',title:'n.title COLLATE NOCASE',due:`(${due})`,
   kind:`CASE n.kind WHEN 'topic' THEN 0 WHEN 'material' THEN 1 ELSE 2 END`,folder:'f.title COLLATE NOCASE',
   state:`${stateExpr}`,
-  reps:`CASE WHEN n.kind='cloze' THEN COALESCE(json_extract(r.state,'$.reps'),0) ELSE COALESCE(s.reps,0) END`,
+  reps:`CASE WHEN n.kind='cloze' THEN COALESCE(r.reps,0) ELSE COALESCE(s.reps,0) END`,
 }[sort]);
 
 export function countRows(repository:Repository,query:Pick<ListQuery,'where'|'args'>):number{
@@ -30,7 +30,7 @@ export function listRows(repository:Repository,query:ListQuery):CatalogRow[]{
     n.study_ready AS reviewReady,COALESCE(r.enabled,0) AS reviewEnabled,COALESCE(s.enabled,0) AS pushEnabled,
     ${stateExpr} AS state,
     CASE WHEN n.study_ready=1 THEN (${due}) ELSE NULL END AS dueAt,
-    CASE WHEN n.kind='cloze' THEN COALESCE(json_extract(r.state,'$.reps'),0) ELSE COALESCE(s.reps,0) END AS reps,
+    CASE WHEN n.kind='cloze' THEN COALESCE(r.reps,0) ELSE COALESCE(s.reps,0) END AS reps,
     n.created_at AS createdAt,n.updated_at AS updatedAt ${from} ${query.where}
     ORDER BY ${query.sort==='due'?`(${due}) IS NULL,`:''}${orderOf(query.sort)} ${direction},n.id ${direction} LIMIT ? OFFSET ?`)
     .all(...query.args,query.limit,query.offset) as unknown as CatalogRow[];

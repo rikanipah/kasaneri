@@ -16,35 +16,54 @@ export interface StudySettings {
   relearningSteps:string[];
   leechThreshold:number;
   leechAction:'suspend'|'tag';
+
   readingInitialDays:number;
   readingLaterDays:number;
+
   newPerDay:DailyLimit;
   reviewPerDay:DailyLimit;
   readingPerDay:DailyLimit;
+
   newReviewOrder:'mixed'|'newFirst'|'reviewFirst';
+
   newOrder:'position'|'random';
   reviewOrder:'forgetting'|'due'|'dueThenDeck'|'deckThenDue'|'intervals'|'intervalsDesc'|'ease'|'easeDesc'|'retrievability'|'retrievabilityDesc'|'relative'|'random'|'added'|'addedDesc';
+
   buryNew:boolean;
   buryReview:boolean;
   buryLearning:boolean;
+
   rescheduleOnChange:boolean;
+
   masteryReps:number;
   prerequisiteReviewDays:number;
   prerequisiteReadingDays:number;
+
   dayStartHour:number;
   trashRetentionDays:number;
   defaultPriority:number;
   priorityRatio:number;
+
   learnAheadMinutes:number;
+
   newCardsIgnoreReviewLimit:boolean;
+
   newCardGatherOrder:'position'|'deck'|'deckThenRandom'|'lowest'|'highest'|'random';
+
   learningStepFuzz:boolean;
+
   directoryDispersion:boolean;
+
   loadBalance:boolean;
+
   reviewFuzz:boolean;
+
   interdayLearningMix:'mixed'|'after'|'before';
+
   todayExtraNew:number;
+
   todayExtraReview:number;
+
   todayExtraDay:number;
   fsrsPerCycle:number;
   readingPerCycle:number;
@@ -53,11 +72,13 @@ export interface StudySettings {
   theme:'dark'|'light'|'system';
   audioAutoplay:boolean;
   confirmDelete:boolean;
+  confirmZoneDelete:boolean;
   customCss:string;
+
   defaultFolderName:string;
 }
 export const DEFAULT_SETTINGS:StudySettings={desiredRetention:.9,maximumInterval:36500,enableShortTerm:true,showHardRating:false,showEasyRating:false,fsrsVersion:'FSRS-6',fsrsWeights:[],learningSteps:['1m','10m'],relearningSteps:['10m'],leechThreshold:8,leechAction:'suspend',
-  readingInitialDays:1,readingLaterDays:1,newPerDay:null,reviewPerDay:null,readingPerDay:null,newReviewOrder:'mixed',newOrder:'position',reviewOrder:'forgetting',buryNew:false,buryReview:false,buryLearning:false,rescheduleOnChange:true,masteryReps:4,prerequisiteReviewDays:4,prerequisiteReadingDays:4,dayStartHour:4,trashRetentionDays:30,defaultPriority:5,priorityRatio:5,learnAheadMinutes:20,newCardsIgnoreReviewLimit:false,newCardGatherOrder:'position',learningStepFuzz:true,directoryDispersion:true,loadBalance:true,reviewFuzz:true,interdayLearningMix:'mixed',todayExtraNew:0,todayExtraReview:0,todayExtraDay:0,fsrsPerCycle:5,readingPerCycle:1,studyMode:'cards',fontSize:16,theme:'dark',audioAutoplay:false,confirmDelete:false,customCss:'',defaultFolderName:'默认'};
+  readingInitialDays:1,readingLaterDays:1,newPerDay:null,reviewPerDay:null,readingPerDay:null,newReviewOrder:'mixed',newOrder:'position',reviewOrder:'forgetting',buryNew:false,buryReview:false,buryLearning:false,rescheduleOnChange:true,masteryReps:4,prerequisiteReviewDays:4,prerequisiteReadingDays:4,dayStartHour:4,trashRetentionDays:30,defaultPriority:5,priorityRatio:5,learnAheadMinutes:20,newCardsIgnoreReviewLimit:false,newCardGatherOrder:'position',learningStepFuzz:true,directoryDispersion:true,loadBalance:true,reviewFuzz:true,interdayLearningMix:'mixed',todayExtraNew:0,todayExtraReview:0,todayExtraDay:0,fsrsPerCycle:5,readingPerCycle:1,studyMode:'cards',fontSize:16,theme:'dark',audioAutoplay:false,confirmDelete:false,confirmZoneDelete:true,customCss:'',defaultFolderName:'默认'};
 export const REVIEW_KEYS=['desiredRetention','maximumInterval','enableShortTerm','fsrsVersion','fsrsWeights','learningSteps','relearningSteps','leechThreshold','leechAction','buryNew','buryReview','buryLearning','masteryReps','prerequisiteReviewDays','prerequisiteReadingDays',...DAILY_LIMIT_KEYS] as const;
 export type ReviewSettings=Pick<StudySettings,typeof REVIEW_KEYS[number]>;
 export function reviewSettings(value:StudySettings):ReviewSettings{return Object.fromEntries(REVIEW_KEYS.map(key=>[key,value[key]])) as unknown as ReviewSettings;}
@@ -77,19 +98,22 @@ export function normalizeReviewOverrides(input:unknown):Partial<ReviewSettings>|
 export type CommandId='extract'|'cloze'|'blank'|'parentTopic'|'parentCloze'|'parentExtract'|'relatedCard'|'showAnswer'|'again'|'hard'|'good'|'easy'|
   'readDone'|'readLater'|'readSoon'|'readDismiss'|'enrollCard'|'stopCard'|'pauseReview'|'buryCard'|'buryReadingCard'|'navBack'|'navForward'|'editCard'|'stopCard'|'undoReview'|'search'|'cardTags'|'save'|'rename'|'settings'|'shortcuts'|'toggleDirectory'|'clearDirectorySelection'|'browse'|'toggleReading'|
   'newTopic'|'newExtract'|'newCloze'|'newFolder'|'cardInfo'|'statistics'|'deleteCurrentCard'|'restoreDeleted'|
-  'moveTo'|'undoMove'|'priorityUp'|'priorityDown'|'toggleHighlightExtract'|'toggleHighlightCloze'|
-  'nextCard'|'previousCard'|'revealInTree'|'collapseAll'|'openInWindow'|'recordForgotten'|'addCard'|'bold'|'italic';
+  'moveTo'|'undoMove'|'priorityUp'|'priorityDown'|'toggleHighlightAll'|'toggleHighlightExtract'|'toggleHighlightCloze'|
+  'nextCard'|'previousCard'|'revealInTree'|'collapseAll'|'openInWindow'|'recordForgotten'|'bold'|'italic';
+
 export const COMMANDS:Array<{id:CommandId;name:string;key:string;scope:'global'|'editor'|'card'|'reading'}>=[
-  {id:'extract',name:'提取',key:'Alt+D',scope:'global'},
-  {id:'cloze',name:'检测卡',key:'Alt+S',scope:'global'},
-  {id:'blank',name:'新建主题',key:'Alt+A',scope:'global'},
+  {id:'extract',name:'新建直属子提取卡',key:'Alt+D',scope:'global'},
+  {id:'cloze',name:'新建直属子检测卡',key:'Alt+S',scope:'global'},
+  {id:'blank',name:'新建直属子主题',key:'Alt+A',scope:'global'},
   {id:'toggleReading',name:'进入／退出待办队列',key:'Alt+L',scope:'global'},
-  {id:'toggleDirectory',name:'收起／展开目录树',key:'Ctrl+Shift+L',scope:'global'},
-  {id:'clearDirectorySelection',name:'取消目录树和记忆树选中',key:'Alt+0',scope:'global'},
+  {id:'toggleDirectory',name:'收起／展开待办树',key:'Ctrl+Shift+L',scope:'global'},
+  {id:'clearDirectorySelection',name:'取消待办树和关联树选中',key:'Alt+0',scope:'global'},
   {id:'browse',name:'浏览卡片',key:'Ctrl+Shift+B',scope:'global'},
   {id:'showAnswer',name:'显示答案',key:'Space',scope:'card'},
+
   {id:'navBack',name:'返回上一个界面',key:'Ctrl+Alt+ArrowLeft',scope:'global'},
   {id:'navForward',name:'前进到下一个界面',key:'Ctrl+Alt+ArrowRight',scope:'global'},
+
   {id:'editCard',name:'编辑当前卡片',key:'Alt+F',scope:'card'},
   {id:'stopCard',name:'留存判定（暂存点，复习和待办都不出现）',key:'Shift+-',scope:'card'},
   {id:'buryCard',name:'记忆搁置',key:'=',scope:'card'},
@@ -99,6 +123,7 @@ export const COMMANDS:Array<{id:CommandId;name:string;key:string;scope:'global'|
   {id:'italic',name:'斜体',key:'Ctrl+I',scope:'editor'},
   {id:'again',name:'重来',key:'1',scope:'card'}, {id:'hard',name:'困难',key:'2',scope:'card'},
   {id:'good',name:'良好',key:'3',scope:'card'}, {id:'easy',name:'简单',key:'4',scope:'card'},
+
   {id:'readDone',name:'材料：读完',key:'Alt+1',scope:'reading'},
   {id:'readLater',name:'材料：稍后',key:'Alt+2',scope:'reading'},
   {id:'readSoon',name:'材料：置于末尾',key:'Alt+3',scope:'reading'},
@@ -111,6 +136,7 @@ export const COMMANDS:Array<{id:CommandId;name:string;key:string;scope:'global'|
   {id:'deleteCurrentCard',name:'删除当前卡片（进垃圾桶）',key:'Ctrl+Delete',scope:'global'},
   {id:'settings',name:'打开设置',key:'Ctrl+,',scope:'global'},
   {id:'shortcuts',name:'修改快捷键',key:'Ctrl+Shift+,',scope:'global'},
+
   {id:'newTopic',name:'新建主题',key:'',scope:'global'},
   {id:'newExtract',name:'新建提取',key:'',scope:'global'},
   {id:'newCloze',name:'新建检测卡',key:'',scope:'global'},
@@ -122,23 +148,27 @@ export const COMMANDS:Array<{id:CommandId;name:string;key:string;scope:'global'|
   {id:'undoMove',name:'撤销最近一次移动',key:'',scope:'global'},
   {id:'priorityUp',name:'优先度 +1（更容易抽到）',key:'',scope:'global'},
   {id:'priorityDown',name:'优先度 -1',key:'',scope:'global'},
+  {id:'toggleHighlightAll',name:'显示/隐藏全部高亮',key:'Ctrl+\\',scope:'global'},
   {id:'toggleHighlightExtract',name:'显示/隐藏提取高亮',key:'',scope:'global'},
   {id:'toggleHighlightCloze',name:'显示/隐藏检测卡高亮',key:'',scope:'global'},
   {id:'nextCard',name:'浏览：下一张卡片',key:'',scope:'global'},
   {id:'previousCard',name:'浏览：上一张卡片',key:'',scope:'global'},
-  {id:'revealInTree',name:'在目录树中定位当前卡片',key:'Ctrl+Shift+F',scope:'global'},
+  {id:'revealInTree',name:'在待办树中定位当前卡片',key:'Ctrl+Shift+F',scope:'global'},
   {id:'collapseAll',name:'折叠全部目录',key:'',scope:'global'},
   {id:'openInWindow',name:'在新窗口打开当前卡片',key:'',scope:'global'},
-  {id:'addCard',name:'添加卡片（独立窗口）',key:'Ctrl+Shift+N',scope:'global'},
   {id:'recordForgotten',name:'记录遗忘（未到期，依赖调度预留）',key:'',scope:'global'},
-  {id:'parentTopic',name:'新建父主题',key:'Alt+Q',scope:'editor'},
-  {id:'parentCloze',name:'新建父检测卡',key:'Alt+W',scope:'editor'},
-  {id:'parentExtract',name:'新建父提取',key:'Alt+E',scope:'editor'},
+
+  {id:'parentTopic',name:'新建直属父主题',key:'Alt+Q',scope:'editor'},
+  {id:'parentCloze',name:'新建直属父检测卡',key:'Alt+W',scope:'editor'},
+  {id:'parentExtract',name:'新建直属父提取卡',key:'Alt+E',scope:'editor'},
+
   {id:'relatedCard',name:'定向相关卡片',key:'Alt+R',scope:'editor'},
 ];
 export type Shortcuts=Record<CommandId,string>;
 export const DEFAULT_SHORTCUTS=Object.fromEntries(COMMANDS.map(command=>[command.id,command.key])) as Shortcuts;
+
 const LEGACY_SHORTCUTS:Partial<Record<CommandId,string|readonly string[]>>={editCard:['E','Alt+E'],stopCard:'Shift+1',pauseReview:'',
+
 };
 const LEGACY_READING_KEYS:Partial<Record<CommandId,readonly string[]>>={
   readDone:['Space','1'],readLater:['2'],readSoon:['1','3'],readDismiss:['0','4'],enrollCard:['5'],
@@ -146,6 +176,7 @@ const LEGACY_READING_KEYS:Partial<Record<CommandId,readonly string[]>>={
 function migrateShortcuts(result:Shortcuts):void{
   for(const command of COMMANDS){
     if(LEGACY_READING_KEYS[command.id]?.includes(result[command.id])){
+
       const next=DEFAULT_SHORTCUTS[command.id];
       result[command.id]=COMMANDS.some(other=>other.id!==command.id&&other.scope!=='card'&&result[other.id]===next)?'':next;
     }
@@ -172,7 +203,7 @@ export function normalizeSettings(input:unknown):StudySettings {
   for(const key of DAILY_LIMIT_KEYS)if(value[key]!==null)number(key,0,10000,true);
   number('leechThreshold',0,1000000,true);if(!['suspend','tag'].includes(value.leechAction))throw Error(t('难记卡片处理方式无效。'));
   if(typeof value.enableShortTerm!=='boolean')throw Error(t('学习步骤设置无效。'));
-  if(typeof value.confirmDelete!=='boolean')throw Error(t('删除确认设置无效。'));
+  if(typeof value.confirmDelete!=='boolean'||typeof value.confirmZoneDelete!=='boolean')throw Error(t('删除确认设置无效。'));
   for(const key of ['buryNew','buryReview','buryLearning'] as const)if(typeof value[key]!=='boolean')throw Error(t('搁置设置无效。'));
   if(typeof value.rescheduleOnChange!=='boolean')throw Error(t('重新排程设置无效。'));
   number('masteryReps',1,9,true);
@@ -221,6 +252,7 @@ export function normalizeShortcuts(input:unknown,fromStorage=false):Shortcuts {
     if(source.blank==='Alt+D')delete source.blank;
   }
   const result={...DEFAULT_SHORTCUTS};
+
   const deleteCardInput=source.deleteCurrentCard!==undefined?source.deleteCurrentCard:
     source.deleteCard===''?undefined:source.deleteCard;
   for(const command of COMMANDS){
@@ -242,7 +274,8 @@ export function normalizeShortcuts(input:unknown,fromStorage=false):Shortcuts {
       result[command.id]='';
     }
   }
-  for(const id of ['parentTopic','parentCloze','parentExtract','relatedCard'] as const){
+
+  for(const id of ['parentTopic','parentCloze','parentExtract','relatedCard','toggleHighlightAll'] as const){
     if(source[id]===undefined&&COMMANDS.some(other=>
       other.id!==id&&other.scope!=='card'&&result[other.id]===result[id]))result[id]='';
   }

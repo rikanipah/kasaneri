@@ -22,6 +22,7 @@ function terminalCommand(choice:unknown):string{
   const systemRoot=process.env.SystemRoot||'C:\\Windows';
   if(shell==='powershell')return join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
   if(shell==='pwsh'||shell==='bash')return 'pwsh.exe';
+
   return process.env.ComSpec||join(systemRoot,'System32','cmd.exe');
 }
 

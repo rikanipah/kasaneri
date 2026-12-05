@@ -66,6 +66,7 @@ function adjacentFormula(cell:HTMLElement,x:number,y:number):{formula:HTMLElemen
     if(x>=box.left&&x<=box.right)return {formula,side:x<box.left+box.width/2?'left':'right',inside:true};
     const side:FormulaSide=x<box.left?'left':'right';
     if(!onText&&x>=box.left-12&&x<=box.right+12)return {formula,side,inside:false};
+
     const range=document.createRange();
     range.selectNodeContents(cell);
     if(side==='left')range.setEndBefore(formula);
@@ -389,6 +390,7 @@ function openTableCell(view:EditorView,sourceFrom:number,rowIndex:number,column:
   };
   activeEditors.set(wrapper,close);
   cell.addEventListener('blur',()=>finish('commit'),{signal});
+
   cell.addEventListener('mousedown',event=>{
     if(event.button!==0||event.altKey||event.ctrlKey||event.metaKey)return;
     const near=adjacentFormula(cell,event.clientX,event.clientY);

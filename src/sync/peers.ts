@@ -27,6 +27,7 @@ export function syncPeerPost(base:string, passphrase:string){
   let protocol:'current'|'legacy'|undefined;
   return async(path:string,body:unknown,signal?:AbortSignal)=>{
     const text=JSON.stringify(body);
+
     const deadline=signal??AbortSignal.timeout(path==='/sync/ping'?10000:45000);
     const send=(headers:Record<string,string>)=>fetch(origin+path,{method:'POST',
       headers:{'content-type':'application/json',...headers},body:text,signal:deadline,redirect:'error'});
@@ -35,6 +36,7 @@ export function syncPeerPost(base:string, passphrase:string){
     try{
       response=await send(protocol==='legacy'?legacyHeaders:signedSyncHeaders(passphrase,'POST',path,text));
     }catch(error){
+
       throw Object.assign(error instanceof Error?error:Error(String(error)),{path});
     }
     if(response.headers.get(SYNC_PROTOCOL_HEADER)==='2')protocol='current';

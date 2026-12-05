@@ -3,8 +3,11 @@ export const ADDRESS_PROBE_TIMEOUT_MS=3000;
 export const ADDRESS_PROBE_BUDGET_MS=6000;
 
 export type AddressProbeOptions={
+
   staggerMs?:number;
+
   probeMs?:number;
+
   budgetMs?:number;
   signal?:AbortSignal;
 };

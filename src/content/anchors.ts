@@ -84,6 +84,7 @@ function buildCharMap(oldText: string, newText: string): Int32Array {
     return map;
   }
   const oldLines = splitLines(oldText), newLines = splitLines(newText);
+
   const shared = Math.min(oldLines.length, newLines.length);
   let prefixLines = 0;
   while (prefixLines < shared && oldLines[prefixLines].text === newLines[prefixLines].text) prefixLines++;
@@ -119,6 +120,7 @@ function mapLines(
   }
   const anchors = uniqueLineAnchors(oldLines, newLines);
   if (!anchors.length) {
+
     mapBlock(map, oldText, oldLines[0].start, oldEnd, newText, newLines[0].start, newEnd);
     return;
   }
@@ -228,6 +230,7 @@ function mapBlock(map: Int32Array, oldText: string, oldFrom: number, oldTo: numb
     && oldBlock.length * newBlock.length <= 4_000_000
     && (unchanged === 0 || oldBlock.length > 2000 || newBlock.length > 2000);
   if (worthLcs) {
+
     const rows = oldBlock.length, columns = newBlock.length;
     const table = new Uint32Array((rows + 1) * (columns + 1));
     for (let i = rows - 1; i >= 0; i--)
@@ -276,6 +279,7 @@ export function remapAnchor(oldText: string, newText: string, anchor: Anchor): A
   }
   const first = merged[0], last = merged[merged.length - 1];
   const quote = merged.map(segment => newText.slice(segment.start, segment.end)).join('');
+
   if (merged.length === 1 && quote === anchor.quote) {
     const intact = newText.slice(0, first.start).endsWith(anchor.prefix)
       && newText.startsWith(anchor.suffix, first.end);
@@ -325,6 +329,7 @@ export function resolveRanges(text: string, anchor: Anchor): AnchorRange[] {
   if (intact) return ranges;
   const at = locateAnchor(text, anchor);
   if (at < 0) {
+
     if (anchor.stamp) return [];
     return ranges.filter(range => range.end <= text.length);
   }
@@ -336,6 +341,7 @@ export function anchorSpans(text: string, anchor: Anchor): AnchorRange[] {
   if (!ranges.length) return [];
   const visible = ranges.filter(range => range.start < text.length && range.end <= text.length && range.end > range.start);
   if (visible.length) return visible;
+
   const at = locateAnchor(text, anchor);
   return at < 0 ? [] : [{ start: at, end: Math.min(text.length, at + anchor.quote.length) }];
 }
@@ -344,6 +350,7 @@ export type DocumentChange = { fromA: number; toA: number; fromB: number; toB: n
 
 export function transformRanges(ranges: readonly AnchorRange[], changes: readonly DocumentChange[]): AnchorRange[] {
   if (!changes.length) return ranges.map(range => ({ ...range }));
+
   let segments = ranges.map(range => ({ ...range }));
   for (const change of changes) {
     const next: AnchorRange[] = [];
@@ -355,14 +362,13 @@ export function transformRanges(ranges: readonly AnchorRange[], changes: readonl
     segments = next;
   }
   if (!segments.length) return [];
+
   const mapPoint = (point: number, rightSticky: boolean): number => {
     let delta = 0;
     for (const change of changes) {
-      const lengthA = change.toA - change.fromA, lengthB = change.toB - change.fromB;
-      if (point < change.fromA) return point + delta;
-      if (point > change.toA) { delta += lengthB - lengthA; continue; }
-      if (point === change.toA) return (rightSticky ? change.toB : change.fromB) + delta;
-      return (rightSticky ? change.toB : change.fromB) + delta;
+      if (point < change.fromA) return point + change.fromB - change.fromA;
+      if (point > change.toA) { delta = change.toB - change.toA; continue; }
+      return rightSticky ? change.toB : change.fromB;
     }
     return point + delta;
   };

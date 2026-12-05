@@ -1,6 +1,6 @@
 import { t } from '../core/i18n';
 import { randomUUID } from 'node:crypto';
-import type { Anchor, NodeKind } from '../core/model';
+import type { Anchor, NodeKind, SyncConflictItem, SyncStructureConflict, SyncStructureNodeRef, SyncStructurePreview, SyncStructureResolutionInput } from '../core/model';
 import type { Repository } from '../data/database';
 import { projectStoredDocuments,type StoredDocuments } from '../content/document';
 import { localContentAsset } from './content-assets';
@@ -38,6 +38,7 @@ export class ContentJournal {
       if(repository.getSetting('syncContentSequence')!==null)return;
       const row=repository.query('SELECT COALESCE(MAX(seq),0) AS seq FROM sync_content_versions').get()!;
       repository.setSetting('syncContentSequence',Number(row.seq));
+
       repository.setSetting('syncContentIndexId',randomUUID());
     });
   }
@@ -91,11 +92,13 @@ export class ContentJournal {
     const before=this.localVersion(nodeId);
     if(before&&contentVersionCandidates(nodeId,before.parents,value).includes(before.id)){
       db.query('DELETE FROM sync_content_dirty WHERE node_id=?').run(nodeId);
+
       if(published)db.query('UPDATE sync_content_local SET applied_version_id=? WHERE node_id=?').run(before.id,nodeId);
       return null;
     }
     const version=makeContentVersion(nodeId,before?[before.id]:[],value,Date.now());
     this.insert(version);
+
     this.setLocalVersion(version,published||!before);
     return version;
   }
@@ -111,16 +114,17 @@ export class ContentJournal {
     });
   }
 
-  prepareFullSync():{queued:number;captured:number}{
+  prepareFullSync():{queued:number;captured:number;peerCursors:number}{
     const queued=this.repository.transaction(()=>Number(this.repository.query(`
       INSERT OR IGNORE INTO sync_content_dirty(node_id)
       SELECT id FROM nodes WHERE deleted_at IS NULL
     `).run().changes)||0);
+    const peerCursors=this.repository.transaction(()=>Number(this.repository.query('DELETE FROM sync_content_peer_seq').run().changes)||0);
     let captured=0;
     while(this.repository.query('SELECT 1 FROM sync_content_dirty LIMIT 1').get()){
       captured+=this.captureDirty().length;
     }
-    return {queued,captured};
+    return {queued,captured,peerCursors};
   }
 
   collectGarbage({olderThanMs=90*24*60*60*1000,limit=500,requiredPeerIds=[]}:{olderThanMs?:number;limit?:number;requiredPeerIds?:string[]}={}):{
@@ -152,10 +156,11 @@ export class ContentJournal {
     return {nodes:orphans.length,versions,skipped:''};
   }
 
-  captureDirty(limit=500):ContentVersion[]{    return this.repository.transaction(()=>{
+  captureDirty(limit=500):ContentVersion[]{
+    return this.repository.transaction(()=>{
       const changed:ContentVersion[]=[];
       for(const row of this.repository.query('SELECT node_id FROM sync_content_dirty ORDER BY node_id LIMIT ?').all(limit)){
-        const version=this.capture(String(row.node_id),true);
+        const version=this.capture(String(row.node_id),false);
         if(version)changed.push(version);
       }
       return changed;
@@ -217,9 +222,26 @@ export class ContentJournal {
         !Number.isSafeInteger(seq)||seq<0||seq>Number(this.repository.getSetting('syncContentSequence')))return false;
     const key='syncContentAck:'+deviceId;
     const previous=this.repository.getSetting(key) as {indexId?:string;seq?:number}|null;
-    if(previous?.indexId===indexId&&Number(previous.seq)>=seq)return true;
-    this.repository.setSetting(key,{indexId,seq});
+    if(!(previous?.indexId===indexId&&Number(previous.seq)>=seq))this.repository.setSetting(key,{indexId,seq});
+    this.confirmPublished();
     return true;
+  }
+
+  private confirmPublished(){
+    const indexId=this.indexId();
+    const rows=this.repository.query("SELECT value FROM settings WHERE key GLOB 'syncContentAck:*'").all() as Array<{value:string}>;
+    if(!rows.length)return;
+    let confirmed=Number.POSITIVE_INFINITY;
+    for(const row of rows){
+      let receipt:{indexId?:string;seq?:number}|null=null;
+      try{receipt=JSON.parse(String(row.value));}catch{receipt=null;}
+      if(!receipt||receipt.indexId!==indexId||!Number.isSafeInteger(receipt.seq))return;
+      confirmed=Math.min(confirmed,Number(receipt.seq));
+    }
+    if(!Number.isFinite(confirmed)||confirmed<=0)return;
+    this.repository.query(`UPDATE sync_content_local SET applied_version_id=version_id
+      WHERE applied_version_id IS NOT version_id
+        AND version_id IN(SELECT version_id FROM sync_content_versions WHERE seq<=?)`).run(confirmed);
   }
 
   missingVersionIds(ids:readonly string[]):string[]{
@@ -245,6 +267,7 @@ export class ContentJournal {
     const {missing,headIds}=inspectVersionGraph(nodeId,this.versionGraph(nodeId));
     const heads=this.readVersions(headIds).map(version=>{
       const expected=makeContentVersion(nodeId,version.parents,version.value,version.createdAt);
+
       if(expected.id!==version.id&&!contentVersionCandidates(nodeId,version.parents,version.value).includes(version.id))
         throw Error(t('卡片版本与校验值不一致。'));
       return expected.id===version.id?expected:{...expected,id:version.id};
@@ -252,13 +275,117 @@ export class ContentJournal {
     return {missing,heads};
   }
 
-  listConflicts(){
+  listConflicts(includeStructure=false):SyncConflictItem[]{
     const rows=this.repository.query('SELECT node_id FROM sync_content_pending ORDER BY node_id').all();
-    return rows.flatMap(row=>{
+    return rows.flatMap<SyncConflictItem>(row=>{
       const nodeId=String(row.node_id);
       const {heads,missing}=this.inspect(nodeId);
-      if(missing.length||heads.length<2)return [];
+      if(missing.length||!heads.length)return [];
+      if(heads.length===1){
+        const structure=includeStructure?this.structureConflict(heads[0]):null;
+        return structure?[structure]:[];
+      }
       return [{kind:'content' as const,nodeId,localVersionId:this.localVersion(nodeId)?.id??null,versions:heads}];
+    });
+  }
+
+  private structureConflict(head:ContentVersion):SyncStructureConflict|null{
+    const {nodeId,value}=head;
+    const current=this.repository.getNode(nodeId);
+    const toRef=(node:{id:string;title:string;kind?:NodeKind}):SyncStructureNodeRef=>({id:node.id,title:node.title,kind:node.kind});
+    const localAncestors=current?.parentId?this.repository.path(current.parentId).map(toRef):[];
+    const localNode=current?toRef(current):null;
+    const localChildren=current?.hasChildren
+      ?(this.repository.query('SELECT id,title,kind FROM nodes WHERE parent_id=? AND deleted_at IS NULL ORDER BY position,id')
+        .all(nodeId) as Array<{id:string;title:string;kind:NodeKind}>).map(row=>({id:String(row.id),title:String(row.title),kind:row.kind}))
+      :[];
+    const item={kind:'structure' as const,nodeId,headId:head.id,title:current?.title??value?.title??'',canKeepLocal:!!current};
+    if(!value){
+      if(!current?.hasChildren||nodeId==='folder:unfiled')return null;
+      const destinations:NonNullable<SyncStructurePreview['promotePreview']>['destinations']=[];
+      if(current.parentId!==null){
+        const target=localAncestors.at(-1)??{id:current.parentId,title:current.parentId};
+        destinations.push({target,children:localChildren});
+      }else{
+        const folderChildren=localChildren.filter(child=>child.kind==='folder');
+        const cardChildren=localChildren.filter(child=>child.kind!=='folder');
+        if(folderChildren.length)destinations.push({target:null,children:folderChildren});
+        if(cardChildren.length){
+          const unfiled=this.repository.getNode('folder:unfiled');
+          const target:SyncStructureNodeRef=unfiled?toRef(unfiled):{id:'folder:unfiled',title:t('默认'),kind:'folder'};
+          destinations.push({target,children:cardChildren});
+        }
+      }
+      const preview:SyncStructurePreview={
+        local:{ancestors:localAncestors,node:localNode,children:localChildren},
+        incoming:{action:'delete',node:null,targetAncestors:[],targetParentId:null},
+        promotePreview:{destinations},
+      };
+      return {
+        ...item,reason:'children',ids:localChildren.map(child=>child.id),
+        blockingCards:localChildren.map(child=>({id:child.id,title:child.title})),preview,
+      };
+    }
+    const stored=current??this.repository.getNode(nodeId,true);
+    const purged=!stored&&this.wasPurged(nodeId);
+    const placement=this.placement(nodeId,value,stored?.kind);
+    const reason=purged?'restore':'status' in placement?placement.reason:null;
+    if(reason!=='restore'&&reason!=='cycle'&&reason!=='structure')return null;
+    const targetPath=value.parentId?this.repository.path(value.parentId).map(toRef):[];
+    const targetAncestors=value.parentId?(targetPath.length?targetPath:[{id:value.parentId,title:value.parentId}]):[];
+    const preview:SyncStructurePreview={
+      local:{ancestors:localAncestors,node:localNode,children:localChildren},
+      incoming:{
+        action:'update',
+        node:{id:nodeId,title:value.title,kind:value.kind},
+        targetAncestors,
+        targetParentId:value.parentId,
+      },
+    };
+    return {...item,reason,ids:'reason' in placement&&placement.reason==='cycle'?placement.ids:[],preview};
+  }
+
+  resolveStructure(input:SyncStructureResolutionInput){
+    return this.repository.transaction(()=>{
+      const {nodeId,headId,childIds,choice}=input;
+      if(!this.repository.query('SELECT 1 FROM sync_content_pending WHERE node_id=?').get(nodeId))
+        throw Error(t('结构冲突已变化，请刷新后再试。'));
+      this.captureIfDirty(nodeId);
+      const {heads,missing}=this.inspect(nodeId);
+      const conflict=!missing.length&&heads.length===1&&heads[0].id===headId?this.structureConflict(heads[0]):null;
+      if(!conflict)throw Error(t('结构冲突已变化，请刷新后再试。'));
+      if(conflict.reason==='restore'){
+        if(childIds.length||(choice!=='keep-deleted'&&choice!=='recreate'))throw Error(t('无效的冲突选择。'));
+        if(choice==='recreate'){
+          const outcome=this.applyVersion(nodeId,false,undefined,undefined,true);
+          if(outcome.status==='pending')return outcome;
+          if(outcome.status!=='applied')throw Error(t('结构冲突已变化，请刷新后再试。'));
+        }
+        const version=makeContentVersion(nodeId,[headId],choice==='recreate'?heads[0].value:null);
+        this.insert(version);
+        this.setLocalVersion(version,true);
+        this.repository.query('DELETE FROM sync_content_pending WHERE node_id=?').run(nodeId);
+        return {status:'applied' as const,versionId:version.id,title:conflict.title};
+      }
+      if(!conflict.canKeepLocal||(choice!=='local'&&choice!=='incoming'))throw Error(t('无效的冲突选择。'));
+      let value:CardContent|null=null;
+      let removal:ReturnType<Repository['remove']>|undefined;
+      if(choice==='local'){
+        value=this.localVersion(nodeId)?.value??null;
+        if(!value)throw Error(t('结构冲突已变化，请刷新后再试。'));
+      }else{
+        const expected=new Set(childIds);
+        if(conflict.reason!=='children'||expected.size!==conflict.ids.length||
+           conflict.ids.some(id=>!expected.has(id)))
+          throw Error(t('结构冲突已变化，请刷新后再试。'));
+        removal=this.repository.remove(nodeId,'single');
+        for(const id of conflict.ids)this.captureIfDirty(id);
+      }
+      const version=makeContentVersion(nodeId,[headId],value);
+      this.insert(version);
+      this.setLocalVersion(version,true);
+      this.repository.query('DELETE FROM sync_content_pending WHERE node_id=?').run(nodeId);
+      return {status:'applied' as const,versionId:version.id,title:conflict.title,removal};
     });
   }
 
@@ -281,6 +408,7 @@ export class ContentJournal {
       if(missing.length)return {status:'pending',reason:'history',ids:missing};
       if(!heads.length)return {status:'empty'};
       const current=this.repository.getNode(nodeId);
+
       if(nodeId==='folder:unfiled'||current?.hasChildren)return {status:'pending',reason:'children',ids:[]};
       this.insert(makeContentVersion(nodeId,heads.map(head=>head.id),null,Date.now()));
       return this.apply(nodeId);
@@ -314,7 +442,9 @@ export class ContentJournal {
       queued.delete(nodeId);
       const result=this.apply(nodeId,protectedIds.has(nodeId));
       results.set(nodeId,result);
-      if(result.status==='pending'&&(result.reason==='parent'||result.reason==='source'||result.reason==='children')){
+
+      if(result.status==='pending'&&(result.reason==='parent'||result.reason==='source'||result.reason==='children'||
+        result.reason==='cycle')){
         for(const id of result.ids){
           const dependents=waiting.get(id)??new Set<string>();
           dependents.add(nodeId);
@@ -328,11 +458,103 @@ export class ContentJournal {
         waiting.delete(nodeId);
       }
     }
+
+    const deferrable=new Set(
+      [...results.entries()].filter(([,res])=>res.status==='pending'&&
+        (res.reason==='parent'||res.reason==='source'||res.reason==='children'||res.reason==='cycle')).map(([id])=>id),
+    );
+    const hasDeferredCycle=[...results.entries()].some(([,res])=>
+      res.status==='pending'&&res.reason==='source'&&res.ids.length>0&&res.ids.every(id=>deferrable.has(id)),
+    );
+    if(hasDeferredCycle){
+      const rollbackSentinel=Symbol('deferred-source-rollback');
+      try{
+        this.repository.transaction(()=>{
+          const subQueue=[...deferrable];
+          const subQueued=new Set(subQueue);
+          const subWaiting=new Map<string,Set<string>>();
+          const deferredSources=new Set<string>();
+          const subResults=new Map<string,ApplyContentResult>();
+          for(let index=0;index<subQueue.length;index++){
+            const nodeId=subQueue[index];
+            subQueued.delete(nodeId);
+            const result=this.applyVersion(nodeId,protectedIds.has(nodeId),deferrable,deferredSources);
+            if(result.status==='applied'||result.status==='current'||result.status==='empty'){
+              this.repository.query('DELETE FROM sync_content_pending WHERE node_id=?').run(nodeId);
+            }
+            subResults.set(nodeId,result);
+            if(result.status==='pending'&&(result.reason==='parent'||result.reason==='source'||result.reason==='children'||
+              result.reason==='cycle')){
+              for(const id of result.ids){
+                const dependents=subWaiting.get(id)??new Set<string>();
+                dependents.add(nodeId);
+                subWaiting.set(id,dependents);
+              }
+            }else if(result.status==='applied'){
+              for(const dependent of subWaiting.get(nodeId)??[]){
+                if(subQueued.has(dependent))continue;
+                subQueued.add(dependent);subQueue.push(dependent);
+              }
+              subWaiting.delete(nodeId);
+            }
+          }
+          for(const sourceId of deferredSources){
+            if(!this.repository.query('SELECT 1 FROM nodes WHERE id=?').get(sourceId)){
+              throw rollbackSentinel;
+            }
+          }
+          for(const [nodeId,result] of subResults)results.set(nodeId,result);
+        });
+      }catch(error){
+        if(error!==rollbackSentinel)throw error;
+      }
+    }
     return [...results].map(([nodeId,result])=>({nodeId,result}));
   }
 
-  private applyVersion(nodeId:string,editing:boolean):ApplyContentResult{
+  private placement(nodeId:string,value:CardContent,storedKind?:NodeKind):
+    {folderId:string|null}|Extract<ApplyContentResult,{status:'pending'}>{
+    const {kind,parentId,sourceId,position,priority}=value;
+    if(!['folder','topic','material','cloze'].includes(kind)||(storedKind&&(storedKind==='folder')!==(kind==='folder'))||
+        !Number.isSafeInteger(position)||(priority!==null&&(!Number.isInteger(priority)||priority<0||priority>9))||
+        (parentId!==null&&(typeof parentId!=='string'||!parentId))||
+        (sourceId!==null&&(typeof sourceId!=='string'||!sourceId||sourceId===nodeId))){
+      return {status:'pending',reason:'structure'};
+    }
+    let folderId:string|null=null;
+    if(parentId!==null){
+      const path=this.repository.path(parentId);
+      if(path.some(node=>node.id===nodeId))return {status:'pending',reason:'cycle',ids:[parentId]};
+      if(!path.length)return {status:'pending',reason:'parent',ids:[parentId]};
+      const missingParent=path[0].parentId;
+      if(missingParent!==null)return {status:'pending',reason:'parent',ids:[missingParent]};
+      if(kind==='folder'&&path.at(-1)?.kind!=='folder')return {status:'pending',reason:'structure'};
+      if(kind!=='folder')folderId=path.reverse().find(node=>node.kind==='folder')?.id??null;
+    }
+    if(kind!=='folder'&&!folderId)return {status:'pending',reason:'structure'};
+    return {folderId};
+  }
+
+  private wasPurged(nodeId:string):boolean{
+    return !!this.repository.query('SELECT 1 FROM trash WHERE node_id=? AND purged_at IS NOT NULL').get(nodeId);
+  }
+
+  private isDeadSource(sourceId:string):boolean{
+    const {heads,missing}=this.inspect(sourceId);
+    if(missing.length)return false;
+    if(heads.length===1&&heads[0].value===null)return true;
+    return !heads.length&&this.wasPurged(sourceId);
+  }
+
+  private applyVersion(
+    nodeId:string,
+    editing:boolean,
+    deferrableSources?:ReadonlySet<string>,
+    deferredSources?:Set<string>,
+    allowPurged=false,
+  ):ApplyContentResult{
     this.captureIfDirty(nodeId);
+
     const localDirty=this.isDirty(nodeId);
     const {heads,missing}=this.inspect(nodeId);
     if(missing.length)return {status:'pending',reason:'history',ids:missing};
@@ -341,6 +563,7 @@ export class ContentJournal {
     let head=heads[0];
     let merged=false;
     if(heads.length>1){
+
       if(localDirty)return {status:'conflict',versionIds:heads.map(version=>version.id)};
       head=mergeContentVersions(nodeId,heads);
       merged=true;
@@ -367,44 +590,36 @@ export class ContentJournal {
     }
     const stored=current??this.repository.getNode(nodeId,true);
     const restoring=!current&&!!stored;
-    if(!stored&&this.repository.query('SELECT 1 FROM trash WHERE node_id=? AND purged_at IS NOT NULL').get(nodeId)){
-      return {status:'pending',reason:'restore'};
-    }
-    if(previous&&contentVersionCandidates(nodeId,head.parents,previous.value).includes(head.id)){
+    const purged=!stored&&this.wasPurged(nodeId);
+    if(!purged&&previous&&contentVersionCandidates(nodeId,head.parents,previous.value).includes(head.id)){
       if(merged)this.insert(head);
       this.setLocalVersion(head,true);
       return {status:'applied',versionId:head.id,...(merged?{merged:true}:{})};
     }
-    const {kind,parentId,sourceId,title,content,answer,position,priority}=value;
+    const {kind,sourceId,title,content,answer}=value;
     if(typeof title!=='string'||typeof content!=='string'||typeof answer!=='string'||
         (title!==current?.title&&!title.trim()))return {status:'pending',reason:'invalid-text'};
-    if(!['folder','topic','material','cloze'].includes(kind)||(stored&&(stored.kind==='folder')!==(kind==='folder'))||
-        !Number.isSafeInteger(position)||(priority!==null&&(!Number.isInteger(priority)||priority<0||priority>9))||
-        (parentId!==null&&(typeof parentId!=='string'||!parentId))||
-        (sourceId!==null&&(typeof sourceId!=='string'||!sourceId||sourceId===nodeId))){
-      return {status:'pending',reason:'structure'};
-    }
-    let folderId:string|null=null;
-    if(parentId!==null){
-      const path=this.repository.path(parentId);
-      if(path.some(node=>node.id===nodeId))return {status:'pending',reason:'cycle',ids:[parentId]};
-      if(!path.length)return {status:'pending',reason:'parent',ids:[parentId]};
-      const missingParent=path[0].parentId;
-      if(missingParent!==null)return {status:'pending',reason:'parent',ids:[missingParent]};
-      if(kind==='folder'&&path.at(-1)?.kind!=='folder')return {status:'pending',reason:'structure'};
-      if(kind!=='folder')folderId=path.reverse().find(node=>node.kind==='folder')?.id??null;
-    }
-    if(kind!=='folder'&&!folderId)return {status:'pending',reason:'structure'};
+    const placement=this.placement(nodeId,value,stored?.kind);
+    if('status' in placement)return placement;
+    const {folderId}=placement;
+    let effectiveSourceId=sourceId;
     if(sourceId!==null&&!this.repository.query('SELECT 1 FROM nodes WHERE id=?').get(sourceId)){
-      return {status:'pending',reason:'source',ids:[sourceId]};
+      if(deferrableSources?.has(sourceId)){
+        deferredSources?.add(sourceId);
+      }else if(this.isDeadSource(sourceId)){
+        effectiveSourceId=null;
+      }else{
+        return {status:'pending',reason:'source',ids:[sourceId]};
+      }
     }
     const attachments=this.missingAttachments(content,answer);
     if(attachments.length)return {status:'pending',reason:'attachment',ids:attachments};
+    if(purged&&!allowPurged)return {status:'pending',reason:'restore'};
 
     const schedule=restoring&&stored.kind===kind?
       this.repository.query('SELECT review,reading FROM sync_content_deleted_schedule WHERE node_id=?').get(nodeId):null;
     if(merged)this.insert(head);
-    this.repository.writeSyncedNode({id:nodeId,...value,folderId},stored,restoring);
+    this.repository.writeSyncedNode({id:nodeId,...value,sourceId:effectiveSourceId,folderId},stored,restoring);
     if(typeof schedule?.review==='number'){
       this.repository.query('UPDATE review_cards SET enabled=?,revision=revision+1 WHERE node_id=?').run(schedule.review,nodeId);
     }

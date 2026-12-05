@@ -2,15 +2,21 @@
 export type SearchComparison = '=' | '!=' | '<' | '<=' | '>' | '>=';
 
 export interface SearchTerm {
+
   field: '' | 'deck' | 'tag' | 'is' | 'prop' | 'review' | 'rated' | 'added' | 'edited';
+
   key?: string;
+
   value: string;
+
   op?: SearchComparison;
+
   negated: boolean;
 }
 
 export interface ParsedSearch {
   terms: SearchTerm[];
+
   error?: string;
 }
 
@@ -36,6 +42,7 @@ function parseTerm(raw: string): SearchTerm | null {
   const negated = text.startsWith('-') && text.length > 1;
   if (negated) text = text.slice(1);
   const colon = text.indexOf(':');
+
   if (colon <= 0 || colon === text.length - 1) return { field: '', value: text, negated };
   const field = text.slice(0, colon).toLowerCase();
   const rest = text.slice(colon + 1);
@@ -49,6 +56,7 @@ function parseTerm(raw: string): SearchTerm | null {
       return { field, value, negated };
     }
     case 'prop': {
+
       const match = rest.match(/^([a-z]+)(>=|<=|!=|=|<|>)(.+)$/u);
       if (!match) return { field: '', value: text, negated };
       const key = match[1].toLowerCase();
@@ -56,6 +64,7 @@ function parseTerm(raw: string): SearchTerm | null {
       return { field, key, op: match[2] as SearchComparison, value: match[3], negated };
     }
     case 'review': {
+
       const match = rest.match(COMPARISON);
       if (match) return { field, op: match[1] as SearchComparison, value: match[2], negated };
       return { field, op: '<=', value: rest, negated };
@@ -63,10 +72,12 @@ function parseTerm(raw: string): SearchTerm | null {
     case 'rated':
     case 'added':
     case 'edited': {
+
       if (COMPARISON.test(rest)) return { field: '', value: text, negated };
       return { field, value: rest, negated };
     }
     default:
+
       return { field: '', value: text, negated };
   }
 }
@@ -79,6 +90,7 @@ export function parseSearch(query: string): ParsedSearch {
     if (lower === 'or') { terms.push({ field: '', value: '__OR__', negated: false }); continue; }
     const term = parseTerm(token);
     if (!term) { return { terms, error: `无法解析：${token}` }; }
+
     if (term.op && term.field !== 'tag' && term.field !== 'deck' && term.field !== 'is' && term.field !== '') {
       if (!Number.isFinite(Number(term.value))) return { terms, error: `需要数字：${token}` };
     }

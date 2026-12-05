@@ -4,13 +4,10 @@ import { setIcon } from './icons';
 
 export type TreeType='topic'|'material'|'cloze';
 export type TreeFilterType=TreeType|'all';
-
-const sortModes=['position','name-asc','name-desc','type'] as const;
-export type TreeSort=typeof sortModes[number];
 const naturalName=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 const typeOrder:Record<NodeKind,number>={folder:0,topic:1,material:2,cloze:3};
 
-export function sortTreeRows<T extends {id?:string;title:string;kind:NodeKind}>(rows:readonly T[],sort:TreeSort,pinnedId?:string|null):T[]{
+export function sortTreeRows<T extends {id?:string;title:string;kind:NodeKind}>(rows:readonly T[],pinnedId?:string|null,hasChildren?:(row:T)=>boolean):T[]{
   return [...rows].sort((a,b)=>{
     if(pinnedId){
       const pinned=Number(b.id===pinnedId)-Number(a.id===pinnedId);
@@ -18,27 +15,12 @@ export function sortTreeRows<T extends {id?:string;title:string;kind:NodeKind}>(
     }
     const folders=Number(b.kind==='folder')-Number(a.kind==='folder');
     if(folders)return folders;
-    if(sort==='type')return typeOrder[a.kind]-typeOrder[b.kind];
-    if(sort==='position')return 0;
-    return naturalName.compare(a.title,b.title)*(sort==='name-desc'?-1:1);
+    const branches=hasChildren?Number(hasChildren(b))-Number(hasChildren(a)):0;
+    if(branches)return branches;
+    const typeDiff=typeOrder[a.kind]-typeOrder[b.kind];
+    if(typeDiff)return typeDiff;
+    return naturalName.compare(a.title,b.title);
   });
-}
-
-export function bindTreeSort(host:HTMLElement,setting:string,apply:(sort:TreeSort)=>void):void{
-  const buttons=[...host.querySelectorAll<HTMLButtonElement>('button[data-sort]')];
-  const choose=(sort:TreeSort)=>{
-    for(const button of buttons)button.setAttribute('aria-pressed',String(button.dataset.sort===sort));
-    apply(sort);
-  };
-  let saved:string|null=null;
-  try{saved=localStorage.getItem(setting);}catch{}
-  choose(sortModes.find(mode=>mode===saved)??'position');
-  for(const button of buttons)button.onclick=()=>{
-    const sort=button.dataset.sort as TreeSort;
-    choose(sort);
-    try{localStorage.setItem(setting,sort);}catch{}
-    host.hidePopover();
-  };
 }
 
 export class TreeSelection {
@@ -158,4 +140,3 @@ export function bindTreeSearch(popover:HTMLElement,search:(query:string)=>Promis
     clearTimeout(timer);version++;input.value='';show(null);input.focus();
   });
 }
-

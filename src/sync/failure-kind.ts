@@ -19,6 +19,7 @@ const TIMEOUT_CODES=new Set(['UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT'
 export function failureKind(error:unknown):SyncFailureKind{
   if(!error)return 'other';
   const item=error as {name?:string;message?:string;status?:number;cause?:{code?:string};syncStage?:string};
+
   if(item.syncStage==='content')return 'content';
   if(item.syncStage==='settings')return 'settings';
   const code=String(item.cause?.code||(error as {code?:string}).code||'');
@@ -31,6 +32,7 @@ export function failureKind(error:unknown):SyncFailureKind{
   if(status===401)return 'auth';
   if(status===408)return 'clock';
   if(status>0)return 'http';
+
   if(item.name==='SyncClockError'||/时钟/.test(String(item.message||'')))return 'clock';
   return 'other';
 }

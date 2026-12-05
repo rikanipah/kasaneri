@@ -1,5 +1,5 @@
 import { t } from '../core/i18n';
-import { createHash, randomUUID, type Hash } from 'node:crypto';
+import { createHash, type Hash } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import type { Asset } from '../core/model';
@@ -7,9 +7,11 @@ import type { Repository } from '../data/database';
 import { isVersionId } from './content-versions';
 
 export const CONTENT_ASSET_PATH='/sync/content/asset';
+
 export const CONTENT_ASSET_CHUNK=256*1024;
 const chunkSize=CONTENT_ASSET_CHUNK;
 const mimePattern=/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu;
+
 const partialRetentionMs=7*24*60*60*1000;
 
 type AssetChunk=Pick<Asset,'filename'|'mime'|'size'>&{offset:number;data:string};
@@ -35,6 +37,7 @@ export class ContentAssets {
   private transfers=new Map<string,Transfer>();
   constructor(private repository:Repository){}
   private get directory(){return join(this.repository.dataDir,'assets');}
+
   private partialPath(id:string){return join(this.directory,'.sync-'+id+'.partial');}
   private metaPath(id:string){return this.partialPath(id)+'.json';}
   private readMeta(id:string):PartialMeta|null{
@@ -56,6 +59,12 @@ export class ContentAssets {
     try{
       const file=lstatSync(this.partialPath(id),{throwIfNoEntry:false});
       if(!file?.isFile()){this.clearPartial(id);return null;}
+      if(file.size===meta.size){
+
+        if(this.hashFile(this.partialPath(id))===id)this.finalize(id,meta,this.partialPath(id));
+        else this.clearPartial(id);
+        return null;
+      }
       if(file.size!==meta.offset||file.size>meta.size){this.clearPartial(id);return null;}
       return {offset:Number(meta.offset)||0,size:Number(meta.size)||0};
     }catch{this.clearPartial(id);return null;}
@@ -100,6 +109,7 @@ export class ContentAssets {
       const resuming=offset>0&&meta&&meta.offset===offset&&meta.size===size&&
         meta.filename===filename&&meta.mime===mime&&existsSync(path);
       if(offset!==0&&!resuming){
+
         this.clearPartial(id);
         throw Error(t('附件分片位置或信息发生变化。'));
       }
@@ -118,22 +128,28 @@ export class ContentAssets {
     const nextOffset=transfer.offset+=bytes.length;
     this.writeMeta(id,{...transfer.metadata,offset:nextOffset,updatedAt:Date.now()});
     if(nextOffset<size)return {nextOffset,done:false};
+
     const digest=transfer.hash?transfer.hash.digest('hex'):this.hashFile(transfer.path);
     if(digest!==id){
       this.clearPartial(id);
       this.transfers.delete(id);
       throw Error(t('附件 SHA-256 校验失败。'));
     }
-    const existing=this.repository.getAsset(id);
-    const extension=extname(filename).toLowerCase().replace(/[^a-z0-9.]/gu,'').slice(0,12);
-    const relativePath=existing&&safeRelativePath(id,existing.relativePath)?existing.relativePath:id+extension;
-    renameSync(transfer.path,join(this.directory,relativePath));
-    try{rmSync(this.metaPath(id),{force:true});}catch{}
+    this.finalize(id,transfer.metadata,transfer.path);
     this.transfers.delete(id);
+    return {nextOffset,done:true};
+  }
+
+  private finalize(id:string,meta:{filename:string;mime:string;size:number},path:string):void{
+    const existing=this.repository.getAsset(id);
+    const extension=extname(meta.filename).toLowerCase().replace(/[^a-z0-9.]/gu,'').slice(0,12);
+    const relativePath=existing&&safeRelativePath(id,existing.relativePath)?existing.relativePath:id+extension;
+    mkdirSync(this.directory,{recursive:true});
+    renameSync(path,join(this.directory,relativePath));
+    try{rmSync(this.metaPath(id),{force:true});}catch{}
     this.repository.query(`INSERT INTO assets(id,filename,mime,size,relative_path) VALUES(?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET mime=excluded.mime,size=excluded.size,relative_path=excluded.relative_path`)
-      .run(id,filename,mime,size,relativePath);
-    return {nextOffset,done:true};
+      .run(id,meta.filename,meta.mime,meta.size,relativePath);
   }
 
   private hashFile(path:string):string{

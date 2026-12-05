@@ -1,4 +1,3 @@
-import { t } from '../core/i18n';
 import type { Anchor, Material, TreeNode } from '../core/model';
 
 export type WorkspaceViewDeps = {
@@ -13,13 +12,23 @@ export type WorkspaceViewDeps = {
     answer?: { setAnchors(anchors: Anchor[]): void; selectSource(source: Anchor): boolean };
   } | null;
   cacheAnchors: (id: string, anchors: Anchor[]) => void;
+
   plain: () => boolean;
+
+  pathFor?: (id: string) => Promise<TreeNode[]>;
 };
 
 let breadcrumbObserver:ResizeObserver|undefined;
 
+export function clearBreadcrumbs():void{
+  breadcrumbObserver?.disconnect();
+  breadcrumbObserver=undefined;
+  document.getElementById('breadcrumbs')?.replaceChildren();
+}
+
 export async function renderBreadcrumbs(deps: WorkspaceViewDeps, note: Material): Promise<void> {
-  const path = await deps.request<TreeNode[]>('path', { id: note.id });
+  const rawPath = await (deps.pathFor ? deps.pathFor(note.id) : deps.request<TreeNode[]>('path', { id: note.id }));
+  const path = rawPath.length ? rawPath : [note];
   if(deps.currentDraft()?.note.id!==note.id)return;
   const nav = document.getElementById('breadcrumbs')!;
   breadcrumbObserver?.disconnect();

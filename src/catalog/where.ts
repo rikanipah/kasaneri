@@ -1,12 +1,13 @@
 import {t} from '../core/i18n';
 import {parseCardSearch,prefixClauses,escapeLikeText} from '../core/search-filter';
-import type {CatalogStatus,NodeKind} from '../core/model';
+import {isReviewDeckId,isSystemFolderId,type CatalogStatus,type NodeKind} from '../core/model';
 import {parseSearch} from './search-syntax';
 import type {SearchTerm} from './search-syntax';
 
 export const enabled=`CASE WHEN n.kind='cloze' THEN COALESCE(r.enabled,1) ELSE COALESCE(s.enabled,1) END`;
 export const stage=`CASE WHEN n.kind='cloze' THEN COALESCE(r.stage,0) WHEN COALESCE(s.reps,0)=0 THEN 0 ELSE 2 END`;
 export const due=`CASE WHEN n.kind='cloze' THEN r.due_at ELSE s.due_at END`;
+
 export const stateExpr=`CASE WHEN n.study_ready=0 THEN 'empty'
   WHEN EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=n.id AND ht.tag='hold') THEN 'hold'
   WHEN s.enabled=1 AND(n.kind!='cloze' OR COALESCE(r.enabled,0)=0) THEN 'push'
@@ -16,11 +17,25 @@ export const stateExpr=`CASE WHEN n.study_ready=0 THEN 'empty'
 export const from=`FROM nodes n LEFT JOIN nodes f ON f.id=n.folder_id
  LEFT JOIN review_cards r ON r.node_id=n.id LEFT JOIN reading_state s ON s.node_id=n.id`;
 
+function containerIds(table:'nodes'|'review_decks'|'system_folders',match:'id'|'path'):string{
+  const folder=table==='nodes'?" AND c.kind='folder'":'';
+  if(match==='id')return `WITH RECURSIVE descendants(id) AS (
+    SELECT c.id FROM ${table} c WHERE c.id=? AND c.deleted_at IS NULL${folder}
+    UNION ALL SELECT c.id FROM ${table} c JOIN descendants p ON c.parent_id=p.id WHERE c.deleted_at IS NULL${folder}
+  ) SELECT id FROM descendants`;
+  return `WITH RECURSIVE paths(id,path,title) AS (
+    SELECT c.id,c.title,c.title FROM ${table} c WHERE c.parent_id IS NULL AND c.deleted_at IS NULL${folder}
+    UNION ALL SELECT c.id,p.path||' / '||c.title,c.title FROM ${table} c JOIN paths p ON c.parent_id=p.id
+      WHERE c.deleted_at IS NULL${folder}
+  ) SELECT id FROM paths WHERE title LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\'`;
+}
+
 export const STATUS_VALUES:CatalogStatus[]=['new','learning','review','hold','buried','due','suspended','empty','push','leech','conflict'];
 export const SORT_KEYS=['created','updated','title','due','kind','folder','state','reps'];
 
 export interface WhereContext{
   now():number;
+
   dayStartNow():number;
 }
 export interface WhereInput{
@@ -33,6 +48,7 @@ export interface WhereInput{
 export function buildWhere(context:WhereContext,input:WhereInput):{where:string;args:any[]}{
   const conditions:string[]=[],args:any[]=[];
   const escapeLike=(value:string)=>'%'+escapeLikeText(value)+'%';
+
   const statusCondition=(status:CatalogStatus):string=>{
     if(status==='conflict'){
       args.push(JSON.stringify(input.conflictIds));
@@ -55,16 +71,26 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
   if(input.statuses.length)conditions.push('('+input.statuses.map(statusCondition).join(' OR ')+')');
   else conditions.push('n.deleted_at IS NULL',"n.kind!='folder'");
   if(input.kinds.length){conditions.push(`n.kind IN (${input.kinds.map(()=>'?').join(',')})`);args.push(...input.kinds);}
+
   const prefix=parseCardSearch(input.query);
   const prefixFilters=prefixClauses(prefix,'n');
   conditions.push(...prefixFilters.clauses);
   args.push(...prefixFilters.args);
-  if(input.folderId){conditions.push(`n.folder_id IN(WITH RECURSIVE decks(id) AS(SELECT id FROM nodes WHERE id=? AND kind='folder' AND deleted_at IS NULL
-    UNION ALL SELECT c.id FROM nodes c JOIN decks p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL) SELECT id FROM decks)`);args.push(String(input.folderId));}
+  if(input.folderId){
+    const folderId=String(input.folderId);
+    if(isReviewDeckId(folderId))conditions.push(`n.kind='cloze' AND r.review_deck_id IN(${containerIds('review_decks','id')})`);
+    else if(isSystemFolderId(folderId))conditions.push(`n.kind='material' AND EXISTS(
+      SELECT 1 FROM system_cards sc WHERE sc.node_id=n.id AND sc.folder_id IN(${containerIds('system_folders','id')}))`);
+    else conditions.push(`n.folder_id IN(${containerIds('nodes','id')})`);
+    args.push(folderId);
+  }
+
   const parsed=parseSearch(prefix.text);
+
   const terms:SearchTerm[]=parsed.error
     ?(prefix.text.trim()?[{field:'',value:prefix.text.trim(),negated:false}]:[])
     :parsed.terms;
+
   const groups:SearchTerm[][]=[];
   let pending:SearchTerm[]=[];
   for(const term of terms){
@@ -79,13 +105,15 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
       if(term.field===''){freeText.push(term.value);continue;}
       const not=term.negated?'NOT ':'';
       if(term.field==='deck'){
-        parts.push(`${not}n.folder_id IN(WITH RECURSIVE d(id) AS(SELECT id FROM nodes WHERE kind='folder' AND deleted_at IS NULL AND title LIKE ? ESCAPE '\\'
-          UNION ALL SELECT c.id FROM nodes c JOIN d p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL) SELECT id FROM d)`);
-        values.push(escapeLike(term.value));
+        parts.push(`${not}(COALESCE(n.folder_id IN(${containerIds('nodes','path')}),0)
+          OR (n.kind='cloze' AND COALESCE(r.review_deck_id IN(${containerIds('review_decks','path')}),0)))`);
+        const filter=escapeLike(term.value);
+        values.push(filter,filter,filter,filter);
       }else if(term.field==='tag'){
         parts.push(`${not}EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`);
         values.push(escapeLike(term.value));
       }else if(term.field==='is'){
+
         const now=context.now();
         const map:Record<string,{sql:string;args?:number[]}>={
           new:{sql:"n.kind='cloze' AND r.stage=0"},
@@ -97,15 +125,19 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
         };
         const entry=map[term.value];
         parts.push(`${not}(${entry?.sql??'1=0'})`);
+
         if(entry?.args)values.push(...entry.args);
       }else if(term.field==='prop'&&term.key){
-        const column:Record<string,string>={ivl:"COALESCE(json_extract(r.state,'$.scheduledDays'),0)",reps:"COALESCE(json_extract(r.state,'$.reps'),0)",lapses:"COALESCE(json_extract(r.state,'$.lapses'),0)",ease:"COALESCE(json_extract(r.state,'$.difficulty'),0)",due:'r.due_at'};
+
+        const column:Record<string,string>={ivl:'COALESCE(r.scheduled_days,0)',reps:'COALESCE(r.reps,0)',lapses:'COALESCE(r.lapses,0)',ease:'COALESCE(r.difficulty,0)',due:'r.due_at'};
         const expr=column[term.key];
         if(expr){parts.push(`${not}(${expr} ${term.op??'='} ?)`);values.push(Number(term.value));}
       }else if(term.field==='review'){
-        parts.push(`${not}(n.kind='cloze' AND COALESCE(json_extract(r.state,'$.reps'),0) ${term.op??'<='} ?)`);
+
+        parts.push(`${not}(n.kind='cloze' AND COALESCE(r.reps,0) ${term.op??'<='} ?)`);
         values.push(Number(term.value));
       }else if(term.field==='rated'){
+
         const [daysText,ratingText]=term.value.split(':');
         const days=Math.max(1,Math.floor(Number(daysText)||1));
         const rating=ratingText?Number(ratingText):null;
@@ -113,19 +145,23 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
         values.push(context.dayStartNow()-(days-1)*86400000);
         if(rating)values.push(rating);
       }else if(term.field==='added'||term.field==='edited'){
+
         const days=Math.max(1,Math.floor(Number(term.value)||1));
         const column=term.field==='added'?'n.created_at':'n.updated_at';
         parts.push(`${not}${column}>=?`);
         values.push(context.dayStartNow()-(days-1)*86400000);
       }
     }
+
     for(const term of freeText){
       const characters=Array.from(term);
       const value=escapeLike(term);
       const like=`(n.title LIKE ? ESCAPE '\\' OR n.content LIKE ? ESCAPE '\\' OR n.answer LIKE ? ESCAPE '\\' OR n.id LIKE ? ESCAPE '\\')`;
+
       const tagged=`EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`;
       if(characters.length>=3){
         const grams=new Set(Array.from({length:characters.length-2},(_,index)=>characters.slice(index,index+3).join('')));
+
         parts.push(`((n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH ?) AND ${like}) OR ${tagged})`);
         values.push([...grams].map(gram=>'"'+gram.replaceAll('"','""')+'"').join(' AND '),value,value,value,value,value);
         continue;
@@ -139,6 +175,7 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
     conditions.push(compiled[0].clause);
     args.push(...compiled[0].values);
   }else if(compiled.length>1){
+
     conditions.push('('+compiled.map(group=>'('+group.clause+')').join(' OR ')+')');
     for(const group of compiled)args.push(...group.values);
   }

@@ -53,6 +53,7 @@ export async function readWebImage(source:unknown):Promise<IncomingAttachment>{
       if(source.length>16384)throw Error();
       const url=webImageUrl(source);
       if(!url)throw Error();
+
       const response=await fetchWebImage(url,{redirect:'error',credentials:'omit',headers:{'User-Agent':'Kasaneri (desktop image attachment)'},signal:AbortSignal.timeout(15000)});
       if(!response.body)throw Error();
       if(!response.ok||!/^image\//i.test(response.headers.get('content-type')||'')||
@@ -72,6 +73,7 @@ export async function readWebImage(source:unknown):Promise<IncomingAttachment>{
     if(!bytes.length||bytes.length>maxWebImageBytes)throw Error();
     const image=sharp(bytes,{limitInputPixels:40_000_000});
     const {format}=await image.metadata();
+
     if(format==='svg'&&typeof source==='string'&&webImageUrl(source)?.hostname.endsWith('.wikimedia.org')){
       const png=await image.resize(2048,2048,{fit:'inside',withoutEnlargement:true}).png().toBuffer();
       if(png.length>maxWebImageBytes)throw Error();
@@ -96,6 +98,7 @@ export function assetHandler(libraryDir:string,call:RequestDatabase){
       if(url.searchParams.has('preview')&&asset.mime.startsWith('image/')){
         try{
           const preview=await call<{relativePath:string;mime:string}>('preview',{id,bound:Number(url.searchParams.get('preview'))});
+
           const candidate=join(libraryDir,preview.relativePath);
           if(existsSync(candidate)){file=candidate;mime=preview.mime;}
         }catch{}

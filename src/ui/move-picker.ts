@@ -2,7 +2,7 @@ import { t } from '../core/i18n';
 import { arrangeContextMenu } from './context-menu-settings';
 import { applyMenuTone, markMenuTones, positionMenu } from './context-menu';
 import { folderPaths, type FolderNode } from './folder-paths';
-import type { Material, StudySnapshot, TreeNode } from '../core/model';
+import type { Material, TreeNode } from '../core/model';
 import type { UndoEntry } from './undo-stack';
 
 export type MovePickerDeps = {
@@ -20,9 +20,7 @@ export type MovePickerDeps = {
   refreshRelations: () => Promise<void>;
   refreshCounts: () => Promise<void>;
   forgetDraft: (id: string) => void;
-  currentCardId: () => string | null;
-  session: { study: StudySnapshot | null };
-  emptyWorkspace: (text: string) => void;
+  refreshAfterDirectoryRemoval: (ids: Array<string | null>) => Promise<void>;
   browser: { visible: boolean; refresh(): void };
   confirmDelete: () => boolean;
 };
@@ -34,10 +32,16 @@ export async function openMovePicker(deps: MovePickerDeps, node: TreeNode): Prom
     : deps.moveNode(node, parentId));
 }
 
-export async function chooseMoveFolder(deps: MovePickerDeps, move: (parentId: string) => Promise<void>): Promise<void> {
+export async function chooseMoveFolder(
+  deps: MovePickerDeps,
+  move: (parentId: string) => Promise<void>,
+  scoped?: {folders: FolderNode[]; excluded: Set<string>; root: boolean},
+): Promise<void> {
   document.getElementById('move-picker')?.remove();
-  const raw = await deps.request<Array<FolderNode>>('folders');
-  const folders = folderPaths(raw);
+
+  const raw = scoped?.folders ?? await deps.request<Array<FolderNode>>('folders');
+  const folders = folderPaths(raw).filter(folder => !scoped?.excluded.has(folder.id));
+  if (scoped?.root) folders.unshift({id:'',path:t('顶层')});
   const overlay = document.createElement('div');
   overlay.id = 'move-picker';
   const box = document.createElement('div');
@@ -48,15 +52,19 @@ export async function chooseMoveFolder(deps: MovePickerDeps, move: (parentId: st
   input.className = 'move-input';
   const list = document.createElement('div');
   list.className = 'move-list';
-  const footer = document.createElement('p');
-  footer.className = 'move-footer';
-  footer.textContent = t('↑↓ 选择 · Enter 移动 · Shift+Enter 新建文件夹并移入 · Esc 取消');
-  box.append(input, list, footer);
+  box.append(input, list);
+  if (!scoped) {
+    const footer = document.createElement('p');
+    footer.className = 'move-footer';
+    footer.textContent = t('↑↓ 选择 · Enter 移动 · Shift+Enter 新建文件夹并移入 · Esc 取消');
+    box.append(footer);
+  }
   overlay.append(box);
   document.body.append(overlay);
   let cursor = 0;
   const render = (keyword: string) => {
     list.replaceChildren();
+
     const segments = keyword.split('/').map(part => part.trim().toLowerCase()).filter(Boolean);
     const matches = folders.filter(folder => {
       if (!segments.length) return true;
@@ -81,13 +89,14 @@ export async function chooseMoveFolder(deps: MovePickerDeps, move: (parentId: st
       row.type = 'button';
       row.className = 'move-row' + (index === cursor ? ' is-active' : '');
       row.textContent = folder.path;
+      row.dataset.id = folder.id;
       row.onclick = () => void commit(folder.id);
       list.append(row);
     });
     if (!matches.length) {
       const empty = document.createElement('p');
       empty.className = 'preference-hint';
-      empty.textContent = t('没有匹配的文件夹（Shift+Enter 新建）');
+      empty.textContent = scoped ? t('没有匹配的容器') : t('没有匹配的文件夹（Shift+Enter 新建）');
       list.append(empty);
     }
     list.dataset.count = String(matches.length);
@@ -115,7 +124,7 @@ export async function chooseMoveFolder(deps: MovePickerDeps, move: (parentId: st
       overlay.remove();
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      if (event.shiftKey) {
+      if (event.shiftKey && !scoped) {
         void deps.enqueue(async () => {
           const name = input.value.trim() || t('新建文件夹');
           await deps.save();
@@ -127,10 +136,7 @@ export async function chooseMoveFolder(deps: MovePickerDeps, move: (parentId: st
         return;
       }
       const row = rows[cursor];
-      if (row) {
-        const match = folders.find(folder => folder.path === row.textContent);
-        if (match) void commit(match.id);
-      }
+      if (row?.dataset.id !== undefined) void commit(row.dataset.id);
     }
   };
   overlay.addEventListener('pointerdown', event => {
@@ -170,13 +176,7 @@ export async function removeMany(deps: MovePickerDeps, nodes: TreeNode[]): Promi
         deps.message(t('已撤销删除：{0} 项', ids.length));
       },
     });
-    const currentGone = !!deps.currentCardId() && ids.includes(deps.currentCardId()!);
-    if (!deps.session.study && currentGone) deps.emptyWorkspace(t('从目录树中选择卡片。'));
-    await deps.refreshAnchors();
-    await deps.tree.refresh([...parents]);
-    await deps.refreshCounts();
-    await deps.refreshRelations();
-    if (deps.browser.visible) void deps.browser.refresh();
+    await deps.refreshAfterDirectoryRemoval([...parents]);
     deps.message(t('已删除 {0} 项，可用 Ctrl+Z 撤销。', ids.length));
   });
 }

@@ -29,6 +29,7 @@ export function restoreOperation(repository:Repository,event:Row,now:number):voi
     throw Error(t('卡片类型或推送方式已改变，无法撤销此次复习。'));
   if(event.kind==='fsrs'&&after._push){
     const push=repository.query('SELECT * FROM reading_state WHERE node_id=?').get(node.id);
+
     if(!push||Object.keys(after._push).some(key=>key!=='revision'&&push[key]!==after._push[key]))
       throw Error(t('推送状态之后已改变，无法撤销此次复习。'));
   }
@@ -44,6 +45,7 @@ export function restoreOperation(repository:Repository,event:Row,now:number):voi
     .run(before.state,before.due_at,before.stage,before.enabled,Number(before.day_learning??0),Number(before.learning_step??0),before.algorithm_version,now,node.id);
   else repository.query('UPDATE reading_state SET due_at=?,interval_ms=?,reps=?,last_read_at=?,enabled=?,revision=revision+1 WHERE node_id=?')
     .run(before.due_at,before.interval_ms,before.reps,before.last_read_at,before.enabled,node.id);
+
   const buried=(before as any)._buried as Array<{id:string;dueAt:number;buriedAt:number}>|undefined;
   if(fsrs&&buried?.length)for(const entry of buried){
     const row=repository.query('SELECT due_at FROM review_cards WHERE node_id=?').get(entry.id);

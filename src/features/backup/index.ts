@@ -40,6 +40,7 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   };
   const enable = document.createElement('input'); enable.type = 'checkbox';
   const interval = document.createElement('input'); interval.type = 'number'; interval.min = '1'; interval.max = '720';
+
   const keepLast = document.createElement('input'); keepLast.type = 'number'; keepLast.min = '0'; keepLast.max = '3650';
   const apply = async (patch: Record<string, unknown>) => {
     try {

@@ -8,6 +8,7 @@ export type ReadingAction='read'|'later'|'soon'|'dismiss';
 
 export interface ReadingActionInput{
   node:Material;
+
   before:Row;
   action:ReadingAction;
   eventId:string;
@@ -29,6 +30,9 @@ export function applyReadingAction(context:PushContext,input:ReadingActionInput)
     .run(eventId,node.id,now,action,JSON.stringify(before),JSON.stringify(after));
   const tagsBefore=readSchedule(repository,node.id)!;
   repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='buried'").run(node.id);
+
+  repository.query('UPDATE review_cards SET buried_until=0 WHERE node_id=?').run(node.id);
+  repository.query('UPDATE reading_state SET buried_until=0 WHERE node_id=?').run(node.id);
   recordTagChange(repository,node.id,now,tagsBefore,readSchedule(repository,node.id)!);
 }
 

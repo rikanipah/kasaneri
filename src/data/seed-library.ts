@@ -4,6 +4,7 @@ import legacyTopics from './onboarding/legacy-v1.json';
 import {ONBOARDING_TOPICS} from './onboarding';
 
 const SEED_FLAG = 'seedLibraryV2';
+
 const LEGACY_SEED_FLAG = 'seedLibraryV1';
 
 const locale = ():Locale => (getLocale() === 'en' ? 'en' : 'zh-CN');
@@ -60,6 +61,7 @@ export function seedDefaultLibrary(repository:Repository, register:(id:string)=>
     refreshLegacySeed(repository);
     return true;
   }
+
   repository.setSetting(SEED_FLAG, true);
   return false;
 }

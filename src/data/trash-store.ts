@@ -8,6 +8,7 @@ import type {Repository} from './database';
 type TrashRepository=Pick<Repository,'trashDir'|'query'|'transaction'|'getNode'|'ensureDefaultFolder'|'move'|'setSetting'|'getSetting'>;
 
 type PromotedChildren={parentId:string|null;ids:string[];reviewEnabled:number|null;readingEnabled:number|null;
+
   destinations?:Record<string,string|null>};
 const promotionKey=(id:string)=>'trashPromotedChildren:'+id;
 
@@ -19,6 +20,7 @@ export class TrashStore {
     this.repository.query('UPDATE review_cards SET enabled=0 WHERE node_id=?').run(id);
     this.repository.query('UPDATE reading_state SET enabled=0 WHERE node_id=?').run(id);
   }
+
   private reenable(id:string,kind:string):void{
     if(kind==='cloze')this.repository.query('UPDATE review_cards SET enabled=1,revision=revision+1 WHERE node_id=?').run(id);
     else if(kind!=='folder')this.repository.query('UPDATE reading_state SET enabled=1,revision=revision+1 WHERE node_id=?').run(id);
@@ -46,6 +48,7 @@ export class TrashStore {
       const stamp=Date.now();
       if(mode==='single'&&node.kind==='folder'&&id==='folder:unfiled')throw Error(t('「默认」文件夹不能只删文件夹。'));
       if(mode==='single'){
+
         const rows=this.repository.query('SELECT id,kind FROM nodes WHERE parent_id=? AND deleted_at IS NULL ORDER BY position,id').all(id) as Array<{id:string;kind:string}>;
         const ids=rows.map(row=>String(row.id));
         const fallback=node.parentId===null&&rows.some(row=>row.kind!=='folder')?this.repository.ensureDefaultFolder():null;
@@ -72,6 +75,7 @@ export class TrashStore {
         SELECT id FROM tree`).all(id) as Array<{id:string}>;
       for(const item of descendants){const childId=String(item.id);this.softDelete(childId);this.recordTrash(childId,id,stamp);}
       this.softDelete(id);this.recordTrash(id,node.parentId,stamp);
+
       if(id==='folder:unfiled')this.repository.ensureDefaultFolder('');
       return {parentId:node.parentId,destinationId:node.kind==='folder'?null:node.parentId,children};
     });
@@ -122,6 +126,7 @@ export class TrashStore {
       WHERE t.restored_at IS NULL AND t.purged_at IS NULL AND n.deleted_at IS NOT NULL
       ORDER BY t.deleted_at DESC LIMIT ?`).all(t('未归类'),limit) as Array<Record<string,any>>;
   }
+
   private restoreBatch(rootId:string,now:string,at:number):string[]{
     const pending=this.repository.query(`SELECT node_id AS id FROM trash
       WHERE parent_id=? AND restored_at IS NULL AND purged_at IS NULL AND node_id<>?`).all(rootId,rootId) as Array<{id:string}>;
@@ -142,6 +147,7 @@ export class TrashStore {
       const row=this.repository.query('SELECT * FROM nodes WHERE id=?').get(id);
       const entry=this.get(id);
       const now=new Date().toISOString(),at=Date.now();
+
       if(id==='folder:unfiled'){
         const defaultId=this.repository.ensureDefaultFolder('');
         const snapshots=this.restoreBatch(id,now,at);
@@ -150,8 +156,10 @@ export class TrashStore {
         return {parentId:defaultId,title:String(folder?.title||t('默认')),snapshots};
       }
       if(!row||!row.deleted_at||!entry)throw Error(t('垃圾桶里没有这张卡片。'));
+
       const promotion=this.repository.getSetting(promotionKey(id)) as PromotedChildren|null;
       const snapshots=promotion?[]:this.restoreBatch(id,now,at);
+
       const parent=row.parent_id?this.repository.query('SELECT id,deleted_at FROM nodes WHERE id=?').get(String(row.parent_id)):null;
       const parentId=row.parent_id
         ?(parent&&!parent.deleted_at?String(row.parent_id):this.repository.ensureDefaultFolder())
@@ -177,16 +185,20 @@ export class TrashStore {
     const purged=this.repository.transaction(()=>{
       const row=this.repository.query('SELECT deleted_at FROM nodes WHERE id=?').get(id);
       if(!row?.deleted_at||!this.get(id))throw Error(t('垃圾桶里没有这张卡片。'));
+
       const targets=(this.repository.query(`WITH RECURSIVE tree(id,depth) AS (SELECT id,0 FROM nodes WHERE id=?
            UNION ALL SELECT n.id,depth+1 FROM nodes n JOIN tree t ON n.parent_id=t.id WHERE n.deleted_at IS NOT NULL)
          SELECT id FROM tree ORDER BY depth DESC`).all(id) as Array<{id:string}>).map(item=>String(item.id));
       const ids=JSON.stringify(targets),targetIds='SELECT value FROM json_each(?)';
+
       for(const table of ['review_log','reading_log','study_operations','review_cards','reading_state',
         'anki_review_log','creation_undo','node_tags','external_links']){
         this.repository.query(`DELETE FROM ${table} WHERE node_id IN (${targetIds})`).run(ids);
       }
       this.repository.query(`DELETE FROM deck_settings WHERE folder_id IN (${targetIds})`).run(ids);
+
       this.repository.query(`UPDATE nodes SET source_id=NULL WHERE source_id IN (${targetIds})`).run(ids);
+
       const hashes=new Set<string>();
       for(const target of targets){
         const row=this.repository.getNode(target,true);
@@ -204,6 +216,7 @@ export class TrashStore {
     });
     this.removeTrashFiles(purged);
   }
+
   private purgeOrphanAssets(hashes:Set<string>):void{
     if(!hashes.size)return;
     const assets=join(dirname(this.repository.trashDir),'assets');
@@ -221,6 +234,7 @@ export class TrashStore {
       WHERE n.deleted_at IS NOT NULL AND t.restored_at IS NULL AND t.purged_at IS NULL AND t.deleted_at<=?`).all(cutoff) as Array<{nodeId:string}>;
     let purged=0;
     for(const item of expired){try{this.purge(item.nodeId);purged++;}catch{}}
+
     this.pruneTrashFiles(cutoff);
     return {purged};
   }

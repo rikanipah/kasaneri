@@ -1,14 +1,17 @@
 import {t} from '../core/i18n';
 import {assembleFsrsPushQueue,assembleReadingPushQueue} from '../vendor/foliole/unifiedPushQueueAssembler';
 import {resolveInheritedPushQueuePriority} from '../vendor/foliole/unifiedPushQueueRules';
-import {dayStartMs} from '../core/study-day';
-import {scheduledIntervalDays,dailySlots,quotaChain,hasDailyQuota,type QuotaContext} from './quota';
+import {isReviewDeckId} from '../core/model';
+import {scheduledIntervalDays,dailySlots,quotaChain,hasDailyQuota,type QuotaContext,type DailySlots} from './quota';
 
 type Row=Record<string,any>;
 
 export interface QueueContext extends QuotaContext{
+
   blockedJson():string;
+
   card(row:Row):any;
+
   deckScheduler(folderId:string):{chrono:{difference(a:Date,b:Date):number};model:{forgettingCurve(card:any,elapsed:number):number}};
 }
 
@@ -17,10 +20,57 @@ export const inDeck=`n.folder_id IN(WITH RECURSIVE decks(id) AS(
   UNION ALL SELECT c.id FROM nodes c JOIN decks p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL
 ) SELECT id FROM decks)`;
 export const unlocked='n.id NOT IN(SELECT value FROM json_each(?))';
+
+export function unlockedFilter(blockedJson:string):{cte:string;clause:string;args:string[]}{
+  if(blockedJson==='[]')return {cte:'',clause:'1=1',args:[]};
+  return {
+    cte:'WITH blocked_ids(id) AS (SELECT value FROM json_each(?)) ',
+    clause:'NOT EXISTS(SELECT 1 FROM blocked_ids b WHERE b.id=n.id)',
+    args:[blockedJson],
+  };
+}
+
 export const readingEligible="n.kind<>'folder' AND n.deleted_at IS NULL AND n.push_ready=1 AND s.enabled=1 AND (n.kind<>'cloze' OR r.enabled=0)";
 export const readingReleaseAt='MAX(s.due_at,COALESCE(s.buried_until,0))';
 export const readingDue=readingEligible+' AND s.due_at<=? AND COALESCE(s.buried_until,0)<=?';
 export const deckScope=(folderId:string|null)=>folderId?{filter:`AND ${inDeck}`,args:[folderId]}:{filter:'',args:[]};
+
+export const inReviewDeck=`r.review_deck_id IN(WITH RECURSIVE decks(id) AS(
+  SELECT id FROM review_decks WHERE id=? AND deleted_at IS NULL
+  UNION ALL SELECT c.id FROM review_decks c JOIN decks p ON c.parent_id=p.id WHERE c.deleted_at IS NULL
+) SELECT id FROM decks)`;
+export const reviewDeckScope=(deckId:string|null)=>deckId?{filter:`AND ${inReviewDeck}`,args:[deckId]}:{filter:'',args:[]};
+
+export function studyScope(mode:'cards'|'reading',folderId:string|null){
+
+  return mode==='cards'&&(!folderId||isReviewDeckId(folderId))?reviewDeckScope(folderId):deckScope(folderId);
+}
+
+export function reviewQueueCounts(context:QuotaContext,blocked:string,learnAheadMs:number){
+  const now=context.now(),scope=studyScope('cards',context.active().folderId);
+  const lock=unlockedFilter(blocked);
+
+  const rows=context.repository.query(`${lock.cte}SELECT r.review_deck_id AS id,
+    SUM(CASE WHEN r.stage=0 AND r.due_at<=? THEN 1 ELSE 0 END) AS fresh,
+    SUM(CASE WHEN r.stage=2 AND r.due_at<=? THEN 1 ELSE 0 END) AS review,
+    SUM(CASE WHEN r.stage IN(1,3) AND COALESCE(r.day_learning,0)=0 AND r.due_at<=? THEN 1 ELSE 0 END) AS intradayLearning,
+    SUM(CASE WHEN r.stage IN(1,3) AND COALESCE(r.day_learning,0)=1 AND r.due_at<=? THEN 1 ELSE 0 END) AS dayLearning
+    FROM review_cards r JOIN nodes n ON n.id=r.node_id
+    WHERE n.kind='cloze' AND n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1
+      AND COALESCE(r.buried_until,0)<=? AND ${lock.clause} ${scope.filter}
+    GROUP BY r.review_deck_id`).all(...lock.args,now,now,now+learnAheadMs,now,now,...scope.args);
+  const direct=new Map<string,DailySlots>();
+  const dayLearningByDeck=new Map<string,number>();
+  let intradayLearning=0;
+  for(const row of rows){
+    const id=String(row.id);
+    direct.set(id,{new:Number(row.fresh),review:Number(row.review),reading:0});
+    intradayLearning+=Number(row.intradayLearning);
+    const dl=Number(row.dayLearning);
+    if(dl>0)dayLearningByDeck.set(id,dl);
+  }
+  return {direct,intradayLearning,dayLearningByDeck};
+}
 
 export function interleave<T>(review:T[],fresh:T[]):T[]{
   const result:T[]=[];
@@ -39,7 +89,7 @@ export function interleave<T>(review:T[],fresh:T[]):T[]{
 export function buildQueue(context:QueueContext):string[]{
   const {repository,settings,profiles}=context;
   const session=context.active(),now=context.now(),at=new Date(now),blocked=context.blockedJson();
-  const scope=deckScope(session.folderId),slots=dailySlots(context);
+  const scope=studyScope(session.mode,session.folderId),slots=dailySlots(context);
   const readingRows=session.mode==='cards'?[]:repository.query(`WITH RECURSIVE absolute_priority(id) AS (
     SELECT id FROM nodes WHERE priority=0 AND deleted_at IS NULL
     UNION ALL
@@ -48,33 +98,41 @@ export function buildQueue(context:QueueContext):string[]{
   )
     SELECT n.id,n.parent_id,n.folder_id,n.priority,s.due_at,s.interval_ms FROM reading_state s JOIN nodes n ON n.id=s.node_id
     LEFT JOIN review_cards r ON r.node_id=n.id
-    WHERE ${readingDue} AND ${unlocked} ${scope.filter}
-    ORDER BY n.id IN(SELECT id FROM absolute_priority) DESC,s.due_at,n.position,n.id`).iterate(now,now,blocked,...scope.args);
+    WHERE ${readingDue} ${scope.filter}
+    ORDER BY n.id IN(SELECT id FROM absolute_priority) DESC,s.due_at,n.position,n.id`).iterate(now,now,...scope.args);
   const reads:Row[]=[];
   for(const row of readingRows){
     if(!hasDailyQuota(context,String(row.folder_id),1,slots))continue;
     reads.push(row);
     if(reads.length===500)break;
   }
-  const cards=session.mode==='reading'?[]:repository.query(`SELECT n.id,n.parent_id,n.folder_id,n.created_at,r.stage,r.state,r.algorithm_version,r.day_learning,r.due_at FROM review_cards r JOIN nodes n ON n.id=r.node_id
+  const lock=unlockedFilter(blocked);
+  const cards=session.mode==='reading'?[]:repository.query(`${lock.cte}SELECT n.id,n.created_at,r.review_deck_id,r.stage,r.state,r.algorithm_version,r.day_learning,r.due_at,r.scheduled_days,r.difficulty,r.last_review_at,json_extract(r.state,'$.finalIntervalDays') AS final_interval_days,json_extract(r.state,'$.dueAt') AS state_due_at FROM review_cards r JOIN nodes n ON n.id=r.node_id
     WHERE n.kind='cloze' AND n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1
-      AND r.due_at<=? AND COALESCE(r.buried_until,0)<=? AND ${unlocked} ${scope.filter}
-    ORDER BY CASE WHEN r.stage IN(1,3) THEN 0 WHEN r.stage=2 THEN 1 ELSE 2 END,r.due_at,n.position,n.rowid`).iterate(now,now,blocked,...scope.args) as Iterable<Row>;
+      AND r.due_at<=? AND COALESCE(r.buried_until,0)<=? AND ${lock.clause} ${scope.filter}
+    ORDER BY CASE WHEN r.stage IN(1,3) THEN 0 WHEN r.stage=2 THEN 1 ELSE 2 END,r.due_at,n.position,n.rowid`).iterate(...lock.args,now,now,...scope.args) as Iterable<Row>;
   const limited:Row[]=[];
   if(session.mode==='cards'){
     for(const row of cards){
       if(row.stage===0||row.stage===2||Number(row.day_learning)===1){
         const kind=row.stage===0?'new':'review';
-        const chain=quotaChain(context,String(row.folder_id),slots);
+        const chain=quotaChain(context,String(row.review_deck_id),slots);
         if(chain.some(remaining=>remaining[kind]<=0))continue;
-        for(const remaining of chain)remaining[kind]--;
+        for(const remaining of chain){
+          remaining[kind]--;
+
+          if(kind==='review'&&!settings.newCardsIgnoreReviewLimit){
+            remaining.new=Math.min(remaining.new,remaining.review);
+          }
+        }
       }
       limited.push(row);
       if(limited.length===500)break;
     }
   }
-  const metadata=new Map<string,Row>([...reads,...limited].map(row=>[String(row.id),row]));
-  const missingParents=[...new Set([...reads,...limited]
+  const metadata=new Map<string,Row>(reads.map(row=>[String(row.id),row]));
+
+  const missingParents=[...new Set(reads
     .map(row=>row.parent_id?String(row.parent_id):null)
     .filter((id):id is string=>!!id&&!metadata.has(id)))];
   if(missingParents.length){
@@ -105,24 +163,35 @@ export function buildQueue(context:QueueContext):string[]{
     return assembleReadingPushQueue(reading,{priorityRatio:settings.priorityRatio,
       materialDispersion:settings.directoryDispersion===false?undefined:{now:at.toISOString(),readingInitialIntervalMs:settings.readingInitialDays*86400000}}).map(row=>row.id);
   }
+  const retrievabilityOf=new Map<string,number>();
+  const lastReviewOf=new Map<string,number>();
   const ordered=assembleFsrsPushQueue(limited.map(row=>{
-    const id=String(row.id),pathNodeIds=pathFrom(id).reverse().map(node=>String(node.id));
+    const id=String(row.id),deckId=String(row.review_deck_id);
+    const pathNodeIds:string[]=[];
+    for(let current:string|null=deckId;current;current=profiles.folders.get(current)?.parentId??null)pathNodeIds.unshift(current);
+    pathNodeIds.push(id);
     if(row.stage===0)return {id,pathNodeIds,priority:5 as const,retrievability:1};
     if(row.stage===1||row.stage===3)return {id,pathNodeIds,priority:5 as const,retrievability:-1};
-    const scheduler=context.deckScheduler(String(row.folder_id)),card=context.card(row);
+    const scheduler=context.deckScheduler(deckId),card=context.card(row);
+    if(card.lastReviewAt)lastReviewOf.set(id,card.lastReviewAt.getTime());
     const elapsed=card.lastReviewAt?scheduler.chrono.difference(card.lastReviewAt,at):0;
-    return {id,pathNodeIds,priority:5 as const,retrievability:scheduler.model.forgettingCurve(card,elapsed)};
+    const retrievability=scheduler.model.forgettingCurve(card,elapsed);
+    retrievabilityOf.set(id,retrievability);
+    return {id,pathNodeIds,priority:5 as const,retrievability};
   }),{priorityRatio:1,materialDispersion:settings.directoryDispersion===false?undefined:{}}).map(row=>row.id);
+
   const stages=new Map(limited.map(row=>[String(row.id),Number(row.stage)]));
   const dueAt=new Map(limited.map(row=>[String(row.id),Number(row.due_at)]));
   const groups:{learning:string[];review:string[];fresh:string[]}={learning:[],review:[],fresh:[]};
+
   const dayLearning=new Map(limited.map(row=>[String(row.id),Number(row.day_learning||0)]));
   const interdayIds:string[]=[];
-  for(const id of ordered){const stage=stages.get(id),due=dueAt.get(id)||0;
+  for(const id of ordered){const stage=stages.get(id);
     const interday=(stage===1||stage===3)&&dayLearning.get(id)===1;
     if(interday)interdayIds.push(id);
     (stage===0?groups.fresh:stage===2||interday?groups.review:groups.learning).push(id);}
-  const folders=new Map(limited.map(row=>[String(row.id),String(row.folder_id??'')]));
+
+  const folders=new Map(limited.map(row=>[String(row.id),String(row.review_deck_id??'')]));
   const dayIndex=Math.floor((now-Date.UTC(2020,0,1))/86400000);
   const stableHash=(value:string)=>{
     let hash=2166136261^dayIndex;
@@ -134,6 +203,7 @@ export function buildQueue(context:QueueContext):string[]{
     return parts.join('/');};
   const pathOf=(id:string)=>folderPath(folders.get(id)||'');
   const createdAt=new Map(limited.map(row=>[String(row.id),Number(row.created_at||0)]));
+
   const gather=settings.newCardGatherOrder||'position';
   if(gather==='deck'||gather==='deckThenRandom'){
     const base=(a:string,b:string)=>pathOf(a).localeCompare(pathOf(b));
@@ -141,26 +211,27 @@ export function buildQueue(context:QueueContext):string[]{
   }else if(gather==='lowest')groups.fresh.sort((a,b)=>(Number(createdAt.get(a))||0)-(Number(createdAt.get(b))||0)||(a<b?-1:1));
   else if(gather==='highest')groups.fresh.sort((a,b)=>-(Number(createdAt.get(a))||0)+(Number(createdAt.get(b))||0)||(a<b?-1:1));
   else if(gather==='random'||settings.newOrder==='random')groups.fresh.sort((a,b)=>stableHash(a)-stableHash(b));
+
   const intervalDays=new Map(limited.map(row=>{
-    try{const state=JSON.parse(String(row.state??'{}'));return [String(row.id),scheduledIntervalDays(state,Number(row.due_at),settings.dayStartHour)];}
-    catch{return [String(row.id),0];}
+    const lastAt=row.last_review_at===null||row.last_review_at===undefined?undefined:new Date(Number(row.last_review_at)).toISOString();
+    const finalDays=row.final_interval_days===null||row.final_interval_days===undefined?undefined:Number(row.final_interval_days);
+    return [String(row.id),scheduledIntervalDays({
+      finalIntervalDays:finalDays,
+      dueAt:row.state_due_at?String(row.state_due_at):undefined,
+      scheduledDays:Number(row.scheduled_days||0),
+      state:Number(row.stage),
+      dayLearning:Number(row.day_learning||0),
+      lastReviewAt:lastAt,
+    },Number(row.due_at),settings.dayStartHour)];
   }));
   const relativeOverdue=(id:string)=>{
-    const days=intervalDays.get(id)||0,last=dueAt.get(id)||0;
+    const days=intervalDays.get(id)||0;
     if(days<=0)return Number.POSITIVE_INFINITY;
-    return (now-last)/Math.max(1,days*86400000);
+    const last=lastReviewOf.get(id);
+    const elapsed=last!==undefined?Math.max(0,(now-last)/86400000):((now-(dueAt.get(id)||0))/86400000+days);
+    return elapsed/days;
   };
-  const easeOf=new Map(limited.map(row=>{
-    try{const state=JSON.parse(String(row.state??'{}'));return [String(row.id),Number(state.difficulty??state.ease??0)];}
-    catch{return [String(row.id),0];}
-  }));
-  const retrievabilityOf=new Map(limited.map(row=>{
-    try{const state=JSON.parse(String(row.state??'{}')),s=Number(state.stability??0),last=Number(dueAt.get(String(row.id))||0);
-      if(!s||!last)return [String(row.id),0];
-      const days=Math.max(0,(now-last)/86400000);
-      return [String(row.id),Math.pow(1+days/s,state.decay?Number(state.decay):-0.5)];
-    }catch{return [String(row.id),0];}
-  }));
+  const easeOf=new Map(limited.map(row=>[String(row.id),Number(row.difficulty??0)]));
   const tie=(a:string,b:string)=>stableHash(a)-stableHash(b);
   switch(settings.reviewOrder){
     case 'relative':groups.review.sort((a,b)=>relativeOverdue(b)-relativeOverdue(a)||tie(a,b));break;
@@ -180,11 +251,11 @@ export function buildQueue(context:QueueContext):string[]{
   }
   if(interdayIds.length){
     const mix=settings.interdayLearningMix||'mixed';
-    if(mix!=='mixed'){
-      const interdaySet=new Set(interdayIds);
-      const reviews=groups.review.filter(id=>!interdaySet.has(id));
-      groups.review=mix==='before'?[...interdayIds,...reviews]:[...reviews,...interdayIds];
-    }
+    const interdaySet=new Set(interdayIds);
+    const reviews=groups.review.filter(id=>!interdaySet.has(id));
+    if(mix==='before')groups.review=[...interdayIds,...reviews];
+    else if(mix==='after')groups.review=[...reviews,...interdayIds];
+    else groups.review=interleave(reviews,interdayIds);
   }
   const order=settings.newReviewOrder||'mixed';
   if(order==='newFirst')return [...groups.learning,...groups.fresh,...groups.review];

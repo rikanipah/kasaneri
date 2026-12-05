@@ -7,8 +7,9 @@ import { highlightOfKind, makeAnchor } from '../../content/anchors';
 import type { AttachmentDocument, CardDocuments } from '../../core/attachment-document';
 import { projectStoredDocuments, readDocuments, storeDocuments, type StoredDocuments } from '../../content/document';
 import { AnchorRepository } from './anchor-repo';
-import { recordMemoryEvent } from '../../sync/memory-ops';
+import { latestZoneMembership } from '../../sync/memory-ops';
 import type { Anchor, ChildrenPage, CreateInput, DirectedHighlightInput, HighlightPasteInput, HighlightPasteResult, HighlightPasteUndo, Material, NodeInput, SaveInput, TreeNode } from '../../core/model';
+import { DEFAULT_SYSTEM_FOLDER_ID } from '../../core/model';
 import type { SqlCore } from '../connection';
 
 export const nodeColumns = `n.id, n.parent_id AS parentId, n.folder_id AS folderId,n.priority,n.source_id AS sourceId, n.kind, n.title, n.position, n.metadata`;
@@ -32,6 +33,7 @@ const pushReadySql="CASE WHEN trim(?)!='' OR trim(?)!='' THEN 1 ELSE 0 END";
 export class NodeRepository {
   private readonly anchorRepo: AnchorRepository;
   constructor(private readonly sql: SqlCore) {
+
     this.anchorRepo = new AnchorRepository({
       sql: this.sql,
       getNode: id => this.getNode(id),
@@ -49,7 +51,7 @@ export class NodeRepository {
   setDirectedHighlight(input: DirectedHighlightInput) {
     return this.anchorRepo.setDirectedHighlight(input);
   }
-  removeHighlight(input: { id: string; sourceId?: string }) {
+  removeHighlight(input: { id: string; sourceId?: string; prerequisite?:true }) {
     return this.anchorRepo.removeHighlight(input);
   }
   pasteHighlight(input: HighlightPasteInput): HighlightPasteResult {
@@ -67,10 +69,12 @@ export class NodeRepository {
       body.content,body.answer,body.content_objects,body.answer_objects,node.anchor ? JSON.stringify(node.anchor) : null,node.position,
       JSON.stringify(node.metadata || {}),now,now,node.folderId||null,node.priority??null,
       studyReady(node.kind,node.content,node.answer),node.content.trim()||node.answer.trim()?1:0);
+    if(node.kind==='material')this.ensureSystemCard(node.id);
   }
 
   ensureDefaultFolder(exclude?:string):string {
     const id=exclude==='folder:unfiled'?'folder:recovered':'folder:unfiled';
+
     const stored=this.sql.getSetting('studySettings') as {defaultFolderName?:string}|null;
     const title=id==='folder:unfiled'?(String(stored?.defaultFolderName||t('默认')).trim()||t('默认')):t('保留的卡片');
     const position=id==='folder:unfiled'?-999999:0;
@@ -163,6 +167,7 @@ export class NodeRepository {
         content_objects:row.content_objects==='[]'?legacy.content_objects:row.content_objects,
         answer_objects:row.answer_objects==='[]'?legacy.answer_objects:row.answer_objects,
       };
+
       if(stored.content!==row.content||stored.answer!==row.answer||
         stored.content_objects!==row.content_objects||stored.answer_objects!==row.answer_objects){
         this.sql.query('UPDATE nodes SET content=?,answer=?,content_objects=?,answer_objects=? WHERE id=?')
@@ -185,13 +190,6 @@ export class NodeRepository {
     return rows;
   }
 
-
-
-
-
-
-
-
   save(input: SaveInput): {revision:number} {
     return this.sql.transaction(()=>{
       if(typeof input.content!=='string'||typeof input.answer!=='string')throw Error(t('无效正文。'));
@@ -204,7 +202,9 @@ export class NodeRepository {
         .run(body.content,body.answer,body.content_objects,body.answer_objects,new Date().toISOString(),studyReady('cloze',content,answer),studyReady('topic',content,answer),
           content,answer,input.id,input.revision);
       if(!result.changes) throw Error(t('这篇卡片已在其他位置修改。当前编辑仍在窗口里，请复制内容后重新打开。'));
+
       const applied=previous&&input.anchors?.length?this.anchorRepo.applyAnchorRanges(previous,content,answer,input.anchors):new Set<string>();
+
       if(previous)this.anchorRepo.remapChildAnchors(input.id,previous.content,content,previous.answer,answer,applied);
       return {revision:input.revision+1};
     });
@@ -226,6 +226,7 @@ export class NodeRepository {
     if(!changed.changes)throw Error(t('卡片已变更，请重新检查同步版本。'));
     const folderId=node.folderId??null;
     if(current.kind!=='folder'&&current.folderId!==folderId)this.updateBranchFolder(node.id,folderId);
+
     if(current.kind!=='folder'){
       const stored=projectStoredDocuments(body);
       this.anchorRepo.remapChildAnchors(node.id,current.content,stored.content,current.answer,stored.answer);
@@ -233,11 +234,20 @@ export class NodeRepository {
     if(current.kind!==node.kind){
       this.resetStudyForKindChange(node.id);
       this.sql.setSetting('studySeededV3',false);
-    }
+    }else if(node.kind==='material')this.ensureSystemCard(node.id);
     if(restore)this.sql.query('UPDATE trash SET restored_at=? WHERE node_id=? AND purged_at IS NULL').run(Date.now(),node.id);
   }
 
+  private ensureSystemCard(id:string):void {
+    if(this.sql.query('SELECT 1 FROM system_cards WHERE node_id=?').get(id))return;
+    const membership=latestZoneMembership(this.sql,'system_card',id);
+    this.sql.query(`INSERT OR IGNORE INTO system_cards(node_id,folder_id,position,updated_at)
+      SELECT id,?,COALESCE(?,position),? FROM nodes WHERE id=? AND kind='material' AND deleted_at IS NULL`)
+      .run(membership?.containerId??DEFAULT_SYSTEM_FOLDER_ID,membership?.position??null,Date.now(),id);
+  }
+
   resetStudyForKindChange(id:string):void {
+    this.ensureSystemCard(id);
     this.sql.query('UPDATE review_cards SET enabled=0,revision=revision+1 WHERE node_id=?').run(id);
     this.sql.query('UPDATE reading_state SET enabled=1,revision=revision+1 WHERE node_id=?').run(id);
   }
@@ -260,6 +270,7 @@ export class NodeRepository {
       let content='',answer='',anchor:Anchor|null=null,sourceId:string|null=null;
       const excerpt = input.kind==='material' || input.kind==='cloze' || input.kind==='topic';
       if(excerpt && input.from !== undefined && input.to !== undefined && input.to>input.from) {
+
         const origin=input.sourceId?this.getNode(input.sourceId):parent;
         if(!origin || origin.kind==='folder' || origin.revision!==input.revision) throw Error(t('来源正文已改变，请重新选择。'));
         const section=input.section || 'question';
@@ -270,12 +281,15 @@ export class NodeRepository {
         if(!selected.trim())throw Error(t('选区为空。'));
         anchor={...makeAnchor(source,from,to,origin.kind==='cloze'||section==='answer'?section:undefined),
           highlight:highlightOfKind(input.kind)};
-        if(origin.kind!=='cloze'||input.prerequisite)sourceId=origin.id;
+        if(origin.kind!=='cloze'||section==='answer'||input.prerequisite)sourceId=origin.id;
         else anchor=null;
+
         content=selected;
       }
+
       if(input.content!==undefined)content=input.content;
       if(input.answer!==undefined)answer=input.answer;
+
       const plain=content.replace(/!\[[^\]]*\]\([^)]*\)/g,' ').replace(/\[[^\]]*asset:[^\]]*\]/g,' ');
       const fromText=titleFrom(plain);
       const fallback=input.kind==='material'?t('未命名提取'):input.kind==='cloze'?t('未命名检测卡'):t('未命名主题');
@@ -310,6 +324,7 @@ export class NodeRepository {
   move(id:string,parentId:string|null,restore?:{expectedParentId:string|null},peerId?:string,allowCardParent=false):void {
     this.sql.transaction(()=>{
       const node=this.getNode(id),target=parentId?this.getNode(parentId):null;
+
       if(!node||(!target&&parentId))throw Error(t('目标位置不存在。'));
       if(restore&&node.parentId!==restore.expectedParentId)throw Error(t('卡片位置已变化，无法撤销这次移动。'));
       const peer=peerId?this.getNode(peerId):null;

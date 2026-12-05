@@ -36,14 +36,16 @@ export class EventIdSet {
     const joined='['+this.ids.map(id=>JSON.stringify(id)).join(',')+']';
     this.body=Buffer.from(joined);
     this.len=this.body.length;
+
     const offsets=new Uint32Array(this.ids.length+1);
     let at=1;
     for(let i=0;i<this.ids.length;i++){
       offsets[i]=at;
-      at+=JSON.stringify(this.ids[i]).length+1;
+      at+=Buffer.byteLength(JSON.stringify(this.ids[i]))+1;
     }
     offsets[this.ids.length]=this.len-1;
     this.offsets=offsets;
+    this.cached=undefined;
     this.dirty=false;
   }
 
@@ -76,6 +78,22 @@ export class EventIdSet {
 
   private insertAt(at:number,id:string):void{
     const piece=Buffer.from(JSON.stringify(id));
+
+    if(this.ids.length===1){
+      const off=1,span=piece.length;
+      if(this.len+span>this.body.length){
+        const grown=Buffer.alloc(Math.max(this.body.length*2,this.len+span));
+        this.body.copy(grown,0,0,this.len);
+        this.body=grown;
+      }
+      this.body.copyWithin(off+span,off,this.len);
+      piece.copy(this.body,off);
+      this.len+=span;
+      const offsets=new Uint32Array(2);
+      offsets[0]=off;offsets[1]=this.len-1;
+      this.offsets=offsets;
+      return;
+    }
     const last=at===this.ids.length-1;
     const span=piece.length+1;
     const off=this.offsets[at];
@@ -125,6 +143,7 @@ export class EventIdSet {
 }
 
 export function eventIndexReply(ids:string[],knownDigest:unknown,requestBuckets=false){
+
   const reply=typeof knownDigest==='string'?eventIndexDigestReply(eventIdsDigest(ids),knownDigest,requestBuckets):null;
   return reply??{ids,scheduleChoices:2};
 }
@@ -138,12 +157,12 @@ export function eventIndexDigestReply(digest:string,knownDigest:string,requestBu
 export type EventIndexListing={ids:readonly string[];retiredIds?:readonly string[]};
 type EventIndexResponse=Partial<EventIndexListing>&{unchanged?:boolean;digest?:string};
 
-export function eventIndexDifference(ours:readonly string[],digest:string,reply:EventIndexResponse,retired:readonly string[]=[]){
+export function eventIndexDifference(ours:readonly string[],digest:string,reply:EventIndexResponse,retired:readonly string[]=[],allowDiscarded=false){
   if(reply.unchanged===true&&reply.digest===digest)return {toFetch:[],toSend:[]};
   if(!Array.isArray(reply.ids)||!reply.ids.every(id=>typeof id==='string'))throw Error('Invalid event index response');
   const peer=new Set(reply.ids),local=new Set(ours);
   if(reply.retiredIds!==undefined&&(!Array.isArray(reply.retiredIds)||
-     !reply.retiredIds.every(id=>typeof id==='string'&&id.startsWith('memory:')&&peer.has(id))))
+     !reply.retiredIds.every(id=>typeof id==='string'&&(id.startsWith('memory:')||(allowDiscarded&&/^[\w:-]{8,80}$/.test(id)))&&peer.has(id))))
     throw Error('Invalid event index response');
   const peerRetired=new Set(reply.retiredIds),localRetired=new Set(retired);
   return {
@@ -174,13 +193,14 @@ export function eventBucketReply(ids:readonly string[],known:unknown,retiredIds?
   const changedBuckets=eventBucketDigests(ids).flatMap((digest,index)=>digest===known[index]?[]:[index]);
   if(!changedBuckets.length)return {changedBuckets,ids:[],scheduleChoices:2};
   const changed=new Set(changedBuckets);
+
   const inChangedBucket=(id:string)=>changed.has(eventBucket(id));
   const retired=retiredIds?.filter(inChangedBucket);
   return {changedBuckets,ids:ids.filter(inChangedBucket),scheduleChoices:2,...(retired?.length?{retiredIds:retired}:{})};
 }
 
-export function eventBucketDifference(ours:readonly string[],reply:EventIndexResponse&{changedBuckets?:unknown},retired:readonly string[]=[]){
-  if(reply.changedBuckets===undefined)return eventIndexDifference(ours,'',{ids:reply.ids,retiredIds:reply.retiredIds},retired);
+export function eventBucketDifference(ours:readonly string[],reply:EventIndexResponse&{changedBuckets?:unknown},retired:readonly string[]=[],allowDiscarded=false){
+  if(reply.changedBuckets===undefined)return eventIndexDifference(ours,'',{ids:reply.ids,retiredIds:reply.retiredIds},retired,allowDiscarded);
   const buckets=reply.changedBuckets;
   if(!Array.isArray(buckets)||buckets.length>EVENT_BUCKETS||
      !buckets.every(bucket=>Number.isInteger(bucket)&&bucket>=0&&bucket<EVENT_BUCKETS))
@@ -189,5 +209,5 @@ export function eventBucketDifference(ours:readonly string[],reply:EventIndexRes
   if(changed.size!==buckets.length||!Array.isArray(reply.ids)||
      !reply.ids.every(id=>typeof id==='string'&&changed.has(eventBucket(id))))
     throw Error('Invalid event index response');
-  return eventIndexDifference(changed.size?ours.filter(id=>changed.has(eventBucket(id))):[],'',{ids:reply.ids,retiredIds:reply.retiredIds},retired);
+  return eventIndexDifference(changed.size?ours.filter(id=>changed.has(eventBucket(id))):[],'',{ids:reply.ids,retiredIds:reply.retiredIds},retired,allowDiscarded);
 }

@@ -2,6 +2,7 @@ import {storedScheduleConflicts,rememberScheduleConflict,archiveScheduleConflict
 import {parentPort,workerData} from 'node:worker_threads';
 import { DEFAULT_LOCALE, parseLocale, setLocale, t } from '../core/i18n';
 import { splitTags } from '../core/tags';
+import {isReviewDeckId} from '../core/model';
 import {join} from 'node:path';
 import {Repository} from './database';
 import {readAssetTrashId,readAssetTrashLimit,validateAssetTrashEmpty} from './asset-trash-contracts';
@@ -26,49 +27,25 @@ import {applySyncOps,createEventIndexReader,collectSyncOps,replayPendingSyncOps}
 import {ContentJournal} from '../sync/content-journal';
 import {ContentAssets} from '../sync/content-assets';
 import {collectMemoryGarbage} from '../sync/memory-ops';
-import {validateSchedule} from '../sync/study-changes';
-import type {StudyActions} from '../study/contracts';
 import {readRemoval,readRetentionDays,readTrashId} from './trash-contracts';
 import {readSettingRead,readSettingWrite,readSyncSettingsSave} from './setting-contracts';
 import {readImportAnkiExport,readImportAsset} from './import-contracts';
-import {readSyncArchiveConflict,readSyncChooseContent,readSyncContentCursor,readSyncDiscardContent,readSyncRememberConflict,readSyncResolveConflict,readSyncSettingsResolve} from './sync-conflict-contracts';
+import {readSyncArchiveConflict,readSyncContentCursor,readSyncRememberConflict,readSyncResolveConflict,readSyncSettingsResolve} from './sync-conflict-contracts';
 import {writeDirectoryMove} from './directory-moves';
-import {readMemoryChild,readMemoryDrop,readMemoryUndo,readRelatedCard,readRelationUndo,relationId,relationKey} from './relation-contracts';
+import {readHighlightMemoryRelation,readRelatedCard,relationId,relationKey} from './relation-contracts';
 import {applySyncDecisions,collectSyncDecisions,conflictResolutionKey,isConflictFile,isObsoleteConflict,resolveSyncConflict,syncDecisionFor,syncDecisionDispute} from '../sync/resolve-conflict';
+import type {StudyActions} from '../study/contracts';
+import {invalidStudyRequest,validStudyId,studyRecord,validPrerequisiteMode,zoneKind,zoneId,zonePage,zonePlacement,validSessionMode,validStudyRevision,validateStudySubmission,validateStudyChange} from './worker-validate';
+import {handleAddMemoryChild,handleAddMemoryPrerequisites,handleMemoryTree,handleRelateMemoryCards,handleRemoveCurrentCardRelations,handleRestoreCardRelations,handleRestoreMemoryEdges} from './worker-relations';
+import {handleSyncChooseContent,handleSyncContentApply,handleSyncContentList,handleSyncDiscardContent,handleSyncPendingCounts,handleSyncResolveStructure} from './worker-sync';
 const port=parentPort!;
 setLocale(parseLocale(workerData.locale)??DEFAULT_LOCALE);
 let repository:Repository,study:StudyService,catalog:CardCatalog,directory:DirectoryProjection,relations:CardRelations;
 let eventIndex:ReturnType<typeof createEventIndexReader>;
 let journal:ContentJournal|undefined;
 let assets:ContentAssets|undefined;
-function invalidStudyRequest():never{throw Error(t('无效请求。'));}
-function validStudyId(value:unknown):value is string{return typeof value==='string'&&!!value.trim();}
-function studyRecord(value:unknown):value is Record<string,unknown>{
-  return value!==null&&typeof value==='object'&&!Array.isArray(value)&&Object.getPrototypeOf(value)===Object.prototype;
-}
-function validPrerequisiteMode(value:unknown):value is StudyActions['setPrerequisite']['input']['mode']{
-  return value===null||value==='require'||value==='ignore';
-}
-function validStudyRevision(value:unknown):value is number{
-  return typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
-}
-function validateStudySubmission(value:unknown):asserts value is StudyActions['pauseCard']['input']{
-  const input=value as Partial<StudyActions['pauseCard']['input']>|null;
-  if(!validStudyId(input?.sessionId)||!validStudyId(input?.token)||!validStudyRevision(input?.revision))invalidStudyRequest();
-}
-function validateStudyChange(value:unknown):StudyActions['undoBuryCard']['input']['change']{
-  const change=value as Partial<StudyActions['undoBuryCard']['input']['change']>|null;
-  if(!validStudyId(change?.id))invalidStudyRequest();
-  return {id:change.id,before:validateSchedule(change.before),after:validateSchedule(change.after)};
-}
-function addPrerequisiteParent(parentId:string,childId:string):boolean{
-  if(parentId===childId)throw Error(t('请选择另一张检测卡片。'));
-  const parent=repository.getNode(parentId),child=repository.getNode(childId);
-  if(!parent||parent.kind==='folder'||!child||child.kind==='folder')throw Error(t('卡片不存在。'));
-  relations.addMemoryChild(parentId,childId);
-  study.setPrerequisite({id:childId,prerequisiteId:parentId,mode:'require',expected:null});
-  return true;
-}
+const relationDeps=()=>({repository,relations,study});
+const syncDeps=()=>({repository,directory,study,contentJournal});
 function contentJournal():ContentJournal{
   if(workerData.contentSync!==true)throw Error(t('卡片内容同步未启用。'));
   return journal??=new ContentJournal(repository);
@@ -78,29 +55,82 @@ function contentAssets():ContentAssets{
   return assets??=new ContentAssets(repository);
 }
 const ready=(async()=>{
+
   const libraryDir=workerData.libraryDir||workerData.dataDir;
   repository=new Repository(libraryDir,String(workerData.trashDir||join(libraryDir,'..','trash')));
+
  repository.ensureDefaultFolder();
   if(!repository.getSetting('importComplete')&&workerData.sourceVault&&existsSync(workerData.sourceVault))importVault(repository,workerData.sourceVault);
   study=await StudyService.create(repository);catalog=new CardCatalog(repository);directory=new DirectoryProjection(repository);
   eventIndex=createEventIndexReader(repository);
+
   seedDefaultLibrary(repository,id=>study.register(id));
   relations=new CardRelations(repository);port.postMessage({ready:true,info:repository.info()});
 })();
 void ready.catch(error=>port.postMessage({fatal:error instanceof Error?error.message:String(error)}));
-port.on('message',async({id,action,payload})=>{
+const requiredRequestPayload=new Set([
+  'directoryPath','get','path','anchors','cardRelations','memoryTree','searchRelatedCards',
+  'searchPrerequisites','memoryEdges','search','cardTags','leechCount','asset','preview',
+]);
+port.on('message',async message=>{
+  const {id,action,payload}=message??{};
   try{
     await ready;let result:unknown;
+    if(requiredRequestPayload.has(action)&&(!payload||typeof payload!=='object'||Array.isArray(payload)))throw Error(t('无效请求。'));
     switch(action){
       case 'info':result=repository.info();break;
       case 'children':result=directory.children(payload||{});break;
       case 'directoryBranches':result=directory.branches(payload?.types);break;
       case 'directoryPath':result=directory.path(payload.id,payload.types);break;
+      case 'zoneContainers':result=repository.zones.listContainers(zoneKind(payload?.zone));break;
+      case 'zoneChildren':{
+        const zone=zoneKind(payload?.zone);
+        const {cursor,limit}=zonePage(payload.cursor,payload.limit);
+        result=repository.zones.children(zone,payload.parentId==null?null:zoneId(payload.parentId),cursor,limit);
+        break;
+      }
+      case 'zoneBranches':result=repository.zones.branches(zoneKind(payload?.zone));break;
+      case 'zonePath':result=repository.zones.path(zoneKind(payload?.zone),zoneId(payload.id));break;
+      case 'zoneCreateContainer':
+        result=repository.zones.createContainer(zoneKind(payload?.zone),payload.title,payload.parentId==null?null:zoneId(payload.parentId));
+        if(payload.zone==='review')await study.hierarchyChanged();
+        break;
+      case 'zoneRenameContainer':
+        result=repository.zones.renameContainer(zoneKind(payload?.zone),zoneId(payload.id),payload.title);
+        if(payload.zone==='review')await study.hierarchyChanged();
+        break;
+      case 'zoneMoveContainer':
+        result=repository.zones.moveContainer(zoneKind(payload?.zone),zoneId(payload.id),payload.parentId==null?null:zoneId(payload.parentId),
+          ...zonePlacement(payload.peerId,payload.after));
+        if(payload.zone==='review')await study.hierarchyChanged();
+        break;
+      case 'zoneRemoveContainer':
+        result=repository.zones.removeContainer(zoneKind(payload?.zone),zoneId(payload.id),payload.onlyIfEmpty===true);
+        if(payload.zone==='review')await study.hierarchyChanged();
+        break;
+      case 'zoneRestoreContainer':
+        repository.zones.restoreContainer(zoneKind(payload?.zone),payload?.snapshot);
+        if(payload.zone==='review')await study.hierarchyChanged();
+        break;
+      case 'zoneMoveCards':{
+        const zone=zoneKind(payload?.zone);
+        if(!Array.isArray(payload.cardIds))throw Error(t('无效请求。'));
+        result=repository.zones.moveCards(zone,payload.cardIds.map(zoneId),zoneId(payload.containerId),...zonePlacement(payload.peerId,payload.after));
+        if(zone==='review')study.invalidateReviewQueue();
+        break;
+      }
+      case 'systemFolderCounts':result=repository.zones.systemFolderCounts();break;
       case 'folders':result=repository.folders();break;
       case 'get':result=repository.getNode(payload.id);break;
+      case 'removalRoots':{
+        if(!Array.isArray(payload?.ids)||payload.ids.length>10000||!payload.ids.every(validStudyId))throw Error(t('无效请求。'));
+        result=directory.removalRoots(payload.ids);
+        break;
+      }
       case 'openCard':{
         const openId=String(payload?.id||'');
         const opened=repository.getNodeForEditor(openId);
+
         if(opened&&payload?.light===true){result={note:opened,anchors:[],highlights:null,cardSplit:null,flags:null};break;}
         result=opened?{
           note:opened,
@@ -113,8 +143,20 @@ port.on('message',async({id,action,payload})=>{
       }
       case 'path':result=repository.path(payload.id);break;
       case 'anchors':result=repository.anchors(payload.id);break;
+
       case 'setAnchor':result=repository.setAnchor(readAnchorSet(payload));break;
-      case 'setDirectedHighlight':result=repository.setDirectedHighlight(readDirectedHighlight(payload));break;
+
+      case 'setDirectedHighlight':{
+        const input=readDirectedHighlight(payload);
+        result=repository.transaction(()=>{
+          if(input.prerequisite==='parent'||input.prerequisite==='child')
+            relations.addPrerequisite(input.sourceId,input.targetId,input.prerequisite);
+          return repository.setDirectedHighlight(input);
+        });
+        if(input.prerequisite)study.invalidate();
+        break;
+      }
+
       case 'removeHighlight':result=repository.removeHighlight(readHighlightRemoval(payload));break;
       case 'pasteHighlight':{
         const input=readHighlightMove(payload),pasted=repository.pasteHighlight(input);
@@ -171,8 +213,7 @@ port.on('message',async({id,action,payload})=>{
             repository.move(wrapId,created.node.id,undefined,undefined,true);
           }
           study.register(created.node.id);
-          if(prerequisite==='child'&&createInput?.sourceId)relations.addMemoryChild(createInput.sourceId,created.node.id,true);
-          if(prerequisite==='parent'&&createInput?.sourceId)addPrerequisiteParent(created.node.id,createInput.sourceId);
+          if(prerequisite&&createInput?.sourceId)relations.addPrerequisite(createInput.sourceId,created.node.id,prerequisite);
           repository.setSetting('studySeededV3',true);
           return created;
         });
@@ -184,7 +225,7 @@ port.on('message',async({id,action,payload})=>{
       }
       case 'convertHighlight':result=relations.convertHighlight(readHighlightConversion(payload));if(result)study.invalidate();break;
       case 'cardRelations':result=relations.list(payload.id);break;
-      case 'memoryTree':result=relations.tree(payload.id);break;
+      case 'memoryTree':result=handleMemoryTree(relationDeps(),payload);break;
       case 'searchRelatedCards':result=relations.search(payload.id,payload.query,false,payload.scope);break;
       case 'searchPrerequisites':result=relations.search(payload.id,payload.query,false);break;
       case 'setPrerequisite':{
@@ -194,24 +235,16 @@ port.on('message',async({id,action,payload})=>{
       }
       case 'addRelatedCard':{
         const input=readRelatedCard(payload);
-        result=repository.transaction(()=>{
-          let memory=false;
-          if(input.relation==='parent')memory=relations.addMemoryChild(input.targetId,input.id);
-          if(input.relation==='child')memory=relations.addMemoryChild(input.id,input.targetId);
-          const related=relations.addRelated(input.id,input.targetId);
-          return memory||related;
-        });
+        result=relations.addRelated(input.id,input.targetId,input.relation);
+        break;
+      }
+      case 'addMemoryChild':result=handleAddMemoryChild(relationDeps(),payload);break;
+      case 'addHighlightMemoryRelation':{
+        result=relations.addHighlightMemoryRelation(readHighlightMemoryRelation(payload));
         if(result)study.invalidate();
         break;
       }
-      case 'addMemoryChild':{
-        const input=readMemoryChild(payload);
-        result=input.requireParentPrerequisite===true
-          ?repository.transaction(()=>addPrerequisiteParent(input.id,input.targetId))
-          :relations.addMemoryChild(input.id,input.targetId,input.requirePrerequisite===true);
-        if(result)study.invalidate();
-        break;
-      }
+      case 'addMemoryPrerequisites':result=handleAddMemoryPrerequisites(relationDeps(),payload);break;
       case 'moveMemoryChild':{
         const moved=relations.moveMemoryChild(relationId(payload?.id),relationId(payload?.parentId));
         result=moved;
@@ -220,37 +253,11 @@ port.on('message',async({id,action,payload})=>{
       }
       case 'dropMemoryChild':result=relations.dropMemoryChild(relationId(payload?.draggedId),relationId(payload?.targetId));study.invalidate();break;
       case 'dropMemoryParent':result=relations.dropMemoryParent(relationId(payload?.draggedId),relationId(payload?.targetId));study.invalidate();break;
-      case 'relateMemoryCards':{
-        const input=readMemoryDrop(payload);
-        const changes=repository.transaction(()=>input.ids.flatMap(id=>{
-          if(id===input.targetId||input.zone==='sibling'&&id===input.parentId)return [];
-          const move=input.zone==='sibling'?relations.moveMemoryChild(id,input.parentId)
-            :input.zone==='child'?relations.dropMemoryChild(id,input.targetId)
-            :relations.dropMemoryParent(id,input.targetId);
-          return move.changed?[{before:move.before,after:move.after}]:[];
-        }));
-        result=changes;
-        if(changes.length)study.invalidate();
-        break;
-      }
-      case 'restoreMemoryEdges':{
-        const changes=readMemoryUndo(payload);
-        result=repository.transaction(()=>{
-          let restored=false;
-          for(const {before,after} of changes.reverse())restored=relations.restoreMemoryEdges(before,after)||restored;
-          return restored;
-        });
-        if(result)study.invalidate();
-        break;
-      }
+      case 'relateMemoryCards':result=handleRelateMemoryCards(relationDeps(),payload);break;
+      case 'restoreMemoryEdges':result=handleRestoreMemoryEdges(relationDeps(),payload);break;
       case 'memoryEdges':result=relations.memoryEdges(payload.ids||[]);break;
-      case 'removeCurrentCardRelations':result=relations.removeCurrent(relationId(payload?.id));study.invalidate();break;
-      case 'restoreCardRelations':{
-        const {removed,promoted}=readRelationUndo(payload);
-        result=relations.restore(removed,promoted);
-        if(result)study.invalidate();
-        break;
-      }
+      case 'removeCurrentCardRelations':result=handleRemoveCurrentCardRelations(relationDeps(),payload);break;
+      case 'restoreCardRelations':result=handleRestoreCardRelations(relationDeps(),payload);break;
       case 'removeAllCardRelations':result=relations.removeAll(relationId(payload?.id));if(result)study.invalidate();break;
       case 'removeCardRelation':{
         const edge=relationKey(payload?.relation);
@@ -258,13 +265,23 @@ port.on('message',async({id,action,payload})=>{
         if(result&&edge.kind==='memory')study.invalidate();
         break;
       }
-      case 'rename':{const input=readRenameRequest(payload);result=repository.rename(input.id,input.title);break;}
+      case 'rename':{
+        const input=readRenameRequest(payload);
+        const folder=repository.getNode(input.id)?.kind==='folder';
+        result=repository.rename(input.id,input.title);
+
+        if(folder){directory.invalidate();await study.hierarchyChanged();}
+        else study.invalidate();
+        break;
+      }
       case 'move':
       case 'restoreMove':
       case 'moveCards':
       case 'restoreMovedCards':
       case 'moveAsParent':
-      case 'restoreParentMove':{
+      case 'restoreParentMove':
+      case 'placeDirectCards':
+      case 'undoDirectCards':{
         const change=writeDirectoryMove(repository,action,payload);
         if(change.affectedParents.length){directory.invalidate();await study.hierarchyChanged();}
         result=change;
@@ -282,10 +299,13 @@ port.on('message',async({id,action,payload})=>{
         if(isFolder)await study.hierarchyChanged();else study.invalidate();
         break;
       }
-      case 'search':result=repository.search(payload.query);break;
+      case 'search':result=repository.search(payload.query,payload.kind==='cloze'||payload.kind==='material'?payload.kind:undefined);break;
+
       case 'cardTags':result=repository.query('SELECT tag FROM node_tags WHERE node_id=? ORDER BY tag').all(String(payload.id)).map(row=>String(row.tag));break;
+
       case 'leechCount':result=study.leechLapses(String(payload.id));break;
       case 'addCardTag':{
+
         if(!studyRecord(payload)||!validStudyId(payload.id)||typeof payload.tag!=='string')invalidStudyRequest();
         const cardId=payload.id,tags=splitTags(payload.tag);
         if(tags.length)repository.transaction(()=>{for(const tag of tags)study.setCardTag(cardId,tag,true);});
@@ -308,6 +328,7 @@ port.on('message',async({id,action,payload})=>{
         break;
       }
       case 'nodeMetadata':{
+
         if(!payload||typeof payload.id!=='string'||!payload.patch||typeof payload.patch!=='object'||Array.isArray(payload.patch))throw Error(t('元数据无效。'));
         const patch=payload.patch as Record<string,unknown>;
         if(JSON.stringify(patch).length>8192)throw Error(t('元数据过大。'));
@@ -329,7 +350,8 @@ port.on('message',async({id,action,payload})=>{
         const before=study.config().settings.defaultFolderName;
         result=await study.saveConfig(payload);
         const after=study.config().settings.defaultFolderName;
-        if(after&&after!==before){repository.renameDefaultFolder(after);directory.invalidate();}
+
+        if(after&&after!==before){repository.renameDefaultFolder(after);directory.invalidate();await study.hierarchyChanged();}
         break;
       }
       case 'deckConfig':{
@@ -342,6 +364,7 @@ port.on('message',async({id,action,payload})=>{
         result=await study.saveDeckConfig({folderId,overrides});break;
       }
       case 'folderCounts':result=study.folderCounts();break;
+      case 'reviewDeckCounts':result=study.reviewDeckCounts();break;
       case 'nodeStudy':{
         if(!validStudyId(payload?.id))invalidStudyRequest();
         result=study.nodeState(payload.id);break;
@@ -358,16 +381,18 @@ port.on('message',async({id,action,payload})=>{
       case 'enrollReadingCard':{
         const input=payload as StudyActions['enrollReadingCard']['input'];
         validateStudySubmission(input);
-        if(!validStudyId(input.id)||(input.memoryMode!=='preserve'&&input.memoryMode!=='new'))invalidStudyRequest();
+        if(!validStudyId(input.id)||(input.memoryMode!=='preserve'&&input.memoryMode!=='new')||
+          (input.useDefaultDeck!==undefined&&input.useDefaultDeck!==true))invalidStudyRequest();
         result=study.enrollReading(input);break;
       }
       case 'undoReadingEnrollment':{
-        const {sessionId}=payload??{};
-        if(sessionId!==undefined&&!validStudyId(sessionId))invalidStudyRequest();
+        const {sessionId,previousDeckId}=payload??{};
+        if((sessionId!==undefined&&!validStudyId(sessionId))||
+          (previousDeckId!==undefined&&(!validStudyId(previousDeckId)||!isReviewDeckId(previousDeckId))))invalidStudyRequest();
         const change=validateStudyChange(payload?.change);
         if(change.before.review?.enabled!==0||change.before.reading.enabled!==1||
           change.after.review?.enabled!==1||change.after.reading.enabled!==0)invalidStudyRequest();
-        result=study.undoReadingEnrollment(change,sessionId);break;
+        result=study.undoReadingEnrollment(change,sessionId,previousDeckId);break;
       }
       case 'setStudyEnabled':{
         const {id,enabled,memoryMode}=payload??{};
@@ -414,6 +439,7 @@ port.on('message',async({id,action,payload})=>{
       case 'assetPurge':result=repository.purgeTrashedAsset(readAssetTrashId(payload));break;
 
       case 'readingStatistics':result=study.readingStatistics(payload||{});break;
+
       case 'optimizeDeck':result=await optimizeParameters(repository,{
         ...payload,nextDayStartsAt:study.config().settings.dayStartHour,
         timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -437,24 +463,41 @@ port.on('message',async({id,action,payload})=>{
           fsrsVersion:effective.fsrsVersion,fsrsWeights:trained.weights}});
         result=trained;break;
       }
+
       case 'optimizeDeckList':result=listOptimizationDecks(repository);break;
+
       case 'retentionReport':result=retentionReport(repository,payload||{});break;
+
       case 'simulateWorkload':result=await study.simulateWorkload(payload?.folderId??null);break;
       case 'importAnkiExport':{
         const input=readImportAnkiExport(payload);
         result=importAnkiExport(repository,input.bundle,input.media,true);
         directory.invalidate();await study.hierarchyChanged();break;
       }
+
       case 'syncIdsAll':{
         const studyChanges=payload?.studyChanges===1;
         const eventReceipts=payload?.eventReceipts===1;
-        if(payload?.digestOnly===true)result=eventIndex.digest(studyChanges,eventReceipts);
-        else result=eventReceipts?eventIndex.listing(studyChanges):eventIndex.ids(studyChanges);
+        const discardReceipts=eventReceipts&&payload?.discardReceipts===1;
+        if(payload?.digestOnly===true)result=eventIndex.digest(studyChanges,eventReceipts,discardReceipts);
+        else result=eventReceipts?eventIndex.listing(studyChanges,discardReceipts):eventIndex.ids(studyChanges);
         break;
       }
       case 'syncOps':result=collectSyncOps(repository,payload?.ids||[]);break;
-      case 'syncApplyOps':result=applySyncOps(repository,payload?.ops||[]);study.invalidate();break;
-      case 'syncReplayPending':result=replayPendingSyncOps(repository);study.invalidate();break;
+      case 'syncApplyOps':{
+        const applied=applySyncOps(repository,payload?.ops||[]);
+        if(applied.zonesChanged){directory.invalidate();await study.hierarchyChanged();}
+        else study.invalidate();
+        result=applied;
+        break;
+      }
+      case 'syncReplayPending':{
+
+        const replayed=replayPendingSyncOps(repository);
+        if(replayed.zonesChanged){directory.invalidate();await study.hierarchyChanged();}
+        else study.invalidate();
+        result=replayed;break;
+      }
       case 'syncSettingsExport':result=repository.exportSyncedSettings(payload?.deviceId?String(payload.deviceId):undefined);break;
       case 'syncSettingsReceive':{
         result=await study.applySyncedSettings(()=>repository.receiveSyncedSettings(
@@ -469,23 +512,7 @@ port.on('message',async({id,action,payload})=>{
           input.key,input.choice,Date.now(),input.deviceId),()=>true);
         break;
       }
-      case 'syncContentList':{
-        const content=contentJournal();
-        const since=payload?.since;
-        if(since!==undefined){
-          if(!Number.isSafeInteger(since)||since<0)throw Error(t('卡片版本分页参数无效。'));
-          if(since===0)content.enqueueUntracked();
-          while(repository.query('SELECT 1 FROM sync_content_dirty LIMIT 1').get())content.captureDirty();
-          result={...content.listSince(since),indexId:content.indexId()};
-          break;
-        }
-        const after=payload?.after??null;
-        if(after===null){
-          content.enqueueUntracked();
-          while(repository.query('SELECT 1 FROM sync_content_dirty LIMIT 1').get())content.captureDirty();
-        }
-        result=content.listVersionIds(after);break;
-      }
+      case 'syncContentList':result=handleSyncContentList(syncDeps(),payload);break;
       case 'syncContentPeerSeq':result=contentJournal().peerSeq(String(payload?.deviceId||''),String(payload?.indexId||''));break;
       case 'syncContentPeerSeqSave':{
         const input=readSyncContentCursor(payload);
@@ -497,6 +524,7 @@ port.on('message',async({id,action,payload})=>{
         const input=readSyncContentCursor(payload);
         result=contentJournal().acknowledge(input.deviceId,input.indexId,input.seq);break;
       }
+      case 'syncPendingCounts':result=handleSyncPendingCounts(syncDeps());break;
       case 'syncContentGc':{
         const garbage=contentJournal().collectGarbage(payload||{});
         result={...garbage,memory:collectMemoryGarbage(repository,Date.now(),
@@ -506,51 +534,16 @@ port.on('message',async({id,action,payload})=>{
       case 'syncContentRead':result=contentJournal().readVersions(payload?.ids);break;
       case 'syncContentMissing':result=contentJournal().missingVersionIds(payload?.ids);break;
       case 'syncContentReceive':contentJournal().receive(payload?.versions);result=true;break;
-      case 'syncContentConflicts':result=contentJournal().listConflicts();break;
-      case 'syncChooseContent':{
-        const {nodeId,heads,selected}=readSyncChooseContent(payload);
-        const journal=contentJournal();
-        journal.choose(nodeId,heads,selected);
-        const outcome=journal.apply(nodeId);
-        if(outcome.status==='applied'){
-          directory.invalidate();await study.hierarchyChanged();study.register(nodeId);
-        }
-        result=outcome;break;
-      }
-      case 'syncDiscardContent':{
-        const {nodeId}=readSyncDiscardContent(payload);
-        const journal=contentJournal();
-        const outcome=journal.discard(nodeId);
-        if(outcome.status==='applied'){directory.invalidate();await study.hierarchyChanged();}
-        result=outcome;break;
-      }
+      case 'syncContentConflicts':result=contentJournal().listConflicts(true);break;
+      case 'syncResolveStructure':result=await handleSyncResolveStructure(syncDeps(),payload);break;
+      case 'syncChooseContent':result=await handleSyncChooseContent(syncDeps(),payload);break;
+      case 'syncDiscardContent':result=await handleSyncDiscardContent(syncDeps(),payload);break;
       case 'syncContentAssetRead':result=contentAssets().read(payload?.id,payload?.offset);break;
       case 'syncContentAssetReceive':result=contentAssets().receive(payload?.id,payload?.chunk);break;
       case 'syncContentAssetAbort':contentAssets().abort(payload?.id);result=true;break;
       case 'syncContentAssetResume':result=contentAssets().resume(payload?.id);break;
-      case 'syncContentApply':{
-        const outcomes=contentJournal().applyPending(new Set<string>(payload?.protectedIds??[]));
-        const applied=outcomes.filter(item=>item.result.status==='applied');
-        if(applied.length){
-          directory.invalidate();await study.hierarchyChanged();
-          for(const item of applied)study.register(item.nodeId);
-        }
-        const missingAssets=new Set<string>();
-        const editingIds:string[]=[];
-        for(const {nodeId,result:outcome} of outcomes){
-          if(outcome.status==='pending'&&outcome.reason==='attachment')for(const id of outcome.ids)missingAssets.add(id);
-          if(outcome.status==='pending'&&outcome.reason==='editing')editingIds.push(nodeId);
-        }
-        const waiting=outcomes.filter(item=>item.result.status==='pending').slice(0,200).map(item=>{
-          const outcome=item.result as {reason?:string;ids?:string[]};
-          const node=repository.getNode(item.nodeId,true) as {title?:string}|null;
-          return {nodeId:item.nodeId,reason:String(outcome.reason||''),ids:outcome.ids??[],title:String(node?.title||'')};
-        });
-        result={applied:applied.length,merged:applied.filter(item=>item.result.status==='applied'&&item.result.merged).length,
-          conflicts:outcomes.filter(item=>item.result.status==='conflict').length,
-          pending:outcomes.filter(item=>item.result.status==='pending').length,missingAssets:[...missingAssets],editingIds,waiting};
-        break;
-      }
+      case 'syncContentApply':result=await handleSyncContentApply(syncDeps(),payload);break;
+
       case 'syncConflictRecords':
         result=storedScheduleConflicts(repository).filter(record=>payload?.includeArchived||!record.archived||syncDecisionDispute(repository,record.detail));break;
       case 'syncRememberConflict':{
@@ -581,22 +574,24 @@ port.on('message',async({id,action,payload})=>{
         if((folderId!=null&&!validStudyId(folderId))||(mode!==undefined&&mode!=='cards'&&mode!=='reading'))invalidStudyRequest();
         result=folderId==null?study.start(null,mode):study.startDeck(folderId,mode);break;
       }
-      case 'reviewStop':result=study.stop();break;
+      case 'reviewStop':{
+        if(payload!==undefined&&!validSessionMode(payload?.mode))invalidStudyRequest();
+        result=study.stop(payload?.mode);break;
+      }
       case 'reviewRefresh':
         if(payload===undefined)result=study.refresh();
-        else{
-          if(!validStudyId(payload?.sessionId))invalidStudyRequest();
-          result=study.refreshIfActive(payload.sessionId);
-        }
+        else if(validSessionMode(payload?.mode)&&payload.sessionId===undefined)result=study.refresh(payload.mode);
+        else if(validStudyId(payload?.sessionId)&&payload.mode===undefined)result=study.refreshIfActive(payload.sessionId);
+        else invalidStudyRequest();
         break;
       case 'reviewFocus':{
-        if(!validStudyId(payload?.id))invalidStudyRequest();
-        result=study.focus(payload.id);break;
+        if(!validStudyId(payload?.id)||(payload.mode!==undefined&&!validSessionMode(payload.mode)))invalidStudyRequest();
+        result=study.focus(payload.id,payload.mode);break;
       }
       case 'pauseCard':validateStudySubmission(payload);result=study.pauseActive(payload);break;
       case 'undoPauseCard':{
         if(!payload||(payload.sessionId!==undefined&&!validStudyId(payload.sessionId)))invalidStudyRequest();
-        result=study.undoPause(payload.change===null?null:validateStudyChange(payload.change));break;
+        result=study.undoPause(payload.change===null?null:validateStudyChange(payload.change),payload.sessionId);break;
       }
       case 'reviewGrade':{
         const input=payload as StudyActions['reviewGrade']['input'];
@@ -625,15 +620,19 @@ port.on('message',async({id,action,payload})=>{
       case 'reviewUndo':{
         if(payload==null)result=study.undo();
         else{
-          if(!validStudyId(payload?.eventId))invalidStudyRequest();
-          result=study.undo(payload.eventId);
+          const {eventId,sessionId}=payload;
+          if((eventId!==undefined&&!validStudyId(eventId))||(sessionId!==undefined&&!validStudyId(sessionId))||
+            (eventId===undefined&&sessionId===undefined))invalidStudyRequest();
+          result=study.undo(eventId,sessionId);
         }
         break;
       }
+
       case 'readingUnqueue':{
         if(!validStudyId(payload?.id))invalidStudyRequest();
         result=study.unqueue(payload.id);break;
       }
+
       case 'trashList':result=repository.trashList(Number(payload?.limit)||200);break;
       case 'trashRestore':result=repository.trashRestore(readTrashId(payload));directory.invalidate();await study.hierarchyChanged();break;
       case 'trashPurge':repository.trashPurge(readTrashId(payload));result=true;study.invalidate();break;

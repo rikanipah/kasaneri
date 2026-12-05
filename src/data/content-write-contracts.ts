@@ -44,7 +44,7 @@ function anchorUpdate(value:unknown):AnchorRangeUpdate{
   const input=record(value),directed=input.directed;
   const update:AnchorRangeUpdate={
     id:id(input.id),section:optionalSection(input.section),
-    ...(directed===undefined?{}:(typeof directed!=='boolean'?invalid():{directed})),
+    ...(directed===undefined?{}:(typeof directed!=='boolean'&&directed!=='prerequisite'?invalid():{directed})),
     ranges:ranges(input.ranges),
   };
   if(input.expected!==undefined)update.expected=ranges(input.expected);

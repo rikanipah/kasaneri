@@ -2,7 +2,7 @@ import { t } from '../../core/i18n';
 import { anchorRanges, documentStamp, highlightOfKind, locateAnchor, makeAnchor, remapAnchor } from '../../content/anchors';
 import { projectDocument, projectedOffset, validAttachmentDocument, type AttachmentDocument } from '../../core/attachment-document';
 import type { Anchor, AnchorRangeUpdate, DirectedHighlightInput, HighlightAnchorChange, HighlightPasteInput, HighlightPasteResult, HighlightPasteUndo, Material, SaveInput } from '../../core/model';
-import {recordMemoryEvent,saveRelatedHighlight} from '../../sync/memory-ops';
+import {recordPrerequisiteRelation,recordRelatedRelation,saveRelatedHighlight} from '../../sync/memory-ops';
 import type { SqlCore } from '../connection';
 
 export type AnchorHost = {
@@ -26,6 +26,7 @@ export class AnchorRepository {
     const child = this.host.getNode(input.id);
     if (!child || child.kind === 'folder') throw Error(t('卡片不存在。'));
     const anchor = child.anchor as Anchor | null;
+
     const sourceId = input.directoryScope ? input.sourceId : child.sourceId ?? input.sourceId ?? child.parentId;
     const parent = sourceId ? this.host.getNode(sourceId) : null;
     if (!parent) throw Error(t('来源卡片已删除。'));
@@ -45,7 +46,7 @@ export class AnchorRepository {
       ...anchor, quote: text.slice(from, to),
       prefix: text.slice(Math.max(0, from - 40), from), suffix: text.slice(to, to + 40), start: from,
       ranges: [{ start: from, end: to }],
-      highlight: anchor?.highlight ?? (child.kind === 'cloze' ? 'cloze' : child.kind === 'topic' ? 'topic' : 'extract'),
+      highlight: input.directoryScope ? highlightOfKind(child.kind) : anchor?.highlight ?? (child.kind === 'cloze' ? 'cloze' : child.kind === 'topic' ? 'topic' : 'extract'),
       section: section === 'answer' ? section : undefined,
       stamp: documentStamp(text),
     };
@@ -81,7 +82,7 @@ export class AnchorRepository {
       const revision = this.saveEditedDocument(target, key, after);
       const changes = changedAnchors(affected, this.highlightAnchors(target.id, input.section));
       const directedChanges = changedAnchors(directed, this.directedAnchors(target.id, input.section));
-      for(const change of directedChanges)this.publishDirectedAnchor(target.id,change.id,change.after);
+      for(const change of directedChanges)this.publishDirectedAnchor(target.id,change.id);
       this.host.move(child.id, target.id, undefined, undefined, true);
       this.writeHighlightSource(child.id, target.id, anchor);
       return {
@@ -122,7 +123,7 @@ export class AnchorRepository {
       for(const change of undo.directedChanges){
         this.host.sql.query("UPDATE card_relations SET anchor=? WHERE kind='related' AND parent_id=? AND child_id=? AND source_id=?")
           .run(change.before,...[target.id,change.id].sort(),target.id);
-        this.publishDirectedAnchor(target.id,change.id,change.before);
+        this.publishDirectedAnchor(target.id,change.id);
       }
       return { revision, document: undo.before };
     });
@@ -139,13 +140,15 @@ export class AnchorRepository {
       const from = Math.floor(input.from), to = Math.floor(input.to);
       if (from < 0 || to <= from || from >= text.length || to > text.length) throw Error(t('锚点区间为空。'));
       if (!text.slice(from, to).trim()) throw Error(t('选区为空。'));
-      const anchor: Anchor = { ...makeAnchor(text, from, to, section === 'answer' ? 'answer' : undefined), highlight: 'related' };
-      saveRelatedHighlight(this.host.sql,source.id,target.id,anchor);
+      const anchor: Anchor = { ...makeAnchor(text, from, to, section === 'answer' ? 'answer' : undefined), highlight: input.prerequisite ? 'prerequisite' : 'related' };
+      if(input.prerequisite){
+        if(!this.writePrerequisiteAnchor(source.id,target.id,anchor))throw Error(t('先修关系不存在。'));
+      }else saveRelatedHighlight(this.host.sql,source.id,target.id,anchor,input.relation);
       return { quote: anchor.quote, start: from };
     });
   }
 
-  removeHighlight(input: { id: string; sourceId?: string }): boolean {
+  removeHighlight(input: { id: string; sourceId?: string; prerequisite?:true }): boolean {
     const card = this.host.getNode(input.id);
     if (!card || card.kind === 'folder') throw Error(t('卡片不存在。'));
     if (input.sourceId) {
@@ -153,6 +156,7 @@ export class AnchorRepository {
       if (!source || source.kind === 'folder') throw Error(t('来源卡片已删除。'));
       const [parentId, childId] = [source.id, card.id].sort();
       return this.host.sql.transaction(()=>{
+        if(input.prerequisite)return this.writePrerequisiteAnchor(source.id,card.id,null);
         const existing=this.host.sql.query("SELECT 1 FROM card_relations WHERE kind='related' AND parent_id=? AND child_id=? AND source_id=? AND anchor IS NOT NULL")
           .get(parentId,childId,source.id);
         if(!existing)return false;
@@ -164,12 +168,18 @@ export class AnchorRepository {
   }
 
   anchors(id: string): { id: string; anchor: Anchor }[] {
+
     const children = this.host.sql.query("SELECT id,anchor,kind FROM nodes WHERE source_id=? AND kind IN ('material','cloze','topic') AND anchor IS NOT NULL AND deleted_at IS NULL")
       .all(id).map(row => {
         const anchor = JSON.parse(String(row.anchor));
+
         return { id: String(row.id), anchor: { ...anchor, nodeId: String(row.id), highlight: highlightOfKind(String(row.kind), anchor.highlight) } };
       });
-    return [...children, ...this.directedHighlights(id)];
+    return [...children, ...this.directedHighlights(id), ...this.prerequisiteAnchors(id).flatMap(row=>{
+      if(!row.anchor)return [];
+      const anchor=JSON.parse(row.anchor) as Anchor;
+      return [{id:row.id,anchor:{...anchor,nodeId:row.id,highlight:'prerequisite' as const}}];
+    })];
   }
 
   private directedHighlights(sourceId: string): { id: string; anchor: Anchor }[] {
@@ -184,10 +194,33 @@ export class AnchorRepository {
     });
   }
 
+  private prerequisiteAnchors(sourceId:string,targetId?:string){
+    return this.host.sql.query(`
+      SELECT target.id,o.dependent_id AS dependentId,o.prerequisite_id AS prerequisiteId,
+        CASE WHEN o.dependent_id=? THEN o.dependent_anchor ELSE o.prerequisite_anchor END AS anchor
+      FROM card_dependency_overrides o
+      JOIN nodes target ON target.id=CASE WHEN o.dependent_id=? THEN o.prerequisite_id ELSE o.dependent_id END
+      WHERE (o.dependent_id=? OR o.prerequisite_id=?) AND o.mode='require' AND target.deleted_at IS NULL
+        AND target.kind<>'folder' AND (? IS NULL OR target.id=?)
+    `).all(sourceId,sourceId,sourceId,sourceId,targetId??null,targetId??null) as unknown as
+      {id:string;dependentId:string;prerequisiteId:string;anchor:string|null}[];
+  }
+
+  private writePrerequisiteAnchor(sourceId:string,targetId:string,anchor:Anchor|null,publish=true):boolean{
+    const edge=this.prerequisiteAnchors(sourceId,targetId)[0];
+    if(!edge)return false;
+    const column=sourceId===edge.dependentId?'dependent_anchor':'prerequisite_anchor';
+    const encoded=anchor?JSON.stringify(anchor):null;
+    const changed=this.host.sql.query(`UPDATE card_dependency_overrides SET ${column}=? WHERE dependent_id=? AND prerequisite_id=?
+      AND ${column} IS NOT ?`).run(encoded,edge.dependentId,edge.prerequisiteId,encoded).changes;
+    if(changed&&publish)recordPrerequisiteRelation(this.host.sql,edge.dependentId,edge.prerequisiteId);
+    return true;
+  }
+
   applyAnchorRanges(source: Material, content: string, answer: string, ranges: AnchorRangeUpdate[]): Set<string> {
     const done = new Set<string>();
     for (const entry of ranges) {
-      const row = entry.directed
+      const row = entry.directed==='prerequisite'?this.prerequisiteAnchors(source.id,entry.id)[0]:entry.directed
         ? this.host.sql.query(`SELECT r.anchor FROM card_relations r JOIN nodes n ON n.id=?
             WHERE r.kind='related' AND r.source_id=? AND r.parent_id=? AND r.child_id=? AND n.deleted_at IS NULL`)
           .get(entry.id, source.id, ...[source.id, entry.id].sort())
@@ -200,6 +233,7 @@ export class AnchorRepository {
       if (anchor && (anchor.section ?? 'question') !== section) continue;
       const previous = section === 'answer' ? source.answer : source.content;
       if (anchor?.stamp && anchor.stamp !== documentStamp(previous)) continue;
+
       const current = anchor ? anchorRanges(anchor) : [];
       if (entry.expected !== undefined && (current.length !== entry.expected.length ||
         current.some(({ start, end }, i) => start !== entry.expected![i]?.start || end !== entry.expected![i]?.end))) continue;
@@ -212,48 +246,53 @@ export class AnchorRepository {
       const rebuilt: Anchor | null = first && last ? {
         ...anchor, ...makeAnchor(text, first.start, last.end, section === 'answer' ? section : undefined),
         ranges: next, quote: next.map(range => text.slice(range.start, range.end)).join(''),
-        ...(entry.directed ? { highlight: 'related' as const } : {}),
+        ...(entry.directed ? { highlight: entry.directed==='prerequisite'?'prerequisite' as const:'related' as const } : {}),
       } : null;
       const encoded = rebuilt ? JSON.stringify(rebuilt) : null;
-      if (entry.directed) {
+      if(entry.directed==='prerequisite')this.writePrerequisiteAnchor(source.id,entry.id,rebuilt,entry.expected!==undefined);
+      else if (entry.directed) {
         if (entry.expected !== undefined) saveRelatedHighlight(this.host.sql, source.id, entry.id, rebuilt);
         else this.host.sql.query("UPDATE card_relations SET anchor=? WHERE kind='related' AND source_id=? AND parent_id=? AND child_id=?")
           .run(encoded, source.id, ...[source.id, entry.id].sort());
       } else {
         this.host.sql.query('UPDATE nodes SET anchor=? WHERE id=?').run(encoded, entry.id);
       }
-      done.add((entry.directed ? 'r:' : 'n:') + entry.id);
+      done.add((entry.directed==='prerequisite'?'p:':entry.directed?'r:':'n:')+entry.id);
     }
     return done;
   }
 
   remapChildAnchors(parentId: string, oldContent: string, newContent: string, oldAnswer: string, newAnswer: string, skip?: ReadonlySet<string>): void {
     if (oldContent === newContent && oldAnswer === newAnswer) return;
+    const remapStored = (raw: string): Anchor | null | undefined => {
+      let anchor: Anchor;
+      try { anchor = JSON.parse(raw) as Anchor; } catch { return undefined; }
+      const answer = anchor.section === 'answer';
+      const before = answer ? oldAnswer : oldContent, after = answer ? newAnswer : newContent;
+      return before === after ? undefined : remapAnchor(before, after, anchor);
+    };
     const rows = this.host.sql.query('SELECT id,anchor FROM nodes WHERE (source_id=? OR (source_id IS NULL AND parent_id=?)) AND anchor IS NOT NULL AND deleted_at IS NULL').all(parentId, parentId) as Array<{ id: string; anchor: string }>;
     for (const row of rows) {
       if (skip?.has('n:' + row.id)) continue;
-      let anchor: Anchor;
-      try { anchor = JSON.parse(String(row.anchor)) as Anchor; } catch { continue; }
-      const section = anchor.section === 'answer' ? 'answer' : 'question';
-      const oldText = section === 'answer' ? oldAnswer : oldContent, newText = section === 'answer' ? newAnswer : newContent;
-      if (oldText === newText) continue;
-      const next = remapAnchor(oldText, newText, anchor);
-      if (next) this.host.sql.query('UPDATE nodes SET anchor=? WHERE id=?').run(JSON.stringify(next), row.id);
-      else this.host.sql.query('UPDATE nodes SET anchor=NULL WHERE id=?').run(row.id);
+      const next = remapStored(String(row.anchor));
+      if (next !== undefined) this.host.sql.query('UPDATE nodes SET anchor=? WHERE id=?').run(next ? JSON.stringify(next) : null, row.id);
     }
+
     const directed = this.host.sql.query(`SELECT parent_id AS parentId,child_id AS childId,anchor FROM card_relations
       WHERE kind='related' AND source_id=? AND anchor IS NOT NULL`).all(parentId) as Array<{ parentId: string; childId: string; anchor: string }>;
     for (const row of directed) {
       const target = row.parentId === parentId ? row.childId : row.parentId;
       if (skip?.has('r:' + target)) continue;
-      let anchor: Anchor;
-      try { anchor = JSON.parse(String(row.anchor)) as Anchor; } catch { continue; }
-      const section = anchor.section === 'answer' ? 'answer' : 'question';
-      const oldText = section === 'answer' ? oldAnswer : oldContent, newText = section === 'answer' ? newAnswer : newContent;
-      if (oldText === newText) continue;
-      const next = remapAnchor(oldText, newText, anchor);
-      this.host.sql.query("UPDATE card_relations SET anchor=? WHERE parent_id=? AND child_id=? AND kind='related'")
-        .run(next ? JSON.stringify(next) : null, row.parentId, row.childId);
+      const next = remapStored(String(row.anchor));
+      if (next !== undefined) {
+        this.host.sql.query("UPDATE card_relations SET anchor=? WHERE parent_id=? AND child_id=? AND kind='related'")
+          .run(next ? JSON.stringify(next) : null, row.parentId, row.childId);
+      }
+    }
+    for (const row of this.prerequisiteAnchors(parentId)) {
+      if (!row.anchor || skip?.has('p:' + row.id)) continue;
+      const next = remapStored(String(row.anchor));
+      if (next !== undefined) this.writePrerequisiteAnchor(parentId, row.id, next, false);
     }
   }
 
@@ -272,10 +311,9 @@ export class AnchorRepository {
     return new Map(rows.map(row=>[String(row.id),String(row.anchor)]));
   }
 
-  private publishDirectedAnchor(sourceId:string,targetId:string,encoded:string|null):void{
+  private publishDirectedAnchor(sourceId:string,targetId:string):void{
     const [a,b]=[sourceId,targetId].sort();
-    recordMemoryEvent(this.host.sql,{scope:'relation',a,b,state:'on',
-      payload:{kind:'related',sourceId,anchor:encoded===null?null:JSON.parse(encoded)}});
+    recordRelatedRelation(this.host.sql,a,b);
   }
 
   private saveEditedDocument(node: Material, key: 'content' | 'answer', document: AttachmentDocument): number {

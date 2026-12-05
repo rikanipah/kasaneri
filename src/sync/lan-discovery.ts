@@ -4,7 +4,9 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 export const LAN_DISCOVERY_PORT = 38642;
 export const LAN_ANNOUNCE_INTERVAL_MS = 30_000;
+
 export const LAN_ANNOUNCE_TTL_MS = 90_000;
+
 export const LAN_CACHE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type LanAnnounce = { deviceId: string; name: string; port: number; addresses: string[] };
@@ -12,9 +14,32 @@ export type LanPeer = LanAnnounce & { at: number };
 
 const APP_TAG = 'kasaneri';
 
+export function isVirtualInterface(name: string): boolean {
+  return /vmware|vmnet|virtualbox|vboxnet|vethernet|wsl|hyper-v|docker|virbr|flclash|mihomo|clash|utun|^br-|^veth/i.test(name);
+}
+
+function dedupePeersByIdentity(peers: Map<string, LanPeer>, preferredId?: string): void {
+  const sorted = [...peers.values()].sort((a, b) => {
+    if (b.at !== a.at) return b.at - a.at;
+    if (preferredId) {
+      if (a.deviceId === preferredId) return -1;
+      if (b.deviceId === preferredId) return 1;
+    }
+    return a.deviceId.localeCompare(b.deviceId);
+  });
+  const keptByIdentity = new Set<string>();
+  for (const peer of sorted) {
+    if (!peer.name) continue;
+    const identity = `${peer.name}\0${peer.port}`;
+    if (keptByIdentity.has(identity)) peers.delete(peer.deviceId);
+    else keptByIdentity.add(identity);
+  }
+}
+
 export function broadcastAddresses(interfaces = networkInterfaces()): string[] {
   const result = new Set<string>(['255.255.255.255']);
-  for (const list of Object.values(interfaces)) {
+  for (const [name, list] of Object.entries(interfaces)) {
+    if (isVirtualInterface(name)) continue;
     for (const item of list ?? []) {
       if (item.family !== 'IPv4' || item.internal) continue;
       const ip = item.address.split('.').map(Number);
@@ -64,6 +89,7 @@ export function loadDiscoveryCache(raw: string, retentionMs = LAN_CACHE_RETENTIO
     if (!addresses.length) continue;
     result.set(deviceId, { deviceId, name: typeof value.name === 'string' ? value.name : '', port, addresses, at: Number(value.at) });
   }
+  dedupePeersByIdentity(result);
   return result;
 }
 
@@ -75,7 +101,9 @@ export function serializeDiscoveryCache(peers: Map<string, LanPeer>): string {
 
 export type LanDiscovery = {
   close: () => void;
+
   addressesFor: (deviceId: string) => string[];
+
   lastSeenAt: (deviceId: string) => number;
   snapshot: () => LanPeer[];
 };
@@ -86,7 +114,9 @@ export function createLanDiscovery(options: {
   port: () => number;
   onAnnounce?: (peer: LanPeer) => void;
   staticAddresses?: () => string[];
+
   unicastTargets?: () => string[];
+
   cacheFile?: string;
   retentionMs?: number;
 }): LanDiscovery {
@@ -130,6 +160,7 @@ export function createLanDiscovery(options: {
       addresses: (options.staticAddresses?.() ?? []).filter(isLanAddress),
     }));
     const targets = new Set<string>(broadcastAddresses());
+
     for (const address of options.unicastTargets?.() ?? []) if (isLanAddress(address)) targets.add(address);
     for (const address of targets) {
       try { socket.send(payload, 0, payload.length, LAN_DISCOVERY_PORT, address); } catch {  }
@@ -139,10 +170,12 @@ export function createLanDiscovery(options: {
   socket.on('message', (message, remote) => {
     const parsed = parseAnnounce(message.toString('utf8'));
     if (!parsed || parsed.deviceId === options.deviceId) return;
+
     const from = remote?.address && isLanAddress(remote.address) ? remote.address : '';
     const addresses = from ? [...new Set([from, ...parsed.addresses])] : parsed.addresses;
     const peer: LanPeer = { ...parsed, addresses, at: Date.now() };
     peers.set(peer.deviceId, peer);
+    dedupePeersByIdentity(peers, peer.deviceId);
     schedulePersist();
     options.onAnnounce?.(peer);
   });
