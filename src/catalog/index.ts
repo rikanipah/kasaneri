@@ -66,7 +66,7 @@ export class CardCatalog {
     const {where,args,sort,direction,limit,offset}=this.selection(input);
 
     const total=input.countTotal===false?-1:countRows(this.repository,{where,args});
-    const items=listRows(this.repository,{where,args,sort,direction:direction as 'asc'|'desc',limit,offset});
+    const items=listRows(this.repository,{where,args,sort,direction:direction as 'asc'|'desc',limit,offset,now:this.now()});
     return {items,total,offset,limit};
   }
 

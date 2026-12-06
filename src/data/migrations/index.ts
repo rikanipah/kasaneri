@@ -10,10 +10,16 @@ import {migrateWorkflow} from './migrate-workflow';
 import {migrateContentSync} from './migrate-content-sync';
 
 export function migrateLibrary(repository:Repository):void{
-  const version = Number(repository.query('PRAGMA user_version').get()!.user_version);
-  if (version > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
-  repository.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;');
-  if (!version) {
+  const initialVersion = Number(repository.query('PRAGMA user_version').get()!.user_version);
+  if (initialVersion > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
+  const hasSubstrings = Boolean(repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get());
+  const hasLegacyFts = Boolean(repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").get());
+  if (initialVersion === LIBRARY_SCHEMA_VERSION && hasSubstrings && !hasLegacyFts) return;
+
+  repository.transaction(() => {
+    const version = Number(repository.query('PRAGMA user_version').get()!.user_version);
+    if (version > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
+    if (!version) {
     repository.transaction(() => {
       repository.db.exec(`
         CREATE TABLE nodes(
@@ -572,5 +578,5 @@ export function migrateLibrary(repository:Repository):void{
       DROP TRIGGER IF EXISTS nodes_fts_delete;
       DROP TABLE IF EXISTS nodes_fts;`);
   });
-
+  });
 }

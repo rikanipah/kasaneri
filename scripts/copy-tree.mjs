@@ -1,5 +1,5 @@
 import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export function copyTree(from, to) {
   if (statSync(from).isDirectory()) {
@@ -9,5 +9,6 @@ export function copyTree(from, to) {
     return;
   }
   rmSync(to, { force: true });
+  mkdirSync(dirname(to), { recursive: true });
   copyFileSync(from, to);
 }

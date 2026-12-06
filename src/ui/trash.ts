@@ -1,5 +1,5 @@
 import { t, getLocale } from '../core/i18n';
-import type {TrashRequest} from '../data/trash-contracts';
+import type {TrashRequest} from '../data/contracts';
 const el=(tag:string,text='',className='')=>{const node=document.createElement(tag);node.textContent=text;node.className=className;return node;};
 
 export interface TrashItem{

@@ -21,10 +21,8 @@ import { createSyncService } from '../sync/runtime';
 import { existingLibrary, readStartupConfiguration, saveStartupConfiguration, showOnboarding } from './onboarding';
 import { LocalUiState } from './local-state';
 import { DEFAULT_LOCALE, getLocale, parseLocale, setLocale, t } from '../core/i18n';
-import { ACTION_NAMES } from '../data/action-names';
-import type {TrashActions} from '../data/trash-contracts';
-import type {ImageOcclusionPublication} from '../data/image-occlusion-contracts';
-import type {HighlightMovePublication} from '../data/highlight-move-contracts';
+import { ACTION_NAMES } from '../core/action-contracts';
+import type { TrashActions, ImageOcclusionPublication, HighlightMovePublication } from '../data/contracts';
 import {DIRECTORY_MOVE_ACTIONS,type DirectoryMoveActions} from '../data/directory-moves';
 
 app.commandLine.appendSwitch('disable-features','OverlayScrollbar');
@@ -261,6 +259,35 @@ ipcMain.handle('reading:request',async(event,action,payload)=>{
     if(!media)return null;
     const result=await call('importAnkiExport',{bundle,media});
     notifyLocalChange('importAnkiExport');
+    broadcastMain('reading:synced-content',true);
+    return result;
+  }
+  if(action==='importAnkiPackage'&&windowOf(event.sender)){
+    const owner=windowOf(event.sender)!;
+    const chosen=await dialog.showOpenDialog(owner,{
+      title:t('选择 Anki 导出文件（.apkg / .colpkg）'),
+      properties:['openFile'],
+      filters:[{name:'Anki',extensions:['apkg','colpkg']}],
+    });
+    if(chosen.canceled||!chosen.filePaths[0])return null;
+    const result=await call('importAnkiSource',{sourcePath:chosen.filePaths[0]});
+    notifyLocalChange('importAnkiSource');
+    broadcastMain('reading:synced-content',true);
+    return result;
+  }
+  if(action==='importAnkiDirectory'&&windowOf(event.sender)){
+    const sourcePath=await pickDirectory(t('选择 Anki 配置目录（含 collection.anki2）'));
+    if(!sourcePath)return null;
+    const result=await call('importAnkiSource',{sourcePath});
+    notifyLocalChange('importAnkiSource');
+    broadcastMain('reading:synced-content',true);
+    return result;
+  }
+  if(action==='importMarkdownSystem'&&windowOf(event.sender)){
+    const sourcePath=await pickDirectory(t('选择 Markdown 文件夹'));
+    if(!sourcePath)return null;
+    const result=await call('importMarkdownToSystem',{sourcePath});
+    notifyLocalChange('importMarkdownToSystem');
     broadcastMain('reading:synced-content',true);
     return result;
   }

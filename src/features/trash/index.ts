@@ -2,8 +2,7 @@ import { getLocale, t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
 import { TRASH_RETENTION_RANGE, type StudySettings } from '../../core/settings';
 import { preferenceHint } from '../../ui/preference-kit';
-import type { TrashRequest } from '../../data/trash-contracts';
-import type { AssetTrashRequest } from '../../data/asset-trash-contracts';
+import type { TrashRequest, AssetTrashRequest } from '../../data/contracts';
 
 export const manifest = {
   id: 'trash',

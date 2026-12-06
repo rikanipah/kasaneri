@@ -42,10 +42,12 @@ function containerRows(zone:ZoneTables):string {
 }
 
 function cardRows(zone:ZoneTables):string {
-
   const parentExpr=zone===system?'COALESCE(m.parent_card_id,m.folder_id)':'m.'+zone.containerId;
+  const hasChildrenExpr=zone===system
+    ?`EXISTS(SELECT 1 FROM system_cards sc JOIN nodes cn ON cn.id=sc.node_id WHERE sc.parent_card_id=n.id AND cn.kind='material' AND cn.deleted_at IS NULL)`
+    :'0';
   return `SELECT n.id,${parentExpr} AS parentId,m.${zone.containerId} AS folderId,n.priority,n.source_id AS sourceId,
-    n.kind,n.title,${zone.cardPosition} AS position,1 AS cardRow,0 AS hasChildren
+    n.kind,n.title,${zone.cardPosition} AS position,1 AS cardRow,${hasChildrenExpr} AS hasChildren
     FROM ${zone.memberships} m JOIN nodes n ON n.id=m.node_id
     JOIN ${zone.containers} c ON c.id=m.${zone.containerId}
     WHERE n.kind='${zone.cardKind}' AND n.deleted_at IS NULL AND c.deleted_at IS NULL`;
@@ -66,7 +68,8 @@ export class ZoneContainersRepository {
   children(zone:ZoneKind,parentId:string|null=null,cursor:ChildrenPage['cursor']=null,limit=150):ChildrenPage {
     const tables=zoneTables(zone);
     const pageSize=Math.max(1,Math.min(250,limit));
-    const cards=parentId===null?'':` UNION ALL ${cardRows(tables)} AND c.id=?`;
+    const cardParentPredicate=zone==='system'?'COALESCE(m.parent_card_id,m.folder_id)=?':'c.id=?';
+    const cards=parentId===null?'':` UNION ALL ${cardRows(tables)} AND ${cardParentPredicate}`;
     const args:(string|number|null)[]=[parentId];
     if(parentId!==null)args.push(parentId);
     if(cursor){
@@ -98,14 +101,17 @@ export class ZoneContainersRepository {
   path(zone:ZoneKind,id:string):TreeNode[] {
     const tables=zoneTables(zone);
     const readContainer=this.sql.query(`${containerRows(tables)} AND c.id=?`);
+    const readCard=this.sql.query(`${cardRows(tables)} AND n.id=?`);
     let row=((tables.isContainerId(id)?readContainer.get(id):undefined)
-      ??this.sql.query(`${cardRows(tables)} AND n.id=?`).get(id)) as TreeRow|undefined;
+      ??readCard.get(id)) as TreeRow|undefined;
     const path:TreeNode[]=[],seen=new Set<string>();
     while(row){
       if(seen.has(row.id))throw Error(t('目录包含循环。'));
       seen.add(row.id);
       path.push(treeNode(row));
-      row=row.parentId===null?undefined:readContainer.get(row.parentId) as TreeRow|undefined;
+      if(row.parentId===null)row=undefined;
+      else if(tables.isContainerId(row.parentId))row=readContainer.get(row.parentId) as TreeRow|undefined;
+      else row=readCard.get(row.parentId) as TreeRow|undefined;
     }
     return path.reverse();
   }
@@ -179,24 +185,30 @@ export class ZoneContainersRepository {
         SELECT c.id,c.parent_id AS parentId,c.title,c.position FROM ${tables.containers} c
         JOIN subtree s ON s.id=c.id ORDER BY c.id`).all(id) as ZoneContainerRemoval['containers'];
       const cards=this.sql.query(`${subtree}
-        SELECT node_id AS id,${tables.containerId} AS containerId,${zone==='system'?'position':'NULL'} AS position
+        SELECT node_id AS id,${tables.containerId} AS containerId,${zone==='system'?'position':'NULL'} AS position,
+          ${zone==='system'?'parent_card_id':'NULL'} AS parentCardId
         FROM ${tables.memberships} WHERE ${tables.containerId} IN (SELECT id FROM subtree)`).all(id) as ZoneContainerRemoval['cards'];
       const deckSettings=zone==='review'
         ?this.sql.query(`${subtree} SELECT folder_id AS folderId,overrides,updated_at AS updatedAt
           FROM deck_settings WHERE folder_id IN (SELECT id FROM subtree)`).all(id) as ZoneContainerRemoval['deckSettings']
         :[];
-      const timestamps=zone==='system'?',updated_at=?':'';
-      const membership=this.sql.query(`${subtree} UPDATE ${tables.memberships} SET ${tables.containerId}=?${timestamps}
-        WHERE ${tables.containerId} IN (SELECT id FROM subtree)`);
-      membership.run(id,tables.defaultId,...(zone==='system'?[now]:[]));
-      if(zone==='system')this.sql.query(`${subtree} UPDATE system_cards SET parent_card_id=NULL WHERE folder_id IN (SELECT id FROM subtree)`).run();
-      if(zone==='review')this.sql.query(`${subtree} DELETE FROM deck_settings WHERE folder_id IN (SELECT id FROM subtree)`).run(id);
+      if(zone==='system'){
+        this.sql.query(`${subtree} UPDATE system_cards SET folder_id=?,parent_card_id=NULL,updated_at=?
+          WHERE folder_id IN (SELECT id FROM subtree)`).run(id,tables.defaultId,now);
+      }else{
+        this.sql.query(`${subtree} UPDATE review_cards SET review_deck_id=?
+          WHERE review_deck_id IN (SELECT id FROM subtree)`).run(id,tables.defaultId);
+        this.sql.query(`${subtree} DELETE FROM deck_settings WHERE folder_id IN (SELECT id FROM subtree)`).run(id);
+      }
       this.sql.query(`${subtree} UPDATE ${tables.containers} SET deleted_at=?,updated_at=? WHERE id IN (SELECT id FROM subtree)`)
         .run(id,now,now);
       for(const container of containers)recordMemoryEvent(this.sql,{
         scope:tables.containerScope,a:container.id,b:'__container__',state:'off',payload:{},
       },now);
-      for(const card of cards)this.recordMembership(tables,card.id,tables.defaultId,now,card.position??undefined);
+      for(const card of cards){
+        if(zone==='system'&&card.parentCardId)recordMemoryEvent(this.sql,{scope:'system_card_parent',a:card.id,b:card.parentCardId,state:'off',payload:{}},now);
+        this.recordMembership(tables,card.id,tables.defaultId,now,card.position??undefined);
+      }
       return {containers,cards,deckSettings};
     });
   }
@@ -221,13 +233,19 @@ export class ZoneContainersRepository {
       const aliveCard=this.sql.query(`SELECT 1 FROM ${tables.memberships} m JOIN nodes n ON n.id=m.node_id
         WHERE m.node_id=? AND n.kind='${tables.cardKind}' AND n.deleted_at IS NULL`);
       const writeCard=zone==='system'
-        ?this.sql.query(`UPDATE ${tables.memberships} SET ${tables.containerId}=?,position=?,updated_at=? WHERE node_id=?`)
+        ?this.sql.query(`UPDATE ${tables.memberships} SET ${tables.containerId}=?,parent_card_id=?,position=?,updated_at=? WHERE node_id=?`)
         :this.sql.query(`UPDATE ${tables.memberships} SET ${tables.containerId}=? WHERE node_id=?`);
       for(const card of snapshot.cards){
         if(!aliveCard.get(card.id)||!aliveParent.get(card.containerId))continue;
-        if(zone==='system')writeCard.run(card.containerId,card.position??0,now,card.id);
-        else writeCard.run(card.containerId,card.id);
-        this.recordMembership(tables,card.id,card.containerId,now,card.position??undefined);
+        if(zone==='system'){
+          const parentCardId=card.parentCardId&&aliveCard.get(card.parentCardId)?card.parentCardId:null;
+          writeCard.run(card.containerId,parentCardId,card.position??0,now,card.id);
+          this.recordMembership(tables,card.id,card.containerId,now,card.position??undefined);
+          if(parentCardId)this.recordCardParent(tables,card.id,parentCardId,now);
+        }else{
+          writeCard.run(card.containerId,card.id);
+          this.recordMembership(tables,card.id,card.containerId,now);
+        }
       }
       if(zone==='review'&&Array.isArray(snapshot.deckSettings)){
         const writeSetting=this.sql.query('INSERT OR REPLACE INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)');
@@ -308,17 +326,28 @@ export class ZoneContainersRepository {
 
     const folderRow=this.sql.query('SELECT 1 FROM system_folders WHERE id=? AND deleted_at IS NULL').get(containerId);
     if(folderRow){
-
+      const readParentCard=this.sql.query('SELECT parent_card_id FROM system_cards WHERE node_id=?');
+      const clearParentEvent=(cardId:string)=>{
+        const prev=readParentCard.get(cardId) as {parent_card_id:string|null}|undefined;
+        if(prev?.parent_card_id)recordMemoryEvent(this.sql,{scope:'system_card_parent',a:cardId,b:prev.parent_card_id,state:'off',payload:{}},now);
+      };
       const write=this.sql.query('UPDATE system_cards SET folder_id=?,parent_card_id=NULL,position=?,updated_at=? WHERE node_id=?');
       if(peerId===undefined){
         let position=Number(this.sql.query('SELECT COALESCE(MAX(position),0) AS last FROM system_cards WHERE folder_id=? AND parent_card_id IS NULL')
           .get(containerId)!.last);
-        for(const id of ids){write.run(containerId,++position,now,id);this.recordMembership(tables,id,containerId,now,position);}
+        for(const id of ids){
+          clearParentEvent(id);
+          write.run(containerId,++position,now,id);
+          this.recordMembership(tables,id,containerId,now,position);
+        }
       }else{
         const moved=new Set(ids);
         const ordered=(this.sql.query(`${cardRows(tables)} AND c.id=? ORDER BY m.position,n.id`).all(containerId) as TreeRow[])
           .filter(card=>!moved.has(card.id)&&card.parentId===containerId);
-        ordered.splice(ordered.findIndex(card=>card.id===peerId)+Number(after),0,...ids.map(id=>({id,parentId:containerId,folderId:containerId,position:0,cardRow:1}) as TreeRow));
+        const peerAt=ordered.findIndex(card=>card.id===peerId);
+        if(peerAt<0)throw Error(t('目标位置不存在。'));
+        for(const id of ids)clearParentEvent(id);
+        ordered.splice(peerAt+Number(after),0,...ids.map(id=>({id,parentId:containerId,folderId:containerId,position:0,cardRow:1}) as TreeRow));
         ordered.forEach((card,position)=>{write.run(containerId,position,now,card.id);this.recordMembership(tables,card.id,containerId,now,position);});
       }
       return;
@@ -326,18 +355,35 @@ export class ZoneContainersRepository {
 
     const targetCard=this.sql.query(`${cardRows(tables)} AND n.id=?`).get(containerId) as TreeRow|undefined;
     if(!targetCard)throw Error(t('目标位置不存在。'));
-    const targetFolder=targetCard.folderId;
+    const movingSet=new Set(ids);
+    if(movingSet.has(containerId)||this.path('system',containerId).some(ancestor=>movingSet.has(ancestor.id)))
+      throw Error(t('无法移动到自身或自己的下级。'));
+    const targetFolder=targetCard.folderId!;
+    const updateBranchFolder=this.sql.query(`WITH RECURSIVE sub(id) AS (
+      SELECT ? UNION ALL SELECT sc.node_id FROM system_cards sc JOIN sub s ON sc.parent_card_id=s.id
+    ) UPDATE system_cards SET folder_id=?,updated_at=? WHERE node_id IN (SELECT id FROM sub)`);
     const write=this.sql.query('UPDATE system_cards SET parent_card_id=?,folder_id=?,position=?,updated_at=? WHERE node_id=?');
     if(peerId===undefined){
       let position=Number(this.sql.query('SELECT COALESCE(MAX(position),0) AS last FROM system_cards WHERE parent_card_id=?')
         .get(containerId)!.last);
-      for(const id of ids){write.run(containerId,targetFolder,++position,now,id);this.recordCardParent(tables,id,containerId,now);}
+      for(const id of ids){
+        write.run(containerId,targetFolder,++position,now,id);
+        updateBranchFolder.run(id,targetFolder,now);
+        this.recordMembership(tables,id,targetFolder,now,position);
+        this.recordCardParent(tables,id,containerId,now);
+      }
     }else{
-      const moved=new Set(ids);
-      const ordered=(this.sql.query(`${cardRows(tables)} AND n.id=? ORDER BY m.position,n.id`).all(containerId) as TreeRow[])
-        .filter(card=>!moved.has(card.id));
-      ordered.splice(ordered.findIndex(card=>card.id===peerId)+Number(after),0,...ids.map(id=>({id,parentId:containerId,folderId:targetFolder,position:0,cardRow:1}) as TreeRow));
-      ordered.forEach((card,position)=>{write.run(containerId,targetFolder,position,now,card.id);this.recordCardParent(tables,card.id,containerId,now);});
+      const ordered=(this.sql.query(`${cardRows(tables)} AND m.parent_card_id=? ORDER BY m.position,n.id`).all(containerId) as TreeRow[])
+        .filter(card=>!movingSet.has(card.id));
+      const peerAt=ordered.findIndex(card=>card.id===peerId);
+      if(peerAt<0)throw Error(t('目标位置不存在。'));
+      ordered.splice(peerAt+Number(after),0,...ids.map(id=>({id,parentId:containerId,folderId:targetFolder,position:0,cardRow:1}) as TreeRow));
+      ordered.forEach((card,position)=>{
+        write.run(containerId,targetFolder,position,now,card.id);
+        if(movingSet.has(card.id))updateBranchFolder.run(card.id,targetFolder,now);
+        this.recordMembership(tables,card.id,targetFolder,now,position);
+        this.recordCardParent(tables,card.id,containerId,now);
+      });
     }
   }
 }

@@ -146,13 +146,25 @@ function reconcileContainerParents(repository:MemoryDb,scope:ZoneContainerScope)
   }
 }
 
-function writeZoneCardParent(repository:MemoryDb,edge:MemoryEdge,at:number):void{
+function systemParentFormsCycle(repository:MemoryDb,childId:string,parentId:string):boolean{
+  const seen=new Set<string>([childId]);
+  let cur:string|null=parentId;
+  const read=repository.query('SELECT parent_card_id FROM system_cards WHERE node_id=?');
+  while(cur){
+    if(seen.has(cur))return true;
+    seen.add(cur);
+    const row=read.get(cur) as {parent_card_id:string|null}|undefined;
+    cur=row?.parent_card_id?String(row.parent_card_id):null;
+  }
+  return false;
+}
+
+function writeZoneCardParent(repository:MemoryDb,edge:MemoryEdge,_at:number):void{
   if(edge.state==='off'){
     repository.query('UPDATE system_cards SET parent_card_id=NULL WHERE node_id=?').run(edge.a);
   }else{
-
     const parent=repository.query(`SELECT 1 FROM nodes WHERE id=? AND kind='material' AND deleted_at IS NULL`).get(edge.b);
-    if(!parent)throw Error(t('同步里的记忆关系无效。'));
+    if(!parent||systemParentFormsCycle(repository,edge.a,edge.b))throw Error(t('同步里的记忆关系无效。'));
     repository.query('UPDATE system_cards SET parent_card_id=? WHERE node_id=?').run(edge.b,edge.a);
   }
 }
@@ -181,9 +193,11 @@ const eventId = (edge: MemoryEdge, at: number) => MEMORY_EVENT_PREFIX + createHa
   .update(JSON.stringify([edge.scope, edge.a, edge.b, edge.state, edge.payload, at])).digest('hex');
 
 export function recordMemoryEvent(repository: MemoryDb, edge: MemoryEdge, at = Date.now()): void {
-  const last = (repository.query('SELECT MAX(updated_at) AS at FROM memory_events WHERE scope=? AND a_id=? AND b_id=?')
-    .get(edge.scope, edge.a, edge.b) as { at: number | null } | undefined)?.at;
-  const stamp = Math.max(at, Number(last ?? 0) + 1);
+  const last = (edge.scope === 'system_card_parent'
+    ? repository.query('SELECT MAX(updated_at) AS at FROM memory_events WHERE scope=? AND a_id=?').get(edge.scope, edge.a)
+    : repository.query('SELECT MAX(updated_at) AS at FROM memory_events WHERE scope=? AND a_id=? AND b_id=?').get(edge.scope, edge.a, edge.b)
+  ) as { at: number | null } | undefined;
+  const stamp = Math.max(at, Number(last?.at ?? 0) + 1);
   repository.query(`INSERT OR IGNORE INTO memory_events(event_id,scope,a_id,b_id,state,payload,updated_at,created_at)
     VALUES(?,?,?,?,?,?,?,?)`)
     .run(eventId(edge, stamp), edge.scope, edge.a, edge.b, edge.state, JSON.stringify(edge.payload), stamp, at);
@@ -220,7 +234,8 @@ export function collectMemoryGarbage(repository: MemoryDb & {transaction<T>(call
   return repository.transaction(()=>{
     const removed=repository.query(`DELETE FROM memory_events WHERE updated_at < ? AND EXISTS(
         SELECT 1 FROM memory_events newer
-        WHERE newer.scope=memory_events.scope AND newer.a_id=memory_events.a_id AND newer.b_id=memory_events.b_id
+        WHERE newer.scope=memory_events.scope AND newer.a_id=memory_events.a_id
+          AND (newer.scope='system_card_parent' OR newer.b_id=memory_events.b_id)
           AND (newer.scope<>'relation' OR json_extract(newer.payload,'$.kind') IS json_extract(memory_events.payload,'$.kind'))
           AND (newer.updated_at>memory_events.updated_at OR (
             memory_events.scope NOT IN ('relation','prerequisite') AND newer.updated_at=memory_events.updated_at
@@ -304,13 +319,14 @@ export function applyMemoryOp(repository:MemoryDb&{transaction<T>(callback:()=>T
   if(isCardParentScope(edge.scope)){
     try{
       const applied=repository.transaction(()=>{
-        const known=repository.query(`SELECT updated_at,event_id FROM memory_events WHERE scope=? AND a_id=? AND b_id=?
-          ORDER BY updated_at DESC,event_id DESC LIMIT 1`).get(edge.scope,edge.a,edge.b) as Pick<MemoryRow,'updated_at'|'event_id'>|undefined;
+        const known=repository.query(`SELECT updated_at,event_id FROM memory_events WHERE scope=? AND a_id=?
+          ORDER BY updated_at DESC,event_id DESC LIMIT 1`).get(edge.scope,edge.a) as Pick<MemoryRow,'updated_at'|'event_id'>|undefined;
         storeReceivedMemoryEvent(repository,op,edge,at);
         if(known&&(at<known.updated_at||(at===known.updated_at&&op.id<=known.event_id)))return false;
         writeZoneCardParent(repository,edge,at);
         return true;
       });
+      if(applied)onZoneApplied?.();
       return applied?'applied':'skipped';
     }catch{return 'skipped';}
   }
@@ -392,6 +408,12 @@ function writeRelation(repository: MemoryDb, edge: MemoryEdge): void {
       .run(parentId,childId,typeof sourceId==='string'&&hasAnchor?sourceId:null,hasAnchor&&anchor!==null?JSON.stringify(anchor):null,
         role??null,Number(hasAnchor),Number(hasAnchor),Number(role!==undefined));
     return;
+  }
+  if(kind==='memory'){
+    const cycle=repository.query(`WITH RECURSIVE d(id) AS (
+      SELECT ? UNION SELECT r.child_id FROM card_relations r JOIN d ON r.parent_id=d.id WHERE r.kind='memory'
+    ) SELECT EXISTS(SELECT 1 FROM d WHERE id=?) AS hit`).get(childId,parentId) as {hit?:number}|undefined;
+    if(cycle?.hit)throw Error(t('同步里的记忆关系无效。'));
   }
   repository.query('INSERT INTO card_relations(parent_id,child_id,kind) VALUES(?,?,?) ON CONFLICT DO NOTHING')
     .run(parentId, childId, kind);

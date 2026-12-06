@@ -1,7 +1,7 @@
 {
   "name": "kasaneri",
   "productName": "Kasaneri",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "private": true,
   "description": "Kasaneri desktop workspace",
   "main": "dist/main.cjs",
@@ -19,6 +19,7 @@
     "@codemirror/view": "^6.43.15",
     "@homebridge/node-pty-prebuilt-multiarch": "0.15.0",
     "@lezer/highlight": "^1.2.5",
+    "@lezer/markdown": "^1.8.1",
     "@open-spaced-repetition/binding": "0.6.0",
     "@types/katex": "^0.16.8",
     "@types/markdown-it": "^14.2.0",

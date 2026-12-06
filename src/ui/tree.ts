@@ -330,7 +330,9 @@ export class DirectoryTree {
     this.maxRowWidth=0;
     for(const row of result){
       if(!row.node)continue;
-      const titleWidth=Math.min(420,Math.max(200,row.node.title.length*14));
+      let textWidth=0;
+      for(const ch of row.node.title)textWidth+=ch.charCodeAt(0)>0x7f?14:8;
+      const titleWidth=Math.min(3200,Math.max(120,textWidth+24));
       const countsWidth=row.node.kind==='folder'?48:0;
       this.maxRowWidth=Math.max(this.maxRowWidth,row.depth*20+titleWidth+52+countsWidth);
     }

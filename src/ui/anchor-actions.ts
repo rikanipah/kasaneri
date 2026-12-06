@@ -3,7 +3,7 @@ import { anchorSpans } from '../content/anchors';
 import { readLegacyDocument } from '../core/attachment-document';
 import type { Anchor, Material } from '../core/model';
 import type { Draft } from './draft';
-import type { RelationRequest } from '../data/relation-contracts';
+import type { RelationRequest } from '../data/contracts';
 import {cardChoiceKind,cardChoiceLabel,cardChoiceRow} from './card-choice';
 import { applyMenuTone, markMenuTones, positionMenu as positionContextMenu, type MenuTone } from './context-menu';
 

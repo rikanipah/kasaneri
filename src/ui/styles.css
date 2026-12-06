@@ -1194,13 +1194,14 @@ body.browser-dragging #browser-scrollbar {visibility:hidden;}
 #browser-table-scroll #browser-table .browser-spacer {height:0;cursor:default;}
 #browser-table-scroll #browser-table .browser-spacer td {padding:0;border:0;}
 #browser-table-scroll #browser-table .browser-empty {height:64px;}
-#browser-card-tree {position:relative;flex:1;min-width:0;min-height:0;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;padding:0 8px 10px;}
+#browser-card-tree {position:relative;flex:1;min-width:0;min-height:0;overflow-x:auto;overflow-y:scroll;scrollbar-gutter:stable;overscroll-behavior:contain;padding:0 8px 10px;}
 #browser-info-rule {flex:none;width:var(--split-size);cursor:col-resize;touch-action:none;border-left:1px solid var(--border);}
 #browser-information {width:var(--browser-editor-width,440px);min-width:280px;max-width:72%;flex:none;overflow-y:auto;overflow-x:hidden;background:var(--background-secondary);}
 #browser-information .browser-card-info {display:block;padding:14px 18px;max-height:none;overflow:visible;}
-#browser-information #card-relations {border:1px solid var(--border);border-radius:6px;margin-bottom:20px;}
-#browser-information #card-relations .tree-heading {position:relative;}
-#browser-information #card-relations .relation-panel {flex:none;overflow-y:hidden;}
+#browser-information #card-relations {width:100%;max-width:100%;box-sizing:border-box;border:1px solid var(--border);border-radius:6px;margin-bottom:20px;}
+#browser-information #card-relations[open] {height:clamp(280px,42vh,460px);min-height:180px;resize:vertical;}
+#browser-information #card-relations .tree-heading {position:relative;flex:none;}
+#browser-information #card-relations .relation-panel {flex:1;min-width:0;min-height:0;overflow-x:auto;overflow-y:scroll;scrollbar-gutter:stable;overscroll-behavior:contain;}
 #browser-information .statistics-heading {margin-bottom:16px;}
 #browser-information .statistics-heading h3 {font-size:16px;overflow-wrap:anywhere;}
 #browser-information .card-info-section {display:block;width:100%;margin:0 0 20px;padding-bottom:14px;border-bottom:1px solid var(--border);}

@@ -7,25 +7,23 @@ const MAX_CACHED_STATEMENTS = 128;
 export class SqlCore {
   readonly db: DatabaseSync;
   private statements = new Map<string, StatementSync>();
+  private savepointSeq = 0;
 
   constructor(readonly dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
-    this.db = new DatabaseSync(join(dataDir, 'library.sqlite'));
-
-    this.db.exec('PRAGMA cache_size=-16384');
+    this.db = new DatabaseSync(join(dataDir, 'library.sqlite'), { timeout: 10000 });
+    this.db.exec('PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-16384; PRAGMA temp_store=MEMORY;');
   }
 
   query(sql: string): StatementSync {
     const cached = this.statements.get(sql);
     if (cached) {
-
       this.statements.delete(sql);
       this.statements.set(sql, cached);
       return cached;
     }
     const statement = this.db.prepare(sql);
     if (this.statements.size >= MAX_CACHED_STATEMENTS) {
-
       const oldest = this.statements.keys().next().value;
       if (oldest !== undefined) this.statements.delete(oldest);
     }
@@ -35,13 +33,16 @@ export class SqlCore {
 
   transaction<T>(fn: () => T): T {
     const nested = this.db.isTransaction;
-    this.db.exec(nested ? 'SAVEPOINT nested_write' : 'BEGIN IMMEDIATE');
+    const sp = nested ? `sp_${++this.savepointSeq}` : '';
+    this.db.exec(nested ? `SAVEPOINT ${sp}` : 'BEGIN IMMEDIATE');
     try {
       const result = fn();
-      this.db.exec(nested ? 'RELEASE nested_write' : 'COMMIT');
+      this.db.exec(nested ? `RELEASE ${sp}` : 'COMMIT');
       return result;
     } catch (error) {
-      this.db.exec(nested ? 'ROLLBACK TO nested_write; RELEASE nested_write' : 'ROLLBACK');
+      try {
+        this.db.exec(nested ? `ROLLBACK TO ${sp}; RELEASE ${sp}` : 'ROLLBACK');
+      } catch {}
       throw error;
     }
   }

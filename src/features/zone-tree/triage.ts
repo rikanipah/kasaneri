@@ -18,6 +18,7 @@ export type ZoneTriageTarget={id:string;title:string;path:string};
 export type ZoneTriageController={
   start:(container:Pick<TreeNode,'id'|'title'>)=>Promise<void>;
   stop:()=>void;
+  syncCard:(cardId:string|null)=>void;
   refreshContainers:()=>Promise<void>;
   refreshQueue:()=>Promise<void>;
   isActive:()=>boolean;
@@ -393,6 +394,14 @@ export function mountZoneTriage(zone:ZoneKind,host:HTMLElement,options:ZoneTriag
       await options.open(queue[0]);
     },
     stop,
+    syncCard:cardId=>{
+      if(!active)return;
+      if(!cardId){stop();return;}
+      if(queue[index]===cardId)return;
+      const at=queue.indexOf(cardId);
+      if(at>=0){index=at;render();return;}
+      stop();
+    },
     refreshQueue:async()=>{
       if(!active)return;
       const previous=queue[index];

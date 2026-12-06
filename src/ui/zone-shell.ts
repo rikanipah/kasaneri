@@ -60,7 +60,6 @@ export function mountZoneShell(deps: ZoneShellDeps): void {
     await window.reading.focusTodoCard(deps.focusedCard());
   });
   returnTodo.onclick = focusTodo;
-  element('focus-todo-card').onclick = focusTodo;
 
   if (mode === 'main') {
     reviewToggle.onclick = () => void deps.enqueue(async () => {

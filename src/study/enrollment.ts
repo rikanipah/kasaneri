@@ -200,7 +200,7 @@ export function buryRelatedCards(ctx: EnrollmentContext, node: Material, now: nu
     const enabled = stage === 0 ? profile.buryNew : stage === 2 ? profile.buryReview : profile.buryLearning;
     if (!enabled) continue;
     const id = String(row.id), before = readSchedule(ctx.repository, id);
-    ctx.repository.query('UPDATE review_cards SET due_at=?,revision=revision+1,updated_at=? WHERE node_id=?').run(limit, now, id);
+    ctx.repository.query('UPDATE review_cards SET due_at=?,buried_until=?,revision=revision+1,updated_at=? WHERE node_id=?').run(limit, limit, now, id);
     ctx.repository.query("INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,'buried')").run(id);
     const after = readSchedule(ctx.repository, id);
     if (before && after) recordStudyChange(ctx.repository, id, now, before, after, { id: randomUUID(), kind: 'fsrs', at: now });
@@ -210,15 +210,22 @@ export function buryRelatedCards(ctx: EnrollmentContext, node: Material, now: nu
 }
 
 export function cleanupExpiredBuriedTags(ctx: EnrollmentContext, now: number): void {
-  const rows = ctx.repository.query(`SELECT node_id FROM review_cards WHERE COALESCE(buried_until,0)<=?
-      AND node_id IN(SELECT node_id FROM node_tags WHERE tag='buried')
-    UNION SELECT node_id FROM reading_state WHERE COALESCE(buried_until,0)<=?
-      AND node_id IN(SELECT node_id FROM node_tags WHERE tag='buried')`).all(now, now) as Row[];
+  const rows = ctx.repository.query(`SELECT t.node_id FROM node_tags t
+    JOIN nodes n ON n.id=t.node_id
+    LEFT JOIN review_cards r ON r.node_id=n.id
+    LEFT JOIN reading_state s ON s.node_id=n.id
+    WHERE t.tag='buried' AND (
+      CASE WHEN n.kind='cloze' AND COALESCE(r.enabled,0)=1
+        THEN COALESCE(r.buried_until,0)<=?
+        ELSE COALESCE(s.buried_until,0)<=? END
+    )`).all(now, now) as Row[];
   if (!rows.length) return;
   ctx.repository.transaction(() => {
     for (const row of rows) {
       const id = String(row.node_id), before = readSchedule(ctx.repository, id);
       ctx.repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='buried'").run(id);
+      ctx.repository.query('UPDATE review_cards SET buried_until=0 WHERE node_id=? AND COALESCE(buried_until,0)<=?').run(id, now);
+      ctx.repository.query('UPDATE reading_state SET buried_until=0 WHERE node_id=? AND COALESCE(buried_until,0)<=?').run(id, now);
       const after = readSchedule(ctx.repository, id);
       if (before && after) recordStudyChange(ctx.repository, id, now, before, after, { id: 'unbury-rollover-' + id + '-' + now, kind: 'fsrs', at: now });
     }

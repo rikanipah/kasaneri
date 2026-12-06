@@ -202,7 +202,11 @@ export function buildQueue(context:QueueContext):string[]{
     for(let guard=0;cursor&&guard<32;guard++){const folder=profiles.folders.get(cursor);if(!folder)break;parts.unshift(folder.title);cursor=folder.parentId;}
     return parts.join('/');};
   const pathOf=(id:string)=>folderPath(folders.get(id)||'');
-  const createdAt=new Map(limited.map(row=>[String(row.id),Number(row.created_at||0)]));
+  const createdAt=new Map(limited.map(row=>{
+    const raw=row.created_at;
+    const ms=typeof raw==='number'?raw:(typeof raw==='string'&&raw?Date.parse(raw):0);
+    return [String(row.id),Number.isFinite(ms)?ms:0];
+  }));
 
   const gather=settings.newCardGatherOrder||'position';
   if(gather==='deck'||gather==='deckThenRandom'){

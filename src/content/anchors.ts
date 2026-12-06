@@ -285,8 +285,7 @@ export function remapAnchor(oldText: string, newText: string, anchor: Anchor): A
       && newText.startsWith(anchor.suffix, first.end);
     if (!intact) {
       const at = locateAnchor(newText, anchor);
-      if (at < 0) return null;
-      if (at !== first.start) {
+      if (at >= 0 && at !== first.start) {
         const end = Math.min(newText.length, at + anchor.quote.length);
         return {
           ...anchor,

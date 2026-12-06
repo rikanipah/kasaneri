@@ -1,69 +1,98 @@
 import { build } from 'esbuild';
 import { createRequire, builtinModules } from 'node:module';
 import { statSync, readFileSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { copyTree } from './copy-tree.mjs';
 import { resolve, dirname, join, extname, relative, isAbsolute, sep } from 'node:path';
 
-mkdirSync('dist', {recursive:true});
-const builtins=new Set([...builtinModules,...builtinModules.map(name=>'node:'+name)]);
-function resolveLocal(specifier,importer){
- const candidate=resolve(dirname(importer),specifier);
- for(const path of [candidate,candidate.replace(/\.js$/,'.ts'),candidate+'.ts',candidate+'.js',join(candidate,'index.ts'),join(candidate,'index.js')]){
-  if(statSync(path,{throwIfNoEntry:false})?.isFile())return path;
- }
- throw Error('Cannot resolve '+specifier+' from '+importer);
+mkdirSync('dist', { recursive: true });
+const builtins = new Set([...builtinModules, ...builtinModules.map(name => 'node:' + name)]);
+
+function resolveLocal(specifier, importer) {
+  const candidate = resolve(dirname(importer), specifier);
+  for (const path of [candidate, candidate.replace(/\.js$/, '.ts'), candidate + '.ts', candidate + '.js', join(candidate, 'index.ts'), join(candidate, 'index.js')]) {
+    if (statSync(path, { throwIfNoEntry: false })?.isFile()) return path;
+  }
+  throw Error('Cannot resolve ' + specifier + ' from ' + importer);
 }
-export async function bundle(entry,output,platform){
- const input=resolve(entry);
- const project=process.cwd();
- const dependencies=realpathSync(resolve('node_modules'));
- const files=new Map();
- function inside(root,path){
-  const fromRoot=relative(root,path);
-  if(!isAbsolute(fromRoot)&&fromRoot!=='..'&&!fromRoot.startsWith('..'+sep))return fromRoot.split(sep).join('/');
- }
- function modulePath(path){
-  const dependency=inside(dependencies,path);
-  if(dependency)return 'node_modules/'+dependency;
-  const local=inside(project,path);
-  if(local)return local;
-  throw Error('Cannot bundle a file outside the project or installed dependencies');
- }
- const result=await build({
-  stdin:{contents:readFileSync(input,'utf8'),sourcefile:modulePath(input),loader:'ts'},
-  platform,format:platform==='browser'?'iife':'cjs',bundle:true,write:false,
-  target:platform==='browser'?'chrome130':'node22',legalComments:'eof',
-  plugins:[{name:'host-file-access',setup(builder){
-   builder.onResolve({filter:/.*/},args=>{
-    if(builtins.has(args.path)||args.path==='electron'||args.path==='sharp'||args.path==='node:sqlite')return {path:args.path,external:true};
-    const parent=files.get(args.importer)||input;
-    const path=args.path.startsWith('.')?resolveLocal(args.path,parent):createRequire(parent).resolve(args.path);
-    const name=modulePath(path);
-    files.set(name,path);
-    return {path:name,namespace:'host'};
-   });
-   builder.onLoad({filter:/.*/,namespace:'host'},args=>{
-    const path=files.get(args.path);
-    const extension=extname(path);
-    const loader=extension==='.json'?'json':extension==='.ts'?'ts':extension==='.md'?'text':'js';
-    return {contents:readFileSync(path,'utf8'),loader};
-   });
-  }}]
- });
- writeFileSync(output,result.outputFiles[0].contents);
+
+function resolvePackage(specifier, importer) {
+  try {
+    const resolved = import.meta.resolve(specifier, pathToFileURL(importer).href);
+    if (resolved.startsWith('file:')) {
+      const file = fileURLToPath(resolved);
+      if (statSync(file, { throwIfNoEntry: false })?.isFile()) return realpathSync(file);
+    }
+  } catch {}
+  return realpathSync(createRequire(importer).resolve(specifier));
 }
-await bundle('src/data/worker.ts','dist/worker.cjs','node');
-await bundle('src/app/main.ts','dist/main.cjs','node');
-await bundle('src/app/preload.ts','dist/preload.cjs','node');
-await bundle('src/app/onboarding-preload.ts','dist/onboarding-preload.cjs','node');
-await bundle('src/ui/app.ts','dist/renderer.js','browser');
-copyTree('src/ui/index.html','dist/index.html');
-copyTree('src/ui/onboarding.html','dist/onboarding.html');
-copyTree('src/ui/styles.css','dist/styles.css');
-  copyTree('src/ui/fonts','dist/fonts');
-mkdirSync('dist/katex',{recursive:true});
-copyTree('node_modules/katex/dist/katex.min.css','dist/katex/katex.min.css');
-copyTree('node_modules/katex/dist/fonts','dist/katex/fonts');
-mkdirSync('dist/xterm',{recursive:true});
-copyTree('node_modules/@xterm/xterm/css/xterm.css','dist/xterm/xterm.css');
+
+export async function bundle(entry, output, platform) {
+  const input = resolve(entry);
+  const project = process.cwd();
+  const dependencies = realpathSync(resolve('node_modules'));
+  const files = new Map();
+  function inside(root, path) {
+    const fromRoot = relative(root, path);
+    if (!isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + sep)) return fromRoot.split(sep).join('/');
+  }
+  function modulePath(path) {
+    const dependency = inside(dependencies, path);
+    if (dependency) return 'node_modules/' + dependency;
+    const local = inside(project, path);
+    if (local) return local;
+    throw Error('Cannot bundle a file outside the project or installed dependencies');
+  }
+  const result = await build({
+    stdin: { contents: readFileSync(input, 'utf8'), sourcefile: modulePath(input), loader: 'ts' },
+    platform,
+    format: platform === 'browser' ? 'iife' : 'cjs',
+    bundle: true,
+    treeShaking: true,
+    minifySyntax: true,
+    write: false,
+    target: platform === 'browser' ? 'chrome130' : 'node22',
+    legalComments: 'eof',
+    plugins: [{
+      name: 'host-file-access',
+      setup(builder) {
+        builder.onResolve({ filter: /.*/ }, args => {
+          if (builtins.has(args.path) || args.path === 'electron' || args.path === 'sharp' || args.path === 'node:sqlite') {
+            return { path: args.path, external: true };
+          }
+          const parent = files.get(args.importer) || input;
+          const path = args.path.startsWith('.') ? resolveLocal(args.path, parent) : resolvePackage(args.path, parent);
+          const name = modulePath(path);
+          files.set(name, path);
+          return { path: name, namespace: 'host' };
+        });
+        builder.onLoad({ filter: /.*/, namespace: 'host' }, args => {
+          const path = files.get(args.path);
+          const extension = extname(path);
+          const loader = extension === '.json' ? 'json' : extension === '.ts' ? 'ts' : extension === '.md' ? 'text' : 'js';
+          return { contents: readFileSync(path, 'utf8'), loader };
+        });
+      },
+    }],
+  });
+  writeFileSync(output, result.outputFiles[0].contents);
+}
+
+await Promise.all([
+  bundle('src/data/worker.ts', 'dist/worker.cjs', 'node'),
+  bundle('src/app/main.ts', 'dist/main.cjs', 'node'),
+  bundle('src/app/preload.ts', 'dist/preload.cjs', 'node'),
+  bundle('src/app/onboarding-preload.ts', 'dist/onboarding-preload.cjs', 'node'),
+  bundle('src/ui/app.ts', 'dist/renderer.js', 'browser'),
+]);
+
+copyTree('src/ui/index.html', 'dist/index.html');
+copyTree('src/ui/onboarding.html', 'dist/onboarding.html');
+copyTree('src/ui/styles.css', 'dist/styles.css');
+copyTree('src/ui/fonts', 'dist/fonts');
+mkdirSync('dist/katex', { recursive: true });
+copyTree('node_modules/katex/dist/katex.min.css', 'dist/katex/katex.min.css');
+copyTree('node_modules/katex/dist/fonts', 'dist/katex/fonts');
+mkdirSync('dist/xterm', { recursive: true });
+copyTree('node_modules/@xterm/xterm/css/xterm.css', 'dist/xterm/xterm.css');
 console.log('Built desktop main, database worker, preload and editor.');

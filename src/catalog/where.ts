@@ -7,11 +7,12 @@ import type {SearchTerm} from './search-syntax';
 export const enabled=`CASE WHEN n.kind='cloze' THEN COALESCE(r.enabled,1) ELSE COALESCE(s.enabled,1) END`;
 export const stage=`CASE WHEN n.kind='cloze' THEN COALESCE(r.stage,0) WHEN COALESCE(s.reps,0)=0 THEN 0 ELSE 2 END`;
 export const due=`CASE WHEN n.kind='cloze' THEN r.due_at ELSE s.due_at END`;
+export const activeBuriedUntil=`(CASE WHEN n.kind='cloze' AND COALESCE(r.enabled,0)=1 THEN MAX(COALESCE(r.buried_until,0),COALESCE(r.due_at,0)) ELSE COALESCE(s.buried_until,0) END)`;
 
 export const stateExpr=`CASE WHEN n.study_ready=0 THEN 'empty'
   WHEN EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=n.id AND ht.tag='hold') THEN 'hold'
+  WHEN ${enabled}=1 AND EXISTS(SELECT 1 FROM node_tags bt WHERE bt.node_id=n.id AND bt.tag='buried') AND ${activeBuriedUntil}>? THEN 'buried'
   WHEN s.enabled=1 AND(n.kind!='cloze' OR COALESCE(r.enabled,0)=0) THEN 'push'
-  WHEN ${enabled}=1 AND EXISTS(SELECT 1 FROM node_tags bt WHERE bt.node_id=n.id AND bt.tag='buried') AND COALESCE(r.due_at,0)>CAST(strftime('%s','now') AS INTEGER)*1000 THEN 'buried'
   WHEN (${enabled})=0 THEN 'suspended'
   WHEN (${stage})=0 THEN 'new' WHEN (${stage}) IN(1,3) THEN 'learning' ELSE 'review' END`;
 export const from=`FROM nodes n LEFT JOIN nodes f ON f.id=n.folder_id
@@ -120,7 +121,7 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
           learning:{sql:"n.kind='cloze' AND r.stage IN(1,3)"},
           review:{sql:"n.kind='cloze' AND r.stage=2"},
           suspended:{sql:"n.kind='cloze' AND r.enabled=0"},
-          buried:{sql:'COALESCE(r.buried_until,0)>?',args:[now]},
+          buried:{sql:`${activeBuriedUntil}>?`,args:[now]},
           due:{sql:"n.kind='cloze' AND r.due_at<=?",args:[now]},
         };
         const entry=map[term.value];
@@ -148,14 +149,16 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
 
         const days=Math.max(1,Math.floor(Number(term.value)||1));
         const column=term.field==='added'?'n.created_at':'n.updated_at';
-        parts.push(`${not}${column}>=?`);
-        values.push(context.dayStartNow()-(days-1)*86400000);
+        parts.push(`${not}(${column}>=?)`);
+        values.push(new Date(context.dayStartNow()-(days-1)*86400000).toISOString());
       }
     }
 
     for(const term of freeText){
-      const characters=Array.from(term);
-      const value=escapeLike(term);
+      const cleanTerm=term.replaceAll('\0','');
+      if(!cleanTerm)continue;
+      const characters=Array.from(cleanTerm);
+      const value=escapeLike(cleanTerm);
       const like=`(n.title LIKE ? ESCAPE '\\' OR n.content LIKE ? ESCAPE '\\' OR n.answer LIKE ? ESCAPE '\\' OR n.id LIKE ? ESCAPE '\\')`;
 
       const tagged=`EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`;

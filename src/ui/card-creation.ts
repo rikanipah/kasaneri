@@ -2,7 +2,7 @@ import { t } from '../core/i18n';
 import { projectDocument, type AttachmentDocument } from '../core/attachment-document';
 import type { Material, TreeNode } from '../core/model';
 import type { DirectoryMoveRequest } from '../data/directory-moves';
-import type { TrashRequest } from '../data/trash-contracts';
+import type { TrashRequest } from '../data/contracts';
 import type { Draft } from './draft';
 import type { UndoEntry } from './undo-stack';
 

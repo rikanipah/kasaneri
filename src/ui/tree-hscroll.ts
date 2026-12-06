@@ -22,7 +22,7 @@ export function mountHScroll(scroller: HTMLElement, bar: HTMLElement): HScrollHa
   const schedule=()=>{if(!frame)frame=requestAnimationFrame(()=>{frame=0;sync();});};
   scroller.addEventListener('scroll', sync, { passive: true });
   new ResizeObserver(schedule).observe(scroller);
-  new MutationObserver(schedule).observe(scroller, { childList: true, subtree: true });
+  new MutationObserver(schedule).observe(scroller, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] });
   window.addEventListener('resize', schedule);
 
   let dragging = false;

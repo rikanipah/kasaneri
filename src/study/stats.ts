@@ -275,15 +275,27 @@ export function statistics(context:StatsContext,input:{folderId?:string;days?:nu
   const intervalBuckets=intervalLabels.map(label=>({label,count:0}));
   const stabilityBuckets=intervalLabels.map(label=>({label,count:0}));
   const difficultyBuckets=Array.from({length:10},(_,index)=>({label:String(index+1),count:0}));
-  const cardRows=context.repository.query(`SELECT r.state AS state,r.due_at AS dueAt FROM review_cards r JOIN nodes n ON n.id=r.node_id
-    WHERE ${scope} AND n.kind='cloze' AND r.enabled=1`).all(...args) as Array<{state:string;dueAt:number}>;
+  const cardRows=context.repository.query(`SELECT r.due_at AS dueAt,r.stage AS stage,r.day_learning AS dayLearning,
+      r.scheduled_days AS scheduledDays,r.stability AS stability,r.difficulty AS difficulty,r.last_review_at AS lastReviewAt,
+      json_extract(r.state,'$.finalIntervalDays') AS finalIntervalDays,json_extract(r.state,'$.dueAt') AS stateDueAt
+    FROM review_cards r JOIN nodes n ON n.id=r.node_id
+    WHERE ${scope} AND n.kind='cloze' AND r.enabled=1`).all(...args) as Array<{
+      dueAt:number;stage:number;dayLearning:number;scheduledDays:number;stability:number|null;difficulty:number|null;
+      lastReviewAt:number|null;finalIntervalDays:number|null;stateDueAt:string|null;
+    }>;
   for(const row of cardRows){
-    let state:any=null;try{state=JSON.parse(String(row.state));}catch{continue;}
-    const scheduled=state?scheduledIntervalDays(state,Number(row.dueAt),context.settings.dayStartHour):0;
+    const scheduled=scheduledIntervalDays({
+      finalIntervalDays:row.finalIntervalDays===null||row.finalIntervalDays===undefined?undefined:Number(row.finalIntervalDays),
+      dueAt:row.stateDueAt??undefined,
+      scheduledDays:Number(row.scheduledDays||0),
+      state:Number(row.stage),
+      dayLearning:Number(row.dayLearning||0),
+      lastReviewAt:row.lastReviewAt===null||row.lastReviewAt===undefined?undefined:new Date(Number(row.lastReviewAt)).toISOString(),
+    },Number(row.dueAt),context.settings.dayStartHour);
     if(Number.isFinite(scheduled))intervalBuckets[Math.max(0,bucketsOf(scheduled,intervalEdges))]!.count++;
-    const stability=Number(state?.stability);
+    const stability=Number(row.stability);
     if(Number.isFinite(stability)&&stability>0)stabilityBuckets[Math.max(0,bucketsOf(stability,intervalEdges))]!.count++;
-    const difficulty=Number(state?.difficulty);
+    const difficulty=Number(row.difficulty);
     if(Number.isFinite(difficulty)&&difficulty>0)difficultyBuckets[Math.min(9,Math.max(0,Math.round(difficulty)-1))]!.count++;
   }
   const buttonRow=context.repository.query(`SELECT

@@ -136,6 +136,23 @@ function computeFsrsSingle(
   return {result,dueAt,dayLearning,learningStep,finalIntervalDays};
 }
 
+export function previewFsrsGrades(context:GradeContext,input:Pick<FsrsGradeInput,'node'|'before'|'now'>){
+  const stateBefore=Number(context.card(input.before).state);
+  const again=computeFsrsSingle(context,{...input,rating:1});
+  const hard=computeFsrsSingle(context,{...input,rating:2});
+  if(stateBefore===2){
+    const goodMin=hard.result.card.state===2?hard.finalIntervalDays+1:1;
+    const good=computeFsrsSingle(context,{...input,rating:3},goodMin);
+    const easyMin=good.result.card.state===2?good.finalIntervalDays+1:1;
+    const easy=computeFsrsSingle(context,{...input,rating:4},easyMin);
+    return [again,hard,good,easy] as const;
+  }
+  const good=computeFsrsSingle(context,{...input,rating:3});
+  const easyMin=good.result.card.state===2||good.dayLearning===1?good.finalIntervalDays+1:1;
+  const easy=computeFsrsSingle(context,{...input,rating:4},easyMin);
+  return [again,hard,good,easy] as const;
+}
+
 export function calculateFsrsGrade(context:GradeContext,input:Pick<FsrsGradeInput,'node'|'before'|'rating'|'now'>){
   const card=context.card(input.before);
   const stateBefore=Number(card.state);

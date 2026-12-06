@@ -51,7 +51,8 @@ export function restoreOperation(repository:Repository,event:Row,now:number):voi
     const row=repository.query('SELECT due_at FROM review_cards WHERE node_id=?').get(entry.id);
     if(!row||Number(row.due_at)!==entry.buriedAt)continue;
     const previousSchedule=readSchedule(repository,entry.id);
-    repository.query('UPDATE review_cards SET due_at=?,revision=revision+1,updated_at=? WHERE node_id=?').run(entry.dueAt,now,entry.id);
+    repository.query('UPDATE review_cards SET due_at=?,buried_until=0,revision=revision+1,updated_at=? WHERE node_id=?').run(entry.dueAt,now,entry.id);
+    repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='buried'").run(entry.id);
     const restored=readSchedule(repository,entry.id);
     if(previousSchedule&&restored)recordStudyChange(repository,entry.id,now,previousSchedule,restored,
       {id:'unbury-'+String(event.event_id)+'-'+entry.id,kind:'fsrs',at:now});

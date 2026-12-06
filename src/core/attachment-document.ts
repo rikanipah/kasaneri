@@ -1,4 +1,4 @@
-import { markdownLanguage } from '@codemirror/lang-markdown';
+import { parser as markdownParser } from '@lezer/markdown';
 import { assetEmbeds, formatAssetEmbed, parseAssetEmbed, validImageBox, type AssetEmbed } from './image-occlusion';
 
 export const attachmentCharacter='\uFFFC';
@@ -10,7 +10,7 @@ export function readLegacyDocument(source:string):AttachmentDocument{
   if(!source.includes('![[asset:'))return {text:source,objects:[]};
   const matches=[...source.matchAll(assetEmbeds)];
   if(!matches.length)return {text:source,objects:[]};
-  const tree=markdownLanguage.parser.parse(source);
+  const tree=markdownParser.parse(source);
   let text='',cursor=0;
   const objects:AttachmentObject[]=[];
   for(const match of matches){

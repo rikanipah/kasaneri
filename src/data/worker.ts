@@ -5,7 +5,6 @@ import { splitTags } from '../core/tags';
 import {isReviewDeckId} from '../core/model';
 import {join} from 'node:path';
 import {Repository} from './database';
-import {readAssetTrashId,readAssetTrashLimit,validateAssetTrashEmpty} from './asset-trash-contracts';
 import {StudyService} from '../study/study';
 import {CardCatalog} from '../catalog';
 import {CardRelations} from './card-relations';
@@ -15,27 +14,31 @@ import {seedDefaultLibrary} from './seed-library';
 import {existsSync} from 'node:fs';
 import {imagePreview} from './image-preview';
 import {saveImageOcclusion,undoImageOcclusion} from './image-occlusion';
-import {highlightMovePublication,readHighlightMove,readHighlightMoveUndo,signedHighlightMove} from './highlight-move-contracts';
-import {readAnchorSet,readDirectedHighlight,readHighlightRemoval} from './anchor-contracts';
-import {readHighlightConversion,readKindChange,readSaveInput} from './content-write-contracts';
-import {readCreateMemoryChild,readCreateRequest,readRenameRequest} from './node-write-contracts';
 import {parseAssetEmbed} from '../core/image-occlusion';
-import {readOcclusionInput,readOcclusionUndo,validateOcclusionUndo,savedOcclusionCards,type ImageOcclusionPublication} from './image-occlusion-contracts';
 import {listOptimizationDecks,optimizeParameters,retentionReport} from '../study/optimizer';
 import {importAnkiExport} from './import-anki';
+import {importAnkiSource} from './import-anki-package';
+import {importMarkdownToSystem} from './import-markdown-system';
 import {applySyncOps,createEventIndexReader,collectSyncOps,replayPendingSyncOps} from '../sync/engine';
 import {ContentJournal} from '../sync/content-journal';
 import {ContentAssets} from '../sync/content-assets';
 import {collectMemoryGarbage} from '../sync/memory-ops';
-import {readRemoval,readRetentionDays,readTrashId} from './trash-contracts';
-import {readSettingRead,readSettingWrite,readSyncSettingsSave} from './setting-contracts';
-import {readImportAnkiExport,readImportAsset} from './import-contracts';
-import {readSyncArchiveConflict,readSyncContentCursor,readSyncRememberConflict,readSyncResolveConflict,readSyncSettingsResolve} from './sync-conflict-contracts';
 import {writeDirectoryMove} from './directory-moves';
-import {readHighlightMemoryRelation,readRelatedCard,relationId,relationKey} from './relation-contracts';
 import {applySyncDecisions,collectSyncDecisions,conflictResolutionKey,isConflictFile,isObsoleteConflict,resolveSyncConflict,syncDecisionFor,syncDecisionDispute} from '../sync/resolve-conflict';
 import type {StudyActions} from '../study/contracts';
-import {invalidStudyRequest,validStudyId,studyRecord,validPrerequisiteMode,zoneKind,zoneId,zonePage,zonePlacement,validSessionMode,validStudyRevision,validateStudySubmission,validateStudyChange} from './worker-validate';
+import {
+  highlightMovePublication, invalidStudyRequest, readAnchorSet, readAssetTrashId, readAssetTrashLimit,
+  readCreateMemoryChild, readCreateRequest, readDirectedHighlight, readHighlightConversion,
+  readHighlightMemoryRelation, readHighlightMove, readHighlightMoveUndo, readHighlightRemoval,
+  readImportAnkiExport, readImportAsset, readImportSourcePath, readKindChange, readOcclusionInput, readOcclusionUndo,
+  readRelatedCard, readRemoval, readRenameRequest, readRetentionDays, readSaveInput, readSettingRead,
+  readSettingWrite, readSyncArchiveConflict, readSyncContentCursor, readSyncRememberConflict,
+  readSyncResolveConflict, readSyncSettingsResolve, readSyncSettingsSave, readTrashId, relationId,
+  relationKey, savedOcclusionCards, signedHighlightMove, studyRecord, validateAssetTrashEmpty,
+  validateOcclusionUndo, validateStudyChange, validateStudySubmission, validPrerequisiteMode,
+  validSessionMode, validStudyId, validStudyRevision, zoneId, zoneKind, zonePage, zonePlacement,
+  type ImageOcclusionPublication,
+} from './contracts';
 import {handleAddMemoryChild,handleAddMemoryPrerequisites,handleMemoryTree,handleRelateMemoryCards,handleRemoveCurrentCardRelations,handleRestoreCardRelations,handleRestoreMemoryEdges} from './worker-relations';
 import {handleSyncChooseContent,handleSyncContentApply,handleSyncContentList,handleSyncDiscardContent,handleSyncPendingCounts,handleSyncResolveStructure} from './worker-sync';
 const port=parentPort!;
@@ -72,10 +75,18 @@ const requiredRequestPayload=new Set([
   'directoryPath','get','path','anchors','cardRelations','memoryTree','searchRelatedCards',
   'searchPrerequisites','memoryEdges','search','cardTags','leechCount','asset','preview',
 ]);
-port.on('message',async message=>{
+let messageChain=Promise.resolve();
+let closed=false;
+port.on('message',message=>{
+  messageChain=messageChain.then(()=>handleMessage(message));
+});
+
+async function handleMessage(message:any){
   const {id,action,payload}=message??{};
   try{
-    await ready;let result:unknown;
+    await ready;
+    if(closed&&action!=='close')throw Error(t('资料库已关闭。'));
+    let result:unknown;
     if(requiredRequestPayload.has(action)&&(!payload||typeof payload!=='object'||Array.isArray(payload)))throw Error(t('无效请求。'));
     switch(action){
       case 'info':result=repository.info();break;
@@ -474,6 +485,16 @@ port.on('message',async message=>{
         result=importAnkiExport(repository,input.bundle,input.media,true);
         directory.invalidate();await study.hierarchyChanged();break;
       }
+      case 'importAnkiSource':{
+        const input=readImportSourcePath(payload);
+        result=importAnkiSource(repository,input.sourcePath);
+        directory.invalidate();await study.hierarchyChanged();break;
+      }
+      case 'importMarkdownToSystem':{
+        const input=readImportSourcePath(payload);
+        result=importMarkdownToSystem(repository,input.sourcePath);
+        directory.invalidate();await study.hierarchyChanged();break;
+      }
 
       case 'syncIdsAll':{
         const studyChanges=payload?.studyChanges===1;
@@ -637,9 +658,9 @@ port.on('message',async message=>{
       case 'trashRestore':result=repository.trashRestore(readTrashId(payload));directory.invalidate();await study.hierarchyChanged();break;
       case 'trashPurge':repository.trashPurge(readTrashId(payload));result=true;study.invalidate();break;
       case 'trashCleanup':result=repository.trashCleanup(Date.now(),readRetentionDays(payload)??study.config().settings.trashRetentionDays);study.invalidate();break;
-      case 'close':assets?.close();repository.close();result=true;break;
+      case 'close':if(!closed){closed=true;assets?.close();repository.close();}result=true;break;
       default:throw Error(t('无效的数据操作。'));
     }
     port.postMessage({id,result});
   }catch(error){port.postMessage({id,error:error instanceof Error?t(error.message):String(error)});}
-});
+}

@@ -1,9 +1,7 @@
 import { t } from '../core/i18n';
 import { parseAssetEmbed, type ImageOcclusionUndo } from '../core/image-occlusion';
-import type { ImageOcclusionRequest } from '../data/image-occlusion-contracts';
-import type { Material, TreeNode } from '../core/model';
-import type { MemoryTreeRowItem } from '../core/model';
-import type {RelationRequest} from '../data/relation-contracts';
+import type { ImageOcclusionRequest, RelationRequest } from '../data/contracts';
+import type { Material, TreeNode, MemoryTreeRowItem } from '../core/model';
 import type { AttachmentTarget } from './editor';
 import type { Draft } from './draft';
 import type { UndoEntry } from './undo-stack';

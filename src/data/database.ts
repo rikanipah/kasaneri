@@ -10,6 +10,7 @@ import {ZoneContainersRepository} from './repositories/zone-containers-repo';
 import {NodeRepository,metadataColumns,fingerprint} from './repositories/node-repo';
 import {TrashStore} from './trash-store';
 import {AssetRepository} from './repositories/asset-repo';
+import {recordMemoryEvent} from '../sync/memory-ops';
 import type { Anchor, Asset, ChildrenPage, CreateInput, DirectedHighlightInput, Material, NodeInput, SaveInput, TreeNode } from '../core/model';
 import type {SettingsConflict,SettingsReceiveResult,SettingsSnapshot} from '../settings/sync';
 import type {StudySettings} from '../settings';
@@ -103,6 +104,15 @@ export class Repository {
       if(fingerprint(node.content,node.answer)!==operation.fingerprint)throw Error(t('请先撤销正文编辑。'));
       if(node.hasChildren)throw Error(t('卡片已有下级，请先处理下级卡片。'));
       const now=new Date().toISOString();
+      for(const rel of this.query('SELECT parent_id,child_id,kind FROM card_relations WHERE parent_id=? OR child_id=?').all(id,id) as Array<{parent_id:string;child_id:string;kind:string}>){
+        this.query('DELETE FROM card_relations WHERE parent_id=? AND child_id=? AND kind=?').run(rel.parent_id,rel.child_id,rel.kind);
+        recordMemoryEvent(this.sql,{scope:'relation',a:rel.parent_id,b:rel.child_id,state:'off',payload:{kind:rel.kind}});
+      }
+      for(const dep of this.query('SELECT prerequisite_id,dependent_id FROM card_dependency_overrides WHERE prerequisite_id=? OR dependent_id=?').all(id,id) as Array<{prerequisite_id:string;dependent_id:string}>){
+        this.query('DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=?').run(dep.prerequisite_id,dep.dependent_id);
+        recordMemoryEvent(this.sql,{scope:'prerequisite',a:dep.dependent_id,b:dep.prerequisite_id,state:'off',payload:{}});
+      }
+      this.query('DELETE FROM system_cards WHERE node_id=?').run(id);
       this.query('UPDATE nodes SET deleted_at=? WHERE id=?').run(now,id);
       this.query('UPDATE creation_undo SET undone_at=? WHERE node_id=?').run(now,id);
       this.query('UPDATE review_cards SET enabled=0 WHERE node_id=?').run(id);
@@ -118,7 +128,7 @@ export class Repository {
   trashCleanup(now?:number,retentionDays?:number){return this.trash.cleanup(now,retentionDays);}
 
   search(query:string,kind?:'cloze'|'material'): TreeNode[] {
-    const parsed=parseCardSearch(query);
+    const parsed=parseCardSearch(query.replaceAll('\0',''));
     if(kind)parsed.kinds=[kind];
     const keyword=parsed.text.toLowerCase();
     const limit=40;

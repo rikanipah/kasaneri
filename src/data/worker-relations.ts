@@ -3,10 +3,9 @@ import type { Repository } from './database';
 import type { CardRelations } from './card-relations';
 import type { StudyService } from '../study/study';
 import {
-  readMemoryChild, readMemoryDrop, readMemoryPrerequisites, readMemoryUndo,
+  invalidStudyRequest, readMemoryChild, readMemoryDrop, readMemoryPrerequisites, readMemoryUndo,
   readRelationSelection, readRelationUndo, relationId, type RemovedPrerequisite,
-} from './relation-contracts';
-import { invalidStudyRequest } from './worker-validate';
+} from './contracts';
 
 export interface RelationWorkerDeps {
   repository: Repository;

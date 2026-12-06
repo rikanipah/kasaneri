@@ -1,10 +1,10 @@
 import { t } from '../core/i18n';
 import {createReadStream,existsSync} from 'node:fs';
 import {mkdir,mkdtemp,rm,stat,writeFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {basename,dirname,join,resolve} from 'node:path';
 import {Readable} from 'node:stream';
 import sharp from 'sharp';
-import {ProxyAgent,fetch as proxyFetch} from 'undici';
 import {webImageUrl} from '../core/web-image';
 import type {Asset} from '../core/model';
 
@@ -31,13 +31,14 @@ export async function importAttachments(dataDir:string,files:IncomingAttachment[
 }
 
 const maxWebImageBytes=20*1024*1024;
-let webImageProxy:ProxyAgent|undefined;
+let webImageProxy:unknown;
 
-function fetchWebImage(url:URL,options:Parameters<typeof proxyFetch>[1]){
+function fetchWebImage(url:URL,options:RequestInit){
   const proxy=process.env.KASANERI_WEB_IMAGE_PROXY;
-  if(!proxy)return proxyFetch(url,options);
-  webImageProxy??=new ProxyAgent(proxy);
-  return proxyFetch(url,{...options,dispatcher:webImageProxy});
+  if(!proxy)return fetch(url,options);
+  const undici=createRequire(__filename)('undici') as {ProxyAgent:new(uri:string)=>unknown;fetch:(u:URL,o:unknown)=>Promise<Response>};
+  webImageProxy??=new undici.ProxyAgent(proxy);
+  return undici.fetch(url,{...options,dispatcher:webImageProxy});
 }
 
 export async function readWebImage(source:unknown):Promise<IncomingAttachment>{

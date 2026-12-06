@@ -129,6 +129,9 @@ export const ACTION_NAMES = [
   'copyImageAsset',
   'revealAttachment',
   'importAnkiBundle',
+  'importAnkiPackage',
+  'importAnkiDirectory',
+  'importMarkdownSystem',
 ] as const;
 
 export type ActionName = typeof ACTION_NAMES[number];
