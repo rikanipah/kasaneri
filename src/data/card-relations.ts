@@ -567,9 +567,10 @@ export class CardRelations {
           SELECT ?
           UNION SELECT r.child_id FROM card_relations r JOIN branch b ON r.parent_id=b.id WHERE r.kind='memory'
         ) SELECT id FROM branch`).all(id) as Array<{id:string}>).map(row=>String(row.id));
-      const inside=new Set(subtree);
-      const edges=this.repository.query('SELECT parent_id AS parentId,child_id AS childId,kind FROM card_relations').all() as unknown as CardRelationKey[];
-      return edges.filter(edge=>inside.has(edge.parentId)||inside.has(edge.childId)).filter(edge=>this.deleteEdge(edge)).length;
+      const payload=JSON.stringify(subtree);
+      const edges=this.repository.query(`SELECT parent_id AS parentId,child_id AS childId,kind FROM card_relations
+        WHERE parent_id IN (SELECT value FROM json_each(?)) OR child_id IN (SELECT value FROM json_each(?))`).all(payload,payload) as unknown as CardRelationKey[];
+      return edges.filter(edge=>this.deleteEdge(edge)).length;
     });
   }
 

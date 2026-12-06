@@ -69,7 +69,7 @@ export class CardBrowser {
     this.information=new StatisticsDialog((action,payload)=>window.reading.request(action,payload),()=>{
       if(this.activeId)void this.actions.contentChanged(this.activeId);
       void this.refresh();
-    },this.element('browser-information'),id=>this.zone==='review'?this.actions.reviewMemory(id):null);
+    },this.element('browser-information'),id=>this.actions.reviewMemory(id));
     this.cardTree=new DirectoryTree(this.element('browser-card-tree'),{
       select:()=>this.selectionChanged(),
       context:(node,event)=>{if(node)this.actions.context({id:node.id,kind:node.kind,deletedAt:this.nodes.get(node.id)?.deletedAt??null},event);},
@@ -401,7 +401,7 @@ export class CardBrowser {
     else void this.cardTree.reveal(id).then(()=>this.selectionChanged());
   }
   reviewMemoryCardId():string|null{
-    return this.visible&&this.zone==='review'&&this.activeId&&!this.nodes.get(this.activeId)?.deletedAt?this.activeId:null;
+    return this.visible&&this.activeId&&!this.nodes.get(this.activeId)?.deletedAt?this.activeId:null;
   }
   hasConflict(id:string):boolean{return Boolean(this.conflicts.get(id)?.length);}
   private renderFilters(folders:FolderInfo[]){

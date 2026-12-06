@@ -11,12 +11,13 @@ export interface ListQuery{
   direction:'asc'|'desc';
   limit:number;
   offset:number;
+  now?:number;
 }
 
 const orderOf=(sort:CatalogSort):string=>({
   created:'n.position',updated:'n.updated_at',title:'n.title COLLATE NOCASE',due:`(${due})`,
   kind:`CASE n.kind WHEN 'topic' THEN 0 WHEN 'material' THEN 1 ELSE 2 END`,folder:'f.title COLLATE NOCASE',
-  state:`${stateExpr}`,
+  state:'state',
   reps:`CASE WHEN n.kind='cloze' THEN COALESCE(r.reps,0) ELSE COALESCE(s.reps,0) END`,
 }[sort]);
 
@@ -25,7 +26,7 @@ export function countRows(repository:Repository,query:Pick<ListQuery,'where'|'ar
 }
 
 export function listRows(repository:Repository,query:ListQuery):CatalogRow[]{
-  const direction=query.direction.toUpperCase();
+  const direction=query.direction.toUpperCase(),now=query.now??Date.now();
   return repository.query(`SELECT n.id,n.title,n.kind,n.folder_id AS folderId,f.title AS folderTitle,n.deleted_at AS deletedAt,
     n.study_ready AS reviewReady,COALESCE(r.enabled,0) AS reviewEnabled,COALESCE(s.enabled,0) AS pushEnabled,
     ${stateExpr} AS state,
@@ -33,5 +34,5 @@ export function listRows(repository:Repository,query:ListQuery):CatalogRow[]{
     CASE WHEN n.kind='cloze' THEN COALESCE(r.reps,0) ELSE COALESCE(s.reps,0) END AS reps,
     n.created_at AS createdAt,n.updated_at AS updatedAt ${from} ${query.where}
     ORDER BY ${query.sort==='due'?`(${due}) IS NULL,`:''}${orderOf(query.sort)} ${direction},n.id ${direction} LIMIT ? OFFSET ?`)
-    .all(...query.args,query.limit,query.offset) as unknown as CatalogRow[];
+    .all(now,...query.args,query.limit,query.offset) as unknown as CatalogRow[];
 }

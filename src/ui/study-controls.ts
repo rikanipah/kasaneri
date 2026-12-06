@@ -11,7 +11,6 @@ type ShortcutTitle=(label:string,command:CommandId)=>string;
 interface StudyControlsState {
   study:StudySnapshot|null;
   current:Pick<TreeNode,'id'|'kind'>|null;
-  canFocusTodoCard:boolean;
   pinnedReturnCardId:string|null;
   answerShown:boolean;
   busy:boolean;
@@ -85,7 +84,7 @@ export function renderStudyCounts(study:StudySnapshot|null,answerShown:boolean):
 }
 
 export function renderStudyBar(state:StudyControlsState,actions:StudyControlsActions):void{
-  const {study,current,canFocusTodoCard,pinnedReturnCardId,answerShown,busy,editing,canUndo,highlights}=state;
+  const {study,current,pinnedReturnCardId,answerShown,busy,editing,canUndo,highlights}=state;
   const item=study?.item;
   const returnCardId=!study&&pinnedReturnCardId!==current?.id?pinnedReturnCardId:null;
   element('study-controls').hidden=!study&&!current&&!returnCardId;
@@ -93,8 +92,6 @@ export function renderStudyBar(state:StudyControlsState,actions:StudyControlsAct
   const hasCard=!!current&&current.kind!=='folder';
   filters.hidden=!hasCard;
   element('card-tags').hidden=!hasCard;
-  const focusTodo=document.getElementById('focus-todo-card') as HTMLButtonElement|null;
-  if(focusTodo){focusTodo.hidden=!canFocusTodoCard||!hasCard;focusTodo.disabled=busy;}
   const systemZone=Boolean(state.systemZone)||document.body.dataset.zone==='system';
   for(const button of filters.querySelectorAll<HTMLButtonElement>('button')){
     const key=button.dataset.highlight as 'all'|HighlightKey;

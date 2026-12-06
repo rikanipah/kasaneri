@@ -3,7 +3,7 @@ import type { Repository } from './database';
 import type { DirectoryProjection } from '../folders/directory';
 import type { StudyService } from '../study/study';
 import type { ContentJournal } from '../sync/content-journal';
-import { readSyncChooseContent, readSyncDiscardContent, readSyncResolveStructure } from './sync-conflict-contracts';
+import { readSyncChooseContent, readSyncDiscardContent, readSyncResolveStructure } from './contracts';
 
 export interface SyncWorkerDeps {
   repository: Repository;

@@ -1,7 +1,7 @@
 import { t } from '../core/i18n';
 import type { Anchor, LaunchRequest, Material, StudySnapshot, TreeNode } from '../core/model';
 import type { DirectoryMoveRequest } from '../data/directory-moves';
-import type { TrashRequest } from '../data/trash-contracts';
+import type { TrashRequest } from '../data/contracts';
 import type { StudyRequest } from '../study/contracts';
 import type { Draft } from './draft';
 import type { StudySession } from './session';

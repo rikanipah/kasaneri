@@ -5,7 +5,7 @@ import type {Material} from '../core/model';
 import {projectStoredDocuments,type StoredDocuments} from '../content/document';
 import type {Repository} from './database';
 
-type TrashRepository=Pick<Repository,'trashDir'|'query'|'transaction'|'getNode'|'ensureDefaultFolder'|'move'|'setSetting'|'getSetting'>;
+type TrashRepository=Pick<Repository,'dataDir'|'trashDir'|'query'|'transaction'|'getNode'|'ensureDefaultFolder'|'move'|'setSetting'|'getSetting'>;
 
 type PromotedChildren={parentId:string|null;ids:string[];reviewEnabled:number|null;readingEnabled:number|null;
 
@@ -165,6 +165,7 @@ export class TrashStore {
         ?(parent&&!parent.deleted_at?String(row.parent_id):this.repository.ensureDefaultFolder())
         :(String(row.kind)==='folder'?null:this.repository.ensureDefaultFolder());
       this.repository.query('UPDATE nodes SET deleted_at=NULL,parent_id=?,updated_at=? WHERE id=?').run(parentId,now,id);
+      this.syncRestoredSubtreeFolders(id);
       if(promotion){
         for(const childId of promotion.ids){
           const from=promotion.destinations?.[childId]??promotion.parentId;
@@ -180,6 +181,20 @@ export class TrashStore {
     });
     this.removeTrashFiles(snapshots);
     return {parentId,title};
+  }
+
+  private syncRestoredSubtreeFolders(rootId:string):void{
+    this.repository.query(`WITH RECURSIVE tree(id,kind,folder_id) AS (
+      SELECT n.id,n.kind,
+        CASE WHEN n.kind='folder' THEN NULL WHEN p.kind='folder' THEN p.id ELSE p.folder_id END
+      FROM nodes n LEFT JOIN nodes p ON p.id=n.parent_id WHERE n.id=?
+      UNION ALL
+      SELECT c.id,c.kind,
+        CASE WHEN c.kind='folder' THEN NULL WHEN t.kind='folder' THEN t.id ELSE t.folder_id END
+      FROM nodes c JOIN tree t ON c.parent_id=t.id
+    )
+    UPDATE nodes SET folder_id=(SELECT tree.folder_id FROM tree WHERE tree.id=nodes.id)
+    WHERE id IN (SELECT id FROM tree)`).run(rootId);
   }
   purge(id:string):void{
     const purged=this.repository.transaction(()=>{
@@ -219,12 +234,16 @@ export class TrashStore {
 
   private purgeOrphanAssets(hashes:Set<string>):void{
     if(!hashes.size)return;
-    const assets=join(dirname(this.repository.trashDir),'assets');
+    const assetDirs=[join(this.repository.dataDir,'assets'),join(dirname(this.repository.trashDir),'assets')];
     for(const hash of hashes){
       const used=this.repository.query('SELECT 1 FROM nodes WHERE content LIKE ? OR answer LIKE ? OR content_objects LIKE ? OR answer_objects LIKE ? LIMIT 1').get(...Array(4).fill('%'+hash+'%'));
       if(used)continue;
       const row=this.repository.query('SELECT relative_path AS path FROM assets WHERE id=?').get(hash) as {path?:string}|undefined;
-      if(row?.path){try{const file=join(assets,row.path);if(existsSync(file))rmSync(file,{force:true});}catch{}}
+      if(row?.path){
+        for(const dir of assetDirs){
+          try{const file=join(dir,row.path);if(existsSync(file))rmSync(file,{force:true});}catch{}
+        }
+      }
       try{this.repository.query('DELETE FROM assets WHERE id=?').run(hash);}catch{}
     }
   }

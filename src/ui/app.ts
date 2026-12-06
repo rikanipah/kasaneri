@@ -14,9 +14,8 @@ import {mountCardTags} from './card-tags';
 import {mountCardMenus} from './card-menus';
 import {mountSwitcher} from './switcher';
 import type {StudyRequest} from '../study/contracts';
-import type {TrashRequest} from '../data/trash-contracts';
+import type {TrashRequest,RelationRequest} from '../data/contracts';
 import type {DirectoryMoveActions,DirectoryMoveRequest} from '../data/directory-moves';
-import type {RelationRequest} from '../data/relation-contracts';
 import {createMemoryTree} from '../features/memory';
 import {createZoneTreeAdapter,mountZoneTriage} from '../features/zone-tree';
 import {StatisticsDialog} from './statistics';
@@ -184,7 +183,6 @@ const session=new StudySession({
   settings:()=>configuration.settings,
   current:()=>workspaceEditor.current,
   opensReviewZone:windowFlags.mode==='main',
-  canFocusTodoCard:windowFlags.mode==='review'||windowFlags.mode==='system',
   systemZone:windowFlags.mode==='system',
   pinnedReturnCard:()=>windowFlags.mode==='main'?pinnedReturnCardId:null,
   clearPinnedReturnCard:()=>{pinnedReturnCardId=null;session.renderControls();},
@@ -316,6 +314,7 @@ async function open(id:string,source?:Anchor,force=false,treeScroll:'center'|'pr
     if(treeScroll==='preserve')tree.selectNode(id);
     else if(treeScroll==='center'&&tree.selectedNode()?.id!==id)await tree.reveal(id);
     browser.markActive(id,workspaceEditor.current.note.folderId);
+    zoneTriage?.syncCard(id);
     if(source)selectSource(source);
 
     relationsPanel.focusCard(id,false);
@@ -383,6 +382,7 @@ async function mountEditor(opened:OpenedCard,source:Anchor|undefined,treeScroll:
   if(treeScroll==='preserve')tree.selectNode(id);
   else if(treeScroll==='center')await tree.reveal(id);
   browser.markActive(note.id,note.folderId);
+  zoneTriage?.syncCard(note.id);
   session.applyPresentation();
   message('');
   if(source)selectSource(source);
@@ -634,10 +634,11 @@ async function relateMemoryCards(ids:string[],targetId:string,zone:'parent'|'sib
   return applied;
 }
 const memoryTreeHost=$<HTMLDetailsElement>('card-relations');
+const memoryTreeHome=memoryTreeHost.parentElement;
 const relationsPanel=createMemoryTree(memoryTreeHost,{
   relate:relateMemoryCards,
   open:id=>cardMenus.openMemoryCard(id),
-  context:(item,selected,event)=>cardMenus.relationContext(item,selected,event,soloBrowser?browser.reviewMemoryCardId():undefined,relationsPanel.hasDirectParent()),
+  context:(item,selected,event)=>cardMenus.relationContext(item,selected,event,browser.visible?browser.reviewMemoryCardId():undefined,relationsPanel.hasDirectParent()),
   error:message,
 });
 
@@ -666,7 +667,7 @@ function pickHighlightedPrerequisite(draft:Draft,section:'question'|'answer',fro
   });
 }
 function refreshRelations():Promise<void>{
-  const id=soloBrowser?browser.reviewMemoryCardId()
+  const id=browser.visible?browser.reviewMemoryCardId()
     :!soloCard&&workspaceEditor.current!==null&&workspaceEditor.current.note.kind!=='folder'?workspaceEditor.current.note.id:null;
   return relationsPanel.show(id);
 }
@@ -1117,7 +1118,7 @@ const browser=new CardBrowser($('card-browser'),$('browser-rule'),$('browser-fil
   closed:async()=>{if(soloBrowser){window.reading.closeCardWindow();return;}if(!workspaceEditor.current&&browserOrigin&&await request('get',{id:browserOrigin}))await open(browserOrigin);browserOrigin=null;},
 
   closeLabel:soloBrowser?t('关闭窗口'):t('回到编辑'),
-  visibility:visible=>{document.body.classList.toggle('browser-open',visible);$('open-browser').classList.toggle('is-active',visible);$('open-browser').setAttribute('aria-pressed',String(visible));applyDirectory();},
+  visibility:visible=>{document.body.classList.toggle('browser-open',visible);$('open-browser').classList.toggle('is-active',visible);$('open-browser').setAttribute('aria-pressed',String(visible));if(!visible&&!soloBrowser&&memoryTreeHome&&memoryTreeHost.parentElement!==memoryTreeHome){memoryTreeHome.append(memoryTreeHost);void refreshRelations();}applyDirectory();},
 });
 
 const cardMenus=mountCardMenus({

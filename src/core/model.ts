@@ -7,7 +7,7 @@ export type NodeKind = 'folder' | 'topic' | 'material' | 'cloze';
 export type ZoneKind = 'review' | 'system';
 export interface ZoneContainerRemoval {
   containers: Array<{ id: string; parentId: string | null; title: string; position: number }>;
-  cards: Array<{ id: string; containerId: string; position: number | null }>;
+  cards: Array<{ id: string; containerId: string; position: number | null; parentCardId?: string | null }>;
   deckSettings: Array<{ folderId: string; overrides: string; updatedAt: number }>;
 }
 

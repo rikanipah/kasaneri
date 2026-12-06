@@ -29,7 +29,6 @@ export type SessionDeps = {
   settings: () => { showHardRating: boolean; showEasyRating: boolean };
   current: () => Draft | null;
   opensReviewZone: boolean;
-  canFocusTodoCard: boolean;
   systemZone?: boolean;
   pinnedReturnCard: () => string | null;
   clearPinnedReturnCard: () => void;
@@ -149,7 +148,6 @@ export class StudySession {
     renderStudyBar({
       study: this.study,
       current: this.deps.current()?.note ?? null,
-      canFocusTodoCard: this.deps.canFocusTodoCard,
       pinnedReturnCardId: this.deps.pinnedReturnCard(),
       answerShown: this.answerShown,
       busy: this.busy,

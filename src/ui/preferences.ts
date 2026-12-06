@@ -95,7 +95,7 @@ export class PreferencesDialog {
       [t('选项'),'',['appearance','general','review','reading','files','sync','backup','trash']],
       [t('其它'),'',['shortcuts','contextMenu','help']],
     ];
-    const LABELS:{[key in PreferenceTab]:string}={appearance:t('外观'),general:t('常规'),review:t(this.deck?'复习设置':'默认复习'),reading:t(this.deck?'待办设置':'默认待办'),files:t('文件管理'),sync:t('同步'),backup:t('备份'),trash:t('垃圾桶'),shortcuts:t('快捷键'),contextMenu:t('右键菜单'),help:t('帮助与说明')};
+    const LABELS:{[key in PreferenceTab]:string}={appearance:t('外观'),general:t('常规'),review:t(this.deck?'复习设置':'默认复习'),reading:t(this.deck?'待办设置':'默认待办'),files:t('文件管理'),sync:t('同步'),backup:t('备份与导入'),trash:t('垃圾桶'),shortcuts:t('快捷键'),contextMenu:t('右键菜单'),help:t('帮助与说明')};
     const title=document.createElement('h3');title.textContent=this.deck?t('设置')+' · '+this.deck.title:t('设置');
     const nav=document.createElement('nav');nav.className='preference-nav';
     const search=document.createElement('input');search.type='search';search.placeholder=t('搜索设置…');search.className='preference-search';
@@ -374,7 +374,7 @@ export class PreferencesDialog {
           },
         });
       }else if(this.tab==='backup'){
-        renderBackup(body,{hint});
+        renderBackup(body,{hint,section});
       }else if(this.tab==='files'){
 
         hint(t('用快捷键 Alt+A 新建主题、且没有选中卡片时，会直接创建在下面选定的「默认文件夹」里；选「跟随当前选中」则用待办树里选中的文件夹。'));

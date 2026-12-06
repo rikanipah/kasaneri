@@ -10,7 +10,7 @@ import {DeckProfiles,profileKey} from '../folders/decks';
 import {dayStartMs,studyDayInterval} from '../core/study-day';
 import {dailySlots,hasDailyQuota,type DailySlots,type QuotaContext} from './quota';
 import {buildQueue,unlocked,studyScope,reviewQueueCounts,readingEligible,readingReleaseAt,type QueueContext} from './queue';
-import {applyFsrsGrade,calculateFsrsGrade,type GradeContext} from './grade';
+import {applyFsrsGrade,previewFsrsGrades,type GradeContext} from './grade';
 import {againChildBatch,childOperations,findUndoableOperation,restoreOperation} from './undo';
 import {computeCounts,computeReviewDeckCounts,availableByFolder,cardInfo,statistics,readingStatistics,simulateWorkload,type StatsContext} from './stats';
 import {rescheduleCards as runRescheduleCards,changeCardKind,resetCardMemory,clearCardMemoryHistory,type MutationContext} from './mutations';
@@ -588,7 +588,7 @@ export class StudyService {
       const urgent=this.repository.query(`SELECT r.node_id,r.day_learning FROM review_cards r JOIN nodes n ON n.id=r.node_id
         WHERE n.kind='cloze' AND n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1 AND r.stage IN(1,3)
           AND COALESCE(r.day_learning,0)=0 AND COALESCE(r.buried_until,0)<=? AND r.due_at<=? AND ${unlocked} ${scope.filter}
-          ORDER BY (COALESCE(json_extract(r.state,'$.reps'),0)=0), r.due_at, r.learning_step, r.node_id LIMIT 1`).get(this.now(),this.now(),blocked.json,...scope.args);
+          ORDER BY (r.reps=0), r.due_at, r.learning_step, r.node_id LIMIT 1`).get(this.now(),this.now(),blocked.json,...scope.args);
       if(urgent){session.current=String(urgent.node_id);session.token=randomUUID();session.shownAt=this.now();return;}
     }
     const quota=this.quotaContext(session),slots=dailySlots(quota);
@@ -614,7 +614,7 @@ export class StudyService {
       const aheadRows=this.repository.query(`SELECT r.node_id FROM review_cards r JOIN nodes n ON n.id=r.node_id
         WHERE n.kind='cloze' AND n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1 AND r.stage IN(1,3)
           AND COALESCE(r.day_learning,0)=0 AND r.due_at<=? AND COALESCE(r.buried_until,0)<=? AND ${unlocked} ${scope.filter}
-          ORDER BY (COALESCE(json_extract(r.state,'$.reps'),0)=0), r.due_at, r.learning_step, r.node_id LIMIT 2`).all(this.now()+this.learnAheadMs(),this.now(),blocked.json,...scope.args) as Row[];
+          ORDER BY (r.reps=0), r.due_at, r.learning_step, r.node_id LIMIT 2`).all(this.now()+this.learnAheadMs(),this.now(),blocked.json,...scope.args) as Row[];
 
       const ahead=aheadRows.find(row=>String(row.node_id)!==this.lastGraded?.id)??aheadRows[0];
       if(ahead){session.current=String(ahead.node_id);session.token=randomUUID();session.shownAt=this.now();return;}
@@ -630,10 +630,10 @@ export class StudyService {
     if(session.current&&(session.mode!=='cards'||!blocked.ids.has(session.current))){
       const node=this.repository.getNode(session.current),row=node?this.stateRow(node,session.mode):null;
       if(node&&row&&this.matchesMode(node,session,row)){
-        const isReview=session.mode==='cards',now=this.now();const preview=isReview?([1,2,3,4] as const).map(rating=>{
-          const {result,dueAt,finalIntervalDays}=calculateFsrsGrade(this.gradeContext(),{node,before:row,rating,now});
-          return {rating,dueAt,...(result.card.state===2?{days:finalIntervalDays}:{})};
-        }):[];
+        const isReview=session.mode==='cards',now=this.now();
+        const preview=isReview?previewFsrsGrades(this.gradeContext(),{node,before:row,now}).map(({result,dueAt,finalIntervalDays},idx)=>({
+          rating:(idx+1) as 1|2|3|4,dueAt,...(result.card.state===2?{days:finalIntervalDays}:{}),
+        })):[];
         const readPreview=!isReview?pushSchedule(this.pushContext(),node.id,row,'read',now):null;
         const laterPreview=!isReview?pushSchedule(this.pushContext(),node.id,row,'later',now):null;
         item={id:node.id,token:session.token,kind:isReview?'fsrs':'reading',isTest:node.kind==='cloze',title:node.title,
@@ -699,7 +699,7 @@ export class StudyService {
     return this.repository.query(`
       SELECT n.id,n.title,r.revision,r.due_at AS dueAt FROM nodes n JOIN review_cards r ON r.node_id=n.id
       WHERE n.id IN(SELECT value FROM json_each(?)) AND n.study_ready=1 AND r.enabled=1
-        AND json_extract(r.state,'$.lastReviewAt') IS NOT NULL
+        AND r.last_review_at IS NOT NULL
       ORDER BY n.position,n.id
     `).all(JSON.stringify(ids)) as unknown as AgainChildCandidate[];
   }

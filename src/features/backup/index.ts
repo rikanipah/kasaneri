@@ -4,8 +4,8 @@ import { errorText } from '../../core/errors';
 
 export const manifest = {
   id: 'backup',
-  title: '备份',
-  publicExports: ["manifest", "BackupHelpers", "renderBackup"],
+  title: '备份与导入',
+  publicExports: ['manifest', 'BackupHelpers', 'renderBackup'],
   provides: ['BackupTab'],
   consumes: [],
   emits: [],
@@ -14,13 +14,32 @@ export const manifest = {
 
 export type BackupHelpers = {
   hint: (text: string) => void;
+  section?: (title: string) => HTMLElement;
+};
+
+type AnkiImportResult = {
+  cards: number;
+  skippedCards: number;
+  decks: number;
+  history: number;
+  media: number;
+  missingMedia: string[];
+};
+
+type MarkdownImportResult = {
+  folders: number;
+  cards: number;
+  skippedCards: number;
+  media: number;
+  missingMedia: string[];
 };
 
 export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   const { hint } = helpers;
+  const backupCard = helpers.section ? helpers.section(t('自动备份')) : host;
   hint(t('自动备份 = 定时把 data\\library 的完整快照导出到你选的文件夹（内容与「导出快照」一致：数据库 + 附件 + 缓存）。建议放到另一块磁盘或网盘同步目录。'));
   const status = preferenceHint(t('正在读取备份设置…'));
-  host.append(status);
+  backupCard.append(status);
   const render = (state: any) => {
     const last = state.config.lastAt ? new Date(state.config.lastAt).toLocaleString(getLocale()) : t('从未');
     const keep = Number(state.config.keepLast || 0);
@@ -36,11 +55,10 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
     const text = document.createElement('span');
     text.textContent = label;
     line.append(text, control);
-    host.append(line);
+    backupCard.append(line);
   };
   const enable = document.createElement('input'); enable.type = 'checkbox';
   const interval = document.createElement('input'); interval.type = 'number'; interval.min = '1'; interval.max = '720';
-
   const keepLast = document.createElement('input'); keepLast.type = 'number'; keepLast.min = '0'; keepLast.max = '3650';
   const apply = async (patch: Record<string, unknown>) => {
     try {
@@ -82,10 +100,10 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
     try {
       const state: any = await window.reading.backupStatus();
       if (state.config.folder) await window.reading.request('openPath', { path: state.config.folder });
-    } catch {  }
+    } catch { }
   })();
   actions.append(choose, now, openFolder);
-  host.append(actions);
+  backupCard.append(actions);
   void (async () => {
     try {
       const state: any = await window.reading.backupStatus();
@@ -99,4 +117,58 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   })();
   hint(t('备份文件是普通文件夹（Kasaneri-快照-<时间>），可以直接拷贝到另一台机器用「导入快照」恢复。')
     + t('「保留份数」= 备份文件夹里最多留几份快照，超出时自动删最旧的；只删带 manifest.json 的快照目录，同文件夹里的其他内容不动。填 0 表示不清理。'));
+
+  const importCard = helpers.section ? helpers.section(t('导入')) : host;
+  hint(t('Anki 导入直接进入复习区（原默认牌组归入「默认牌组」）；Markdown 文件夹按原目录层级直接导入体系区。两者在待办区均归入「默认」且不开启待办推送，再次导入自动去重跳过。'));
+  const importStatus = preferenceHint('');
+  importStatus.setAttribute('role', 'status');
+  const importActions = document.createElement('div');
+  importActions.className = 'preference-optimize';
+
+  const ankiPkgBtn = document.createElement('button');
+  ankiPkgBtn.type = 'button';
+  ankiPkgBtn.textContent = t('导入 Anki 文件（.apkg / .colpkg）…');
+  const ankiDirBtn = document.createElement('button');
+  ankiDirBtn.type = 'button';
+  ankiDirBtn.textContent = t('导入 Anki 配置目录…');
+  const mdDirBtn = document.createElement('button');
+  mdDirBtn.type = 'button';
+  mdDirBtn.textContent = t('导入 Markdown 文件夹到体系区…');
+
+  const allImportButtons = [ankiPkgBtn, ankiDirBtn, mdDirBtn];
+  const runImport = async (busyText: string, task: () => Promise<void>) => {
+    for (const btn of allImportButtons) btn.disabled = true;
+    importStatus.textContent = busyText;
+    try {
+      await task();
+    } catch (reason) {
+      importStatus.textContent = t('导入失败：{0}', errorText(reason));
+    } finally {
+      for (const btn of allImportButtons) btn.disabled = false;
+    }
+  };
+
+  const formatAnki = (res: AnkiImportResult | null) => {
+    if (!res) { importStatus.textContent = ''; return; }
+    const missing = res.missingMedia.length ? t('（缺失媒体 {0} 个）', res.missingMedia.length) : '';
+    importStatus.textContent = t('Anki 导入完成：新增 {0} 张检测卡、跳过 {1} 张重复、新建 {2} 个复习牌组、{3} 条复习记录、{4} 个附件{5}',
+      res.cards, res.skippedCards, res.decks, res.history, res.media, missing);
+  };
+
+  ankiPkgBtn.onclick = () => void runImport(t('正在导入 Anki 数据到复习区…'), async () => {
+    formatAnki(await window.reading.request<AnkiImportResult | null>('importAnkiPackage'));
+  });
+  ankiDirBtn.onclick = () => void runImport(t('正在导入 Anki 数据到复习区…'), async () => {
+    formatAnki(await window.reading.request<AnkiImportResult | null>('importAnkiDirectory'));
+  });
+  mdDirBtn.onclick = () => void runImport(t('正在导入 Markdown 文件夹到体系区…'), async () => {
+    const res = await window.reading.request<MarkdownImportResult | null>('importMarkdownSystem');
+    if (!res) { importStatus.textContent = ''; return; }
+    const missing = res.missingMedia.length ? t('（未找到本地附件 {0} 个）', res.missingMedia.length) : '';
+    importStatus.textContent = t('Markdown 导入完成：新增 {0} 张提取卡、跳过 {1} 张重复、新建 {2} 个体系文件夹、{3} 个附件{4}',
+      res.cards, res.skippedCards, res.folders, res.media, missing);
+  });
+
+  importActions.append(ankiPkgBtn, ankiDirBtn, mdDirBtn);
+  importCard.append(importActions, importStatus);
 }
