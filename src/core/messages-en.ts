@@ -1616,4 +1616,7 @@ export const english:Readonly<Record<string,string>>={
   '（未找到本地附件 {0} 个）': ' ({0} missing local attachments)',
   'Anki 导入完成：新增 {0} 张检测卡、跳过 {1} 张重复、新建 {2} 个复习牌组、{3} 条复习记录、{4} 个附件{5}': 'Anki import complete: {0} cards added, {1} duplicates skipped, {2} review decks created, {3} review logs, {4} attachments{5}',
   'Markdown 导入完成：新增 {0} 张提取卡、跳过 {1} 张重复、新建 {2} 个体系文件夹、{3} 个附件{4}': 'Markdown import complete: {0} extract cards added, {1} duplicates skipped, {2} system folders created, {3} attachments{4}',
+  '复制音频': 'Copy audio',
+  '剪切音频': 'Cut audio',
+  '已剪切': 'Cut to clipboard',
 };

@@ -96,8 +96,21 @@ export function mountCardMenus(deps: CardMenusDeps): CardMenus {
     };
     if (attachment.isImage) {
       add('打开原图', async () => { await deps.request('openImageAsset', { id: attachment.assetId }); });
-      add('复制图片', async () => { await deps.request('copyImageAsset', { id: attachment.assetId });deps.message(t('已复制')); });
+      add('复制图片', async () => { await deps.request('copyImageAsset', { id: attachment.assetId }); deps.message(t('已复制')); });
       if (!attachment.masked && occlude) add('图片遮挡…', occlude);
+    }
+    if (attachment.isAudio) {
+      add('复制音频', async () => {
+        await navigator.clipboard.writeText(attachment.token);
+        deps.message(t('已复制'));
+      });
+      if (!attachment.readOnly) {
+        add('剪切音频', async () => {
+          await navigator.clipboard.writeText(attachment.token);
+          attachment.removeReference();
+          deps.message(t('已剪切'));
+        });
+      }
     }
     add('在系统文件管理器中打开', async () => { await deps.request('revealAttachment', { id: attachment.assetId }); });
     add(attachment.isImage ? '移除图片引用' : '从正文移除附件', attachment.removeReference, true);
