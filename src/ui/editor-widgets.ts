@@ -18,6 +18,8 @@ export interface AttachmentTarget {
   filename: string;
   assetId: string;
   isImage: boolean;
+  isAudio?: boolean;
+  readOnly?: boolean;
   masked: boolean;
   rename: (name: string) => void;
   removeReference: () => void;
@@ -232,7 +234,8 @@ export class RichWidget extends WidgetType {
           const image = wrapper.querySelector('img');
           this.onImageContext(event, {
             from: projectedOffset(view.state.field(attachmentField), item.at), token: formatAssetEmbed(embed),
-            url: image?.src || url, filename, assetId: id, isImage, masked: !!embed.mask,
+            url: image?.src || url, filename, assetId: id, isImage, isAudio: asset.mime.startsWith('audio/'),
+            readOnly: view.state.readOnly, masked: !!embed.mask,
             rename: name => { const next = name.trim(); if (next && next !== filename) updateEmbed({ name: next }); },
             removeReference: () => {
               if (!current()) return;

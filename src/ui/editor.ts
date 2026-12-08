@@ -559,10 +559,21 @@ export class ReadingEditor {
   private pasteObjects(event:ClipboardEvent):boolean{
     if(this.view.state.readOnly)return false;
     const raw=event.clipboardData?.getData(clipboardAttachmentType);
-    if(!raw)return false;
-    let document:AttachmentDocument;
-    try{document=JSON.parse(raw) as AttachmentDocument;}catch{return false;}
-    if(!validAttachmentDocument(document))return false;
+    let document:AttachmentDocument|null=null;
+    if(raw){
+      try{
+        const parsed=JSON.parse(raw) as AttachmentDocument;
+        if(validAttachmentDocument(parsed))document=parsed;
+      }catch{}
+    }
+    if(!document){
+      const plain=event.clipboardData?.getData('text/plain')||'';
+      if(plain.includes('![[asset:')){
+        const parsed=readLegacyDocument(plain);
+        if(parsed.objects.length)document=parsed;
+      }
+    }
+    if(!document)return false;
     event.preventDefault();
     const {from,to}=this.view.state.selection.main;
     this.insertDocument(from,to,document);
