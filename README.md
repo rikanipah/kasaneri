@@ -1,133 +1,135 @@
-### English | [简体中文](README.zh-CN.md)
+### 简体中文 | [English](README.en.md)
 
 ---
 
 # Kasaneri
 
-# Note
+# 注意
 
-> **Most of this project was wished into existence through vibe coding. It is an experimental attempt at some of my own ideas.**
+> **本项目大部分代码是 vibe coding 许愿而来，是实现本人一些想法的实验性尝试。**
 >
-> The needs this app serves are **highly personal**, and it still needs testing and refining through my own long-term use. An installer exists, but only as a reference for how the ideas could be implemented; **other users' experience was not considered**!! The Assets in each Release are the builds I was using at the time.
+> 应用面向的需求**高度个性化**，且目前仍需要在本人长期使用中测试和优化，虽然有安装包，但仅仅作为想法如何实现的参考，**没有考虑**其他用户的使用和体验！！Release 中的 Assets 即为本人近期使用的版本。
 >
-> This project is published **only** to provide a reference for ideas and implementations, and to keep a record. It still needs long-term adjustment and optimization through my own use—which means **it is all BUGS**!!
+> 发布此项目**仅仅**为了提供一些想法和功能实现的参考，同时便于记录留存。并且仍需要本人在长时间中使用中调整和优化，也就是说**全是 BUG**!!
 
-## What is this
+## 这是什么
 
 ![Kasaneri](assets/workspace.jpg)
 
-Kasaneri is a desktop learning tool based on theories such as the [FSRS memory algorithm](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler) and [incremental reading](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/), borrowing ideas from [SuperMemo](https://supermemo.com), [Anki](https://apps.ankiweb.net), and [Syncthing](https://syncthing.net).
+Kasaneri 是一个以 [FSRS 记忆算法](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler)、[渐进阅读](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/) 等理论为基础，借鉴了 [SuperMemo](https://supermemo.com)、[Anki](https://apps.ankiweb.net)、[Syncthing](https://syncthing.net) 等项目思路的桌面学习工具。
 
-Kasaneri separates the learning workflow into **three independent window zones (To-do / Review / System)**. See Core Features below for details on zones, cards, and relationships:
+Kasaneri 把学习流程拆成**三个独立窗口分区（待办 / 复习 / 体系）**，区域、卡片与联系参考核心功能：
 
-- **To-do Zone**: The space for working through understanding and logic. The To-do tree captures the logical links and knowledge relationships discovered while wandering through reading material, refining and splitting them until the material feels workable. Its ultimate goal is to **produce test cards and extract cards while leaving behind the tree of thought**. The To-do scheduling algorithm helps pace reading and reduce review load, though there is no ideal algorithm yet—it mainly serves as a catch-up aid.
-- **Review Zone**: Built around the FSRS spaced-repetition algorithm, pushing prepared test cards for **both understanding and review**. Whenever a logical chain breaks down—or a test card still needs editing and fleshing out—you can return to the To-do zone to keep working through it until the logic clicks.
-- **System Zone**: An **intuitive space for organizing and querying knowledge**. It connects extract cards and related cards through the System tree and Relation tree into a browsable tree/graph structure for quick reference and overview.
+- **待办区**：打通理解逻辑的区域。待办树用来在阅读的思维游走时，留下可能需要理解的逻辑关联与知识关系，经过不断修改拆分，直到材料处理到自己觉得可行的程度，最终目的是**整理出检测卡与提取卡，并留下思维游走的树结构**。待办排程算法能够辅助分摊学习节奏、减小复习压力，但目前并没有合适的算法，可作为查缺补漏的工具。
+- **复习区**：以 FSRS 间隔算法为核心，对处理好的检测卡进行推送，在推送的过程中**理解与复习**。如果出现逻辑链条不通，或发现检测卡片仍需要补充和修改，就可以回到待办区继续思维游走，直到打通逻辑链条。
+- **体系区**：**直观的知识梳理与查询区域**。通过体系树与关联树把提取卡和关联卡片联系在一起，形成树状与图谱结构，便于随时查阅和整体梳理。
 
-See [CODE.md](CODE.md) for the code structure. This project uses the MIT license; the full text is in [LICENSE](LICENSE) at the repository root.
+本项目代码结构见 [CODE.md](CODE.md)，使用 MIT 许可证，全文见仓库根目录的 [LICENSE](LICENSE)。
 
-## Why I made this
+## 为什么做这个
 
-1. In Anki, once a card is suspended, there is rarely motivation to come back to it. Suspended cards pile up until you never want to touch them again. I wanted a mechanism that keeps pushing problematic test cards back to me so I am forced to revise and improve them.
+1. 本人在 Anki 复习的过程中，经常会出现卡片被暂停之后，很多时候没有动力回头处理。暂停卡越堆越多，越堆越不想碰……本人希望可以设置一种机制，让有问题的检测卡能够不断被反复推送，以要求主动处理，对检测卡进行修改、优化。
 
-2. Inspired by [incremental reading](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/), some cards require a prerequisite memory foundation before they can be understood and remembered. For example (card A), the Van 't Hoff isobar equation:
+2. 基于 [渐进阅读](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/)，某些卡片必须先有前置记忆基础才能够理解与记忆。比如（卡片 A）范特霍夫等压方程式
 
    $\displaystyle \left( \dfrac{\partial \ln K^\ominus(T)}{\partial T} \right)_p = \dfrac{\Delta_r H^\ominus}{RT^2}$
 
-   requires familiarity with what $K^{\ominus}(T),\ R,\ \Delta_{r}H^{\ominus}$ mean in chemistry (nearby fields A1, A2, A3), as well as what a derivative means in mathematics (more distant field B1). Without that prerequisite memory foundation, rote memorization is inefficient.
+   既需要熟悉化学上 $K^{\ominus}(T),\ R,\ \Delta_{r}H^{\ominus}$ 的含义（相近领域的 A1、A2、A3），也需要掌握数学上微分的含义（较远领域的 B1）。如果没有前置先修的记忆基础，硬背公式效率并不高。
 
-3. I like Obsidian's workflow and prefer editing notes in Markdown + LaTeX.
+3. 本人喜欢 Obsidian 的使用体验，习惯 Markdown + LaTeX 编辑资料。
 
-4. Why not write a plugin? Plugins are constrained by the host app—many underlying models would need heavy rewrites, and features cannot dynamically interlock. AI agents are now strong enough that there is little cost beyond an empty wallet and lost time.
+4. 为什么不写插件？插件受宿主软件限制，很多底层模型都要大改，功能也没办法相互动态关联。现在 AI Agent 已经足够强大，除了让我钱包和时间两空外没什么大代价。
 
-5. I was free, it sounded fun, and I wanted to learn the process and knowledge by building it.
+5. 闲的，有意思，想在尝试中学习相关流程和知识。
 
-## Core Features
+## 核心功能
 
-### Three Card Types & Three Relationships
+### 三种卡片与三种关系
 
-#### Three Card Types
+#### 三种卡片
 
-| Card | Role |
+| 卡片 | 定位 |
 | --- | --- |
-| **Topic Card** | A **logical thought node** created while working through material; a transitional card for producing extract and test cards. |
-| **Extract Card** | The **minimal atomic unit of a knowledge point**. "Minimal" means: if understanding or explaining this card depends on A, B, and C, you do **not** repeat the explanations of A, B, and C inside this card—instead, you jump to cards A, B, and C via card relationships. Extract cards are organized in the System zone into a knowledge network or tree. |
-| **Test Card** | An **FSRS spaced-repetition card** that tests whether you remember and understand a specific card—the core of the entire system. |
+| **主题卡** | 思维游走时的**思维逻辑节点**，是制作提取卡与检测卡的过渡卡片。 |
+| **提取卡** | **知识点的最小拆分卡片**。注意：这里的最小拆分指的是，如果理解或解释本卡依赖 A、B、C，不在本卡里重复解释 A、B、C 是什么，而是通过卡片关系跳转到 A、B、C 查看解释；提取卡能够在体系区中归类，形成知识网络或树状结构。 |
+| **检测卡** | **基于 FSRS 间隔复习的卡片**，检测是否记忆和理解某一张卡片，是整个系统最核心的部分。 |
 
-#### Three Relationships
+#### 三种关系
 
-| Relationship | Role |
+| 关系 | 定位 |
 | --- | --- |
-| **Direct Cards** | Cards left with parent/child or sibling links in the relation tree from wandering through the To-do tree. They only record the path of thought and do not automatically create other relationship types. |
-| **Related Cards** | Free-form links you can manually create whenever two cards feel connected; one of the core relationships used to weave a searchable knowledge graph in the System zone. |
-| **Prerequisite Cards** | Expresses the requirement that **"without a memory foundation in A, understanding and remembering B is impossible."** Manually set and restricted to test cards only, it locks the review queue: until A meets the "understood" criterion, B will not be pushed for review. Since "understanding" is hard to measure directly, it is currently approximated by reaching a configured FSRS scheduled interval. |
+| **直属卡片** | 待办树思维游走后，在关系树中留下有相互关系的卡片即为直属卡片，只记录思考游走，不自动写入其他关系。 |
+| **关联卡片** | 只要觉得有关联就能手动建立的自由联结，也是体系区织成可查知识图谱的核心关系之一。 |
+| **先修卡片** | 表达「**没有 A 的记忆基础，B 的理解和记忆就无从谈起**」这种必须先行修习关系的要求。仅手动设立、仅限检测卡之间生效，会对复习队列进行锁卡，如果 A 没有达到「理解」的条件，那么 B 卡就不会被复习推送。但怎样才算「理解」，目前暂且采用依据 FSRS 算法计算后，达到一定复习间隔时长，则视为「理解」的方法。 |
 
-### Review Zone
+### 复习区
 
-Scheduling uses [ts-fsrs](https://github.com/open-spaced-repetition/ts-fsrs) (FSRS-6 / FSRS-7 switchable), and parameter optimization calls the official [@open-spaced-repetition/binding](https://github.com/open-spaced-repetition/ts-fsrs/tree/main/packages/binding). Most behavior mirrors Anki, with several deliberate differences to fit the rest of the workflow:
+排程使用 [ts-fsrs](https://github.com/open-spaced-repetition/ts-fsrs)（FSRS-6 / FSRS-7 可切换），参数优化调用官方的 [@open-spaced-repetition/binding](https://github.com/open-spaced-repetition/ts-fsrs/tree/main/packages/binding)，其功能与 Anki 大差不差，但为了协调本人新加的功能，做出了一些差异性改变：
 
-#### Suspend Split into "Pause to To-do" and "On Hold"
+#### 暂停拆成「待办暂停」与「留存判定」
 
-- **Pause to To-do**: Removes the test card from review and sends it to To-do so the To-do algorithm keeps pushing it for revision or logical rework. Clicking "Return to review" sends it back to FSRS (either preserving prior memory or restarting as a new card), keeping all historical logs and supporting undo.
-- **On Hold**: Marks the card with `hold`, removing it from both To-do and review queues while keeping it browseable in the Card Browser so you can decide whether to keep or delete it.
+- **待办暂停**：检测卡退出复习、进入待办，由待办算法多次推送以便继续修改或回待办打通逻辑。处理好后点击「加入复习」回到 FSRS（可选择保留原记忆或作为新卡重学），所有历史评价记录均保留，操作可撤销。
+- **留存判定**：打上 `hold` 状态，同时退出待办与复习队列，保留在卡片浏览中由自己决定去留。
 
-#### Prerequisite Cards (Pure FSRS Memory Lock)
+#### 先修卡（纯 FSRS 记忆锁）
 
-Prerequisite links are **manually configured**, restricted to **Test Card ↔ Test Card**, and **only gate the FSRS review queue**.
+先修关系完全**手动设置**，仅限 **检测卡 ↔ 检测卡**，且**只作用于 FSRS 复习队列**。
 
-Once a prerequisite test card enters the review state and its scheduled interval reaches the **memory prerequisite interval** (default: 4 study days, configurable per review deck), dependent cards unlock automatically. Multiple prerequisites must all be satisfied, and locks propagate across multi-level chains.
+当先修检测卡进入复习态且最终排程间隔达到**记忆先修间隔**（默认 4 个学习日，可按复习牌组单独设置）时，自动解锁后续检测卡；多张先修需全部达标，锁沿多级先修链传递。
 
-#### Leech Counter
+#### leech 计数
 
-When a test card hits the consecutive "Again" threshold (default: 4), it automatically pauses to To-do and receives a `leech` tag with the cumulative count (e.g. `leech(6)`). After revising it in To-do and returning it to review, it can start a fresh cycle as a new card.
+一张检测卡连续「重来」达到阈值（默认 4 次）时，会自动转为待办暂停并打上 `leech` 标记（带累计次数，如 `leech(6)`）。在待办打磨后重新加入复习，可作为新卡开启新一轮循环。
 
-#### Priority
+#### 优先级
 
-Borrows SuperMemo's 0–9 priority (0 = absolute priority, 1 = highest, 9 = lowest, inherited by children). It does not affect FSRS calculations; it only affects push intervals and ordering when a card is in the To-do queue.
+引入类似 SuperMemo 的 0–9 优先级（0 为绝对优先，1 最高，9 最低，支持子级继承）。它不参与 FSRS 记忆计算，只在卡片被待办暂停时，进入待办推送，才影响推送间隔与排序。
 
-#### Deck Triage
+#### 遍历整理
 
-Because test cards in the Review zone are projected directly from the To-do zone, the To-do tree's hierarchy cannot simply double as FSRS decks. All newly created test cards land in the **Default Deck**, where the **Triage** workflow lets you step through and file them into nested review decks.
+因为复习区的检测卡默认是直接读取待办区的，不可能直接沿用待办树的关系和文件夹映射牌组的关系，需要一个功能来手动归类牌组：
 
-### To-do Zone
+即所有检测卡在进入复习区的时候，都会进入默认牌组，我们「遍历整理」的时候，可以方便为卡片归类牌组。
 
-Inspired by SuperMemo's incremental reading, with scheduling currently based on Foliole plus directory dispersion and priority adjustments.
+### 待办区
 
-| Action | Follow-up |
+参考 SuperMemo 渐进阅读，排程算法暂参考 Foliole 并结合目录分散与优先级调整。
+
+| 操作 | 后续安排 |
 | --- | --- |
-| **Read** | Finishes this reading pass and schedules the next push after a growing interval. |
-| **Later** | Defers by a fixed number of study days (default: 1) while preserving current interval and rep count. |
-| **Move to end** | Moves the card to the end of the current queue without consuming today's quota. |
-| **Done** | Marks the card completely finished and stops pushing it. |
-| **Return to review** | Sends a paused test card back into the FSRS review queue. |
+| **读完** | 完成本轮阅读，按增长间隔延后再次推送。 |
+| **稍后** | 本轮未完全处理完，按固定天数（默认 1 个学习日）延后，保留原间隔与次数。 |
+| **置于末尾** | 暂不想处理但短期内要看，移到本轮队列末尾，不占今日额度。 |
+| **完成** | 彻底处理完毕，停止继续推送。 |
+| **加入复习** | 将暂停的检测卡送回 FSRS 复习队列。 |
 
-From either the Review or System zone, you can jump back to the current card in the To-do tree via "Focus in To-do" to continue working through its logic.
+在复习区或体系区中，随时可以通过「回待办区聚焦」跳回待办树定位当前卡片继续思维游走。
 
-### System Zone & Four Trees
+### 体系区与四棵树
 
-- **To-do Tree (top-right in To-do)**: The folder and card tree grown naturally from thought wandering, with card-type filters and drag-and-drop hierarchy editing.
-- **Review Tree (top-right in Review)**: Nested review decks and test cards for FSRS deck settings and review.
-- **System Tree (top-right in System)**: Nested system folders and extract cards for filing, triage, and knowledge lookup.
-- **Relation / Memory Tree (bottom-right, shared across all three zones)**: Displays the current card's **Prerequisite**, **Related**, and **Direct** branches for inspecting and editing relationships.
+- **待办树（待办区右上）**：按思维游走自然生长的文件夹与卡片树，支持按卡片类型筛选、拖拽调整层级。
+- **复习树（复习区右上）**：多级复习牌组与检测卡，承担 FSRS 牌组设置和复习功能。
+- **体系树（体系区右上）**：多级体系文件夹与提取卡，承担提取卡归类与遍历整理；专注知识梳理与查询。
+- **关联树 / 记忆树（三区右下角共用）**：依次展示当前卡的**先修**、**关联**、**直属**三个分支，便于查看和编辑与其他卡片的关系。
 
-## Installation
+## 安装说明
 
-Download the Windows installer or Linux x64 archive from [GitHub Releases](https://github.com/rikanipah/Kasaneri/releases). SHA-256 checksums are provided on the same page.
+在 [GitHub Releases](https://github.com/rikanipah/Kasaneri/releases) 下载 Windows 安装包或 Linux x64 压缩包，同一页面提供 SHA-256 校验文件。
 
 ### Windows
 
-1. Download `Kasaneri-Setup-<version>.exe`.
-2. Run the installer and follow the wizard. It installs per-user under `%LOCALAPPDATA%\Programs\Kasaneri` without admin privileges.
-3. The binary is unsigned, so Windows SmartScreen may warn you—click "More info → Run anyway".
-4. On first launch, choose a folder for your library (either create an empty one or open an existing library to keep its settings).
-5. Your library is just a plain folder (`library.sqlite`, `assets`, `cache`); upgrading or uninstalling never touches or moves it.
-6. Uninstall via Windows Settings → Apps → Kasaneri → Uninstall, or from the Start Menu.
+1. 下载 `Kasaneri-Setup-<版本号>.exe` 安装包。
+2. 双击安装，按向导走完即可。按用户安装，默认装到 `%LOCALAPPDATA%\Programs\Kasaneri`，不需要管理员权限。
+3. 程序没有代码签名，Windows 可能弹「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」。
+4. 第一次启动需要选择资料库文件夹的路径：可以新建空文件夹，也可以打开已有资料库并沿用原有设置。
+5. 资料库只是一个普通文件夹（`library.sqlite`、`assets`、`cache`），升级和卸载都不会更改路径。
+6. 卸载：设置 → 应用 → Kasaneri → 卸载，或使用开始菜单里的卸载项。
 
-To upgrade an existing installation, quit Kasaneri first, then run the new installer into the same directory to keep your library and settings.
+若 Kasaneri 已经安装，更新的时候需要先退出应用，运行新安装包并沿用原目录即可覆盖升级，保留资料库与设置。
 
 ### Linux x64
 
-Download `Kasaneri-Linux.tar.gz` from Releases, extract it, and launch:
+从 Releases 下载 `Kasaneri-Linux.tar.gz`，解压后启动：
 
 ```bash
 tar -xzf Kasaneri-Linux.tar.gz
@@ -135,28 +137,28 @@ cd Kasaneri-Linux
 ./run-linux.sh
 ```
 
-## Other Details
+## 其它
 
-### Editing & Formatting
+### 编辑与排版
 
-Built on CodeMirror 6 with live Markdown preview, KaTeX math, table editing, and heading outline folding. Extracts, clozes, related links, and prerequisites leave color-coded highlight anchors in the source text—hold `Ctrl` and click an anchor to jump directly. Images can be pasted or dragged in.
+编辑器基于 CodeMirror 6，支持 Markdown 实时预览、KaTeX 公式、表格编辑与标题大纲折叠。提取、挖空、关联与先修均可在原文留下对应颜色的高亮锚点，按住 `Ctrl` 点击锚点直接跳转。图片支持粘贴/拖入。
 
-### Data, Backups & Anki Import
+### 数据、备份与 Anki 导入
 
-Backed by a single SQLite database (`library.sqlite`), SHA-256 deduplicated attachments (`assets`), and rebuildable image previews (`cache`). Supports online snapshot export/import without quitting, with automatic snapshots keeping the latest 14 copies by default. Deletions soft-delete into Trash, writing a Markdown backup before permanent purge. Supports importing cards, media, FSRS memory states, and review history from Anki packages.
+底层为单个 SQLite 数据库（`library.sqlite`）加按 SHA-256 去重的附件目录（`assets`）与可重建预览缓存（`cache`）。支持不退出程序在线导出/导入快照，自动快照默认保留最近 14 份。所有删除均软删除进垃圾桶，彻底删除前自动写出 Markdown 备份。支持从 Anki 导包导入卡片、媒体、FSRS 记忆状态与历史日志。
 
-### Attachments
+### 附件
 
-Attachments are embedded as document objects with copies stored inside the library. Settings → Files provides usage stats and lets you trash, restore, or purge unreferenced files.
+附件以对象形式嵌入正文，文件副本保存在资料库中。可在「设置 → 文件」查看占用、将未引用附件移入附件回收站、恢复或彻底清理。
 
-### Sync
+### 同步
 
-Supports direct peer-to-peer LAN / Tailscale sync over HTTP port 38641 with HMAC-signed timestamped requests.
+支持多机局域网 / Tailscale 直连同步（HTTP 38641，请求带 HMAC 签名与时间戳）。
 
-## Known Limitations
+## 存在的问题
 
-- The To-do scheduling algorithm is not optimal.
-- Combining FSRS with prerequisite locks is a forced hybrid and may affect FSRS scheduling behavior.
-- The To-do editing experience is rough and may contain many display bugs; I lack UX polish experience and only refine or add features as I run into issues in daily use.
-- Sync may still contain unknown edge-case bugs.
-- And more.
+- 待办算法并不是最优解。
+- 强行对 FSRS 算法进行了杂合，先修功能可能会影响 FSRS 算法。
+- 对于待办功能的编辑体验并不友好，也可能存在大量显示 BUG。本人也不具备经验去精细打磨用户体验，只能依据本人在使用过程中不断修改优化，增加新的功能。
+- 同步可能存在未知错误。
+- 等等。
