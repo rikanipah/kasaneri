@@ -320,8 +320,12 @@ export function locateAnchor(text: string, anchor: Anchor): number {
   return anchor.start !== undefined && contextual.includes(anchor.start) ? anchor.start : -1;
 }
 
-export function resolveRanges(text: string, anchor: Anchor): AnchorRange[] {
+export function resolveRanges(text: string, anchor: Anchor, currentStamp?: string): AnchorRange[] {
   const ranges = anchorRanges(anchor);
+  if (currentStamp !== undefined && anchor.stamp === currentStamp && ranges.length > 0
+    && ranges.every(range => range.end <= text.length)) {
+    return ranges;
+  }
   const intact = ranges.length > 0
     && ranges.every(range => range.end <= text.length)
     && ranges.map(range => text.slice(range.start, range.end)).join('') === anchor.quote;
@@ -335,8 +339,8 @@ export function resolveRanges(text: string, anchor: Anchor): AnchorRange[] {
   return [{ start: at, end: Math.min(text.length, at + anchor.quote.length) }];
 }
 
-export function anchorSpans(text: string, anchor: Anchor): AnchorRange[] {
-  const ranges = resolveRanges(text, anchor);
+export function anchorSpans(text: string, anchor: Anchor, currentStamp?: string): AnchorRange[] {
+  const ranges = resolveRanges(text, anchor, currentStamp);
   if (!ranges.length) return [];
   const visible = ranges.filter(range => range.start < text.length && range.end <= text.length && range.end > range.start);
   if (visible.length) return visible;

@@ -1,29 +1,25 @@
-import {randomUUID} from 'node:crypto';
-import type {CardPickOptions,CatalogPage,Material,ZoneActivation} from '../core/model';
+import type {ZoneActivation} from '../core/model';
 import {parseBuildIdentity} from '../core/build-identity';
-import { app, BrowserWindow, ClipboardItem, clipboard, dialog, ipcMain, protocol, shell, type WebContents } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, shell, type WebContents } from 'electron';
 import { Worker } from 'node:worker_threads';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { spawn } from 'node:child_process';
-import sharp from 'sharp';
-import type { Asset, EditorSlot } from '../core/model';
-import { assetHandler, importAttachments, readWebImage, type IncomingAttachment } from './assets';
+import { dirname, join, resolve } from 'node:path';
+import type { EditorSlot } from '../core/model';
+import { assetHandler } from './assets';
 import { createBackupService, defaultBackupConfig } from './backup';
 import { DatabaseClient } from './database-client';
 import { installApplicationLogging } from './logging';
 import { defaultDataDirectory, migrateLibraryFolder, migrateStateFiles } from './paths';
 import { registerTerminalHost } from './terminal-host';
-import { restoreSnapshot, writeSnapshot } from './snapshot';
+import { writeSnapshot } from './snapshot';
 import { createSyncService } from '../sync/runtime';
 import { existingLibrary, readStartupConfiguration, saveStartupConfiguration, showOnboarding } from './onboarding';
 import { LocalUiState } from './local-state';
 import { DEFAULT_LOCALE, getLocale, parseLocale, setLocale, t } from '../core/i18n';
 import { ACTION_NAMES } from '../core/action-contracts';
-import type { TrashActions, ImageOcclusionPublication, HighlightMovePublication } from '../data/contracts';
-import {DIRECTORY_MOVE_ACTIONS,type DirectoryMoveActions} from '../data/directory-moves';
+import type { TrashActions } from '../data/contracts';
+import { registerMainRequests, registerSnapshotIpc } from './main-requests';
 
 app.commandLine.appendSwitch('disable-features','OverlayScrollbar');
 
@@ -250,184 +246,25 @@ ipcMain.handle('reading:language-set',(event,value:unknown)=>{
   if(!isOurWindow(event.sender)||!language)throw Error(t('无效请求。'));
   uiState.set('language',language);
 });
-ipcMain.handle('reading:request',async(event,action,payload)=>{
-
-  if(action==='importAnkiBundle'&&windowOf(event.sender)){
-    const bundle=await pickDirectory(t('选择 Anki 导出包文件夹'));
-    if(!bundle)return null;
-    const media=await pickDirectory(t('选择 Anki collection.media 文件夹'));
-    if(!media)return null;
-    const result=await call('importAnkiExport',{bundle,media});
-    notifyLocalChange('importAnkiExport');
-    broadcastMain('reading:synced-content',true);
-    return result;
-  }
-  if(action==='importAnkiPackage'&&windowOf(event.sender)){
-    const owner=windowOf(event.sender)!;
-    const chosen=await dialog.showOpenDialog(owner,{
-      title:t('选择 Anki 导出文件（.apkg / .colpkg）'),
-      properties:['openFile'],
-      filters:[{name:'Anki',extensions:['apkg','colpkg']}],
-    });
-    if(chosen.canceled||!chosen.filePaths[0])return null;
-    const result=await call('importAnkiSource',{sourcePath:chosen.filePaths[0]});
-    notifyLocalChange('importAnkiSource');
-    broadcastMain('reading:synced-content',true);
-    return result;
-  }
-  if(action==='importAnkiDirectory'&&windowOf(event.sender)){
-    const sourcePath=await pickDirectory(t('选择 Anki 配置目录（含 collection.anki2）'));
-    if(!sourcePath)return null;
-    const result=await call('importAnkiSource',{sourcePath});
-    notifyLocalChange('importAnkiSource');
-    broadcastMain('reading:synced-content',true);
-    return result;
-  }
-  if(action==='importMarkdownSystem'&&windowOf(event.sender)){
-    const sourcePath=await pickDirectory(t('选择 Markdown 文件夹'));
-    if(!sourcePath)return null;
-    const result=await call('importMarkdownToSystem',{sourcePath});
-    notifyLocalChange('importMarkdownToSystem');
-    broadcastMain('reading:synced-content',true);
-    return result;
-  }
-
-  if(!isOurWindow(event.sender)||!allowed.has(action))throw Error(t('无效请求。'));
-
-  if(action==='cardWindow'){openCardWindow(String(payload?.id||''));return true;}
-
-  if(action==='openPath'){const target=String((payload as any)?.path||'');if(target)await shell.openPath(target);return true;}
-  if(action==='pickFileLink'){
-    const owner=windowOf(event.sender);
-    if(!owner)return null;
-    const result=await dialog.showOpenDialog(owner,{title:t('选择要链接的文件'),properties:['openFile']});
-    const path=result.filePaths[0];
-    return result.canceled||!path?null:{name:basename(path),url:pathToFileURL(path).href};
-  }
-  if(action==='openFileLink'){
-    let path:string;
-    try{
-      if(typeof payload?.url!=='string'||!/^file:\/\//i.test(payload.url))throw Error();
-      path=fileURLToPath(new URL(payload.url));
-    }catch{throw Error(t('无效的本地文件链接。'));}
-    const error=await shell.openPath(path);
-    if(error)throw Error(t('无法打开外部文件：{0}',error));
-    return;
-  }
-  if(action==='openImageAsset'||action==='copyImageAsset'||action==='revealAttachment'){
-    const id=payload?.id;
-    if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))throw Error(t('附件缺失'));
-    const asset=await call<Asset|null>('asset',{id});
-    if(!asset||(action!=='revealAttachment'&&!asset.mime.startsWith('image/')))throw Error(t('附件缺失'));
-    const file=join(libraryDir,'assets',asset.relativePath);
-    if(action==='revealAttachment'){
-      if(!existsSync(file))throw Error(t('附件缺失'));
-      shell.showItemInFolder(file);
-      return;
-    }
-    if(action==='copyImageAsset'){
-      const bytes=await sharp(file).rotate().png().toBuffer();
-      const png=new Blob([new Uint8Array(bytes)],{type:'image/png'});
-      await clipboard.write([new ClipboardItem({'image/png':png})]);
-    }else{
-      const error=await shell.openPath(file);
-      if(error)throw Error(t('无法打开外部文件：{0}',error));
-    }
-    return;
-  }
-  const result=await call(action,payload);
-  if((action==='assetTrashUnused'&&Number((result as {moved:number}).moved)>0)||
-    ((action==='assetRestore'||action==='assetPurge')&&result===true))
-    broadcastOthers(event.sender,'reading:asset-trash-changed');
-
-  if(action==='save'){
-    const input=payload as {id?:string;content?:string;answer?:string;documents?:unknown};
-    broadcastOthers(event.sender,'reading:card-saved',{
-      id:String(input?.id||''),revision:Number((result as any)?.revision)||0,
-      content:typeof input?.content==='string'?input.content:'',
-      answer:typeof input?.answer==='string'?input.answer:'',
-      documents:input?.documents,
-    });
-  }
-
-  if(action==='changeKind'){
-    const card=result as Material;
-    broadcastOthers(event.sender,'reading:card-saved',{
-      id:card.id,revision:card.revision,content:card.content,answer:card.answer,
-      documents:card.documents,kind:card.kind,
-    });
-    broadcastOthers(event.sender,'reading:study-changed',false,true,true);
-    return result;
-  }
-  if(action==='pasteHighlight'||action==='undoHighlightPaste'){
-    const {saved,parents,response}=result as HighlightMovePublication;
-    broadcastOthers(event.sender,'reading:card-saved',saved);
-    broadcastOthers(event.sender,'reading:directory-moved',parents);
-    notifyLocalChange(action);
-    return response;
-  }
-  if(action==='saveImageOcclusion'||action==='undoImageOcclusion'){
-    const {undo,saved,parents}=result as ImageOcclusionPublication;
-    for(const card of saved)broadcastOthers(event.sender,'reading:card-saved',card);
-    for(const parentId of parents){
-      if(action==='undoImageOcclusion')broadcastOthers(event.sender,'reading:node-removed',parentId,parentId);
-      else broadcastOthers(event.sender,'reading:synced-content',true,parentId);
-    }
-    if(saved.length||parents.length)notifyLocalChange(action);
-    return undo;
-  }
-  if(DIRECTORY_MOVE_ACTIONS.some(moveAction=>moveAction===action)){
-    const {affectedParents}=result as DirectoryMoveActions['move']['output'];
-    if(affectedParents.length){
-      broadcastOthers(event.sender,'reading:directory-moved',affectedParents);
-      notifyLocalChange(action);
-    }
-    return result;
-  }
-  if(action!=='trashCleanup'||(result as TrashActions['trashCleanup']['output']).purged>0)notifyLocalChange(action);
-  const relationsChanged=relationViewActions.has(action);
-  const zonesChanged=zoneViewActions.has(action);
-  if(studyViewActions.has(action)||action==='trashRestore'||relationsChanged||zonesChanged)
-    broadcastOthers(event.sender,'reading:study-changed',action==='configSave',relationsChanged,zonesChanged);
-
-  if(action==='convertHighlight'&&result)broadcastOthers(event.sender,'reading:synced-content',true);
-  if(action==='create'||action==='createMemoryChild'){
-    const created=(result as {node?:Material}).node;
-    if(!created)return result;
-    const requestedParent=(payload as {parentId?:string|null}).parentId;
-    const nodeId=action==='createMemoryChild'?created.id:(payload as {wrapId?:string}).wrapId?null:created.id;
-
-    broadcastOthers(event.sender,'reading:synced-content',true,requestedParent||created.parentId||null,nodeId||null);
-
-    broadcastOthers(event.sender,'reading:study-changed',false,true,created.kind==='cloze'||created.kind==='material');
-  }
-  if(action==='rename'){
-    const {id,title}=payload as {id:string;title:string};
-    for(const target of [...workspaceWindows,...cardWindows]){
-      if(!target.isDestroyed()&&target.webContents!==event.sender)
-        target.webContents.send('reading:node-renamed',id,title.trim());
-    }
-  }
-  if(action==='remove'){
-    const {parentId,destinationId}=result as TrashActions['remove']['output'];
-    broadcastOthers(event.sender,'reading:node-removed',parentId,destinationId);
-  }
-  if(action==='undoCreation'){
-    const {parentId,removedFromId}=result as TrashActions['undoCreation']['output'];
-    broadcastOthers(event.sender,'reading:node-removed',removedFromId,parentId);
-  }
-  if(action==='trashRestore')broadcastOthers(event.sender,'reading:synced-content',true);
-  return result;
-});
-ipcMain.handle('reading:import-files',async(event,files:IncomingAttachment[])=>{
-  if(!isOurWindow(event.sender)||!Array.isArray(files)||files.length>100)throw Error(t('无效附件。'));
-  await waitForDatabase();
-  return importAttachments(dataDir,files,call);
-});
-ipcMain.handle('reading:import-web-image',async(event,source:unknown)=>{
-  if(!isOurWindow(event.sender))throw Error(t('无效附件。'));
-  await waitForDatabase();
-  return importAttachments(dataDir,[await readWebImage(source)],call);
+registerMainRequests({
+  dataDir:()=>dataDir,
+  libraryDir:()=>libraryDir,
+  allowed,
+  studyViewActions,
+  relationViewActions,
+  zoneViewActions,
+  isOurWindow,
+  windowOf,
+  isWorkspaceWindow:win=>workspaceWindows.has(win),
+  allWindows:()=>[...workspaceWindows,...cardWindows],
+  pickDirectory,
+  call,
+  waitForDatabase,
+  notifyLocalChange,
+  broadcastMain,
+  broadcastOthers,
+  openCardWindow,
+  openPickerWindow:key=>openChildWindow(key,{browser:'1',picker:'1'},{width:1280,height:840,minWidth:880,minHeight:520}),
 });
 ipcMain.on('reading:window',(event,action)=>{
   const target=windowOf(event.sender);if(!target)return;
@@ -485,49 +322,12 @@ function openBrowserWindow(status?:'conflict',cardId?:string|null,zone?:'main'|'
 function openAddCardWindow(reviewDeckId:string|null){
   openChildWindow('IR-add',{add:'1',...(reviewDeckId?{reviewDeckId}:{})},{width:760,height:640,minWidth:560,minHeight:460});
 }
-type CardSelection=string|string[]|null;
-const cardPickRequests=new Map<number,{options:CardPickOptions;finish:(selection:CardSelection)=>void}>();
-ipcMain.handle('reading:pick-card',async(event,payload:CardPickOptions)=>{
-  if(!isOurWindow(event.sender)||!payload||typeof payload.sourceId!=='string'||
-      !['related','memory'].includes(payload.kind)||!['all','parent','child','sibling'].includes(payload.scope)||
-      (payload.multiple!==undefined&&typeof payload.multiple!=='boolean')||
-      (payload.cardKind!==undefined&&!['topic','material','cloze'].includes(payload.cardKind)))throw Error(t('无效请求。'));
-  const options:CardPickOptions={sourceId:payload.sourceId,kind:payload.kind,scope:payload.scope,multiple:payload.multiple===true,
-    ...(payload.cardKind?{cardKind:payload.cardKind}:{})};
-  const child=openChildWindow('IR-picker-'+randomUUID(),{browser:'1',picker:'1'},{width:1280,height:840,minWidth:880,minHeight:520});
-  if(!child)return null;
-  child.maximize();
-  return new Promise<CardSelection>(resolve=>{
-    const key=child.webContents.id;
-    const ownerClosed=()=>{finish(null);if(!child.isDestroyed())child.close();};
-    const finish=(selection:CardSelection)=>{
-      if(!cardPickRequests.delete(key))return;
-      event.sender.removeListener('destroyed',ownerClosed);
-      resolve(selection);
-    };
-    cardPickRequests.set(key,{options,finish});
-    event.sender.once('destroyed',ownerClosed);
-    child.once('closed',()=>finish(null));
-  });
-});
-ipcMain.handle('reading:picker-options',event=>cardPickRequests.get(event.sender.id)?.options??null);
-ipcMain.handle('reading:picker-finish',async(event,payload)=>{
-  const pending=cardPickRequests.get(event.sender.id);
-  if(!pending)return false;
-  const selection:unknown=payload?.selection;
-  if(selection===null){pending.finish(null);return true;}
-  const chosen=pending.options.multiple?selection:[selection];
-  if(!Array.isArray(chosen)||!chosen.length||chosen.some(id=>typeof id!=='string'||!id))
-    throw Error(t('无效请求。'));
-  const ids=[...new Set<string>(chosen)];
-  for(let start=0;start<ids.length;start+=10000){
-    const nodeIds=ids.slice(start,start+10000);
-    const eligible=await call<CatalogPage>('catalog',{pick:pending.options,nodeIds,limit:nodeIds.length,countTotal:false});
-    if(eligible.items.length!==nodeIds.length)throw Error(t('卡片不存在。'));
-  }
-  pending.finish(pending.options.multiple?ids:ids[0]);
-  return true;
-});
+function openStatisticsWindow(folderId:string|null,tab:'review'|'reading'){
+  openChildWindow('IR-stats',{stats:'1',tab,...(folderId?{folderId}:{})},{width:1080,height:840,minWidth:680,minHeight:500});
+}
+function openGraphWindow(scope:'global'|'local',centerId:string|null,folderId:string|null){
+  openChildWindow('IR-graph',{graph:'1',scope,...(centerId?{centerId}:{}),...(folderId?{folderId}:{})},{width:1180,height:820,minWidth:680,minHeight:480});
+}
 
 function createWorkspaceWindow(load=true):BrowserWindow{
   const win=new BrowserWindow({
@@ -661,28 +461,23 @@ ipcMain.handle('reading:add-card-window',(event,payload:unknown)=>{
   openAddCardWindow(reviewDeckId);
   return true;
 });
+ipcMain.handle('reading:statistics-window',(event,payload:unknown)=>{
+  if(!isOurWindow(event.sender))throw Error(t('无效请求。'));
+  const folderId=typeof (payload as any)?.folderId==='string'&&(payload as any).folderId?(payload as any).folderId:null;
+  const tab=(payload as any)?.tab==='reading'?'reading':'review';
+  openStatisticsWindow(folderId,tab);
+  return true;
+});
+ipcMain.handle('reading:graph-window',(event,payload:unknown)=>{
+  if(!isOurWindow(event.sender))throw Error(t('无效请求。'));
+  const scope=(payload as any)?.scope==='local'?'local':'global';
+  const centerId=typeof (payload as any)?.centerId==='string'&&(payload as any).centerId?(payload as any).centerId:null;
+  const folderId=typeof (payload as any)?.folderId==='string'&&(payload as any).folderId?(payload as any).folderId:null;
+  openGraphWindow(scope,centerId,folderId);
+  return true;
+});
 ipcMain.on('reading:card-window-close',event=>closeCardWindowFor(event.sender));
 
-ipcMain.handle('reading:launch',async(event,payload:unknown)=>{
-  const owner=windowOf(event.sender);
-  if(!owner||!workspaceWindows.has(owner))throw Error(t('无效请求。'));
-  const input=(payload||{}) as {command?:unknown;args?:unknown;cwd?:unknown};
-  const command=typeof input.command==='string'?input.command.trim():'';
-  const args=Array.isArray(input.args)?input.args.slice(0,20).map(value=>String(value).slice(0,512)):[];
-  const cwd=typeof input.cwd==='string'&&input.cwd.trim()?input.cwd.trim():dataDir;
-  if(!command||command.length>512||/[\u0000-\u001f]/.test(command))throw Error(t('启动命令无效。'));
-  if(!existsSync(cwd)||!statSync(cwd).isDirectory())throw Error(t('工作目录不存在：{0}',cwd));
-  const terminal=command.toLowerCase()==='cmd'||command.toLowerCase()==='cmd.exe'||command===':terminal';
-  const child=terminal
-    ?spawn('cmd.exe',['/d','/s','/c','start','','cmd.exe'],{cwd,detached:true,stdio:'ignore',windowsHide:false})
-    :spawn(command,args,{cwd,detached:true,stdio:'ignore',windowsHide:false});
-
-  await new Promise<void>((resolvePromise,rejectPromise)=>{
-    child.once('spawn',()=>resolvePromise());
-    child.once('error',rejectPromise);
-  });
-  child.unref();return {ok:true,pid:child.pid};
-});
 ipcMain.on('reading:close-ready',event=>{
   const target=windowOf(event.sender);
   if(!target)return;
@@ -711,41 +506,19 @@ function withSnapshot<T>(run:()=>Promise<T>):Promise<T>{
   return work;
 }
 const exportSnapshot=(destination:string)=>withSnapshot(()=>writeSnapshot(libraryDir,destination));
-ipcMain.handle('reading:snapshot:export',async(event,payload:unknown)=>{
-  const owner=windowOf(event.sender);
-  if(!owner||!workspaceWindows.has(owner))throw Error(t('无效请求。'));
-  const destination=typeof payload==='string'&&payload?payload
-    :(await dialog.showOpenDialog(owner,{title:t('选择快照保存位置'),properties:['openDirectory','createDirectory']})).filePaths[0];
-  if(!destination)return {ok:false,cancelled:true};
-  return {ok:true,path:await exportSnapshot(destination)};
-});
-ipcMain.handle('reading:snapshot:import',async(event,payload:unknown)=>{
-  const owner=windowOf(event.sender);
-  if(!owner||!workspaceWindows.has(owner))throw Error(t('无效请求。'));
-  const source=typeof payload==='string'&&payload?payload
-    :(await dialog.showOpenDialog(owner,{title:t('选择快照文件夹（含 manifest.json）'),properties:['openDirectory']})).filePaths[0];
-  if(!source)return {ok:false,cancelled:true};
-  return withSnapshot(async()=>{
-    try{
-      await restoreSnapshot(source,libraryDir,async()=>{
-        librarySwitching=true;
-        await closeDatabase();
-      });
-    }catch(error){
-      if(librarySwitching&&!shuttingDown&&existsSync(join(libraryDir,'library.sqlite'))){
-        try{
-          await bootDatabase();
-          librarySwitching=false;
-        }catch(reason){
-          writeLog(t('重新打开原资料库'),reason);
-          throw Error(t('导入失败，原资料库已保留。请重启程序。'),{cause:error});
-        }
-      }
-      throw error;
-    }
-    if(!shuttingDown){setTimeout(()=>{app.relaunch();app.exit(0);},600);}
-    return {ok:true};
-  });
+registerSnapshotIpc({
+  libraryDir:()=>libraryDir,
+  windowOf,
+  isWorkspaceWindow:win=>workspaceWindows.has(win),
+  withSnapshot,
+  exportSnapshot,
+  isShuttingDown:()=>shuttingDown,
+  isLibrarySwitching:()=>librarySwitching,
+  setLibrarySwitching:value=>{librarySwitching=value;},
+  closeDatabase,
+  bootDatabase,
+  writeLog,
+  relaunch:()=>{setTimeout(()=>{app.relaunch();app.exit(0);},600);},
 });
 
 if(!app.requestSingleInstanceLock())app.quit();

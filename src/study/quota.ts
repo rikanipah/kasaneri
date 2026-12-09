@@ -54,9 +54,9 @@ export function dailySlots(context:QuotaContext,mode:'cards'|'reading'|'all'=con
     (mode==='reading'||slot.new===Infinity&&slot.review===Infinity)))return slots;
 
   const usage=repository.query(`SELECT r.review_deck_id AS folder_id,
-    SUM(CASE WHEN json_extract(l.before_state,'$.state')=0 THEN 1 ELSE 0 END) AS newCount,
-    SUM(CASE WHEN json_extract(l.before_state,'$.state')=2 OR
-      (json_extract(l.before_state,'$.state') IN(1,3) AND json_extract(l.before_state,'$.dayLearning')=1)
+    SUM(CASE WHEN l.before_stage=0 THEN 1 ELSE 0 END) AS newCount,
+    SUM(CASE WHEN l.before_stage=2 OR
+      (l.before_stage IN(1,3) AND json_extract(l.before_state,'$.dayLearning')=1)
       THEN 1 ELSE 0 END) AS reviewCount,
     0 AS readingCount
     FROM review_log l JOIN review_cards r ON r.node_id=l.node_id

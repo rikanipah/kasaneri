@@ -7,6 +7,9 @@ import {join} from 'node:path';
 import {Repository} from './database';
 import {StudyService} from '../study/study';
 import {CardCatalog} from '../catalog';
+import {buildWhere} from '../catalog/where';
+import {dayStartMs} from '../core/study-day';
+import {documentStamp} from '../content/anchors';
 import {CardRelations} from './card-relations';
 import {DirectoryProjection} from '../folders/directory';
 import {importAsset,importVault} from './import-vault';
@@ -24,6 +27,7 @@ import {ContentJournal} from '../sync/content-journal';
 import {ContentAssets} from '../sync/content-assets';
 import {collectMemoryGarbage} from '../sync/memory-ops';
 import {writeDirectoryMove} from './directory-moves';
+import {queryGraphData} from './graph';
 import {applySyncDecisions,collectSyncDecisions,conflictResolutionKey,isConflictFile,isObsoleteConflict,resolveSyncConflict,syncDecisionFor,syncDecisionDispute} from '../sync/resolve-conflict';
 import type {StudyActions} from '../study/contracts';
 import {
@@ -36,10 +40,14 @@ import {
   readSyncResolveConflict, readSyncSettingsResolve, readSyncSettingsSave, readTrashId, relationId,
   relationKey, savedOcclusionCards, signedHighlightMove, studyRecord, validateAssetTrashEmpty,
   validateOcclusionUndo, validateStudyChange, validateStudySubmission, validPrerequisiteMode,
-  validSessionMode, validStudyId, validStudyRevision, zoneId, zoneKind, zonePage, zonePlacement,
+  validStudyId, zoneId, zoneKind,
   type ImageOcclusionPublication,
 } from './contracts';
 import {handleAddMemoryChild,handleAddMemoryPrerequisites,handleMemoryTree,handleRelateMemoryCards,handleRemoveCurrentCardRelations,handleRestoreCardRelations,handleRestoreMemoryEdges} from './worker-relations';
+import {
+  handleOptimizeDeckApply,handleReviewFocus,handleReviewGrade,handleReviewRefresh,
+  handleReviewStart,handleReviewStop,handleReviewUndo,handleUndoPauseCard,handleZoneAction,
+} from './worker-study';
 import {handleSyncChooseContent,handleSyncContentApply,handleSyncContentList,handleSyncDiscardContent,handleSyncPendingCounts,handleSyncResolveStructure} from './worker-sync';
 const port=parentPort!;
 setLocale(parseLocale(workerData.locale)??DEFAULT_LOCALE);
@@ -77,6 +85,18 @@ const requiredRequestPayload=new Set([
 ]);
 let messageChain=Promise.resolve();
 let closed=false;
+let ftsFlushTimer:ReturnType<typeof setTimeout>|null=null;
+function scheduleFtsFlush():void{
+  if(closed)return;
+  if(ftsFlushTimer)clearTimeout(ftsFlushTimer);
+  ftsFlushTimer=setTimeout(()=>{
+    ftsFlushTimer=null;
+    if(!closed&&repository){
+      try{repository.flushFtsDirty();}catch{}
+    }
+  },2500);
+  ftsFlushTimer.unref?.();
+}
 port.on('message',message=>{
   messageChain=messageChain.then(()=>handleMessage(message));
 });
@@ -91,45 +111,18 @@ async function handleMessage(message:any){
     switch(action){
       case 'info':result=repository.info();break;
       case 'children':result=directory.children(payload||{});break;
-      case 'directoryBranches':result=directory.branches(payload?.types);break;
+      case 'directoryBranches':result=directory.branches(payload?.types,payload?.maxNodes);break;
       case 'directoryPath':result=directory.path(payload.id,payload.types);break;
       case 'zoneContainers':result=repository.zones.listContainers(zoneKind(payload?.zone));break;
-      case 'zoneChildren':{
-        const zone=zoneKind(payload?.zone);
-        const {cursor,limit}=zonePage(payload.cursor,payload.limit);
-        result=repository.zones.children(zone,payload.parentId==null?null:zoneId(payload.parentId),cursor,limit);
-        break;
-      }
+      case 'zoneChildren':
+      case 'zoneCreateContainer':
+      case 'zoneRenameContainer':
+      case 'zoneMoveContainer':
+      case 'zoneRemoveContainer':
+      case 'zoneRestoreContainer':
+      case 'zoneMoveCards':result=await handleZoneAction(repository,study,action,payload);break;
       case 'zoneBranches':result=repository.zones.branches(zoneKind(payload?.zone));break;
       case 'zonePath':result=repository.zones.path(zoneKind(payload?.zone),zoneId(payload.id));break;
-      case 'zoneCreateContainer':
-        result=repository.zones.createContainer(zoneKind(payload?.zone),payload.title,payload.parentId==null?null:zoneId(payload.parentId));
-        if(payload.zone==='review')await study.hierarchyChanged();
-        break;
-      case 'zoneRenameContainer':
-        result=repository.zones.renameContainer(zoneKind(payload?.zone),zoneId(payload.id),payload.title);
-        if(payload.zone==='review')await study.hierarchyChanged();
-        break;
-      case 'zoneMoveContainer':
-        result=repository.zones.moveContainer(zoneKind(payload?.zone),zoneId(payload.id),payload.parentId==null?null:zoneId(payload.parentId),
-          ...zonePlacement(payload.peerId,payload.after));
-        if(payload.zone==='review')await study.hierarchyChanged();
-        break;
-      case 'zoneRemoveContainer':
-        result=repository.zones.removeContainer(zoneKind(payload?.zone),zoneId(payload.id),payload.onlyIfEmpty===true);
-        if(payload.zone==='review')await study.hierarchyChanged();
-        break;
-      case 'zoneRestoreContainer':
-        repository.zones.restoreContainer(zoneKind(payload?.zone),payload?.snapshot);
-        if(payload.zone==='review')await study.hierarchyChanged();
-        break;
-      case 'zoneMoveCards':{
-        const zone=zoneKind(payload?.zone);
-        if(!Array.isArray(payload.cardIds))throw Error(t('无效请求。'));
-        result=repository.zones.moveCards(zone,payload.cardIds.map(zoneId),zoneId(payload.containerId),...zonePlacement(payload.peerId,payload.after));
-        if(zone==='review')study.invalidateReviewQueue();
-        break;
-      }
       case 'systemFolderCounts':result=repository.zones.systemFolderCounts();break;
       case 'folders':result=repository.folders();break;
       case 'get':result=repository.getNode(payload.id);break;
@@ -143,13 +136,26 @@ async function handleMessage(message:any){
         const opened=repository.getNodeForEditor(openId);
 
         if(opened&&payload?.light===true){result={note:opened,anchors:[],highlights:null,cardSplit:null,flags:null};break;}
-        result=opened?{
+        if(!opened){result=null;break;}
+        let anchors=repository.anchors(openId);
+        if(anchors.length>256){
+          const qStamp=documentStamp(opened.content);
+          const aStamp=opened.answer?documentStamp(opened.answer):'';
+          anchors=anchors.map(entry=>{
+            const targetStamp=(entry.anchor.section??'question')==='answer'?aStamp:qStamp;
+            if(entry.anchor.ranges?.length&&entry.anchor.stamp===targetStamp){
+              return {id:entry.id,anchor:{...entry.anchor,prefix:'',suffix:''}};
+            }
+            return entry;
+          });
+        }
+        result={
           note:opened,
-          anchors:repository.anchors(openId),
+          anchors,
           highlights:repository.getSetting('highlights:'+openId)??null,
           cardSplit:repository.getSetting('cardSplit:'+openId)??null,
           flags:study.nodeState(openId),
-        }:null;
+        };
         break;
       }
       case 'path':result=repository.path(payload.id);break;
@@ -185,7 +191,7 @@ async function handleMessage(message:any){
         await study.hierarchyChanged();
         break;
       }
-      case 'save':{const input=readSaveInput(payload);result=repository.save(input);study.register(input.id);study.invalidate();break;}
+      case 'save':{const input=readSaveInput(payload);result=repository.save(input);study.register(input.id);study.invalidate();scheduleFtsFlush();break;}
       case 'saveImageOcclusion':{
         const input=readOcclusionInput(payload);
         const undo=saveImageOcclusion(repository,input,id=>study.register(id));
@@ -207,6 +213,10 @@ async function handleMessage(message:any){
       case 'createMemoryChild':{
         const createInput=action==='create'?readCreateRequest(payload):undefined;
         const memoryInput=action==='createMemoryChild'?readCreateMemoryChild(payload):undefined;
+        const explicitTitle=createInput?.kind!=='folder'?createInput?.title?.trim():undefined;
+        if(explicitTitle&&repository.query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND title=? LIMIT 1").get(explicitTitle)){
+          throw Error(t('已经存在相同命名的卡片。'));
+        }
         const prerequisite=createInput?.prerequisite;
         const wrapId=createInput?.wrapId;
         const created=repository.transaction(()=>{
@@ -231,6 +241,7 @@ async function handleMessage(message:any){
         directory.invalidate();
         if(prerequisite)study.invalidate();
         if(wrapId||created.node.kind==='folder')await study.hierarchyChanged();
+        scheduleFtsFlush();
         result=created;
         break;
       }
@@ -442,38 +453,31 @@ async function handleMessage(message:any){
       }
       case 'changeKind':{const input=readKindChange(payload);result=study.changeKind(input.id,input.kind);directory.invalidate();break;}
       case 'cardInfo':result=study.cardInfo(payload);break;
-      case 'statistics':result=study.statistics(payload||{});break;
+      case 'statistics':{
+        const raw=payload||{};
+        const query=typeof raw.query==='string'?raw.query.trim():'';
+        const filter=query?buildWhere({now:()=>Date.now(),dayStartNow:()=>dayStartMs(Date.now(),study.config().settings.dayStartHour)},{query,kinds:[],statuses:[],conflictIds:[]}):undefined;
+        result=study.statistics({...raw,query,filter});break;
+      }
       case 'assetUsage':result={...repository.assetUsage(readAssetTrashLimit(payload)),dir:join(repository.dataDir,'assets')};break;
       case 'assetTrashUnused':validateAssetTrashEmpty(payload);result=repository.trashUnusedAssets();break;
       case 'assetTrashList':validateAssetTrashEmpty(payload);result=repository.trashedAssets();break;
       case 'assetRestore':result=repository.restoreAsset(readAssetTrashId(payload));break;
       case 'assetPurge':result=repository.purgeTrashedAsset(readAssetTrashId(payload));break;
+      case 'graphData':result=queryGraphData(repository,payload??{});break;
 
-      case 'readingStatistics':result=study.readingStatistics(payload||{});break;
+      case 'readingStatistics':{
+        const raw=payload||{};
+        const query=typeof raw.query==='string'?raw.query.trim():'';
+        const filter=query?buildWhere({now:()=>Date.now(),dayStartNow:()=>dayStartMs(Date.now(),study.config().settings.dayStartHour)},{query,kinds:[],statuses:[],conflictIds:[]}):undefined;
+        result=study.readingStatistics({...raw,query,filter});break;
+      }
 
       case 'optimizeDeck':result=await optimizeParameters(repository,{
         ...payload,nextDayStartsAt:study.config().settings.dayStartHour,
         timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
       });break;
-      case 'optimizeDeckApply':{
-        if(!studyRecord(payload)||!validStudyId(payload.folderId))invalidStudyRequest();
-        const folderId=payload.folderId;
-        const {effective}=study.deckConfig(folderId);
-        const trained=await optimizeParameters(repository,{
-          folderId,includeDescendants:false,modelVersion:effective.fsrsVersion,
-          nextDayStartsAt:study.config().settings.dayStartHour,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
-          enableShortTerm:effective.enableShortTerm,currentWeights:effective.fsrsWeights,
-        });
-        const latest=study.deckConfig(folderId);
-        if(latest.effective.fsrsVersion!==effective.fsrsVersion||
-            latest.effective.enableShortTerm!==effective.enableShortTerm||
-            JSON.stringify(latest.effective.fsrsWeights)!==JSON.stringify(effective.fsrsWeights)){
-          throw Error(t('训练期间牌组的 FSRS 设置已更新，请重新优化。'));
-        }
-        await study.saveDeckConfig({folderId,overrides:{...latest.overrides,
-          fsrsVersion:effective.fsrsVersion,fsrsWeights:trained.weights}});
-        result=trained;break;
-      }
+      case 'optimizeDeckApply':result=await handleOptimizeDeckApply(repository,study,payload);break;
 
       case 'optimizeDeckList':result=listOptimizationDecks(repository);break;
 
@@ -589,42 +593,13 @@ async function handleMessage(message:any){
       case 'syncApplyDecisions':result=applySyncDecisions(repository,payload?.decisions);study.invalidate();break;
       case 'syncLegacyDecisions':result=repository.query("SELECT key,value FROM settings WHERE key GLOB 'syncResolution:*'").all()
         .map(row=>({file:String(row.key).slice('syncResolution:'.length),choice:JSON.parse(String(row.value)).choice}));break;
-      case 'reviewStart':{
-        if(payload!=null&&(typeof payload!=='object'||Array.isArray(payload)))invalidStudyRequest();
-        const {folderId,mode}=payload??{};
-        if((folderId!=null&&!validStudyId(folderId))||(mode!==undefined&&mode!=='cards'&&mode!=='reading'))invalidStudyRequest();
-        result=folderId==null?study.start(null,mode):study.startDeck(folderId,mode);break;
-      }
-      case 'reviewStop':{
-        if(payload!==undefined&&!validSessionMode(payload?.mode))invalidStudyRequest();
-        result=study.stop(payload?.mode);break;
-      }
-      case 'reviewRefresh':
-        if(payload===undefined)result=study.refresh();
-        else if(validSessionMode(payload?.mode)&&payload.sessionId===undefined)result=study.refresh(payload.mode);
-        else if(validStudyId(payload?.sessionId)&&payload.mode===undefined)result=study.refreshIfActive(payload.sessionId);
-        else invalidStudyRequest();
-        break;
-      case 'reviewFocus':{
-        if(!validStudyId(payload?.id)||(payload.mode!==undefined&&!validSessionMode(payload.mode)))invalidStudyRequest();
-        result=study.focus(payload.id,payload.mode);break;
-      }
+      case 'reviewStart':result=handleReviewStart(study,payload);break;
+      case 'reviewStop':result=handleReviewStop(study,payload);break;
+      case 'reviewRefresh':result=handleReviewRefresh(study,payload);break;
+      case 'reviewFocus':result=handleReviewFocus(study,payload);break;
       case 'pauseCard':validateStudySubmission(payload);result=study.pauseActive(payload);break;
-      case 'undoPauseCard':{
-        if(!payload||(payload.sessionId!==undefined&&!validStudyId(payload.sessionId)))invalidStudyRequest();
-        result=study.undoPause(payload.change===null?null:validateStudyChange(payload.change),payload.sessionId);break;
-      }
-      case 'reviewGrade':{
-        const input=payload as StudyActions['reviewGrade']['input'];
-        validateStudySubmission(input);
-        if(input.rating===undefined){
-          if(input.action===undefined||!['read','later','soon','dismiss'].includes(input.action))invalidStudyRequest();
-        }else if(input.action!==undefined||![1,2,3,4].includes(input.rating))invalidStudyRequest();
-        if(input.position!==undefined&&!Number.isFinite(input.position))invalidStudyRequest();
-        if(input.againChildren!==undefined&&(!Array.isArray(input.againChildren)||
-          !input.againChildren.every(card=>validStudyId(card?.id)&&validStudyRevision(card?.revision))))invalidStudyRequest();
-        result=study.grade(input);break;
-      }
+      case 'undoPauseCard':result=handleUndoPauseCard(study,payload);break;
+      case 'reviewGrade':result=handleReviewGrade(study,payload);break;
       case 'reviewAgainDependents':validateStudySubmission(payload);result=study.againDependents(payload);break;
       case 'recordForgotten':{
         if(!validStudyId(payload?.id))invalidStudyRequest();
@@ -638,27 +613,17 @@ async function handleMessage(message:any){
         if(!validStudyId(payload?.id))invalidStudyRequest();
         result=study.clearMemoryHistory(payload.id);break;
       }
-      case 'reviewUndo':{
-        if(payload==null)result=study.undo();
-        else{
-          const {eventId,sessionId}=payload;
-          if((eventId!==undefined&&!validStudyId(eventId))||(sessionId!==undefined&&!validStudyId(sessionId))||
-            (eventId===undefined&&sessionId===undefined))invalidStudyRequest();
-          result=study.undo(eventId,sessionId);
-        }
-        break;
-      }
+      case 'reviewUndo':result=handleReviewUndo(study,payload);break;
 
       case 'readingUnqueue':{
         if(!validStudyId(payload?.id))invalidStudyRequest();
         result=study.unqueue(payload.id);break;
       }
-
       case 'trashList':result=repository.trashList(Number(payload?.limit)||200);break;
       case 'trashRestore':result=repository.trashRestore(readTrashId(payload));directory.invalidate();await study.hierarchyChanged();break;
       case 'trashPurge':repository.trashPurge(readTrashId(payload));result=true;study.invalidate();break;
       case 'trashCleanup':result=repository.trashCleanup(Date.now(),readRetentionDays(payload)??study.config().settings.trashRetentionDays);study.invalidate();break;
-      case 'close':if(!closed){closed=true;assets?.close();repository.close();}result=true;break;
+      case 'close':if(!closed){closed=true;if(ftsFlushTimer){clearTimeout(ftsFlushTimer);ftsFlushTimer=null;}assets?.close();repository.close();}result=true;break;
       default:throw Error(t('无效的数据操作。'));
     }
     port.postMessage({id,result});

@@ -126,10 +126,6 @@ export async function pullContentVersions(
       after=page.nextAfter;
     }while(after!==null);
   }
-  if(indexId&&acknowledgeAsDeviceId){
-    const receipt=await post('/sync/content/ack',{deviceId:acknowledgeAsDeviceId,indexId,seq:since});
-    if(receipt?.ok!==true)throw Error('内容版本接收回执未被接受');
-  }
   let report=await call<ApplyReport>('syncContentApply');
   let applied=report.applied,merged=report.merged,attachments=0;
   const attempted=new Set<string>();
@@ -145,6 +141,10 @@ export async function pullContentVersions(
     attachments+=downloaded;
     report=await call<ApplyReport>('syncContentApply');
     applied+=report.applied;merged+=report.merged;
+  }
+  if(indexId&&acknowledgeAsDeviceId&&report.conflicts===0){
+    const receipt=await post('/sync/content/ack',{deviceId:acknowledgeAsDeviceId,indexId,seq:since});
+    if(receipt?.ok!==true)throw Error('内容版本接收回执未被接受');
   }
   return {received,applied,merged,attachments,conflicts:report.conflicts,pending:report.pending,waiting:report.waiting??[]};
 }

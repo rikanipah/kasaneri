@@ -10,6 +10,7 @@ export type AddressProbeOptions={
 
   budgetMs?:number;
   signal?:AbortSignal;
+  onFailure?:(address:string,error:unknown)=>void;
 };
 
 export async function firstReachable(
@@ -19,7 +20,7 @@ export async function firstReachable(
 ):Promise<string|undefined>{
   if(addresses.length<2)return undefined;
   const {staggerMs=ADDRESS_PROBE_STAGGER_MS,probeMs=ADDRESS_PROBE_TIMEOUT_MS,
-    budgetMs=ADDRESS_PROBE_BUDGET_MS,signal}=options;
+    budgetMs=ADDRESS_PROBE_BUDGET_MS,signal,onFailure}=options;
   const work=new AbortController();
   const budget=AbortSignal.timeout(budgetMs);
   const onAbort=()=>work.abort();
@@ -36,7 +37,7 @@ export async function firstReachable(
       addresses.forEach((address,index)=>{
         const timer=setTimeout(()=>{
           void probe(address,AbortSignal.any([work.signal,budget,AbortSignal.timeout(probeMs)]))
-            .then(()=>finish(address),()=>{pending-=1;if(pending<=0)finish(undefined);});
+            .then(()=>finish(address),error=>{onFailure?.(address,error);pending-=1;if(pending<=0)finish(undefined);});
         },index*staggerMs);
         timer.unref?.();
         timers.push(timer);

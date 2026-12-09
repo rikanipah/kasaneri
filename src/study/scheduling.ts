@@ -26,8 +26,8 @@ export class Scheduling {
     if (this.cache?.dayStart === dayStart) return this.cache;
     const counts = new Map<string, Map<number, number>>();
     const rows = this.repository.query(`SELECT r.review_deck_id AS deckId,r.due_at AS dueAt,count(*) AS count
-      FROM review_cards r JOIN nodes n ON n.id=r.node_id
-      WHERE r.stage=2 AND r.enabled=1 AND n.kind='cloze' AND n.deleted_at IS NULL AND r.due_at>=? AND r.due_at<?
+      FROM review_cards r
+      WHERE r.enabled=1 AND r.eligible=1 AND r.stage=2 AND r.due_at>=? AND r.due_at<?
       GROUP BY r.review_deck_id,r.due_at`).all(dayStart, offsetStudyDayStart(now, hour, 100)) as Row[];
     for (const row of rows) {
       const key = this.presetKeyFor(String(row.deckId));

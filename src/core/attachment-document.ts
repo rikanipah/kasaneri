@@ -10,24 +10,31 @@ export function readLegacyDocument(source:string):AttachmentDocument{
   if(!source.includes('![[asset:'))return {text:source,objects:[]};
   const matches=[...source.matchAll(assetEmbeds)];
   if(!matches.length)return {text:source,objects:[]};
-  const tree=markdownParser.parse(source);
-  let text='',cursor=0;
+  const needsAst=/(?:```|~~~|<[a-zA-Z]|^(?: {4}|\t))/m.test(source);
+  const tree=needsAst?markdownParser.parse(source):null;
+  const parts:string[]=[];
+  let cursor=0,trackedLength=0;
   const objects:AttachmentObject[]=[];
   for(const match of matches){
     const offset=match.index!;
-    let literal=false;
-    for(let node=tree.resolveInner(offset,1);node.parent;node=node.parent){
-      if(/Code|HTMLBlock/.test(node.name)){literal=true;break;}
+    if(tree){
+      let literal=false;
+      for(let node=tree.resolveInner(offset,1);node.parent;node=node.parent){
+        if(/Code|HTMLBlock/.test(node.name)){literal=true;break;}
+      }
+      if(literal)continue;
     }
-    if(literal)continue;
     const embed=parseAssetEmbed(match[0]);
     if(!embed)continue;
-    text+=source.slice(cursor,offset);
-    objects.push({at:text.length,embed});
-    text+=attachmentCharacter;
+    const seg=source.slice(cursor,offset);
+    if(seg){parts.push(seg);trackedLength+=seg.length;}
+    objects.push({at:trackedLength,embed});
+    parts.push(attachmentCharacter);
+    trackedLength+=1;
     cursor=offset+match[0].length;
   }
-  return {text:text+source.slice(cursor),objects};
+  if(cursor<source.length)parts.push(source.slice(cursor));
+  return {text:parts.join(''),objects};
 }
 
 export function readStoredDocument(text:string,encoded:unknown):AttachmentDocument{
@@ -39,12 +46,16 @@ export function cardDocuments(content:string,answer:string,documents?:CardDocume
 }
 
 export function projectDocument(document:AttachmentDocument):string{
-  let result='',cursor=0;
+  if(!document.objects.length)return document.text;
+  const parts:string[]=[];
+  let cursor=0;
   for(const {at,embed} of document.objects){
-    result+=document.text.slice(cursor,at)+formatAssetEmbed(embed);
+    if(at>cursor)parts.push(document.text.slice(cursor,at));
+    parts.push(formatAssetEmbed(embed));
     cursor=at+1;
   }
-  return result+document.text.slice(cursor);
+  if(cursor<document.text.length)parts.push(document.text.slice(cursor));
+  return parts.join('');
 }
 
 export function projectedOffset(objects:readonly AttachmentObject[],offset:number):number{

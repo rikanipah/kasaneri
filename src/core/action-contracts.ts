@@ -107,6 +107,7 @@ export const ACTION_NAMES = [
   'cardInfo',
   'statistics',
   'readingStatistics',
+  'graphData',
   'assetUsage',
   'assetTrashUnused',
   'assetTrashList',

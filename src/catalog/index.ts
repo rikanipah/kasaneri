@@ -63,14 +63,16 @@ export class CardCatalog {
     return {where,args,sort,direction,limit,offset};
   }
   list(input:CatalogQuery={}):CatalogPage {
+    if(input.query&&String(input.query).trim())this.repository.flushFtsDirty();
     const {where,args,sort,direction,limit,offset}=this.selection(input);
-
-    const total=input.countTotal===false?-1:countRows(this.repository,{where,args});
-    const items=listRows(this.repository,{where,args,sort,direction:direction as 'asc'|'desc',limit,offset,now:this.now()});
+    const wantTotal=input.countTotal!==false;
+    const {items,total:windowTotal}=listRows(this.repository,{where,args,sort,direction:direction as 'asc'|'desc',limit,offset,now:this.now(),withTotal:wantTotal});
+    const total=!wantTotal?-1:(windowTotal!==null?windowTotal:countRows(this.repository,{where,args}));
     return {items,total,offset,limit};
   }
 
   tree(input:CatalogQuery={}):import('../core/model').CatalogTreeBranch[]{
+    if(input.query&&String(input.query).trim())this.repository.flushFtsDirty();
     const {where,args}=this.selection(input);
     const conflictIds=input.status==='conflict'||input.statuses?.includes('conflict')?input.conflictIds:undefined;
     const kindFilter=conflictIds?.length?" AND (n.kind!='folder' OR n.id IN (SELECT value FROM json_each(?)))":" AND n.kind!='folder'";

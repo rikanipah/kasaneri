@@ -64,7 +64,8 @@ export class WorkspaceEditor{
     if(section==='answer'){draft.answer=value;draft.documents={...draft.documents,answer:document};}
     else{draft.content=value;draft.documents={...draft.documents,content:document};}
     clearTimeout(this.timer);
-    this.timer=setTimeout(this.deps.onAutosave,350);
+    const delayMs=draft.documents.content.text.length+draft.documents.answer.text.length>2_000_000?1500:350;
+    this.timer=setTimeout(this.deps.onAutosave,delayMs);
   }
 
   mount(opened:OpenedCard,options:MountOptions){

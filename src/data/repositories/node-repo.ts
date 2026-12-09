@@ -7,12 +7,27 @@ import { highlightOfKind, makeAnchor } from '../../content/anchors';
 import type { AttachmentDocument, CardDocuments } from '../../core/attachment-document';
 import { projectStoredDocuments, readDocuments, storeDocuments, type StoredDocuments } from '../../content/document';
 import { AnchorRepository } from './anchor-repo';
+import { syncNodeAssets } from './asset-repo';
 import { latestZoneMembership } from '../../sync/memory-ops';
 import type { Anchor, ChildrenPage, CreateInput, DirectedHighlightInput, HighlightPasteInput, HighlightPasteResult, HighlightPasteUndo, Material, NodeInput, SaveInput, TreeNode } from '../../core/model';
 import { DEFAULT_SYSTEM_FOLDER_ID } from '../../core/model';
 import type { SqlCore } from '../connection';
 
-export const nodeColumns = `n.id, n.parent_id AS parentId, n.folder_id AS folderId,n.priority,n.source_id AS sourceId, n.kind, n.title, n.position, n.metadata`;
+let lastIdStamp = 0;
+let lastIdSuffix = 0;
+function nextNodeId(): string {
+  const stamp = Date.now();
+  lastIdSuffix = stamp === lastIdStamp && lastIdSuffix < 9_999_999_999_999
+    ? lastIdSuffix + 1
+    : randomBytes(5).readUIntBE(0, 5);
+  lastIdStamp = stamp;
+  return String(stamp) + String(lastIdSuffix).padStart(13, '0');
+}
+
+export const treeColumns = `n.id, n.parent_id AS parentId, n.folder_id AS folderId,n.priority,n.source_id AS sourceId, n.kind, n.title, n.position`;
+export const treeMetadataColumns = `${treeColumns},
+ EXISTS(SELECT 1 FROM nodes c WHERE c.parent_id=n.id AND c.deleted_at IS NULL) AS hasChildren`;
+export const nodeColumns = `${treeColumns}, n.metadata`;
 export const metadataColumns = `${nodeColumns},
  EXISTS(SELECT 1 FROM nodes c WHERE c.parent_id=n.id AND c.deleted_at IS NULL) AS hasChildren`;
 
@@ -28,7 +43,7 @@ export function fingerprint(content: string, answer: string): string {
   return createHash('sha256').update(JSON.stringify([content, answer])).digest('hex');
 }
 
-const pushReadySql="CASE WHEN trim(?)!='' OR trim(?)!='' THEN 1 ELSE 0 END";
+const isPushReady=(content:string,answer:string)=>/\S/.test(content)||/\S/.test(answer)?1:0;
 
 export class NodeRepository {
   private readonly anchorRepo: AnchorRepository;
@@ -68,7 +83,8 @@ export class NodeRepository {
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(node.id,node.parentId,node.sourceId,node.kind,node.title,
       body.content,body.answer,body.content_objects,body.answer_objects,node.anchor ? JSON.stringify(node.anchor) : null,node.position,
       JSON.stringify(node.metadata || {}),now,now,node.folderId||null,node.priority??null,
-      studyReady(node.kind,node.content,node.answer),node.content.trim()||node.answer.trim()?1:0);
+      studyReady(node.kind,node.content,node.answer),isPushReady(node.content,node.answer));
+    syncNodeAssets(this.sql,node.id,body);
     if(node.kind==='material')this.ensureSystemCard(node.id);
   }
 
@@ -144,7 +160,7 @@ export class NodeRepository {
     const args: any[] = [parentId];
     if (cursor) args.push(cursor.position,cursor.position,cursor.id);
     args.push(limit+1);
-    const rows = this.sql.query(`SELECT ${metadataColumns} FROM nodes n
+    const rows = this.sql.query(`SELECT ${treeMetadataColumns} FROM nodes n
       WHERE n.parent_id IS ? AND n.deleted_at IS NULL ${predicate} ORDER BY n.position,n.id LIMIT ?`).all(...args);
     const more = rows.length > limit;
     const items = rows.slice(0,limit).map(row => ({ ...row,hasChildren:Boolean(row.hasChildren) })) as unknown as TreeNode[];
@@ -172,6 +188,7 @@ export class NodeRepository {
         stored.content_objects!==row.content_objects||stored.answer_objects!==row.answer_objects){
         this.sql.query('UPDATE nodes SET content=?,answer=?,content_objects=?,answer_objects=? WHERE id=?')
           .run(stored.content,stored.answer,stored.content_objects,stored.answer_objects,id);
+        syncNodeAssets(this.sql,id,stored);
       }
     }
     return this.getNode(id);
@@ -180,7 +197,7 @@ export class NodeRepository {
   path(id: string): TreeNode[] {
     const rows: TreeNode[] = [];
     const seen = new Set<string>();
-    const read=(key:string)=>this.sql.query(`SELECT ${metadataColumns} FROM nodes n
+    const read=(key:string)=>this.sql.query(`SELECT ${treeMetadataColumns} FROM nodes n
       WHERE n.id=? AND n.deleted_at IS NULL`).get(key) as unknown as TreeNode|undefined;
     for(let node=read(id);node;node=node.parentId ? read(node.parentId) : undefined) {
       if (seen.has(node.id)) throw Error(t('目录包含循环关系。'));
@@ -193,15 +210,17 @@ export class NodeRepository {
   save(input: SaveInput): {revision:number} {
     return this.sql.transaction(()=>{
       if(typeof input.content!=='string'||typeof input.answer!=='string')throw Error(t('无效正文。'));
-      const previous=this.getNode(input.id);
+      const needAnchors=Boolean(input.anchors?.length)||this.anchorRepo.hasSourceAnchors(input.id);
+      const previous=needAnchors?this.getNode(input.id):null;
       const body=storeDocuments(input.content,input.answer,input.documents);
       const {content,answer}=projectStoredDocuments(body);
       const result = this.sql.query(`UPDATE nodes SET content=?,answer=?,content_objects=?,answer_objects=?,revision=revision+1,updated_at=?,
-        study_ready=CASE WHEN kind='cloze' THEN ? ELSE ? END,push_ready=${pushReadySql}
+        study_ready=CASE WHEN kind='cloze' THEN ? ELSE ? END,push_ready=?
         WHERE id=? AND revision=? AND kind!='folder' AND deleted_at IS NULL`)
         .run(body.content,body.answer,body.content_objects,body.answer_objects,new Date().toISOString(),studyReady('cloze',content,answer),studyReady('topic',content,answer),
-          content,answer,input.id,input.revision);
+          isPushReady(content,answer),input.id,input.revision);
       if(!result.changes) throw Error(t('这篇卡片已在其他位置修改。当前编辑仍在窗口里，请复制内容后重新打开。'));
+      syncNodeAssets(this.sql,input.id,body);
 
       const applied=previous&&input.anchors?.length?this.anchorRepo.applyAnchorRanges(previous,content,answer,input.anchors):new Set<string>();
 
@@ -218,12 +237,13 @@ export class NodeRepository {
     }
     const {content,answer}=node,body=storeDocuments(content,answer);
     const changed=this.sql.query(`UPDATE nodes SET kind=?,parent_id=?,source_id=?,title=?,content=?,answer=?,content_objects=?,answer_objects=?,anchor=?,
-      position=?,priority=?,revision=revision+1,updated_at=?,deleted_at=NULL,study_ready=?,push_ready=${pushReadySql}
+      position=?,priority=?,revision=revision+1,updated_at=?,deleted_at=NULL,study_ready=?,push_ready=?
       WHERE id=? AND kind=? AND revision=? AND deleted_at IS ${restore?'NOT ':''}NULL`).run(
       node.kind,node.parentId,node.sourceId,node.title,body.content,body.answer,body.content_objects,body.answer_objects,node.anchor?JSON.stringify(node.anchor):null,
-      node.position,node.priority??null,new Date().toISOString(),studyReady(node.kind,content,answer),content,answer,
+      node.position,node.priority??null,new Date().toISOString(),studyReady(node.kind,content,answer),isPushReady(content,answer),
       node.id,current.kind,current.revision);
     if(!changed.changes)throw Error(t('卡片已变更，请重新检查同步版本。'));
+    syncNodeAssets(this.sql,node.id,body);
     const folderId=node.folderId??null;
     if(current.kind!=='folder'&&current.folderId!==folderId)this.updateBranchFolder(node.id,folderId);
 
@@ -306,7 +326,7 @@ export class NodeRepository {
   }
 
   private insertNew(input:Omit<NodeInput,'id'|'position'>,documents?:CardDocuments):Material {
-    const id=String(Date.now())+randomBytes(5).readUIntBE(0,5).toString().padStart(13,'0');
+    const id=nextNodeId();
     const position=Number(this.sql.query('SELECT COALESCE(MAX(position),0)+1 AS next FROM nodes').get()!.next);
     this.insert({...input,id,position},documents);
     if(input.kind!=='folder')this.sql.setSetting('studySeededV3',false);
@@ -316,9 +336,15 @@ export class NodeRepository {
   }
 
   rename(id: string,title:string): void {
-    if(!title?.trim())throw Error(t('名称不能为空。'));
-    if(!this.sql.query('UPDATE nodes SET title=?,updated_at=? WHERE id=? AND deleted_at IS NULL')
-      .run(title.trim(),new Date().toISOString(),id).changes)throw Error(t('项目已删除。'));
+    const next=title?.trim();
+    if(!next)throw Error(t('名称不能为空。'));
+    const row=this.sql.query('SELECT kind FROM nodes WHERE id=? AND deleted_at IS NULL').get(id) as {kind:string}|undefined;
+    if(!row)throw Error(t('项目已删除。'));
+    if(row.kind!=='folder'&&this.sql.query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND id<>? AND title=? LIMIT 1").get(id,next)){
+      throw Error(t('已经存在相同命名的卡片。'));
+    }
+    this.sql.query('UPDATE nodes SET title=?,updated_at=? WHERE id=? AND deleted_at IS NULL')
+      .run(next,new Date().toISOString(),id);
   }
 
   move(id:string,parentId:string|null,restore?:{expectedParentId:string|null},peerId?:string,allowCardParent=false):void {

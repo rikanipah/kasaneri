@@ -5,7 +5,6 @@ import type {EditorState} from '@codemirror/state';
 import type {EditorView} from '@codemirror/view';
 import type {SyntaxNode} from '@lezer/common';
 import {positionMenu} from './context-menu';
-
 function tableAt(state:EditorState,pos:number):SyntaxNode|null{
   const tree=syntaxTree(state);
   for(const side of [1,-1] as const){
@@ -15,7 +14,6 @@ function tableAt(state:EditorState,pos:number):SyntaxNode|null{
   }
   return null;
 }
-
 function tableRows(state:EditorState,table:SyntaxNode){
   return [...table.getChildren('TableHeader'),...table.getChildren('TableRow')].map(row=>{
     const separators=row.getChildren('TableDelimiter');
@@ -32,14 +30,31 @@ function tableRows(state:EditorState,table:SyntaxNode){
     return {row,cells};
   });
 }
-
 type CellExit = 'commit'|'escape'|'next'|'previous';
 type CellPoint = {x:number;y:number};
 const openCells=new WeakMap<HTMLElement,(row:number,column:number,point?:CellPoint)=>void>();
 const activeEditors=new WeakMap<HTMLElement,()=>void>();
-
+const tableFlushers=new WeakMap<HTMLElement,()=>void>();
+function liveTableFrom(view:EditorView,wrapper:HTMLElement,fallback:number):number{
+  if(wrapper.isConnected){
+    try{
+      const pos=view.posAtDOM(wrapper);
+      if(pos>=0){
+        wrapper.dataset.tableSource=String(pos);
+        return pos;
+      }
+    }catch{}
+  }
+  const attr=Number(wrapper.dataset.tableSource);
+  return Number.isFinite(attr)?attr:fallback;
+}
 function renderedTable(view:EditorView,from:number):HTMLElement|null{
-  return view.contentDOM.querySelector('[data-table-source="'+from+'"]');
+  const direct=view.contentDOM.querySelector<HTMLElement>('[data-table-source="'+from+'"]');
+  if(direct&&liveTableFrom(view,direct,from)===from)return direct;
+  for(const el of view.contentDOM.querySelectorAll<HTMLElement>('[data-table-source]')){
+    if(liveTableFrom(view,el,from)===from)return el;
+  }
+  return direct;
 }
 
 function commitActiveCell(view:EditorView,from:number):number{
@@ -172,7 +187,8 @@ function tableControls(wrapper:HTMLElement,view:EditorView,sourceFrom:number){
     return button;
   };
   const update=(change:(state:EditorState,node:SyntaxNode)=>{from:number;to?:number;insert:string}[])=>{
-    const from=commitActiveCell(view,sourceFrom);
+    tableFlushers.get(wrapper)?.();
+    const from=commitActiveCell(view,liveTableFrom(view,wrapper,sourceFrom));
     const node=tableAt(view.state,from);
     if(!node||view.state.readOnly)return;
     view.dispatch({changes:change(view.state,node),userEvent:'input.table',annotations:isolateHistory.of('full')});
@@ -218,11 +234,16 @@ function tableControls(wrapper:HTMLElement,view:EditorView,sourceFrom:number){
   }
 }
 
-export function editRenderedTable(wrapper:HTMLElement,view:EditorView,sourceFrom:number):void{
+export function editRenderedTable(wrapper:HTMLElement,view:EditorView,sourceFrom:number,flushRows?:()=>void):void{
   wrapper.dataset.tableSource=String(sourceFrom);
   wrapper.tabIndex=-1;
+  if(flushRows)tableFlushers.set(wrapper,flushRows);
   tableControls(wrapper,view,sourceFrom);
-  const open=(row:number,column:number,point?:CellPoint)=>openTableCell(view,sourceFrom,row,column,point);
+  const currentFrom=()=>liveTableFrom(view,wrapper,sourceFrom);
+  const open=(row:number,column:number,point?:CellPoint)=>{
+    tableFlushers.get(wrapper)?.();
+    openTableCell(view,currentFrom(),row,column,point);
+  };
   openCells.set(wrapper,open);
   const clearCells=()=>wrapper.querySelectorAll('.md-cell-selected').forEach(cell=>cell.classList.remove('md-cell-selected'));
   wrapper.addEventListener('focusout',event=>{if(!wrapper.contains(event.relatedTarget as Node|null))clearCells();});
@@ -249,7 +270,7 @@ export function editRenderedTable(wrapper:HTMLElement,view:EditorView,sourceFrom
       if(event.button!==0)return;
       event.preventDefault();
       event.stopPropagation();
-      const from=commitActiveCell(view,sourceFrom);
+      const from=commitActiveCell(view,currentFrom());
       const current=renderedTable(view,from);
       current?.focus({preventScroll:true});
       current?.querySelectorAll('.md-cell-selected').forEach(td=>td.classList.remove('md-cell-selected'));
@@ -296,13 +317,14 @@ export function editRenderedTable(wrapper:HTMLElement,view:EditorView,sourceFrom
       return;
     }
     event.preventDefault();
-    const from=commitActiveCell(view,sourceFrom);
+    const from=commitActiveCell(view,currentFrom());
     const current=renderedTable(view,from);
     if(current)openCells.get(current)?.(row,column,point);
   });
   wrapper.addEventListener('contextmenu',event=>{
     const cell=hit(event);
     if(view.state.readOnly||!cell)return;
+    tableFlushers.get(wrapper)?.();
     const rowIndex=(cell.parentElement as HTMLTableRowElement).rowIndex,column=cell.cellIndex;
     const range=window.getSelection()?.rangeCount?window.getSelection()!.getRangeAt(0):null;
     let offsets:[number,number]|undefined;
@@ -312,7 +334,7 @@ export function editRenderedTable(wrapper:HTMLElement,view:EditorView,sourceFrom
       const start=prefix.toString().length;
       offsets=[start,start+range.toString().length];
     }
-    const table=tableAt(view.state,commitActiveCell(view,sourceFrom));
+    const table=tableAt(view.state,commitActiveCell(view,currentFrom()));
     if(!table)return;
     event.preventDefault();event.stopPropagation();
     showTableMenu(view,table,rowIndex,column,event,offsets);
@@ -597,3 +619,4 @@ function showTableMenu(view:EditorView,table:SyntaxNode,rowIndex:number,column:n
   });
   positionMenu(menu,event);
 }
+

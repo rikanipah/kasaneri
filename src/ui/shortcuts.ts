@@ -7,7 +7,7 @@ export type ShortcutState = {
   answerShown: boolean;
   currentCardId: string | null;
   hasTaggableCard: boolean;
-  mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add';
+  mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add' | 'stats' | 'graph';
   soloWindow: boolean;
   browserVisible: boolean;
 };

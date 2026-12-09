@@ -262,6 +262,14 @@ export class AnchorRepository {
     return done;
   }
 
+  hasSourceAnchors(sourceId: string): boolean {
+    if (this.host.sql.query('SELECT 1 FROM nodes WHERE source_id=? AND anchor IS NOT NULL AND deleted_at IS NULL LIMIT 1').get(sourceId)) return true;
+    if (this.host.sql.query('SELECT 1 FROM nodes WHERE parent_id=? AND source_id IS NULL AND anchor IS NOT NULL AND deleted_at IS NULL LIMIT 1').get(sourceId)) return true;
+    if (this.host.sql.query("SELECT 1 FROM card_relations WHERE kind='related' AND source_id=? AND anchor IS NOT NULL LIMIT 1").get(sourceId)) return true;
+    if (this.host.sql.query("SELECT 1 FROM card_dependency_overrides WHERE mode='require' AND ((dependent_id=? AND dependent_anchor IS NOT NULL) OR (prerequisite_id=? AND prerequisite_anchor IS NOT NULL)) LIMIT 1").get(sourceId, sourceId)) return true;
+    return false;
+  }
+
   remapChildAnchors(parentId: string, oldContent: string, newContent: string, oldAnswer: string, newAnswer: string, skip?: ReadonlySet<string>): void {
     if (oldContent === newContent && oldAnswer === newAnswer) return;
     const remapStored = (raw: string): Anchor | null | undefined => {

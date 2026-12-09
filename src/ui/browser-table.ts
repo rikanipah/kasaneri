@@ -21,6 +21,7 @@ const byKey=new Map<string,Column>(columns.map(column=>[column.key,column]));
 const kinds={folder:'文件夹',topic:'主题',material:'提取',cloze:'检测卡'};
 const states={new:'新卡',learning:'学习中',review:'复习',hold:'留存判定',buried:'已搁置',suspended:'待办暂停',empty:'未完成',push:'待办中',leech:'难记'};
 const rowHeight=30;
+const maxTableScrollPx=16_000_000;
 
 interface Actions {
   select(ids:string[],active:string|null):void;
@@ -180,12 +181,22 @@ export class ReviewBrowserTable {
     this.actions.select(this.items.filter(row=>this.selection.includes(row.id)).map(row=>row.id),this.active);
   }
 
+  private scrollScale():number{
+    const raw=this.items.length*rowHeight;
+    if(raw<=maxTableScrollPx)return 1;
+    const visible=Math.max(1,this.scroll.clientHeight-this.head.offsetHeight);
+    const maxPhys=Math.max(1,maxTableScrollPx-visible);
+    return Math.max(1,(raw-visible)/maxPhys);
+  }
+
   private reveal(id:string):void{
     const index=this.positions.get(id);
     if(index===undefined)return;
+    const scale=this.scrollScale();
     const offset=index*rowHeight,visible=this.scroll.clientHeight-this.head.offsetHeight;
-    if(offset<this.scroll.scrollTop)this.scroll.scrollTop=offset;
-    else if(offset+rowHeight>this.scroll.scrollTop+visible)this.scroll.scrollTop=offset+rowHeight-visible;
+    const virtualTop=this.scroll.scrollTop*scale;
+    if(offset<virtualTop)this.scroll.scrollTop=offset/scale;
+    else if(offset+rowHeight>virtualTop+visible)this.scroll.scrollTop=(offset+rowHeight-visible)/scale;
     this.renderRows();
   }
 
@@ -325,14 +336,20 @@ export class ReviewBrowserTable {
       this.syncVertical();
       return;
     }
-    const start=Math.max(0,Math.floor(this.scroll.scrollTop/rowHeight)-8);
+    const scale=this.scrollScale();
+    const virtualTop=this.scroll.scrollTop*scale;
+    const start=Math.max(0,Math.floor(virtualTop/rowHeight)-8);
     const end=Math.min(count,start+Math.ceil(this.scroll.clientHeight/rowHeight)+17);
-    const spacer=(rows:number)=>{
-      if(!rows)return;
+    const renderedPx=(end-start)*rowHeight;
+    const totalPhys=Math.min(count*rowHeight,maxTableScrollPx);
+    const topPx=scale===1?start*rowHeight:Math.max(0,Math.round(this.scroll.scrollTop-(virtualTop-start*rowHeight)));
+    const bottomPx=scale===1?(count-end)*rowHeight:Math.max(0,Math.round(totalPhys-topPx-renderedPx));
+    const spacerPx=(px:number)=>{
+      if(px<=0)return;
       const row=document.createElement('tr');row.className='browser-spacer';row.setAttribute('aria-hidden','true');
-      const cell=row.insertCell();cell.colSpan=visible.length;cell.style.height=rows*rowHeight+'px';fragment.append(row);
+      const cell=row.insertCell();cell.colSpan=visible.length;cell.style.height=px+'px';fragment.append(row);
     };
-    spacer(start);
+    spacerPx(topPx);
     for(let index=start;index<end;index++){
       const row=this.items[index];
       const element=document.createElement('tr');element.dataset.id=row.id;
@@ -348,7 +365,7 @@ export class ReviewBrowserTable {
       }
       fragment.append(element);
     }
-    spacer(count-end);
+    spacerPx(bottomPx);
     this.body.replaceChildren(fragment);this.markSelection();
     this.syncVertical();
   }

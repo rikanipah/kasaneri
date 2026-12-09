@@ -3,8 +3,24 @@ import type {DelimiterType, InlineParser, MarkdownConfig} from '@lezer/markdown'
 import katex from 'katex';
 import 'katex/contrib/mhchem';
 
+const formulaCache = new Map<string, string>();
+const FORMULA_CACHE_LIMIT = 4096;
+
 export function renderFormula(formula: string, displayMode: boolean): string {
-  return katex.renderToString(formula, { displayMode, throwOnError: false, strict: false });
+  const key = (displayMode ? '1:' : '0:') + formula;
+  const cached = formulaCache.get(key);
+  if (cached !== undefined) {
+    formulaCache.delete(key);
+    formulaCache.set(key, cached);
+    return cached;
+  }
+  const html = katex.renderToString(formula, { displayMode, throwOnError: false, strict: false });
+  if (formulaCache.size >= FORMULA_CACHE_LIMIT) {
+    const oldest = formulaCache.keys().next().value;
+    if (oldest !== undefined) formulaCache.delete(oldest);
+  }
+  formulaCache.set(key, html);
+  return html;
 }
 
 export function formulaMatches(text:string):Iterable<RegExpMatchArray>{

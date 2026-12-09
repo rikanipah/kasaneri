@@ -15,17 +15,18 @@ export interface QueueContext extends QuotaContext{
   deckScheduler(folderId:string):{chrono:{difference(a:Date,b:Date):number};model:{forgettingCurve(card:any,elapsed:number):number}};
 }
 
-export const inDeck=`n.folder_id IN(WITH RECURSIVE decks(id) AS(
+export const inDeckOn=(col:string)=>`${col} IN(WITH RECURSIVE decks(id) AS(
   SELECT id FROM nodes WHERE id=? AND kind='folder' AND deleted_at IS NULL
   UNION ALL SELECT c.id FROM nodes c JOIN decks p ON c.parent_id=p.id WHERE c.kind='folder' AND c.deleted_at IS NULL
 ) SELECT id FROM decks)`;
+export const inDeck=inDeckOn('n.folder_id');
 export const unlocked='n.id NOT IN(SELECT value FROM json_each(?))';
 
-export function unlockedFilter(blockedJson:string):{cte:string;clause:string;args:string[]}{
+export function unlockedFilter(blockedJson:string,idColumn='n.id'):{cte:string;clause:string;args:string[]}{
   if(blockedJson==='[]')return {cte:'',clause:'1=1',args:[]};
   return {
     cte:'WITH blocked_ids(id) AS (SELECT value FROM json_each(?)) ',
-    clause:'NOT EXISTS(SELECT 1 FROM blocked_ids b WHERE b.id=n.id)',
+    clause:`NOT EXISTS(SELECT 1 FROM blocked_ids b WHERE b.id=${idColumn})`,
     args:[blockedJson],
   };
 }
@@ -34,6 +35,8 @@ export const readingEligible="n.kind<>'folder' AND n.deleted_at IS NULL AND n.pu
 export const readingReleaseAt='MAX(s.due_at,COALESCE(s.buried_until,0))';
 export const readingDue=readingEligible+' AND s.due_at<=? AND COALESCE(s.buried_until,0)<=?';
 export const deckScope=(folderId:string|null)=>folderId?{filter:`AND ${inDeck}`,args:[folderId]}:{filter:'',args:[]};
+export const deckScopeOn=(col:string,folderId:string|null)=>folderId?{filter:`AND ${inDeckOn(col)}`,args:[folderId]}:{filter:'',args:[]};
+export const cardStudyScope=(folderId:string|null)=>!folderId||isReviewDeckId(folderId)?reviewDeckScope(folderId):deckScopeOn('r.folder_id',folderId);
 
 export const inReviewDeck=`r.review_deck_id IN(WITH RECURSIVE decks(id) AS(
   SELECT id FROM review_decks WHERE id=? AND deleted_at IS NULL
@@ -47,18 +50,20 @@ export function studyScope(mode:'cards'|'reading',folderId:string|null){
 }
 
 export function reviewQueueCounts(context:QuotaContext,blocked:string,learnAheadMs:number){
-  const now=context.now(),scope=studyScope('cards',context.active().folderId);
-  const lock=unlockedFilter(blocked);
+  const now=context.now(),folderId=context.active().folderId;
+  const scope=!folderId||isReviewDeckId(folderId)?reviewDeckScope(folderId):deckScopeOn('r.folder_id',folderId);
+  const lock=unlockedFilter(blocked,'r.node_id');
+  const horizon=now+learnAheadMs;
 
   const rows=context.repository.query(`${lock.cte}SELECT r.review_deck_id AS id,
     SUM(CASE WHEN r.stage=0 AND r.due_at<=? THEN 1 ELSE 0 END) AS fresh,
     SUM(CASE WHEN r.stage=2 AND r.due_at<=? THEN 1 ELSE 0 END) AS review,
     SUM(CASE WHEN r.stage IN(1,3) AND COALESCE(r.day_learning,0)=0 AND r.due_at<=? THEN 1 ELSE 0 END) AS intradayLearning,
     SUM(CASE WHEN r.stage IN(1,3) AND COALESCE(r.day_learning,0)=1 AND r.due_at<=? THEN 1 ELSE 0 END) AS dayLearning
-    FROM review_cards r JOIN nodes n ON n.id=r.node_id
-    WHERE n.kind='cloze' AND n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1
+    FROM review_cards r
+    WHERE r.enabled=1 AND r.eligible=1 AND r.due_at<=?
       AND COALESCE(r.buried_until,0)<=? AND ${lock.clause} ${scope.filter}
-    GROUP BY r.review_deck_id`).all(...lock.args,now,now,now+learnAheadMs,now,now,...scope.args);
+    GROUP BY r.review_deck_id`).all(...lock.args,now,now,horizon,now,horizon,now,...scope.args);
   const direct=new Map<string,DailySlots>();
   const dayLearningByDeck=new Map<string,number>();
   let intradayLearning=0;
@@ -89,45 +94,105 @@ export function interleave<T>(review:T[],fresh:T[]):T[]{
 export function buildQueue(context:QueueContext):string[]{
   const {repository,settings,profiles}=context;
   const session=context.active(),now=context.now(),at=new Date(now),blocked=context.blockedJson();
-  const scope=studyScope(session.mode,session.folderId),slots=dailySlots(context);
-  const readingRows=session.mode==='cards'?[]:repository.query(`WITH RECURSIVE absolute_priority(id) AS (
-    SELECT id FROM nodes WHERE priority=0 AND deleted_at IS NULL
-    UNION ALL
-    SELECT child.id FROM nodes child JOIN absolute_priority parent ON parent.id=child.parent_id
-    WHERE child.priority IS NULL AND child.deleted_at IS NULL
-  )
-    SELECT n.id,n.parent_id,n.folder_id,n.priority,s.due_at,s.interval_ms FROM reading_state s JOIN nodes n ON n.id=s.node_id
-    LEFT JOIN review_cards r ON r.node_id=n.id
-    WHERE ${readingDue} ${scope.filter}
-    ORDER BY n.id IN(SELECT id FROM absolute_priority) DESC,s.due_at,n.position,n.id`).iterate(now,now,...scope.args);
+  const slots=dailySlots(context);
   const reads:Row[]=[];
-  for(const row of readingRows){
-    if(!hasDailyQuota(context,String(row.folder_id),1,slots))continue;
-    reads.push(row);
-    if(reads.length===500)break;
+  if(session.mode!=='cards'){
+    const hasAbsPriority=!!repository.query('SELECT 1 FROM nodes WHERE priority=0 AND deleted_at IS NULL LIMIT 1').get();
+    if(hasAbsPriority){
+      const scope=deckScope(session.folderId);
+      const readingRows=repository.query(`WITH RECURSIVE absolute_priority(id) AS (
+        SELECT id FROM nodes WHERE priority=0 AND deleted_at IS NULL
+        UNION ALL
+        SELECT child.id FROM nodes child JOIN absolute_priority parent ON parent.id=child.parent_id
+        WHERE child.priority IS NULL AND child.deleted_at IS NULL
+      )
+        SELECT n.id,n.parent_id,n.folder_id,n.priority,s.due_at,s.interval_ms FROM reading_state s JOIN nodes n ON n.id=s.node_id
+        LEFT JOIN review_cards r ON r.node_id=n.id
+        WHERE ${readingDue} ${scope.filter}
+        ORDER BY n.id IN(SELECT id FROM absolute_priority) DESC,s.due_at,n.position,n.id`).iterate(now,now,...scope.args);
+      for(const row of readingRows){
+        if(!hasDailyQuota(context,String(row.folder_id),1,slots))continue;
+        reads.push(row);
+        if(reads.length===500)break;
+      }
+    }else{
+      const scope=deckScopeOn('s.folder_id',session.folderId);
+      const readingRows=repository.query(`SELECT s.node_id AS id,s.folder_id,s.due_at,s.interval_ms
+        FROM reading_state s
+        WHERE s.enabled=1 AND s.eligible=1 AND s.due_at<=? AND COALESCE(s.buried_until,0)<=? ${scope.filter}
+        ORDER BY s.due_at,s.node_id`).iterate(now,now,...scope.args);
+      for(const row of readingRows){
+        if(!hasDailyQuota(context,String(row.folder_id),1,slots))continue;
+        reads.push({...row});
+        if(reads.length===500)break;
+      }
+      if(reads.length){
+        const idsJson=JSON.stringify(reads.map(r=>String(r.id)));
+        const nodeInfo=new Map<string,Row>(
+          (repository.query('SELECT id,parent_id,priority,position FROM nodes WHERE id IN(SELECT value FROM json_each(?))').all(idsJson) as Row[])
+            .map(r=>[String(r.id),r])
+        );
+        for(const row of reads){
+          const info=nodeInfo.get(String(row.id));
+          if(info){row.parent_id=info.parent_id;row.priority=info.priority;row.position=info.position;}
+        }
+        reads.sort((a,b)=>(Number(a.due_at)-Number(b.due_at))||(Number(a.position||0)-Number(b.position||0))||(String(a.id)<String(b.id)?-1:1));
+      }
+    }
   }
-  const lock=unlockedFilter(blocked);
-  const cards=session.mode==='reading'?[]:repository.query(`${lock.cte}SELECT n.id,n.created_at,r.review_deck_id,r.stage,r.state,r.algorithm_version,r.day_learning,r.due_at,r.scheduled_days,r.difficulty,r.last_review_at,json_extract(r.state,'$.finalIntervalDays') AS final_interval_days,json_extract(r.state,'$.dueAt') AS state_due_at FROM review_cards r JOIN nodes n ON n.id=r.node_id
-    WHERE n.kind='cloze' AND n.deleted_at IS NULL AND n.study_ready=1 AND r.enabled=1
-      AND r.due_at<=? AND COALESCE(r.buried_until,0)<=? AND ${lock.clause} ${scope.filter}
-    ORDER BY CASE WHEN r.stage IN(1,3) THEN 0 WHEN r.stage=2 THEN 1 ELSE 2 END,r.due_at,n.position,n.rowid`).iterate(...lock.args,now,now,...scope.args) as Iterable<Row>;
   const limited:Row[]=[];
   if(session.mode==='cards'){
-    for(const row of cards){
-      if(row.stage===0||row.stage===2||Number(row.day_learning)===1){
-        const kind=row.stage===0?'new':'review';
-        const chain=quotaChain(context,String(row.review_deck_id),slots);
-        if(chain.some(remaining=>remaining[kind]<=0))continue;
-        for(const remaining of chain){
-          remaining[kind]--;
-
-          if(kind==='review'&&!settings.newCardsIgnoreReviewLimit){
-            remaining.new=Math.min(remaining.new,remaining.review);
+    const lock=unlockedFilter(blocked,'r.node_id');
+    const cardScope=!session.folderId||isReviewDeckId(session.folderId)
+      ?reviewDeckScope(session.folderId)
+      :deckScopeOn('r.folder_id',session.folderId);
+    const cardSql=(stagePred:string)=>`${lock.cte}SELECT r.node_id AS id,r.review_deck_id,r.stage,r.day_learning,r.due_at,r.scheduled_days,r.difficulty,r.last_review_at
+      FROM review_cards r
+      WHERE r.enabled=1 AND r.eligible=1 AND ${stagePred} AND r.due_at<=? AND COALESCE(r.buried_until,0)<=?
+        AND ${lock.clause} ${cardScope.filter}
+      ORDER BY r.due_at,r.node_id`;
+    const stageStreams=['r.stage IN(1,3)','r.stage=2','r.stage=0'];
+    outer: for(const stagePred of stageStreams){
+      const iter=repository.query(cardSql(stagePred)).iterate(...lock.args,now,now,...cardScope.args) as Iterable<Row>;
+      for(const row of iter){
+        if(row.stage===0||row.stage===2||Number(row.day_learning)===1){
+          const kind=row.stage===0?'new':'review';
+          const chain=quotaChain(context,String(row.review_deck_id),slots);
+          if(chain.some(remaining=>remaining[kind]<=0))continue;
+          for(const remaining of chain){
+            remaining[kind]--;
+            if(kind==='review'&&!settings.newCardsIgnoreReviewLimit){
+              remaining.new=Math.min(remaining.new,remaining.review);
+            }
+          }
+        }
+        limited.push({...row});
+        if(limited.length===500)break outer;
+      }
+    }
+    if(limited.length){
+      const idsJson=JSON.stringify(limited.map(r=>String(r.id)));
+      const detailMap=new Map<string,Row>(
+        (repository.query(`SELECT n.id,n.created_at,r.state,r.algorithm_version
+          FROM nodes n JOIN review_cards r ON r.node_id=n.id
+          WHERE n.id IN(SELECT value FROM json_each(?))`).all(idsJson) as Row[])
+          .map(r=>[String(r.id),r])
+      );
+      for(const row of limited){
+        const detail=detailMap.get(String(row.id));
+        if(detail){
+          row.created_at=detail.created_at;
+          row.state=detail.state;
+          row.algorithm_version=detail.algorithm_version;
+          if(typeof detail.state==='string'){
+            try{
+              const parsed=JSON.parse(detail.state);
+              row.final_interval_days=parsed?.finalIntervalDays??null;
+              row.state_due_at=parsed?.dueAt??null;
+            }catch{}
           }
         }
       }
-      limited.push(row);
-      if(limited.length===500)break;
     }
   }
   const metadata=new Map<string,Row>(reads.map(row=>[String(row.id),row]));
