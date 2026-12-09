@@ -1,3 +1,4 @@
+/** 锚点编辑器坐标投影、有序区间二分查询及正文/公式高亮生成。 */
 import { type EditorState, type Range as DecorationRange, type Text } from '@codemirror/state';
 import { Decoration } from '@codemirror/view';
 import { anchorSpans, documentStamp } from '../content/anchors';
@@ -45,7 +46,8 @@ function buildFastOffsetConverter(objects: readonly AttachmentObject[]) {
     expansions[i] = exp;
   }
   return (offset: number, after = false): number => {
-    let lo = 0, hi = starts.length;
+    let lo = 0,
+      hi = starts.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (starts[mid] < offset) lo = mid + 1;
@@ -104,7 +106,8 @@ export function collectPlacedAnchors(input: AnchorPlacementInput): PlacedAnchor[
 
 export function buildMathHighlight(placed: readonly PlacedAnchor[], from: number, to: number) {
   if (!placed.length) return undefined;
-  let lo = 0, hi = placed.length;
+  let lo = 0,
+    hi = placed.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
     if (placed[mid].from < to) lo = mid + 1;
@@ -114,7 +117,8 @@ export function buildMathHighlight(placed: readonly PlacedAnchor[], from: number
   const searchFrom = from - getPlacedMaxSpan(placed);
   let startIdx = 0;
   if (searchFrom > 0) {
-    let sLo = 0, sHi = lo;
+    let sLo = 0,
+      sHi = lo;
     while (sLo < sHi) {
       const mid = (sLo + sHi) >> 1;
       if (placed[mid].from < searchFrom) sLo = mid + 1;
@@ -129,8 +133,14 @@ export function buildMathHighlight(placed: readonly PlacedAnchor[], from: number
   if (!highlighted.length) return undefined;
   return {
     types: highlighted.map(entry => entry.type),
-    ids: highlighted.filter(entry => entry.type !== 'prerequisite').flatMap(entry => entry.anchor.nodeId ?? []).join(' '),
-    prerequisiteIds: highlighted.filter(entry => entry.type === 'prerequisite').flatMap(entry => entry.anchor.nodeId ?? []).join(' '),
+    ids: highlighted
+      .filter(entry => entry.type !== 'prerequisite')
+      .flatMap(entry => entry.anchor.nodeId ?? [])
+      .join(' '),
+    prerequisiteIds: highlighted
+      .filter(entry => entry.type === 'prerequisite')
+      .flatMap(entry => entry.anchor.nodeId ?? [])
+      .join(' '),
   };
 }
 
@@ -148,7 +158,8 @@ export function appendViewportAnchorHighlights(
   const searchFrom = winFrom - maxAnchorLen;
   let startIdx = 0;
   if (searchFrom > 0) {
-    let lo = 0, hi = placed.length;
+    let lo = 0,
+      hi = placed.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (placed[mid].from < searchFrom) lo = mid + 1;
@@ -160,10 +171,13 @@ export function appendViewportAnchorHighlights(
     const { anchor, type, from, to } = placed[i];
     if (from >= winTo) break;
     if (to <= winFrom) continue;
-    const cFrom = Math.max(from, winFrom), cTo = Math.min(to, winTo);
+    const cFrom = Math.max(from, winFrom),
+      cTo = Math.min(to, winTo);
     const mark = Decoration.mark({
       class: 'irtree-extracted irtree-extracted-' + type,
-      attributes: anchor.nodeId ? { [type === 'prerequisite' ? 'data-prerequisite-nodes' : 'data-anchor-node']: anchor.nodeId } : undefined,
+      attributes: anchor.nodeId
+        ? { [type === 'prerequisite' ? 'data-prerequisite-nodes' : 'data-anchor-node']: anchor.nodeId }
+        : undefined,
     });
     let mathIndex = 0;
     for (let line = doc.lineAt(cFrom); line.from < cTo; line = doc.line(line.number + 1)) {

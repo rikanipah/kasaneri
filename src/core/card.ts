@@ -1,3 +1,4 @@
+/** 解析卡片文本分隔、来源锚点及默认标题。 */
 import { t } from './i18n';
 import type { Anchor } from './model';
 
@@ -12,10 +13,11 @@ export function cardParts(body: string): { content: string; answer: string } {
   const normalized = body.replace(/\r\n/g, '\n');
   if (normalized.startsWith(CARD_START)) {
     const boundary = normalized.indexOf(CARD_DIVIDER, CARD_START.length);
-    if (boundary >= 0) return {
-      content: normalized.slice(CARD_START.length, boundary),
-      answer: normalized.slice(boundary + CARD_DIVIDER.length),
-    };
+    if (boundary >= 0)
+      return {
+        content: normalized.slice(CARD_START.length, boundary),
+        answer: normalized.slice(boundary + CARD_DIVIDER.length),
+      };
   }
   const old = normalized.match(/^## 检测内容\n\n([\s\S]*?)\n\n---\n\n## 答案\n\n([\s\S]*)$/u);
   if (old) return { content: old[1], answer: old[2] };
@@ -30,7 +32,11 @@ export function cardParts(body: string): { content: string; answer: string } {
 
 export function readAnchor(value: unknown): Anchor | null {
   if (typeof value === 'string') {
-    try { value = JSON.parse(value); } catch { return null; }
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
   }
   const data = value as Partial<Anchor> | null;
   if (!data || typeof data.quote !== 'string' || !data.quote) return null;

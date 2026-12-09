@@ -1,3 +1,9 @@
+/**
+ * 卡片草稿的纯逻辑（从 ui/app.ts 抽出）。
+ *
+ * `Draft` 是「编辑器里这份内容」的运行时快照：正文/答案、上次保存的值、文档对象、两个编辑器状态。
+ * 这里只放**不依赖 DOM 与 IPC** 的部分：脏判定、只读/遮罩判定。
+ */
 import type { CardDocuments } from '../core/attachment-document';
 import type { Material } from '../core/model';
 

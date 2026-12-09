@@ -1,5 +1,14 @@
+/** 工作区编辑器挂载、模式切换、高亮控制与阅读定位。 */
 import { t } from '../core/i18n';
-import type { Anchor, BridgeRequest, HighlightKey, HighlightVisibility, Material, OpenedCard, TreeNode } from '../core/model';
+import type {
+  Anchor,
+  BridgeRequest,
+  HighlightKey,
+  HighlightVisibility,
+  Material,
+  OpenedCard,
+  TreeNode,
+} from '../core/model';
 import type { EditorMode } from './editor';
 import type { WorkspaceEditor } from './workspace-editor';
 import type { StudySession, CardFlags } from './session';
@@ -27,7 +36,10 @@ export interface EditorMountDeps {
     reveal: (id: string) => Promise<void>;
   };
   browser: () => { markActive: (id: string, folderId: string | null) => void };
-  relationsPanel: () => { focusCard: (id: string, reveal?: boolean) => void; show: (id: string | null) => Promise<void> };
+  relationsPanel: () => {
+    focusCard: (id: string, reveal?: boolean) => void;
+    show: (id: string | null) => Promise<void>;
+  };
   zoneTriage: () => { syncCard: (id: string) => void } | null;
   cardTags: () => { refreshIfOpen: () => void };
   cardFlags: Map<string, CardFlags>;
@@ -217,8 +229,10 @@ export function createEditorMounter(deps: EditorMountDeps) {
   }
 
   function focusedEditor() {
-    if (workspaceEditor.editors?.answer?.view.hasFocus) return { editor: workspaceEditor.editors.answer, section: 'answer' as const };
-    if (workspaceEditor.editors?.question.view.hasFocus) return { editor: workspaceEditor.editors.question, section: 'question' as const };
+    if (workspaceEditor.editors?.answer?.view.hasFocus)
+      return { editor: workspaceEditor.editors.answer, section: 'answer' as const };
+    if (workspaceEditor.editors?.question.view.hasFocus)
+      return { editor: workspaceEditor.editors.question, section: 'question' as const };
     return null;
   }
 
@@ -272,7 +286,9 @@ export function createEditorMounter(deps: EditorMountDeps) {
   }
 
   function applyEditorFontSize(size: number, origin?: MouseEvent) {
-    const views = [workspaceEditor.editors?.question, workspaceEditor.editors?.answer].flatMap(editor => (editor ? [editor.view] : []));
+    const views = [workspaceEditor.editors?.question, workspaceEditor.editors?.answer].flatMap(editor =>
+      editor ? [editor.view] : [],
+    );
     deps.setFontSize(size);
     applyViewsFontSize(views, size, origin);
   }

@@ -1,3 +1,4 @@
+/** 按 schema 顺序升级资料库，并拒绝读取未来版本。 */
 import { t } from '../../core/i18n';
 import { LIBRARY_SCHEMA_VERSION } from '../../core/library-schema';
 import type { Repository } from '../database';
@@ -11,8 +12,12 @@ import { migratePerformanceLayer } from './migrate-v40-perf';
 export function migrateLibrary(repository: Repository): void {
   const initialVersion = Number(repository.query('PRAGMA user_version').get()!.user_version);
   if (initialVersion > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
-  const hasSubstrings = Boolean(repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get());
-  const hasLegacyFts = Boolean(repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").get());
+  const hasSubstrings = Boolean(
+    repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get(),
+  );
+  const hasLegacyFts = Boolean(
+    repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").get(),
+  );
   if (initialVersion === LIBRARY_SCHEMA_VERSION && hasSubstrings && !hasLegacyFts) return;
 
   repository.transaction(() => {
@@ -58,8 +63,9 @@ export function migrateLibrary(repository: Repository): void {
       });
     }
     repository.db.exec('CREATE INDEX IF NOT EXISTS nodes_position ON nodes(position);');
-    if (version < 2) repository.transaction(() => {
-      repository.db.exec(`
+    if (version < 2)
+      repository.transaction(() => {
+        repository.db.exec(`
         CREATE TABLE review_cards(
           node_id TEXT PRIMARY KEY REFERENCES nodes(id),
           algorithm TEXT NOT NULL, algorithm_version TEXT NOT NULL,
@@ -80,7 +86,7 @@ export function migrateLibrary(repository: Repository): void {
         );
         PRAGMA user_version=2;
       `);
-    });
+      });
     if (version < 3) repository.transaction(() => migrateStudy(repository));
     if (version < 4) repository.transaction(() => migrateDecks(repository));
     if (version < 5) repository.transaction(() => migrateAnki(repository));

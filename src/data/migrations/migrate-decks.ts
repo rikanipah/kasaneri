@@ -1,5 +1,6 @@
-import type {Repository} from '../database';
-export function migrateDecks(repository:Repository):void {
+/** 迁移文件夹归属、牌组覆盖与默认文件夹数据。 */
+import type { Repository } from '../database';
+export function migrateDecks(repository: Repository): void {
   repository.db.exec(`
     CREATE TABLE IF NOT EXISTS deck_settings(folder_id TEXT PRIMARY KEY REFERENCES nodes(id),
       overrides TEXT NOT NULL CHECK(json_valid(overrides)),updated_at INTEGER NOT NULL);

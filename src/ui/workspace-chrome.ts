@@ -1,3 +1,4 @@
+/** 工作区外围界面控件：卡片状态徽章、自定义样式、提示条、筛选浮层遮罩与字号缩放。 */
 import { EditorView } from '@codemirror/view';
 import { t } from '../core/i18n';
 import type { CardFlags } from './session';
@@ -14,7 +15,11 @@ export function renderCardStateBadge(draft: Draft | null, flags: CardFlags | und
     badge.title = t('留存判定：暂存点，可在浏览卡片里取消或删除');
     return;
   }
-  if (flags?.buried || !id) { badge.hidden = true; badge.textContent = ''; return; }
+  if (flags?.buried || !id) {
+    badge.hidden = true;
+    badge.textContent = '';
+    return;
+  }
   if (flags?.dismissed) {
     badge.hidden = false;
     badge.textContent = t('已完成');
@@ -23,7 +28,9 @@ export function renderCardStateBadge(draft: Draft | null, flags: CardFlags | und
   }
   if (isCard) {
     if (flags?.reviewEnabled !== false || flags?.pushEnabled === false || flags?.reviewed) {
-      badge.hidden = true; badge.textContent = ''; return;
+      badge.hidden = true;
+      badge.textContent = '';
+      return;
     }
     badge.textContent = t('待办中');
     badge.title = t('这张检测卡在待办队列里（复习尚未开启）');
@@ -37,8 +44,15 @@ export function renderCardStateBadge(draft: Draft | null, flags: CardFlags | und
 export function applyCustomCss(css: string | undefined): void {
   const text = (css || '').trim();
   let style = document.getElementById('custom-css') as HTMLStyleElement | null;
-  if (!text) { style?.remove(); return; }
-  if (!style) { style = document.createElement('style'); style.id = 'custom-css'; document.head.append(style); }
+  if (!text) {
+    style?.remove();
+    return;
+  }
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'custom-css';
+    document.head.append(style);
+  }
   style.textContent = text;
 }
 
@@ -71,14 +85,32 @@ export function bindFilterPopoverBackdrop(): void {
     .map(id => document.getElementById(id))
     .filter((item): item is HTMLElement => !!item);
   if (!backdrop || !popovers.length) return;
-  const close = () => { for (const popover of popovers) if (popover.matches(':popover-open')) popover.hidePopover(); };
+  const close = () => {
+    for (const popover of popovers) if (popover.matches(':popover-open')) popover.hidePopover();
+  };
   const sync = (event?: Event) => {
-    const open = popovers.some(popover => popover.matches(':popover-open')) || (event as Event & { newState?: string } | undefined)?.newState === 'open';
-    if (!open) { backdrop.hidden = true; return; }
-    requestAnimationFrame(() => { if (popovers.some(popover => popover.matches(':popover-open'))) backdrop.hidden = false; });
+    const open =
+      popovers.some(popover => popover.matches(':popover-open')) ||
+      (event as (Event & { newState?: string }) | undefined)?.newState === 'open';
+    if (!open) {
+      backdrop.hidden = true;
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (popovers.some(popover => popover.matches(':popover-open'))) backdrop.hidden = false;
+    });
   };
   for (const popover of popovers) popover.addEventListener('toggle', event => sync(event));
-  backdrop.addEventListener('pointerdown', event => { event.preventDefault(); event.stopPropagation(); });
-  backdrop.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); close(); });
-  document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
+  backdrop.addEventListener('pointerdown', event => {
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  backdrop.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    close();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') close();
+  });
 }

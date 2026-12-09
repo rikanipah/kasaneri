@@ -2,6 +2,14 @@ import { hasPeerBuildMismatch, type LooseBuildIdentity } from '../core/build-ide
 import { t } from '../core/i18n';
 import type { SyncPendingItem } from '../core/model';
 
+/**
+ * 侧栏「设置」按钮上方的小圆点：
+ * - 绿（ok）：已连接且全部同步完成（0 冲突、0 待写回、无未连上的对端、无版本不一致、无报错）；
+ * - 黄（running / warning）：正在同步、有待推本地改动、有冲突（内容/排程/结构/设置）、或未完全同步（待写回/部分对端未连上/版本不一致）；
+ * - 红（error）：未连接或同步失败；
+ * - 灰（off）：同步已停用或未配置对端。
+ * 点一下打开设置里的「同步」页。
+ */
 export type SyncStatusSnapshot = {
   status: {
     error?: string;
@@ -75,10 +83,10 @@ export function syncIndicatorState(snapshot: SyncStatusSnapshot, now = Date.now(
     const dirtyContent = Number(status?.dirtyContent) || 0;
     const stagedOps = Number(status?.stagedOps) || 0;
     const conflictTotal =
-      (Number(status?.conflicts) || 0)
-      + (Number(status?.contentConflicts) || 0)
-      + (Number(status?.settingsConflicts ?? snapshot.settingsConflicts) || 0)
-      + structureCount;
+      (Number(status?.conflicts) || 0) +
+      (Number(status?.contentConflicts) || 0) +
+      (Number(status?.settingsConflicts ?? snapshot.settingsConflicts) || 0) +
+      structureCount;
     const versionMismatch = hasPeerBuildMismatch(
       String(status?.version || ''),
       status?.build,
@@ -103,16 +111,16 @@ export function syncIndicatorState(snapshot: SyncStatusSnapshot, now = Date.now(
     }
     return {
       state: 'ok',
-      title: lastOk
-        ? t('同步已完成（最后同步 {0}）', clock(lastOk))
-        : t('同步已完成'),
+      title: lastOk ? t('同步已完成（最后同步 {0}）', clock(lastOk)) : t('同步已完成'),
     };
   }
 
   if (!lastOk) return { state: 'error', title: error ? t('同步未连接：{0}', error) : t('同步未连接') };
   return {
     state: 'error',
-    title: error ? t('同步未连接：{0}', error) : t('同步超过 {0} 分钟未连接', String(Math.round((now - lastOk) / 60000))),
+    title: error
+      ? t('同步未连接：{0}', error)
+      : t('同步超过 {0} 分钟未连接', String(Math.round((now - lastOk) / 60000))),
   };
 }
 
@@ -137,7 +145,10 @@ export function mountSyncIndicator(deps: SyncIndicatorDeps): void {
   };
 
   const refresh = () => {
-    void deps.read().then(paint).catch(() => {});
+    void deps
+      .read()
+      .then(paint)
+      .catch(() => {});
   };
   button.addEventListener('click', () => deps.openSettings());
   refresh();

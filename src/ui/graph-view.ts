@@ -1,3 +1,4 @@
+/** 体系区提取卡片独立关系图谱窗口：支持全局/局部切换、目录筛选、搜索定位与参数调节。 */
 import { t } from '../core/i18n';
 import { ForceGraphEngine, type EngineEdge, type EngineNode } from './graph-engine';
 
@@ -90,6 +91,7 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
   hoverPill.className = 'graph-hover-pill';
   hoverPill.hidden = true;
 
+  // Collapsible Obsidian-style settings panel
   const panel = document.createElement('div');
   panel.className = 'graph-panel';
   panel.hidden = true;
@@ -107,7 +109,14 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
     return row;
   };
 
-  const makeSlider = (label: string, min: number, max: number, step: number, value: number, onChange: (v: number) => void) => {
+  const makeSlider = (
+    label: string,
+    min: number,
+    max: number,
+    step: number,
+    value: number,
+    onChange: (v: number) => void,
+  ) => {
     const row = document.createElement('label');
     row.className = 'graph-slider';
     const head = document.createElement('span');
@@ -123,6 +132,7 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
     return row;
   };
 
+  // Context menu for nodes
   const menu = document.createElement('div');
   menu.className = 'graph-context-menu';
   menu.hidden = true;
@@ -138,8 +148,11 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
   menu.append(menuCenter, menuFocus, menuSolo);
 
   let menuNode: EngineNode | null = null;
-  const hideMenu = () => { menu.hidden = true; menuNode = null; };
-  document.addEventListener('pointerdown', (e) => {
+  const hideMenu = () => {
+    menu.hidden = true;
+    menuNode = null;
+  };
+  document.addEventListener('pointerdown', e => {
     if (!menu.hidden && !menu.contains(e.target as Node)) hideMenu();
   });
 
@@ -149,7 +162,10 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
 
   const engine = new ForceGraphEngine(canvas, {
     onHover(node) {
-      if (!node) { hoverPill.hidden = true; return; }
+      if (!node) {
+        hoverPill.hidden = true;
+        return;
+      }
       hoverPill.textContent = `${node.title || node.id} · ${t('{0} 条连接', String(node.degree))}`;
       hoverPill.hidden = false;
     },
@@ -172,14 +188,28 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
   };
 
   panel.append(
-    makeCheck(t('显示孤立卡片'), true, (v) => { engine.setOptions({ showOrphans: v }, true); updateCounts(); }),
-    makeCheck(t('体系嵌套连线'), true, (v) => { engine.setOptions({ showNested: v }, true); updateCounts(); }),
-    makeCheck(t('关联连线'), true, (v) => { engine.setOptions({ showRelated: v }, true); updateCounts(); }),
-    makeCheck(t('记忆父子连线'), true, (v) => { engine.setOptions({ showMemory: v }, true); updateCounts(); }),
-    makeCheck(t('按体系目录着色'), true, (v) => { engine.setOptions({ colorByFolder: v }, false); }),
-    makeSlider(t('节点斥力'), 80, 900, 10, 420, (v) => engine.setOptions({ repel: v }, true)),
-    makeSlider(t('连线长度'), 32, 180, 2, 86, (v) => engine.setOptions({ linkDist: v }, true)),
-    makeSlider(t('中心引力'), 0.005, 0.14, 0.005, 0.035, (v) => engine.setOptions({ centerPull: v }, true)),
+    makeCheck(t('显示孤立卡片'), true, v => {
+      engine.setOptions({ showOrphans: v }, true);
+      updateCounts();
+    }),
+    makeCheck(t('体系嵌套连线'), true, v => {
+      engine.setOptions({ showNested: v }, true);
+      updateCounts();
+    }),
+    makeCheck(t('关联连线'), true, v => {
+      engine.setOptions({ showRelated: v }, true);
+      updateCounts();
+    }),
+    makeCheck(t('记忆父子连线'), true, v => {
+      engine.setOptions({ showMemory: v }, true);
+      updateCounts();
+    }),
+    makeCheck(t('按体系目录着色'), true, v => {
+      engine.setOptions({ colorByFolder: v }, false);
+    }),
+    makeSlider(t('节点斥力'), 80, 900, 10, 420, v => engine.setOptions({ repel: v }, true)),
+    makeSlider(t('连线长度'), 32, 180, 2, 86, v => engine.setOptions({ linkDist: v }, true)),
+    makeSlider(t('中心引力'), 0.005, 0.14, 0.005, 0.035, v => engine.setOptions({ centerPull: v }, true)),
   );
 
   menuCenter.addEventListener('click', () => {
@@ -263,7 +293,7 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
   searchInput.addEventListener('input', () => {
     engine.setSearch(searchInput.value);
   });
-  searchInput.addEventListener('keydown', (e) => {
+  searchInput.addEventListener('keydown', e => {
     if (e.key === 'Enter') engine.focusFirstMatch();
   });
   btnReset.addEventListener('click', () => engine.resetView());

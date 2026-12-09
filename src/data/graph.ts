@@ -1,3 +1,4 @@
+/** 查询体系区提取卡片的全局或局部关系图谱（体系嵌套、直属、关联、记忆父子）。 */
 import type { Repository } from './database';
 
 export interface GraphQuery {
@@ -41,15 +42,15 @@ const KIND_MEMORY = 2;
 const KIND_NAMES: Array<GraphEdge['kind']> = ['nested', 'related', 'memory'];
 const PACKED_THRESHOLD = 50_000;
 
-function collectFolderSubtree(
-  folders: Array<{ id: string; parentId: string | null }>,
-  rootId: string,
-): Set<string> {
+function collectFolderSubtree(folders: Array<{ id: string; parentId: string | null }>, rootId: string): Set<string> {
   const children = new Map<string, string[]>();
   for (const f of folders) {
     if (!f.parentId) continue;
     let list = children.get(f.parentId);
-    if (!list) { list = []; children.set(f.parentId, list); }
+    if (!list) {
+      list = [];
+      children.set(f.parentId, list);
+    }
     list.push(f.id);
   }
   const result = new Set<string>([rootId]);
@@ -79,14 +80,27 @@ function queryLocalNeighborhood(
     JOIN system_cards s ON s.node_id = n.id
     WHERE n.id = ? AND n.deleted_at IS NULL AND n.kind = 'material'
   `);
-  const center = readNode.get(centerId) as {
-    id: string; title: string; todoParentId: string | null; folderId: string | null; sysParentId: string | null;
-  } | undefined;
+  const center = readNode.get(centerId) as
+    | {
+        id: string;
+        title: string;
+        todoParentId: string | null;
+        folderId: string | null;
+        sysParentId: string | null;
+      }
+    | undefined;
   if (!center) return null;
 
-  const visited = new Map<string, {
-    id: string; title: string; todoParentId: string | null; folderId: string | null; sysParentId: string | null;
-  }>([[String(center.id), center]]);
+  const visited = new Map<
+    string,
+    {
+      id: string;
+      title: string;
+      todoParentId: string | null;
+      folderId: string | null;
+      sysParentId: string | null;
+    }
+  >([[String(center.id), center]]);
   let frontier = [String(center.id)];
 
   const qSysChildren = repository.query(`
@@ -122,15 +136,23 @@ function queryLocalNeighborhood(
 
   const nodeMap = new Map<string, GraphNode>();
   for (const [id, row] of visited) {
-    nodeMap.set(id, { id, title: String(row.title || ''), folderId: row.folderId ? String(row.folderId) : null, degree: 0 });
+    nodeMap.set(id, {
+      id,
+      title: String(row.title || ''),
+      folderId: row.folderId ? String(row.folderId) : null,
+      degree: 0,
+    });
   }
   const edges: GraphEdge[] = [];
   const edgeSeen = new Set<string>();
   const pushEdge = (source: string, target: string, kind: GraphEdge['kind']) => {
     if (source === target || !nodeMap.has(source) || !nodeMap.has(target)) return;
-    const key = kind === 'related'
-      ? (source < target ? `${source}|${target}|r` : `${target}|${source}|r`)
-      : `${source}|${target}|${kind}`;
+    const key =
+      kind === 'related'
+        ? source < target
+          ? `${source}|${target}|r`
+          : `${target}|${source}|r`
+        : `${source}|${target}|${kind}`;
     if (edgeSeen.has(key)) return;
     edgeSeen.add(key);
     edges.push({ source, target, kind });
@@ -142,11 +164,13 @@ function queryLocalNeighborhood(
     if (parentId) pushEdge(parentId, id, 'nested');
   }
   const idsJson = JSON.stringify([...visited.keys()]);
-  for (const row of repository.query(`
+  for (const row of repository
+    .query(`
     SELECT parent_id AS parentId, child_id AS childId, kind FROM card_relations
     WHERE parent_id IN (SELECT value FROM json_each(?))
       AND child_id IN (SELECT value FROM json_each(?))
-  `).iterate(idsJson, idsJson) as Iterable<{ parentId: string; childId: string; kind: string }>) {
+  `)
+    .iterate(idsJson, idsJson) as Iterable<{ parentId: string; childId: string; kind: string }>) {
     pushEdge(String(row.parentId), String(row.childId), row.kind === 'memory' ? 'memory' : 'related');
   }
   return { nodes: [...nodeMap.values()], edges, folders, centerId };
@@ -158,9 +182,13 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
   const depth = Math.max(1, Math.min(3, Math.floor(Number(input?.depth) || 2)));
   const folderId = typeof input?.folderId === 'string' && input.folderId.trim() ? input.folderId.trim() : null;
 
-  const folders = (repository.query(
-    `SELECT id, parent_id AS parentId, title FROM system_folders WHERE deleted_at IS NULL ORDER BY position, id`
-  ).all() as Array<{ id: string; parentId: string | null; title: string }>).map(row => ({
+  const folders = (
+    repository
+      .query(
+        `SELECT id, parent_id AS parentId, title FROM system_folders WHERE deleted_at IS NULL ORDER BY position, id`,
+      )
+      .all() as Array<{ id: string; parentId: string | null; title: string }>
+  ).map(row => ({
     id: String(row.id),
     parentId: row.parentId ? String(row.parentId) : null,
     title: String(row.title || ''),
@@ -179,7 +207,8 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
   let maxRowid = 0;
   let resolvedCenter: string | null = null;
 
-  for (const row of repository.query(`
+  for (const row of repository
+    .query(`
     SELECT n.rowid AS rowid, n.id, n.title,
            s.folder_id AS folderId,
            pn.rowid AS parentRowid
@@ -187,8 +216,13 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
     JOIN system_cards s ON s.node_id = n.id
     LEFT JOIN nodes pn ON pn.id = COALESCE(s.parent_card_id, n.parent_id)
     WHERE n.deleted_at IS NULL AND n.kind = 'material'
-  `).iterate() as Iterable<{
-    rowid: number; id: string; title: string; folderId: string | null; parentRowid: number | null;
+  `)
+    .iterate() as Iterable<{
+    rowid: number;
+    id: string;
+    title: string;
+    folderId: string | null;
+    parentRowid: number | null;
   }>) {
     const fId = row.folderId ? String(row.folderId) : null;
     if (allowedFolders && (!fId || !allowedFolders.has(fId))) continue;
@@ -226,9 +260,15 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
 
   const growEdges = () => {
     cap *= 2;
-    const ns = new Uint32Array(cap); ns.set(eSrc); eSrc = ns;
-    const nd = new Uint32Array(cap); nd.set(eDst); eDst = nd;
-    const nk = new Uint8Array(cap); nk.set(eKind); eKind = nk;
+    const ns = new Uint32Array(cap);
+    ns.set(eSrc);
+    eSrc = ns;
+    const nd = new Uint32Array(cap);
+    nd.set(eDst);
+    eDst = nd;
+    const nk = new Uint8Array(cap);
+    nk.set(eKind);
+    eKind = nk;
   };
 
   const deg = new Int32Array(n);
@@ -260,12 +300,14 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
     } else {
       if (k === 3) {
         if (!siblingPairs) siblingPairs = new Set<number>();
-        const a = u < v ? u : v, b = u < v ? v : u;
+        const a = u < v ? u : v,
+          b = u < v ? v : u;
         const key = a * n + b;
         if (siblingPairs.has(key)) return;
         siblingPairs.add(key);
       } else if (siblingPairs) {
-        const a = u < v ? u : v, b = u < v ? v : u;
+        const a = u < v ? u : v,
+          b = u < v ? v : u;
         if (siblingPairs.has(a * n + b)) return;
       }
       pushPacked(u, v, KIND_RELATED);
@@ -275,11 +317,13 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
   if (n <= 400_000) {
     const idToIndex = new Map<string, number>();
     for (let i = 0; i < n; i++) idToIndex.set(nodes[i].id, i);
-    for (const row of repository.query(`
+    for (const row of repository
+      .query(`
       SELECT parent_id AS p, child_id AS c,
              CASE WHEN kind='memory' THEN 2 WHEN kind='sibling' THEN 3 ELSE 1 END AS k
       FROM card_relations
-    `).iterate() as Iterable<{ p: string; c: string; k: number }>) {
+    `)
+      .iterate() as Iterable<{ p: string; c: string; k: number }>) {
       const u = idToIndex.get(String(row.p));
       if (u === undefined) continue;
       const v = idToIndex.get(String(row.c));
@@ -287,13 +331,15 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
       pushRelation(u, v, Number(row.k));
     }
   } else {
-    for (const row of repository.query(`
+    for (const row of repository
+      .query(`
       SELECT sn.rowid AS uRow, tn.rowid AS vRow,
              CASE WHEN r.kind='memory' THEN 2 WHEN r.kind='sibling' THEN 3 ELSE 1 END AS k
       FROM card_relations r
       JOIN nodes sn ON sn.id = r.parent_id
       JOIN nodes tn ON tn.id = r.child_id
-    `).iterate() as Iterable<{ uRow: number; vRow: number; k: number }>) {
+    `)
+      .iterate() as Iterable<{ uRow: number; vRow: number; k: number }>) {
       const u = lookupRowid(Number(row.uRow));
       if (u < 0) continue;
       const v = lookupRowid(Number(row.vRow));

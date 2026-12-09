@@ -1,3 +1,4 @@
+/** 文本锚点多目标跳转浮层选择器。 */
 import type { TreeNode } from '../core/model';
 import { cardChoiceKind, cardChoiceLabel, cardChoiceRow, type CardChoiceKind } from './card-choice';
 
@@ -8,7 +9,11 @@ export type LinkPickerDeps = {
 };
 
 export function createLinkPicker(deps: LinkPickerDeps) {
-  return async function showLinkPicker(ids: string[], at: { x: number; y: number }, types: Record<string, string> = {}): Promise<void> {
+  return async function showLinkPicker(
+    ids: string[],
+    at: { x: number; y: number },
+    types: Record<string, string> = {},
+  ): Promise<void> {
     document.getElementById('link-picker')?.remove();
     const box = document.createElement('div');
     box.id = 'link-picker';
@@ -25,7 +30,10 @@ export function createLinkPicker(deps: LinkPickerDeps) {
       } catch {}
       if (index) box.append(document.createElement('hr'));
       const row = cardChoiceRow(kind, label);
-      row.button.onclick = () => { box.remove(); void deps.enqueue(() => deps.open(id)); };
+      row.button.onclick = () => {
+        box.remove();
+        void deps.enqueue(() => deps.open(id));
+      };
       box.append(row.button);
     }
     box.style.left = Math.max(8, Math.min(window.innerWidth - 306, at.x + 6)) + 'px';
@@ -38,11 +46,15 @@ export function createLinkPicker(deps: LinkPickerDeps) {
       }
     };
     setTimeout(() => document.addEventListener('pointerdown', dismiss), 0);
-    document.addEventListener('keydown', function escape(event) {
-      if (event.key === 'Escape') {
-        box.remove();
-        document.removeEventListener('keydown', escape);
-      }
-    }, { once: true });
+    document.addEventListener(
+      'keydown',
+      function escape(event) {
+        if (event.key === 'Escape') {
+          box.remove();
+          document.removeEventListener('keydown', escape);
+        }
+      },
+      { once: true },
+    );
   };
 }

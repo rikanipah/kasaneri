@@ -1,6 +1,9 @@
-import type {Repository} from '../database';
-export function migrateStudy(repository:Repository):void {
-  const db=repository.db,now=Date.now(),iso=new Date(now).toISOString();
+/** 创建并升级复习、阅读状态及操作日志。 */
+import type { Repository } from '../database';
+export function migrateStudy(repository: Repository): void {
+  const db = repository.db,
+    now = Date.now(),
+    iso = new Date(now).toISOString();
   db.exec(`
     ALTER TABLE nodes ADD COLUMN folder_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED;
     ALTER TABLE nodes ADD COLUMN priority INTEGER CHECK(priority IS NULL OR priority BETWEEN 0 AND 9);
@@ -19,13 +22,19 @@ export function migrateStudy(repository:Repository):void {
       kind TEXT NOT NULL,reviewed_at INTEGER NOT NULL,before_state TEXT NOT NULL,after_state TEXT NOT NULL,undone_at INTEGER);
     CREATE INDEX study_session_operations ON study_operations(session_id,reviewed_at);
   `);
-  const orphans=Number(db.prepare(`SELECT count(*) n FROM nodes n WHERE kind!='folder' AND deleted_at IS NULL
-    AND (parent_id IS NULL OR NOT EXISTS(SELECT 1 FROM nodes p WHERE p.id=n.parent_id AND p.deleted_at IS NULL))`).get()!.n);
-  let fallback:string|null=null;
-  if(orphans){
-    fallback=repository.ensureDefaultFolder();
+  const orphans = Number(
+    db
+      .prepare(`SELECT count(*) n FROM nodes n WHERE kind!='folder' AND deleted_at IS NULL
+    AND (parent_id IS NULL OR NOT EXISTS(SELECT 1 FROM nodes p WHERE p.id=n.parent_id AND p.deleted_at IS NULL))`)
+      .get()!.n,
+  );
+  let fallback: string | null = null;
+  if (orphans) {
+    fallback = repository.ensureDefaultFolder();
     db.prepare(`UPDATE nodes AS n SET parent_id=? WHERE kind!='folder' AND deleted_at IS NULL
-      AND(parent_id IS NULL OR NOT EXISTS(SELECT 1 FROM nodes p WHERE p.id=n.parent_id AND p.deleted_at IS NULL))`).run(fallback);
+      AND(parent_id IS NULL OR NOT EXISTS(SELECT 1 FROM nodes p WHERE p.id=n.parent_id AND p.deleted_at IS NULL))`).run(
+      fallback,
+    );
   }
 
   db.exec(`CREATE TEMP TABLE migration_ownership(id TEXT PRIMARY KEY,folder_id TEXT NOT NULL);
@@ -40,14 +49,22 @@ export function migrateStudy(repository:Repository):void {
     UPDATE nodes SET study_ready=CASE WHEN trim(content)!='' AND(kind!='cloze' OR trim(answer)!='') THEN 1 ELSE 0 END;
     UPDATE review_cards SET stage=COALESCE(json_extract(state,'$.state'),0);
   `);
-  const unresolved=Number(db.prepare("SELECT count(*) n FROM nodes WHERE kind!='folder' AND deleted_at IS NULL AND folder_id IS NULL").get()!.n);
-  if(unresolved){fallback??=repository.ensureDefaultFolder();db.prepare("UPDATE nodes SET parent_id=?,folder_id=? WHERE kind!='folder' AND deleted_at IS NULL AND folder_id IS NULL").run(fallback,fallback);}
+  const unresolved = Number(
+    db.prepare("SELECT count(*) n FROM nodes WHERE kind!='folder' AND deleted_at IS NULL AND folder_id IS NULL").get()!
+      .n,
+  );
+  if (unresolved) {
+    fallback ??= repository.ensureDefaultFolder();
+    db.prepare(
+      "UPDATE nodes SET parent_id=?,folder_id=? WHERE kind!='folder' AND deleted_at IS NULL AND folder_id IS NULL",
+    ).run(fallback, fallback);
+  }
   db.prepare(`INSERT OR IGNORE INTO reading_state(node_id,due_at)
     SELECT id,? FROM nodes WHERE kind IN('topic','material') AND deleted_at IS NULL`).run(now);
   db.prepare(`INSERT OR IGNORE INTO review_cards(node_id,algorithm,algorithm_version,state,due_at,updated_at,stage)
     SELECT id,'fsrs','ts-fsrs/6.0.0:FSRS-7',json_object('cardId',id,'stability',0,'stabilityFast',0,'difficulty',0,
       'state',0,'scheduleStatus','new','dueAt',?,'lastReviewAt',NULL,'reps',0,'lapses',0,'scheduledDays',0,'learningStep',0),?,?,0
-    FROM nodes WHERE kind='cloze' AND deleted_at IS NULL`).run(iso,now,now);
+    FROM nodes WHERE kind='cloze' AND deleted_at IS NULL`).run(iso, now, now);
   db.exec(`
     CREATE TRIGGER node_requires_folder_insert BEFORE INSERT ON nodes
       WHEN NEW.kind!='folder' AND(NEW.parent_id IS NULL OR NEW.folder_id IS NULL)

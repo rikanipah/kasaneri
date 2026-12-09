@@ -1,5 +1,9 @@
 import { mountAddCardWindow } from './add-card';
 
+/**
+ * 独立窗口的入口参数。主窗口、独立编辑窗口（`?card=`）、独立浏览窗口（`?browser=1`）、
+ * 独立「添加卡片」窗口（`?add=1`）共用同一份渲染产物，靠查询参数决定装配方式。
+ */
 export type WindowFlags = {
   mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add' | 'stats' | 'graph';
 
@@ -27,7 +31,21 @@ export function readWindowFlags(search: string): WindowFlags {
   const review = params.get('review') === '1';
   const system = params.get('system') === '1';
   const rawZone = params.get('zone');
-  const mode: WindowFlags['mode'] = add ? 'add' : stats ? 'stats' : graph ? 'graph' : browser ? 'browser' : card ? 'card' : review ? 'review' : system ? 'system' : 'main';
+  const mode: WindowFlags['mode'] = add
+    ? 'add'
+    : stats
+      ? 'stats'
+      : graph
+        ? 'graph'
+        : browser
+          ? 'browser'
+          : card
+            ? 'card'
+            : review
+              ? 'review'
+              : system
+                ? 'system'
+                : 'main';
   return {
     mode,
     isSolo: add || browser || stats || graph,

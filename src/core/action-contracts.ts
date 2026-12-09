@@ -1,4 +1,30 @@
-import type { Anchor, FolderCounts, Material, TreeNode } from './model';
+/** IPC 动作名唯一清单与核心强类型请求契约。 */
+import type {
+  Anchor,
+  Asset,
+  ChildrenPage,
+  CreateInput,
+  DirectedHighlightInput,
+  FolderCounts,
+  Material,
+  NodeKind,
+  SaveInput,
+  TreeNode,
+} from './model';
+
+export interface WorkerRequestMessage {
+  id: number;
+  action: string;
+  payload?: unknown;
+}
+
+export interface WorkerReplyMessage {
+  ready?: true;
+  fatal?: string;
+  id?: number;
+  error?: string;
+  result?: unknown;
+}
 
 export const ACTION_NAMES = [
   'info',
@@ -135,20 +161,44 @@ export const ACTION_NAMES = [
   'importMarkdownSystem',
 ] as const;
 
-export type ActionName = typeof ACTION_NAMES[number];
+export type ActionName = (typeof ACTION_NAMES)[number];
 
 export interface CoreActionContracts {
+  children: {
+    input:
+      | {
+          parentId?: string | null;
+          cursor?: { position: number; id: string } | null;
+          limit?: number;
+          types?: NodeKind[];
+        }
+      | undefined;
+    output: ChildrenPage;
+  };
   get: { input: { id: string }; output: Material | null };
   path: { input: { id: string }; output: TreeNode[] };
   anchors: { input: { id: string }; output: Anchor[] };
-  search: { input: { query: string }; output: TreeNode[] };
+  save: { input: SaveInput; output: { revision: number } };
+  create: { input: CreateInput; output: { node: Material; undoable: boolean } };
+  remove: { input: { id: string; mode?: 'single' | 'branch' }; output: unknown };
+  search: { input: { query: string; kind?: 'cloze' | 'material' }; output: TreeNode[] };
+  cardTags: { input: { id: string }; output: string[] };
+  addCardTag: { input: { id: string; tag: string }; output: number };
+  removeCardTag: { input: { id: string; tag: string }; output: boolean };
+  asset: { input: { id: string }; output: Asset | null };
   folders: { input: undefined; output: TreeNode[] };
   folderCounts: { input: undefined; output: Record<string, FolderCounts> };
   reviewDeckCounts: { input: undefined; output: Record<string, FolderCounts> };
   systemFolderCounts: { input: undefined; output: Record<string, FolderCounts> };
+  settingGet: { input: { key: string }; output: unknown };
   settingSet: { input: { key: string; value: unknown }; output: unknown };
+  setDirectedHighlight: { input: DirectedHighlightInput; output: { quote: string; start: number } };
+  removeHighlight: { input: { id: string; sourceId?: string; prerequisite?: true }; output: boolean };
   openPath: { input: { path: string }; output: unknown };
   openFileLink: { input: { url: string }; output: unknown };
+  openImageAsset: { input: { id: string }; output: unknown };
+  copyImageAsset: { input: { id: string }; output: unknown };
+  revealAttachment: { input: { id: string }; output: unknown };
   cardWindow: { input: { id: string }; output: unknown };
   rename: { input: { id: string; title: string }; output: unknown };
 }

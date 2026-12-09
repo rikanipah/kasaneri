@@ -1,3 +1,4 @@
+/** 力导向图谱物理求解器：无 GC Barnes-Hut 四叉树分步迭代与内联 Worker 卸载。 */
 
 export interface PhysicsStepOptions {
   repel: number;
@@ -71,11 +72,24 @@ export class GraphPhysicsSolver {
   private allocCell(cx: number, cy: number, half: number): number {
     if (this.qCount >= this.qCap) {
       const next = this.qCap * 2;
-      const growF = (a: Float32Array) => { const b = new Float32Array(next); b.set(a); return b; };
-      const growI = (a: Int32Array, mul = 1) => { const b = new Int32Array(next * mul); b.set(a); return b; };
-      this.qx = growF(this.qx); this.qy = growF(this.qy); this.qHalf = growF(this.qHalf);
-      this.qMass = growF(this.qMass); this.qCx = growF(this.qCx); this.qCy = growF(this.qCy);
-      this.qBody = growI(this.qBody); this.qChild = growI(this.qChild, 4);
+      const growF = (a: Float32Array) => {
+        const b = new Float32Array(next);
+        b.set(a);
+        return b;
+      };
+      const growI = (a: Int32Array, mul = 1) => {
+        const b = new Int32Array(next * mul);
+        b.set(a);
+        return b;
+      };
+      this.qx = growF(this.qx);
+      this.qy = growF(this.qy);
+      this.qHalf = growF(this.qHalf);
+      this.qMass = growF(this.qMass);
+      this.qCx = growF(this.qCx);
+      this.qCy = growF(this.qCy);
+      this.qBody = growI(this.qBody);
+      this.qChild = growI(this.qChild, 4);
       this.qCap = next;
     }
     const id = this.qCount++;
@@ -95,7 +109,8 @@ export class GraphPhysicsSolver {
   }
 
   private insertQuad(x: Float32Array, y: Float32Array, cell: number, body: number, depth = 0): void {
-    const bx = x[body], by = y[body];
+    const bx = x[body],
+      by = y[body];
     if (this.qMass[cell] === 0) {
       this.qBody[cell] = body;
       this.qMass[cell] = 1;
@@ -119,7 +134,9 @@ export class GraphPhysicsSolver {
   }
 
   private insertIntoChild(x: Float32Array, y: Float32Array, cell: number, body: number, depth: number): void {
-    const cx = this.qx[cell], cy = this.qy[cell], half = this.qHalf[cell] * 0.5;
+    const cx = this.qx[cell],
+      cy = this.qy[cell],
+      half = this.qHalf[cell] * 0.5;
     const q = (x[body] >= cx ? 1 : 0) | (y[body] >= cy ? 2 : 0);
     const slot = cell * 4 + q;
     let child = this.qChild[slot];
@@ -143,7 +160,10 @@ export class GraphPhysicsSolver {
     if (phase === 0 || this.quadDirty) {
       this.quadDirty = false;
       const sampleStep = actLen > 40000 ? Math.ceil(actLen / 40000) : 1;
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      let minX = Infinity,
+        maxX = -Infinity,
+        minY = Infinity,
+        maxY = -Infinity;
       for (let k = 0; k < actLen; k += sampleStep) {
         const i = active[k];
         if (x[i] < minX) minX = x[i];
@@ -168,8 +188,10 @@ export class GraphPhysicsSolver {
     for (let k = phase; k < actLen; k += stride) {
       const i = active[k];
       if (i === dragIndex) continue;
-      const xi = x[i], yi = y[i];
-      let fx = 0, fy = 0;
+      const xi = x[i],
+        yi = y[i];
+      let fx = 0,
+        fy = 0;
       let sp = 0;
       stack[sp++] = root;
       while (sp > 0) {
@@ -182,7 +204,7 @@ export class GraphPhysicsSolver {
         const dy = yi - this.qCy[cell];
         const distSq = dx * dx + dy * dy + 16;
         const size = this.qHalf[cell] * 2;
-        if (body !== -1 || (size * size) < thetaSq * distSq) {
+        if (body !== -1 || size * size < thetaSq * distSq) {
           const force = (repel * mass) / distSq;
           fx += dx * force;
           fy += dy * force;
@@ -207,23 +229,34 @@ export class GraphPhysicsSolver {
     const springK = 0.14 * alpha * Math.min(3, edgeStride);
     for (let i = edgePhase; i < m; i += edgeStride) {
       if (!edgeVisible[i]) continue;
-      const s = edgeSrc[i], t = edgeDst[i];
+      const s = edgeSrc[i],
+        t = edgeDst[i];
       const dx = x[t] - x[s];
       const dy = y[t] - y[s];
       const dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
       const pullForce = ((dist - targetDist) / dist) * springK;
-      const px = dx * pullForce, py = dy * pullForce;
-      if (s !== dragIndex) { vx[s] += px; vy[s] += py; }
-      if (t !== dragIndex) { vx[t] -= px; vy[t] -= py; }
+      const px = dx * pullForce,
+        py = dy * pullForce;
+      if (s !== dragIndex) {
+        vx[s] += px;
+        vy[s] += py;
+      }
+      if (t !== dragIndex) {
+        vx[t] -= px;
+        vy[t] -= py;
+      }
     }
 
     const maxV = 40;
     for (let k = phase; k < actLen; k += stride) {
       const i = active[k];
       if (i === dragIndex) continue;
-      let vxi = vx[i], vyi = vy[i];
-      if (vxi > maxV) vxi = maxV; else if (vxi < -maxV) vxi = -maxV;
-      if (vyi > maxV) vyi = maxV; else if (vyi < -maxV) vyi = -maxV;
+      let vxi = vx[i],
+        vyi = vy[i];
+      if (vxi > maxV) vxi = maxV;
+      else if (vxi < -maxV) vxi = -maxV;
+      if (vyi > maxV) vyi = maxV;
+      else if (vyi < -maxV) vyi = -maxV;
       x[i] += vxi;
       y[i] += vyi;
     }
@@ -242,7 +275,13 @@ export class GraphPhysicsSolver {
     onDone: () => void,
   ): void {
     if (buf.nodeCount < 20_000 || buf.activeIdx.length === 0) return;
-    if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
+    if (
+      typeof Worker === 'undefined' ||
+      typeof Blob === 'undefined' ||
+      typeof URL === 'undefined' ||
+      typeof URL.createObjectURL !== 'function'
+    )
+      return;
     try {
       const code = `
         let x, y, vx, vy, active, edgeSrc, edgeDst, edgeVisible, centerIndex = -1;
@@ -351,7 +390,9 @@ export class GraphPhysicsSolver {
       this.physicsWorker = null;
     }
     if (this.physicsWorkerUrl) {
-      try { URL.revokeObjectURL(this.physicsWorkerUrl); } catch {}
+      try {
+        URL.revokeObjectURL(this.physicsWorkerUrl);
+      } catch {}
       this.physicsWorkerUrl = null;
     }
     this.workerBusy = false;

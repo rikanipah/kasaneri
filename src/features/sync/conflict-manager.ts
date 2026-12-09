@@ -1,10 +1,10 @@
+/** 协调同步冲突弹窗、裁决和历史读取。 */
 import { getLocale, t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
 import { preferenceHint } from '../../ui/preference-kit';
 import type { SyncConflictHistory, SyncConflictItem, SyncPendingItem, SyncStructureConflict } from '../../core/model';
 
 export type ConflictManagerDeps = {
-
   section: (name: string) => HTMLElement;
 
   openConflicts: (nodeId?: string) => void;
@@ -27,18 +27,30 @@ const time = (at: number) => (at > 0 ? new Date(at).toLocaleString(getLocale()) 
 
 function reasonText(reason: string): string {
   switch (reason) {
-    case 'attachment': return t('缺附件，等对端把附件传完会自动写回');
-    case 'parent': return t('上级卡片还没同步过来');
-    case 'source': return t('来源卡片还没同步过来');
-    case 'children': return t('父卡有尚未处理的子卡，删除暂缓。');
-    case 'editing': return t('正在编辑，先保存并关闭编辑窗口');
-    case 'structure': return t('两端结构不一致（类型或位置对不上）');
-    case 'history': return t('版本还没收齐，再同步一次');
-    case 'deletion': return t('删除还没写回');
-    case 'restore': return t('请选择保留删除或重建卡片');
-    case 'invalid-text': return t('标题为空，拒绝写回');
-    case 'cycle': return t('会形成层级环，已跳过');
-    default: return t('原因未知');
+    case 'attachment':
+      return t('缺附件，等对端把附件传完会自动写回');
+    case 'parent':
+      return t('上级卡片还没同步过来');
+    case 'source':
+      return t('来源卡片还没同步过来');
+    case 'children':
+      return t('父卡有尚未处理的子卡，删除暂缓。');
+    case 'editing':
+      return t('正在编辑，先保存并关闭编辑窗口');
+    case 'structure':
+      return t('两端结构不一致（类型或位置对不上）');
+    case 'history':
+      return t('版本还没收齐，再同步一次');
+    case 'deletion':
+      return t('删除还没写回');
+    case 'restore':
+      return t('请选择保留删除或重建卡片');
+    case 'invalid-text':
+      return t('标题为空，拒绝写回');
+    case 'cycle':
+      return t('会形成层级环，已跳过');
+    default:
+      return t('原因未知');
   }
 }
 
@@ -109,7 +121,13 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     };
     title.append(heading, retry, resync);
     container.append(title);
-    container.append(preferenceHint(t('卡片内容已收到，但因依赖卡片/附件未就绪或正在编辑暂未写入本地；可点「立即重试」，若长时间不消失可点「全量补同步」。')));
+    container.append(
+      preferenceHint(
+        t(
+          '卡片内容已收到，但因依赖卡片/附件未就绪或正在编辑暂未写入本地；可点「立即重试」，若长时间不消失可点「全量补同步」。',
+        ),
+      ),
+    );
     for (const item of items) {
       const row = document.createElement('div');
       row.className = 'setting-row';
@@ -118,7 +136,7 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
       row.append(label);
       container.append(row);
       if (item.reason === 'children' && item.ids.length) {
-        const names = item.blockingCards?.map(card => card.title || card.id) ?? item.ids.slice(0,5);
+        const names = item.blockingCards?.map(card => card.title || card.id) ?? item.ids.slice(0, 5);
         container.append(preferenceHint(t('阻止删除的子卡（{0} 张）：{1}', item.ids.length, names.join('、'))));
       }
     }
@@ -133,7 +151,9 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     openFirst.type = 'button';
     openFirst.textContent = t('处理');
     openFirst.disabled = !items.length;
-    openFirst.onclick = () => { if (items[0]) deps.openConflicts(items[0].nodeId); };
+    openFirst.onclick = () => {
+      if (items[0]) deps.openConflicts(items[0].nodeId);
+    };
     title.append(heading, openFirst);
     structureHost.append(title);
     if (!items.length) {
@@ -184,19 +204,29 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     }
   };
 
-  const batchContent = (items: ContentItem[]) => run(t('全部采用较新版本'), async () => {
-    let done = 0;
-    for (const item of items) {
-      const newest = newestVersion(item);
-      const result = await window.reading.syncChooseContent(item.nodeId, item.versions.map(version => version.id), newest.id);
-      if (result.status === 'applied' || result.status === 'current' || result.status === 'empty' || result.status === 'pending') done++;
-    }
-    return done;
-  });
+  const batchContent = (items: ContentItem[]) =>
+    run(t('全部采用较新版本'), async () => {
+      let done = 0;
+      for (const item of items) {
+        const newest = newestVersion(item);
+        const result = await window.reading.syncChooseContent(
+          item.nodeId,
+          item.versions.map(version => version.id),
+          newest.id,
+        );
+        if (
+          result.status === 'applied' ||
+          result.status === 'current' ||
+          result.status === 'empty' ||
+          result.status === 'pending'
+        )
+          done++;
+      }
+      return done;
+    });
 
-  const batchSchedule = (items: ScheduleItem[], choice: 'local' | 'incoming') => run(
-    choice === 'local' ? t('全部采用本机排程') : t('全部采用对端排程'),
-    async () => {
+  const batchSchedule = (items: ScheduleItem[], choice: 'local' | 'incoming') =>
+    run(choice === 'local' ? t('全部采用本机排程') : t('全部采用对端排程'), async () => {
       let done = 0;
       for (const item of items) {
         if (!item.selectable) continue;
@@ -204,8 +234,7 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
         done++;
       }
       return done;
-    },
-  );
+    });
 
   const renderContent = (items: ContentItem[]) => {
     contentHost.replaceChildren();
@@ -217,7 +246,9 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     openFirst.type = 'button';
     openFirst.textContent = t('处理');
     openFirst.disabled = !items.length;
-    openFirst.onclick = () => { if (items[0]) deps.openConflicts(items[0].nodeId); };
+    openFirst.onclick = () => {
+      if (items[0]) deps.openConflicts(items[0].nodeId);
+    };
     const batch = document.createElement('button');
     batch.type = 'button';
     batch.textContent = t('全部采用较新版本');
@@ -234,7 +265,8 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
       row.className = 'setting-row is-clickable';
       const label = document.createElement('span');
       const newest = newestVersion(item);
-      label.textContent = (newest.value?.title || item.nodeId) + (newest.createdAt ? ' · ' + time(newest.createdAt) : '');
+      label.textContent =
+        (newest.value?.title || item.nodeId) + (newest.createdAt ? ' · ' + time(newest.createdAt) : '');
       row.onclick = () => deps.openConflicts(item.nodeId);
       row.append(label);
       contentHost.append(row);
@@ -251,7 +283,9 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     openFirst.type = 'button';
     openFirst.textContent = t('处理');
     openFirst.disabled = !items.length;
-    openFirst.onclick = () => { if (items[0]) deps.openConflicts(items[0].nodeId); };
+    openFirst.onclick = () => {
+      if (items[0]) deps.openConflicts(items[0].nodeId);
+    };
     const applyLocal = document.createElement('button');
     applyLocal.type = 'button';
     applyLocal.textContent = t('全部采用本机排程');
@@ -273,7 +307,8 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
       row.className = 'setting-row is-clickable';
       const label = document.createElement('span');
       label.textContent = [item.nodeId, item.peer, time(item.at), item.selectable ? '' : t('记录缺少可应用的双方操作')]
-        .filter(Boolean).join(' · ');
+        .filter(Boolean)
+        .join(' · ');
       row.onclick = () => deps.openConflicts(item.nodeId);
       row.append(label);
       scheduleHost.append(row);
@@ -295,8 +330,13 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
       const row = document.createElement('div');
       row.className = 'setting-row';
       const label = document.createElement('span');
-      label.textContent = [item.title || item.nodeId, time(item.at),
-        item.choice === 'discard' ? t('已删除卡片') : t('已选版本 {0}', item.versionId.slice(0, 8))].filter(Boolean).join(' · ');
+      label.textContent = [
+        item.title || item.nodeId,
+        time(item.at),
+        item.choice === 'discard' ? t('已删除卡片') : t('已选版本 {0}', item.versionId.slice(0, 8)),
+      ]
+        .filter(Boolean)
+        .join(' · ');
       row.append(label);
       details.append(row);
     }

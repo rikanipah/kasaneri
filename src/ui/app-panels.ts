@@ -1,3 +1,4 @@
+/** 侧边目录控件、偏好设置、卡片菜单与学习视图刷新装配。 */
 import type { Anchor, BridgeRequest, FolderCounts, TreeNode } from '../core/model';
 import type { StudyRequest } from '../study/contracts';
 import type { DirectoryTree } from './tree';
@@ -142,7 +143,12 @@ export interface AppPanelsDeps {
   setDirectoryCollapsed: (next: boolean) => void;
   getDirectoryTypes: () => TreeType[];
   applyEditorFontSize: (size: number, origin?: MouseEvent) => void;
-  open: (id: string, source?: Anchor, force?: boolean, treeScroll?: 'center' | 'preserve' | 'selected') => Promise<void>;
+  open: (
+    id: string,
+    source?: Anchor,
+    force?: boolean,
+    treeScroll?: 'center' | 'preserve' | 'selected',
+  ) => Promise<void>;
   setReturnCard: (id: string | null) => void;
   openCardInfo: (id: string) => Promise<void>;
   pickDirectCard: CardMenuDeps['pickDirectCard'];
@@ -171,11 +177,14 @@ export function createAppPanels(deps: AppPanelsDeps) {
 
   function toggleDirectory() {
     if (deps.browser().visible) {
-      void deps.browser().close().then(() => {
-        deps.setDirectoryCollapsed(false);
-        applyDirectory();
-        void deps.request('settingSet', { key: 'directoryCollapsed', value: false });
-      });
+      void deps
+        .browser()
+        .close()
+        .then(() => {
+          deps.setDirectoryCollapsed(false);
+          applyDirectory();
+          void deps.request('settingSet', { key: 'directoryCollapsed', value: false });
+        });
       return;
     }
     const next = !deps.getDirectoryCollapsed();
@@ -189,7 +198,9 @@ export function createAppPanels(deps: AppPanelsDeps) {
   }
 
   async function refreshCounts() {
-    tree.setCounts(await (deps.zoneCounts ? deps.zoneCounts() : deps.request<Record<string, FolderCounts>>('folderCounts')));
+    tree.setCounts(
+      await (deps.zoneCounts ? deps.zoneCounts() : deps.request<Record<string, FolderCounts>>('folderCounts')),
+    );
     renderStudyCounts(session.study, session.answerShown);
   }
 
@@ -204,7 +215,9 @@ export function createAppPanels(deps: AppPanelsDeps) {
       }
       if (
         previous !== next.item?.id &&
-        (!workspaceEditor.current || workspaceEditor.current.note.id === previous || workspaceEditor.current.note.id === next.item?.id)
+        (!workspaceEditor.current ||
+          workspaceEditor.current.note.id === previous ||
+          workspaceEditor.current.note.id === next.item?.id)
       ) {
         await session.present();
         return;
@@ -301,7 +314,9 @@ export function createAppPanels(deps: AppPanelsDeps) {
     pickDirectCard: deps.pickDirectCard,
     recordUndo: deps.recordUndo,
     browser: {
-      get visible() { return deps.browser().visible; },
+      get visible() {
+        return deps.browser().visible;
+      },
       hasUnsavedEdit: (id, content, answer) => deps.browser().hasUnsavedEdit(id, content, answer),
       reloadEdit: id => deps.browser().reloadEdit(id),
       refresh: () => void deps.browser().refresh(),
@@ -316,7 +331,9 @@ export function createAppPanels(deps: AppPanelsDeps) {
         await deps.refreshAfterLink('memory');
       });
     },
-    relationsPanel: { openPicker: (id, kind, onPick, scope) => deps.relationsPanel.openPicker(id, kind, onPick, scope) },
+    relationsPanel: {
+      openPicker: (id, kind, onPick, scope) => deps.relationsPanel.openPicker(id, kind, onPick, scope),
+    },
     openCardInfo: deps.openCardInfo,
     openWorkspace: id => {
       if (deps.soloBrowser) {

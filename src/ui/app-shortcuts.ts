@@ -1,3 +1,4 @@
+/** 主工作区全局快捷键动作装配。 */
 import type { HighlightKey, NodeKind, TreeNode } from '../core/model';
 import type { CommandId } from '../core/settings';
 import type { Draft } from './draft';
@@ -26,14 +27,34 @@ export type AppShortcutsDeps = {
   undoLatest: () => void;
   cancelReselection: () => void;
   hideStudyMenu: () => void;
-  createExcerpt: (draft: Draft | null, section: 'question' | 'answer', kind: 'extract' | 'cloze', from: number, to: number, selected?: unknown, fromEditor?: boolean) => Promise<void>;
-  createParentAbove: (kind: 'topic' | 'cloze' | 'material', draft: Draft, section: 'question' | 'answer', from: number, to: number, fromShortcut: boolean) => Promise<void>;
+  createExcerpt: (
+    draft: Draft | null,
+    section: 'question' | 'answer',
+    kind: 'extract' | 'cloze',
+    from: number,
+    to: number,
+    selected?: unknown,
+    fromEditor?: boolean,
+  ) => Promise<void>;
+  createParentAbove: (
+    kind: 'topic' | 'cloze' | 'material',
+    draft: Draft,
+    section: 'question' | 'answer',
+    from: number,
+    to: number,
+    fromShortcut: boolean,
+  ) => Promise<void>;
   showRelatedMenu: (draft: Draft, section: 'question' | 'answer', from: number, to: number, event: MouseEvent) => void;
   toggleDirectory: () => void;
   clearTreeSelection: () => void;
   clearRelationsSelection: () => void;
   directChildParent: (draft: Draft | null, hasEditorFocus: boolean) => string | null;
-  newNode: (kind: NodeKind, parentId: string, content?: unknown, anchor?: { from: number; to: number; section: 'question' | 'answer'; revision: number }) => Promise<void>;
+  newNode: (
+    kind: NodeKind,
+    parentId: string,
+    content?: unknown,
+    anchor?: { from: number; to: number; section: 'question' | 'answer'; revision: number },
+  ) => Promise<void>;
   createTopicInDefaultFolder: (content?: unknown) => Promise<void>;
   navigateBack: () => Promise<void>;
   navigateForward: () => Promise<void>;
@@ -67,10 +88,21 @@ export function bindAppShortcuts(deps: AppShortcutsDeps): void {
       excerpt: kind => {
         const focused = deps.focusedEditor();
         const draft = deps.getCurrentDraft();
-        if (!draft) { void deps.createExcerpt(null, 'question', kind, 0, 0); return; }
+        if (!draft) {
+          void deps.createExcerpt(null, 'question', kind, 0, 0);
+          return;
+        }
         const from = focused ? focused.editor.sourcePosition(focused.editor.view.state.selection.main.from) : 0;
         const to = focused ? focused.editor.sourcePosition(focused.editor.view.state.selection.main.to) : 0;
-        void deps.createExcerpt(draft, focused ? focused.section : 'question', kind, from, to, focused?.editor.selectedDocument(), !!focused);
+        void deps.createExcerpt(
+          draft,
+          focused ? focused.section : 'question',
+          kind,
+          from,
+          to,
+          focused?.editor.selectedDocument(),
+          !!focused,
+        );
       },
       newParent: kind => {
         const draft = deps.getCurrentDraft();
@@ -89,31 +121,58 @@ export function bindAppShortcuts(deps: AppShortcutsDeps): void {
         const to = focused.editor.sourcePosition(selection.to);
         if (to <= from) return;
         if (!(focused.section === 'answer' ? draft.answer : draft.content).slice(from, to).trim()) return;
-        const position = focused.editor.view.coordsAtPos(selection.head) ?? focused.editor.view.dom.getBoundingClientRect();
-        deps.showRelatedMenu(draft, focused.section, from, to, new MouseEvent('contextmenu', { clientX: position.left, clientY: position.bottom }));
+        const position =
+          focused.editor.view.coordsAtPos(selection.head) ?? focused.editor.view.dom.getBoundingClientRect();
+        deps.showRelatedMenu(
+          draft,
+          focused.section,
+          from,
+          to,
+          new MouseEvent('contextmenu', { clientX: position.left, clientY: position.bottom }),
+        );
       },
       toggleReading: () => void deps.enqueue(() => session.toggle('reading')),
       toggleDirectory: deps.toggleDirectory,
       clearTreeSelection: () => {
         if (deps.getDirectoryCollapsed()) return;
         const popup = deps.directoryPanel.querySelector<HTMLElement>('.tree-popup:popover-open');
-        if (popup) { popup.hidePopover(); return; }
-        if (!deps.contextMenu.hidden) { deps.contextMenu.hidden = true; return; }
+        if (popup) {
+          popup.hidePopover();
+          return;
+        }
+        if (!deps.contextMenu.hidden) {
+          deps.contextMenu.hidden = true;
+          return;
+        }
         deps.clearTreeSelection();
         deps.clearRelationsSelection();
       },
-      browse: () => void window.reading.openBrowserWindow(undefined, deps.getCurrentDraft()?.note.id || null, deps.getZone() ?? undefined).catch(() => {}),
+      browse: () =>
+        void window.reading
+          .openBrowserWindow(undefined, deps.getCurrentDraft()?.note.id || null, deps.getZone() ?? undefined)
+          .catch(() => {}),
       showAnswer: () => session.revealAnswer(),
-      grade: rating => { if (session.answerShown) session.grade({ rating }); },
+      grade: rating => {
+        if (session.answerShown) session.grade({ rating });
+      },
       read: action => session.grade({ action }),
-      enroll: () => { if (session.study?.item) session.enroll(session.study.item.id); },
+      enroll: () => {
+        if (session.study?.item) session.enroll(session.study.item.id);
+      },
       blank: () => {
         const focused = deps.focusedEditor();
         const draft = deps.getCurrentDraft();
         const parentId = deps.directChildParent(draft, !!focused);
         const content = focused?.editor.selectedDocument();
         const selection = focused?.editor.view.state.selection.main;
-        if (focused && draft && parentId === draft.note.id && draft.note.kind !== 'cloze' && selection && selection.from !== selection.to) {
+        if (
+          focused &&
+          draft &&
+          parentId === draft.note.id &&
+          draft.note.kind !== 'cloze' &&
+          selection &&
+          selection.from !== selection.to
+        ) {
           void deps.newNode('topic', parentId, content, {
             from: focused.editor.sourcePosition(selection.from),
             to: focused.editor.sourcePosition(selection.to),
@@ -135,19 +194,36 @@ export function bindAppShortcuts(deps: AppShortcutsDeps): void {
         const id = deps.getCurrentDraft()?.note.id;
         if (id) void deps.enqueue(() => deps.revealInTree(id));
       },
-      editCard: () => { if (session.study?.item) void deps.enqueue(() => session.toggleEditing()); },
+      editCard: () => {
+        if (session.study?.item) void deps.enqueue(() => session.toggleEditing());
+      },
       wrap: kind => {
         const cell = deps.focusedTableCell();
-        if (cell) { document.execCommand(kind); return; }
+        if (cell) {
+          document.execCommand(kind);
+          return;
+        }
         const view = deps.focusedEditor()?.editor.view;
         if (view) ReadingEditor.toggleWrap(view, kind === 'bold' ? '**' : '*');
       },
       search: deps.showSwitcher,
-      cardTags: () => { deps.hideStudyMenu(); deps.toggleCardTags(); },
-      save: () => { deps.commitFocusedTableCell(); void deps.enqueue(deps.saveAndRefreshCounts); },
-      rename: () => { const node = deps.getSelectedNode() || deps.getCurrentDraft()?.note; if (node) deps.renameNode(node); },
+      cardTags: () => {
+        deps.hideStudyMenu();
+        deps.toggleCardTags();
+      },
+      save: () => {
+        deps.commitFocusedTableCell();
+        void deps.enqueue(deps.saveAndRefreshCounts);
+      },
+      rename: () => {
+        const node = deps.getSelectedNode() || deps.getCurrentDraft()?.note;
+        if (node) deps.renameNode(node);
+      },
       collapseAll: () => void deps.enqueue(deps.collapseAll),
-      deleteCurrentCard: () => { const draft = deps.getCurrentDraft(); if (draft) void deps.removeNode(draft.note); },
+      deleteCurrentCard: () => {
+        const draft = deps.getCurrentDraft();
+        if (draft) void deps.removeNode(draft.note);
+      },
       toggleHighlightAll: () => deps.toggleHighlightKey('all'),
       preferences: tab => void deps.openPreferences(tab),
     },

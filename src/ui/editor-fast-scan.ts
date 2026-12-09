@@ -1,3 +1,4 @@
+/** 无 AST 快速文档门控、有序区间运算与轻量语法窗口扫描。 */
 import { type EditorState, type Range as DecorationRange, type Text } from '@codemirror/state';
 import { Decoration } from '@codemirror/view';
 import { formulaMatches } from './editor-markdown';
@@ -36,7 +37,10 @@ export function hasGiantPipeTable(text: string): boolean {
     if (!isPipe && lineEnd - lineStart > 4) {
       let pipes = 0;
       for (let i = lineStart; i < lineEnd; i++) {
-        if (text.charCodeAt(i) === 124 && ++pipes >= 3) { isPipe = true; break; }
+        if (text.charCodeAt(i) === 124 && ++pipes >= 3) {
+          isPipe = true;
+          break;
+        }
       }
     }
     if (isPipe) {
@@ -88,7 +92,8 @@ export class IntervalSet {
 
   overlaps(from: number, to: number): boolean {
     const list = this.items;
-    let lo = 0, hi = list.length;
+    let lo = 0,
+      hi = list.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (list[mid][1] <= from) lo = mid + 1;
@@ -99,7 +104,8 @@ export class IntervalSet {
 
   hasExact(from: number, to: number): boolean {
     const list = this.items;
-    let lo = 0, hi = list.length;
+    let lo = 0,
+      hi = list.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (list[mid][0] < from) lo = mid + 1;
@@ -115,7 +121,8 @@ export class IntervalSet {
       list.push([from, to]);
       return;
     }
-    let lo = 0, hi = list.length;
+    let lo = 0,
+      hi = list.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (list[mid][0] < from) lo = mid + 1;
@@ -140,7 +147,11 @@ export function mergeIntervals(list: ReadonlyArray<readonly [number, number]>): 
   return out;
 }
 
-export function unhydratedGaps(hydrated: ReadonlyArray<readonly [number, number]>, from: number, to: number): Array<[number, number]> {
+export function unhydratedGaps(
+  hydrated: ReadonlyArray<readonly [number, number]>,
+  from: number,
+  to: number,
+): Array<[number, number]> {
   if (to <= from) return [];
   const gaps: Array<[number, number]> = [];
   let cursor = from;
@@ -185,13 +196,19 @@ export function expandToBlockBoundary(doc: Text, from: number, to: number): [num
   return [doc.line(startLine).from, doc.line(endLine).to];
 }
 
-export function mergeVisibleWindows(doc: Text, ranges: readonly { from: number; to: number }[], margin = 2000): Array<[number, number]> {
+export function mergeVisibleWindows(
+  doc: Text,
+  ranges: readonly { from: number; to: number }[],
+  margin = 2000,
+): Array<[number, number]> {
   if (!ranges.length) return [];
-  const expanded = ranges.map(({ from, to }) => {
-    const f = doc.lineAt(Math.max(0, from - margin)).from;
-    const t = doc.lineAt(Math.min(doc.length, to + margin)).to;
-    return [f, t] as [number, number];
-  }).sort((a, b) => a[0] - b[0]);
+  const expanded = ranges
+    .map(({ from, to }) => {
+      const f = doc.lineAt(Math.max(0, from - margin)).from;
+      const t = doc.lineAt(Math.min(doc.length, to + margin)).to;
+      return [f, t] as [number, number];
+    })
+    .sort((a, b) => a[0] - b[0]);
   const merged: Array<[number, number]> = [expanded[0]];
   for (let i = 1; i < expanded.length; i++) {
     const prev = merged[merged.length - 1];
@@ -221,9 +238,15 @@ export function scanPipeTablesInWindow(doc: Text, winFrom: number, winTo: number
   let n = startNum;
   while (n < endNum) {
     const headerLine = doc.line(n);
-    if (!headerLine.text.includes('|')) { n++; continue; }
+    if (!headerLine.text.includes('|')) {
+      n++;
+      continue;
+    }
     const sepLine = doc.line(n + 1);
-    if (!sepLine.text.includes('-') || !tableSeparatorRe.test(sepLine.text)) { n++; continue; }
+    if (!sepLine.text.includes('-') || !tableSeparatorRe.test(sepLine.text)) {
+      n++;
+      continue;
+    }
     let lastNum = n + 1;
     while (lastNum < doc.lines) {
       const next = doc.line(lastNum + 1);
@@ -279,13 +302,15 @@ export function appendFastViewportMarkdown(
     }
     if (text.includes('`')) {
       for (const m of text.matchAll(/`[^`\n]+`/g)) {
-        const cFrom = line.from + m.index!, cTo = cFrom + m[0].length;
+        const cFrom = line.from + m.index!,
+          cTo = cFrom + m[0].length;
         if (!replaced.overlaps(cFrom, cTo)) result.push(Decoration.mark({ class: 'md-inline-code' }).range(cFrom, cTo));
       }
     }
     if (text.includes('==')) {
       for (const m of text.matchAll(/==[^=\n]+==/g)) {
-        const mFrom = line.from + m.index!, mTo = mFrom + m[0].length;
+        const mFrom = line.from + m.index!,
+          mTo = mFrom + m[0].length;
         if (!replaced.overlaps(mFrom, mTo)) result.push(Decoration.mark({ class: 'md-highlight' }).range(mFrom, mTo));
       }
     }

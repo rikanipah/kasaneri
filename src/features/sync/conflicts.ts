@@ -1,3 +1,4 @@
+/** 渲染设置冲突列表并提交逐项选择。 */
 import { getLocale, t } from '../../core/i18n';
 import { preferenceHint } from '../../ui/preference-kit';
 import type { SettingsConflict } from '../../settings/sync';
@@ -6,7 +7,6 @@ import type { SyncPanelState } from './panel-state';
 import { errorText } from '../../core/errors';
 
 export type ConflictListDeps = {
-
   section: (name: string) => HTMLElement;
   state: SyncPanelState;
   resolve: (key: SettingsConflict['key'], choice: 'local' | 'remote') => Promise<void>;
@@ -32,7 +32,9 @@ export function createConflictList(deps: ConflictListDeps): ConflictList {
       return;
     }
     const fragment = document.createDocumentFragment();
-    fragment.append(preferenceHint(t('以下全局默认设置在两端同时被改成了不同值，请选择保留哪一端（选择后会同步给对端）：')));
+    fragment.append(
+      preferenceHint(t('以下全局默认设置在两端同时被改成了不同值，请选择保留哪一端（选择后会同步给对端）：')),
+    );
     for (const item of items) {
       const row = document.createElement('div');
       row.className = 'sync-setting-conflict';
@@ -49,11 +51,13 @@ export function createConflictList(deps: ConflictListDeps): ConflictList {
       values.className = 'sync-setting-conflict-values';
       const localLine = document.createElement('div');
       localLine.className = 'sync-setting-conflict-side';
-      const localTime = item.local.updatedAt > 1 ? '（' + new Date(item.local.updatedAt).toLocaleString(getLocale()) + '）' : '';
+      const localTime =
+        item.local.updatedAt > 1 ? '（' + new Date(item.local.updatedAt).toLocaleString(getLocale()) + '）' : '';
       localLine.textContent = t('本机：{0}{1}', formatSyncedSettingValue(item.local.value), localTime);
       const remoteLine = document.createElement('div');
       remoteLine.className = 'sync-setting-conflict-side';
-      const remoteTime = item.remote.updatedAt > 1 ? '（' + new Date(item.remote.updatedAt).toLocaleString(getLocale()) + '）' : '';
+      const remoteTime =
+        item.remote.updatedAt > 1 ? '（' + new Date(item.remote.updatedAt).toLocaleString(getLocale()) + '）' : '';
       remoteLine.textContent = t('对端：{0}{1}', formatSyncedSettingValue(item.remote.value), remoteTime);
       values.append(localLine, remoteLine);
       const actions = document.createElement('div');

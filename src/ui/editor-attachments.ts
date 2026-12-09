@@ -3,6 +3,10 @@ import type { EditorView } from '@codemirror/view';
 import type { Asset } from '../core/model';
 import type { AttachmentObject } from '../core/attachment-document';
 
+/**
+ * 编辑器的附件状态：正文里的附件占位（`AttachmentObject[]`）与附件信息的读取缓存。
+ * 从 ui/editor.ts 拆出来，供内嵌渲染（widget）和编辑器本体共用，避免两边互相 import。
+ */
 
 const assets = new Map<string, Promise<Asset>>();
 
@@ -16,7 +20,14 @@ export function startAutomaticPlayback(media: HTMLMediaElement): void {
   if (!visible() || autoplayStarted.has(media)) return;
   autoplayStarted.add(media);
   void media.play().catch(() => {
-    if (visible()) media.addEventListener('canplay', () => { if (visible()) void media.play().catch(() => {}); }, { once: true });
+    if (visible())
+      media.addEventListener(
+        'canplay',
+        () => {
+          if (visible()) void media.play().catch(() => {});
+        },
+        { once: true },
+      );
   });
 }
 
@@ -41,7 +52,7 @@ export const attachmentField = StateField.define<AttachmentObject[]>({
     return replacement?.value ?? mapAttachments(objects, tr.changes);
   },
   toJSON: objects => objects,
-  fromJSON: value => Array.isArray(value) ? value : [],
+  fromJSON: value => (Array.isArray(value) ? value : []),
 });
 
 export function assetInfo(id: string): Promise<Asset> {

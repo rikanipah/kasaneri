@@ -10,7 +10,14 @@ const builtins = new Set([...builtinModules, ...builtinModules.map(name => 'node
 
 function resolveLocal(specifier, importer) {
   const candidate = resolve(dirname(importer), specifier);
-  for (const path of [candidate, candidate.replace(/\.js$/, '.ts'), candidate + '.ts', candidate + '.js', join(candidate, 'index.ts'), join(candidate, 'index.js')]) {
+  for (const path of [
+    candidate,
+    candidate.replace(/\.js$/, '.ts'),
+    candidate + '.ts',
+    candidate + '.js',
+    join(candidate, 'index.ts'),
+    join(candidate, 'index.js'),
+  ]) {
     if (statSync(path, { throwIfNoEntry: false })?.isFile()) return path;
   }
   throw Error('Cannot resolve ' + specifier + ' from ' + importer);
@@ -34,7 +41,8 @@ export async function bundle(entry, output, platform) {
   const files = new Map();
   function inside(root, path) {
     const fromRoot = relative(root, path);
-    if (!isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + sep)) return fromRoot.split(sep).join('/');
+    if (!isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + sep))
+      return fromRoot.split(sep).join('/');
   }
   function modulePath(path) {
     const dependency = inside(dependencies, path);
@@ -53,37 +61,50 @@ export async function bundle(entry, output, platform) {
     write: false,
     target: platform === 'browser' ? 'chrome130' : 'node22',
     legalComments: 'eof',
-    plugins: [{
-      name: 'host-file-access',
-      setup(builder) {
-        builder.onResolve({ filter: /.*/ }, args => {
-          if (builtins.has(args.path) || args.path === 'electron' || args.path === 'sharp' || args.path === 'node:sqlite') {
-            return { path: args.path, external: true };
-          }
-          const parent = files.get(args.importer) || input;
-          const path = args.path.startsWith('.') ? resolveLocal(args.path, parent) : resolvePackage(args.path, parent);
-          const name = modulePath(path);
-          files.set(name, path);
-          return { path: name, namespace: 'host' };
-        });
-        builder.onLoad({ filter: /.*/, namespace: 'host' }, args => {
-          const path = files.get(args.path);
-          const extension = extname(path);
-          const loader = extension === '.json' ? 'json' : extension === '.ts' ? 'ts' : extension === '.md' ? 'text' : 'js';
-          return { contents: readFileSync(path, 'utf8'), loader };
-        });
+    plugins: [
+      {
+        name: 'host-file-access',
+        setup(builder) {
+          builder.onResolve({ filter: /.*/ }, args => {
+            if (
+              builtins.has(args.path) ||
+              args.path === 'electron' ||
+              args.path === 'sharp' ||
+              args.path === 'node:sqlite'
+            ) {
+              return { path: args.path, external: true };
+            }
+            const parent = files.get(args.importer) || input;
+            const path = args.path.startsWith('.')
+              ? resolveLocal(args.path, parent)
+              : resolvePackage(args.path, parent);
+            const name = modulePath(path);
+            files.set(name, path);
+            return { path: name, namespace: 'host' };
+          });
+          builder.onLoad({ filter: /.*/, namespace: 'host' }, args => {
+            const path = files.get(args.path);
+            const extension = extname(path);
+            const loader =
+              extension === '.json' ? 'json' : extension === '.ts' ? 'ts' : extension === '.md' ? 'text' : 'js';
+            return { contents: readFileSync(path, 'utf8'), loader };
+          });
+        },
       },
-    }],
+    ],
   });
   writeFileSync(output, result.outputFiles[0].contents);
 }
 
 await Promise.all([
-  bundle('src/data/worker.ts', 'dist/worker.cjs', 'node'),
+  bundle('src/worker/worker.ts', 'dist/worker.cjs', 'node'),
   bundle('src/app/main.ts', 'dist/main.cjs', 'node'),
   bundle('src/app/preload.ts', 'dist/preload.cjs', 'node'),
   bundle('src/app/onboarding-preload.ts', 'dist/onboarding-preload.cjs', 'node'),
   bundle('src/ui/app.ts', 'dist/renderer.js', 'browser'),
+  ...(statSync('tests/storage-api.ts', { throwIfNoEntry: false })?.isFile()
+    ? [bundle('tests/storage-api.ts', 'dist/storage-test.cjs', 'node')]
+    : []),
 ]);
 
 copyTree('src/ui/index.html', 'dist/index.html');
@@ -91,7 +112,9 @@ copyTree('src/ui/onboarding.html', 'dist/onboarding.html');
 function bundleCss(entry, output) {
   const dir = dirname(resolve(entry));
   const raw = readFileSync(entry, 'utf8');
-  const merged = raw.replace(/^@import\s+['"](\.[^'"]+)['"]\s*;\s*$/gm, (_m, rel) => readFileSync(resolve(dir, rel), 'utf8'));
+  const merged = raw.replace(/^@import\s+['"](\.[^'"]+)['"]\s*;\s*$/gm, (_m, rel) =>
+    readFileSync(resolve(dir, rel), 'utf8'),
+  );
   writeFileSync(output, merged);
 }
 bundleCss('src/ui/styles.css', 'dist/styles.css');

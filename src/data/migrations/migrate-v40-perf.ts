@@ -1,3 +1,4 @@
+/** 执行现行性能物化表、覆盖索引、触发器与全文检索索引迁移。 */
 import type { Repository } from '../database';
 import { extractNodeAssetIds } from '../repositories/asset-repo';
 
@@ -20,8 +21,9 @@ const REVIEW_LOG_METRIC_ASSIGN = `
     ELSE 0 END`;
 
 export function migratePerformanceLayer(repository: Repository, version: number): void {
-  if (version < 40) repository.transaction(() => {
-    repository.db.exec(`
+  if (version < 40)
+    repository.transaction(() => {
+      repository.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_nodes_tree_light
         ON nodes(parent_id,position,id,folder_id,kind,priority,source_id,title)
         WHERE deleted_at IS NULL;
@@ -34,11 +36,19 @@ export function migratePerformanceLayer(repository: Repository, version: number)
       CREATE INDEX IF NOT EXISTS idx_reading_state_counts
         ON reading_state(node_id,enabled,due_at,buried_until);
     `);
-    const revCols = new Set(repository.query('PRAGMA table_info(review_log)').all().map(row => String(row.name)));
-    if (!revCols.has('before_stage')) repository.db.exec('ALTER TABLE review_log ADD COLUMN before_stage INTEGER NOT NULL DEFAULT 0');
-    if (!revCols.has('last_interval')) repository.db.exec('ALTER TABLE review_log ADD COLUMN last_interval REAL NOT NULL DEFAULT 0');
-    if (!revCols.has('duration_ms')) repository.db.exec('ALTER TABLE review_log ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0');
-    repository.db.exec(`
+      const revCols = new Set(
+        repository
+          .query('PRAGMA table_info(review_log)')
+          .all()
+          .map(row => String(row.name)),
+      );
+      if (!revCols.has('before_stage'))
+        repository.db.exec('ALTER TABLE review_log ADD COLUMN before_stage INTEGER NOT NULL DEFAULT 0');
+      if (!revCols.has('last_interval'))
+        repository.db.exec('ALTER TABLE review_log ADD COLUMN last_interval REAL NOT NULL DEFAULT 0');
+      if (!revCols.has('duration_ms'))
+        repository.db.exec('ALTER TABLE review_log ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0');
+      repository.db.exec(`
       UPDATE review_log SET ${REVIEW_LOG_METRIC_ASSIGN};
       DROP TRIGGER IF EXISTS review_log_metrics_insert;
       CREATE TRIGGER review_log_metrics_insert AFTER INSERT ON review_log BEGIN
@@ -58,15 +68,28 @@ export function migratePerformanceLayer(repository: Repository, version: number)
       CREATE INDEX IF NOT EXISTS idx_node_assets_asset ON node_assets(asset_id);
       CREATE INDEX IF NOT EXISTS idx_assets_size_name ON assets(size DESC,filename);
     `);
-    const insNodeAsset = repository.query('INSERT OR IGNORE INTO node_assets(node_id,asset_id) VALUES(?,?)');
-    for (const row of repository.query(`SELECT id,content,answer,content_objects,answer_objects FROM nodes
-      WHERE content LIKE '%[[asset:%' OR answer LIKE '%[[asset:%' OR content_objects<>'[]' OR answer_objects<>'[]'`).iterate() as Iterable<{ id: string; content: string; answer: string; content_objects: string; answer_objects: string }>) {
-      for (const assetId of extractNodeAssetIds(String(row.content || ''), String(row.answer || ''), String(row.content_objects || '[]'), String(row.answer_objects || '[]'))) {
-        insNodeAsset.run(String(row.id), assetId);
+      const insNodeAsset = repository.query('INSERT OR IGNORE INTO node_assets(node_id,asset_id) VALUES(?,?)');
+      for (const row of repository
+        .query(`SELECT id,content,answer,content_objects,answer_objects FROM nodes
+      WHERE content LIKE '%[[asset:%' OR answer LIKE '%[[asset:%' OR content_objects<>'[]' OR answer_objects<>'[]'`)
+        .iterate() as Iterable<{
+        id: string;
+        content: string;
+        answer: string;
+        content_objects: string;
+        answer_objects: string;
+      }>) {
+        for (const assetId of extractNodeAssetIds(
+          String(row.content || ''),
+          String(row.answer || ''),
+          String(row.content_objects || '[]'),
+          String(row.answer_objects || '[]'),
+        )) {
+          insNodeAsset.run(String(row.id), assetId);
+        }
       }
-    }
-    if (repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get()) {
-      repository.db.exec(`
+      if (repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get()) {
+        repository.db.exec(`
         DROP TRIGGER IF EXISTS nodes_substrings_update;
         CREATE TRIGGER nodes_substrings_update AFTER UPDATE OF title,content,answer ON nodes
         WHEN old.title IS NOT new.title OR old.content IS NOT new.content OR old.answer IS NOT new.answer BEGIN
@@ -74,21 +97,35 @@ export function migratePerformanceLayer(repository: Repository, version: number)
           INSERT INTO nodes_substrings(rowid,title,content,answer,id) VALUES(new.rowid,new.title,new.content,new.answer,new.id);
         END;
       `);
-    }
-    repository.db.exec('PRAGMA user_version=40;');
-  });
+      }
+      repository.db.exec('PRAGMA user_version=40;');
+    });
 
-  if (version < 41) repository.transaction(() => {
-    const rcCols = new Set(repository.query('PRAGMA table_info(review_cards)').all().map(row => String(row.name)));
-    if (!rcCols.has('folder_id')) repository.db.exec('ALTER TABLE review_cards ADD COLUMN folder_id TEXT');
-    if (!rcCols.has('node_alive_cloze')) repository.db.exec('ALTER TABLE review_cards ADD COLUMN node_alive_cloze INTEGER NOT NULL DEFAULT 0');
-    if (!rcCols.has('eligible')) repository.db.exec('ALTER TABLE review_cards ADD COLUMN eligible INTEGER NOT NULL DEFAULT 0');
+  if (version < 41)
+    repository.transaction(() => {
+      const rcCols = new Set(
+        repository
+          .query('PRAGMA table_info(review_cards)')
+          .all()
+          .map(row => String(row.name)),
+      );
+      if (!rcCols.has('folder_id')) repository.db.exec('ALTER TABLE review_cards ADD COLUMN folder_id TEXT');
+      if (!rcCols.has('node_alive_cloze'))
+        repository.db.exec('ALTER TABLE review_cards ADD COLUMN node_alive_cloze INTEGER NOT NULL DEFAULT 0');
+      if (!rcCols.has('eligible'))
+        repository.db.exec('ALTER TABLE review_cards ADD COLUMN eligible INTEGER NOT NULL DEFAULT 0');
 
-    const rsCols = new Set(repository.query('PRAGMA table_info(reading_state)').all().map(row => String(row.name)));
-    if (!rsCols.has('folder_id')) repository.db.exec('ALTER TABLE reading_state ADD COLUMN folder_id TEXT');
-    if (!rsCols.has('eligible')) repository.db.exec('ALTER TABLE reading_state ADD COLUMN eligible INTEGER NOT NULL DEFAULT 0');
+      const rsCols = new Set(
+        repository
+          .query('PRAGMA table_info(reading_state)')
+          .all()
+          .map(row => String(row.name)),
+      );
+      if (!rsCols.has('folder_id')) repository.db.exec('ALTER TABLE reading_state ADD COLUMN folder_id TEXT');
+      if (!rsCols.has('eligible'))
+        repository.db.exec('ALTER TABLE reading_state ADD COLUMN eligible INTEGER NOT NULL DEFAULT 0');
 
-    repository.db.exec(`
+      repository.db.exec(`
       CREATE TABLE IF NOT EXISTS review_deck_totals(
         review_deck_id TEXT PRIMARY KEY,
         total INTEGER NOT NULL DEFAULT 0
@@ -426,10 +463,11 @@ export function migratePerformanceLayer(repository: Repository, version: number)
 
       PRAGMA user_version=41;
     `);
-  });
+    });
 
-  if (version < 42) repository.transaction(() => {
-    repository.db.exec(`
+  if (version < 42)
+    repository.transaction(() => {
+      repository.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_nodes_source_anchor_cover
         ON nodes(source_id,kind,id,anchor)
         WHERE deleted_at IS NULL AND anchor IS NOT NULL;
@@ -437,14 +475,20 @@ export function migratePerformanceLayer(repository: Repository, version: number)
         ON node_tags(tag,node_id);
       PRAGMA user_version=42;
     `);
-  });
+    });
 
-  const metaColumns = new Set(repository.query('PRAGMA table_info(settings_meta)').all().map(row => String(row.name)));
+  const metaColumns = new Set(
+    repository
+      .query('PRAGMA table_info(settings_meta)')
+      .all()
+      .map(row => String(row.name)),
+  );
   if (metaColumns.size > 0 && !metaColumns.has('ancestors'))
     repository.db.exec("ALTER TABLE settings_meta ADD COLUMN ancestors TEXT NOT NULL DEFAULT '[]'");
 
-  if (!repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get()) repository.transaction(() => {
-    repository.db.exec(`
+  if (!repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get())
+    repository.transaction(() => {
+      repository.db.exec(`
       CREATE TABLE IF NOT EXISTS fts_unindexed(node_id TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE VIRTUAL TABLE nodes_substrings USING fts5(title,content,answer,id,content='nodes',content_rowid='rowid',tokenize='trigram');
       CREATE TRIGGER nodes_substrings_insert_fast AFTER INSERT ON nodes
@@ -475,12 +519,13 @@ export function migratePerformanceLayer(repository: Repository, version: number)
         WHERE length(COALESCE(content,''))+length(COALESCE(answer,''))<=1000000;
       INSERT OR IGNORE INTO fts_unindexed(node_id)
         SELECT id FROM nodes WHERE length(COALESCE(content,''))+length(COALESCE(answer,''))>1000000;`);
-  });
+    });
 
-  if (repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").get()) repository.transaction(() => {
-    repository.db.exec(`DROP TRIGGER IF EXISTS nodes_fts_insert;
+  if (repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").get())
+    repository.transaction(() => {
+      repository.db.exec(`DROP TRIGGER IF EXISTS nodes_fts_insert;
       DROP TRIGGER IF EXISTS nodes_fts_update;
       DROP TRIGGER IF EXISTS nodes_fts_delete;
       DROP TABLE IF EXISTS nodes_fts;`);
-  });
+    });
 }

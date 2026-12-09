@@ -1,8 +1,9 @@
 import { t } from '../core/i18n';
-import {projectDocument,type AttachmentDocument} from '../core/attachment-document';
+import { projectDocument, type AttachmentDocument } from '../core/attachment-document';
 import type { Anchor, Material, StudySnapshot, TreeNode } from '../core/model';
 import type { UndoEntry } from './undo-stack';
 
+/** 新建/重命名卡片这一层要调的界面动作。 */
 export type NodeActionsDeps = {
   ask: (heading: string, initial: string, description?: string) => Promise<string | null>;
   request: <T = any>(action: string, payload?: unknown) => Promise<T>;
@@ -16,7 +17,7 @@ export type NodeActionsDeps = {
     reveal(id: string): Promise<void>;
     update(node: TreeNode): void;
   };
-  browser: { visible: boolean; close(): Promise<void>; refresh(): void; showCreated(id:string):Promise<void> };
+  browser: { visible: boolean; close(): Promise<void>; refresh(): void; showCreated(id: string): Promise<void> };
   session: { study: StudySnapshot | null; present(): Promise<void>; applyPresentation(): void };
   currentCardId: () => string | null;
   currentNote: () => Material | null;
@@ -31,8 +32,11 @@ export type NodeActionsDeps = {
   setActiveFolder: (id: string | null) => void;
 };
 
-async function safeParentId(deps: NodeActionsDeps, id: string | null | undefined, kind: 'folder' | 'topic' | 'material' | 'cloze'): Promise<string | null> {
-
+async function safeParentId(
+  deps: NodeActionsDeps,
+  id: string | null | undefined,
+  kind: 'folder' | 'topic' | 'material' | 'cloze',
+): Promise<string | null> {
   if (!id) return kind === 'folder' ? null : 'folder:unfiled';
   const parent = await deps.request<Material | null>('get', { id }).catch(() => null);
   if (parent && (kind !== 'folder' || parent.kind === 'folder')) return parent.id;
@@ -43,11 +47,10 @@ export async function newNode(
   deps: NodeActionsDeps,
   kind: 'folder' | 'topic' | 'material' | 'cloze',
   parentId: string | null,
-  content?: string|AttachmentDocument,
+  content?: string | AttachmentDocument,
   anchor?: { from: number; to: number; section: 'question' | 'answer'; revision: number },
-  { wrapId,stayInBrowser }: { jump?: boolean; wrapId?: string; stayInBrowser?:boolean } = {},
+  { wrapId, stayInBrowser }: { jump?: boolean; wrapId?: string; stayInBrowser?: boolean } = {},
 ): Promise<void> {
-
   const title = kind === 'folder' ? await deps.ask(t('新建文件夹'), '') : '';
   if (kind === 'folder' && !title) return;
   if (kind !== 'folder' && deps.browser.visible && !stayInBrowser) await deps.browser.close();
@@ -57,25 +60,37 @@ export async function newNode(
     const target = await safeParentId(deps, parentId, kind);
 
     const useAnchor = anchor && target === parentId;
-    const body=typeof content==='object'?{content:projectDocument(content),documents:{content,answer:{text:'',objects:[]}}}:{content};
-    const { node } = await deps.request<{ node: Material }>('create', { parentId: target, kind, ...body, ...(title ? { title } : {}), ...(useAnchor ? anchor : {}), wrapId });
-    if(wrapId){
-      deps.recordUndo({run:async applied=>{
-        await deps.save();
-        await deps.request('restoreMove',{id:wrapId,parentId:target,expectedParentId:node.id});
-        await deps.request('undoCreation',{id:node.id});
-        applied();
-        deps.forgetDraft(node.id);
-        await deps.tree.refresh([target,wrapId]);
-        await deps.open(wrapId,undefined,true);
-        await deps.refreshCounts();
-      }});
-    }else recordCreation(deps, node);
+    const body =
+      typeof content === 'object'
+        ? { content: projectDocument(content), documents: { content, answer: { text: '', objects: [] } } }
+        : { content };
+    const { node } = await deps.request<{ node: Material }>('create', {
+      parentId: target,
+      kind,
+      ...body,
+      ...(title ? { title } : {}),
+      ...(useAnchor ? anchor : {}),
+      wrapId,
+    });
+    if (wrapId) {
+      deps.recordUndo({
+        run: async applied => {
+          await deps.save();
+          await deps.request('restoreMove', { id: wrapId, parentId: target, expectedParentId: node.id });
+          await deps.request('undoCreation', { id: node.id });
+          applied();
+          deps.forgetDraft(node.id);
+          await deps.tree.refresh([target, wrapId]);
+          await deps.open(wrapId, undefined, true);
+          await deps.refreshCounts();
+        },
+      });
+    } else recordCreation(deps, node);
     await deps.tree.refresh([target], parentId && parentId !== 'folder:unfiled' ? parentId : undefined);
     if (kind === 'folder') {
       deps.setActiveFolder(node.id);
       await deps.tree.reveal(node.id);
-    } else if(stayInBrowser&&deps.browser.visible){
+    } else if (stayInBrowser && deps.browser.visible) {
       await deps.browser.showCreated(node.id);
     } else {
       await deps.open(node.id);
@@ -86,12 +101,15 @@ export async function newNode(
   });
 }
 
-export async function createTopicInDefaultFolder(deps: NodeActionsDeps, content?: string|AttachmentDocument): Promise<void> {
+export async function createTopicInDefaultFolder(
+  deps: NodeActionsDeps,
+  content?: string | AttachmentDocument,
+): Promise<void> {
   let parentId: string | null = null;
   try {
     const saved = await deps.request<{ folderId?: string } | null>('settingGet', { key: 'defaultTopicFolder' });
     parentId = saved?.folderId || null;
-  } catch {  }
+  } catch {}
   if (parentId) {
     const folder = await deps.request<TreeNode | null>('get', { id: parentId });
     if (folder?.kind !== 'folder') parentId = null;
@@ -116,12 +134,14 @@ export function saveName(deps: NodeActionsDeps, node: TreeNode, title: string): 
       if (deps.browser.visible) void deps.browser.refresh();
     };
     await deps.request('rename', { id: node.id, title });
-    deps.recordUndo({ run: async applied => {
-      await deps.save();
-      await deps.request('rename', { id: node.id, title: previousTitle });
-      applied();
-      await refreshTitle(previousTitle);
-    }});
+    deps.recordUndo({
+      run: async applied => {
+        await deps.save();
+        await deps.request('rename', { id: node.id, title: previousTitle });
+        applied();
+        await refreshTitle(previousTitle);
+      },
+    });
     await refreshTitle(title);
   });
 }
@@ -130,7 +150,9 @@ export function recordCreation(deps: NodeActionsDeps, node: TreeNode): void {
   deps.recordUndo({
     run: async applied => {
       await deps.save();
-      const result = await deps.request<{ parentId: string | null; anchor: Anchor | null }>('undoCreation', { id: node.id });
+      const result = await deps.request<{ parentId: string | null; anchor: Anchor | null }>('undoCreation', {
+        id: node.id,
+      });
       applied();
       deps.forgetDraft(node.id);
       const wasOpen = deps.currentCardId() === node.id;

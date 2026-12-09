@@ -1,3 +1,4 @@
+/** 直接导入 Anki 压缩包（.apkg/.colpkg）或本地配置目录至复习区。 */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,11 +12,18 @@ import { recordMemoryEvent } from '../sync/memory-ops';
 import type { Repository } from './database';
 import { importAsset } from './import-vault';
 import {
-  htmlToMarkdown, isAnkiDefaultDeck, maybeDecompressZstd, parseMediaIndex,
-  readAnkiCollectionMeta, readZipEntries, renderClozeSide, renderTemplate, titleFromText,
+  htmlToMarkdown,
+  isAnkiDefaultDeck,
+  maybeDecompressZstd,
+  parseMediaIndex,
+  readAnkiCollectionMeta,
+  readZipEntries,
+  renderClozeSide,
+  renderTemplate,
+  titleFromText,
 } from './import-anki-archive';
 
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 
 export interface AnkiPackageImportReport {
   sourceKey: string;
@@ -42,7 +50,7 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
       const entries = readZipEntries(realSource);
       const dbEntry = entries.get('collection.anki21b')
         ? maybeDecompressZstd(entries.get('collection.anki21b')!)
-        : entries.get('collection.anki21') ?? entries.get('collection.anki2');
+        : (entries.get('collection.anki21') ?? entries.get('collection.anki2'));
       if (!dbEntry) throw Error(t('Anki 压缩包中找不到 collection.anki2 / anki21 数据库。'));
       sqlitePath = join(tempRoot, 'collection.anki2');
       writeFileSync(sqlitePath, dbEntry);
@@ -71,7 +79,9 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
       mediaResolver = (name: string) => {
         if (!hasMediaDir) return null;
         let decoded = name;
-        try { decoded = decodeURIComponent(name); } catch {}
+        try {
+          decoded = decodeURIComponent(name);
+        } catch {}
         const candidate = resolve(realMediaDir, decoded);
         const rel = relative(realMediaDir, candidate);
         if (isAbsolute(rel) || rel === '..' || rel.startsWith('..\\') || rel.startsWith('../')) return null;
@@ -85,10 +95,18 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
       const sourceKey = `anki-pkg:${meta.crt}:${createHash('sha256').update(sourceLabel).digest('hex').slice(0, 12)}`;
       const notesRows = ankiDb.prepare('SELECT id, mid, tags, flds FROM notes').all() as Row[];
       const notesById = new Map(notesRows.map(n => [String(n.id), n]));
-      const cardsRows = ankiDb.prepare('SELECT id, nid, did, odid, ord, mod, type, queue, due, odue, ivl, factor, reps, lapses, left, data FROM cards ORDER BY id').all() as Row[];
-      const hasRevlog = Boolean(ankiDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='revlog'").get());
+      const cardsRows = ankiDb
+        .prepare(
+          'SELECT id, nid, did, odid, ord, mod, type, queue, due, odue, ivl, factor, reps, lapses, left, data FROM cards ORDER BY id',
+        )
+        .all() as Row[];
+      const hasRevlog = Boolean(
+        ankiDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='revlog'").get(),
+      );
       const revRows = hasRevlog
-        ? ankiDb.prepare('SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog ORDER BY id').all() as Row[]
+        ? (ankiDb
+            .prepare('SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog ORDER BY id')
+            .all() as Row[])
         : [];
 
       const lastReview = new Map<string, number>();
@@ -102,7 +120,13 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
       const dayStart = Math.floor(now / 86400000) * 86400000;
       const todayOffset = Math.max(0, Math.floor((now / 1000 - meta.crt) / 86400));
       const report: AnkiPackageImportReport = {
-        sourceKey, cards: 0, skippedCards: 0, decks: 0, history: 0, media: 0, missingMedia: [],
+        sourceKey,
+        cards: 0,
+        skippedCards: 0,
+        decks: 0,
+        history: 0,
+        media: 0,
+        missingMedia: [],
       };
 
       const mediaCache = new Map<string, string>();
@@ -124,22 +148,28 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
 
       repository.transaction(() => {
         const defaultFolderId = repository.ensureDefaultFolder();
-        repository.query('INSERT OR IGNORE INTO anki_sources(source_key,imported_at,details) VALUES(?,?,?)')
+        repository
+          .query('INSERT OR IGNORE INTO anki_sources(source_key,imported_at,details) VALUES(?,?,?)')
           .run(sourceKey, now, JSON.stringify({ report }));
         const existing = new Map(
-          repository.query('SELECT external_id, node_id FROM external_links WHERE system=?').all(sourceKey)
+          repository
+            .query('SELECT external_id, node_id FROM external_links WHERE system=?')
+            .all(sourceKey)
             .map(row => [String(row.external_id), String(row.node_id)]),
         );
         const deckNameToId = new Map<string, string>();
         const ankiDeckToReviewDeck = new Map<string, string>();
         const sourceTag = createHash('sha256').update(sourceKey).digest('hex').slice(0, 8);
-        const orderedDecks = meta.decks.slice().sort(
-          (a, b) => a.name.split('::').length - b.name.split('::').length || a.name.localeCompare(b.name),
-        );
+        const orderedDecks = meta.decks
+          .slice()
+          .sort((a, b) => a.name.split('::').length - b.name.split('::').length || a.name.localeCompare(b.name));
         let deckPos = Number(repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM review_decks').get()!.p) + 1;
 
         const ensureDeckPath = (fullName: string, ankiId?: string, confId = '1', desiredRetention?: number): string => {
-          const parts = fullName.split('::').map(p => p.trim()).filter(Boolean);
+          const parts = fullName
+            .split('::')
+            .map(p => p.trim())
+            .filter(Boolean);
           if (!parts.length || (parts.length === 1 && isAnkiDefaultDeck(ankiId || '', parts[0]!))) {
             return DEFAULT_REVIEW_DECK_ID;
           }
@@ -148,16 +178,19 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
           for (let i = 0; i < parts.length; i += 1) {
             const segment = parts[i]!;
             builtPath = builtPath ? `${builtPath}::${segment}` : segment;
-            if (i === 0 && isAnkiDefaultDeck(parts.length === 1 ? (ankiId || '') : '', segment)) {
+            if (i === 0 && isAnkiDefaultDeck(parts.length === 1 ? ankiId || '' : '', segment)) {
               parentReviewId = DEFAULT_REVIEW_DECK_ID;
               deckNameToId.set(builtPath, DEFAULT_REVIEW_DECK_ID);
               continue;
             }
             const known = deckNameToId.get(builtPath);
-            if (known) { parentReviewId = known; continue; }
-            const existingRow = repository.query(
-              'SELECT id FROM review_decks WHERE parent_id IS ? AND title=? AND deleted_at IS NULL LIMIT 1',
-            ).get(parentReviewId, segment) as { id?: string } | undefined;
+            if (known) {
+              parentReviewId = known;
+              continue;
+            }
+            const existingRow = repository
+              .query('SELECT id FROM review_decks WHERE parent_id IS ? AND title=? AND deleted_at IS NULL LIMIT 1')
+              .get(parentReviewId, segment) as { id?: string } | undefined;
             if (existingRow?.id) {
               parentReviewId = String(existingRow.id);
               deckNameToId.set(builtPath, parentReviewId);
@@ -165,29 +198,46 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
             }
             const reviewId = `review-deck:anki:${sourceTag}:${createHash('sha256').update(builtPath).digest('hex').slice(0, 12)}`;
             const pos = deckPos++;
-            repository.query(
-              'INSERT OR IGNORE INTO review_decks(id,parent_id,title,position,created_at,updated_at) VALUES(?,?,?,?,?,?)',
-            ).run(reviewId, parentReviewId, segment, pos, now, now);
-            recordMemoryEvent(repository, {
-              scope: 'review_deck', a: reviewId, b: '__container__', state: 'on',
-              payload: { title: segment, parentId: parentReviewId, position: pos },
-            }, now);
+            repository
+              .query(
+                'INSERT OR IGNORE INTO review_decks(id,parent_id,title,position,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+              )
+              .run(reviewId, parentReviewId, segment, pos, now, now);
+            recordMemoryEvent(
+              repository,
+              {
+                scope: 'review_deck',
+                a: reviewId,
+                b: '__container__',
+                state: 'on',
+                payload: { title: segment, parentId: parentReviewId, position: pos },
+              },
+              now,
+            );
             const cfg = meta.deckConfigs.get(confId) || meta.deckConfigs.get('1');
             if (cfg && i === parts.length - 1) {
-              const learning = Array.isArray(cfg.new?.delays) ? cfg.new.delays : [];
-              const relearning = Array.isArray(cfg.lapse?.delays) ? cfg.lapse.delays : [];
+              const newCfg = cfg.new as { delays?: number[] } | undefined;
+              const lapseCfg = cfg.lapse as
+                | { delays?: number[]; leechFails?: number; leechAction?: number }
+                | undefined;
+              const revCfg = cfg.rev as { maxIvl?: number } | undefined;
+              const fsrs6 = Array.isArray(cfg.fsrsParams6) ? (cfg.fsrsParams6 as number[]) : undefined;
+              const fsrs5 = Array.isArray(cfg.fsrsParams5) ? (cfg.fsrsParams5 as number[]) : undefined;
+              const learning = Array.isArray(newCfg?.delays) ? newCfg.delays : [];
+              const relearning = Array.isArray(lapseCfg?.delays) ? lapseCfg.delays : [];
               const effective = normalizeReviewOverrides({
                 desiredRetention: Number(Number(desiredRetention ?? cfg.desiredRetention ?? 0.9).toFixed(4)),
-                maximumInterval: Number(cfg.rev?.maxIvl) || 36500,
+                maximumInterval: Number(revCfg?.maxIvl) || 36500,
                 enableShortTerm: false,
-                leechThreshold: cfg.lapse?.leechFails ?? 8,
-                leechAction: cfg.lapse?.leechAction === 1 ? 'tag' : 'suspend',
+                leechThreshold: lapseCfg?.leechFails ?? 8,
+                leechAction: lapseCfg?.leechAction === 1 ? 'tag' : 'suspend',
                 fsrsVersion: 'FSRS-6',
-                fsrsWeights: cfg.fsrsParams6?.length ? cfg.fsrsParams6 : cfg.fsrsParams5 || [],
+                fsrsWeights: fsrs6?.length ? fsrs6 : fsrs5 || [],
                 learningSteps: learning.map((m: number) => `${m}m`),
                 relearningSteps: relearning.map((m: number) => `${m}m`),
               });
-              repository.query('INSERT OR REPLACE INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)')
+              repository
+                .query('INSERT OR REPLACE INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)')
                 .run(reviewId, JSON.stringify(effective), now);
             }
             deckNameToId.set(builtPath, reviewId);
@@ -204,10 +254,18 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
           ankiDeckToReviewDeck.set(deck.id, mapped);
         }
 
-        let nodePos = Number(repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM nodes WHERE folder_id=?').get(defaultFolderId)!.p) + 1;
-        const insertNode = repository.query(`INSERT INTO nodes(id,parent_id,source_id,kind,title,content,answer,anchor,position,metadata,created_at,updated_at,folder_id,priority,study_ready,push_ready)
+        let nodePos =
+          Number(
+            repository
+              .query('SELECT COALESCE(MAX(position), 0) AS p FROM nodes WHERE folder_id=?')
+              .get(defaultFolderId)!.p,
+          ) + 1;
+        const insertNode =
+          repository.query(`INSERT INTO nodes(id,parent_id,source_id,kind,title,content,answer,anchor,position,metadata,created_at,updated_at,folder_id,priority,study_ready,push_ready)
           VALUES(?,?,NULL,'cloze',?,?,?,NULL,?,?,?,?,?,NULL,?,0)`);
-        const insertLink = repository.query('INSERT OR IGNORE INTO external_links(node_id,system,external_id,details) VALUES(?,?,?,?)');
+        const insertLink = repository.query(
+          'INSERT OR IGNORE INTO external_links(node_id,system,external_id,details) VALUES(?,?,?,?)',
+        );
         const insertTag = repository.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)');
         const cardIdMap = new Map<string, string>();
 
@@ -219,11 +277,13 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
             report.skippedCards += 1;
             const note = repository.getNode(existingNodeId);
             if (note && note.kind !== 'folder') {
-              const repair = (text: string) => text.replace(/\[缺失附件：([^\]\r\n]+)\]/g, (marker, name: string) => {
-                const rep = registerMedia(name);
-                return rep.startsWith('![[asset:') ? rep : marker;
-              });
-              const content = repair(note.content), answer = repair(note.answer);
+              const repair = (text: string) =>
+                text.replace(/\[缺失附件：([^\]\r\n]+)\]/g, (marker, name: string) => {
+                  const rep = registerMedia(name);
+                  return rep.startsWith('![[asset:') ? rep : marker;
+                });
+              const content = repair(note.content),
+                answer = repair(note.answer);
               if (content !== note.content || answer !== note.answer) {
                 repository.save({ id: existingNodeId, revision: note.revision, content, answer });
               }
@@ -240,7 +300,8 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
             model.fields.forEach((fname, idx) => fieldMap.set(fname, rawFields[idx] ?? ''));
           }
 
-          let rawQ = '', rawA = '';
+          let rawQ = '',
+            rawA = '';
           const ord = Number(c.ord || 0);
           if (model?.isCloze) {
             const base = rawFields[0] || '';
@@ -260,7 +321,10 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
           const content = htmlToMarkdown(rawQ, registerMedia);
           let answer = htmlToMarkdown(rawA, registerMedia);
           if (answer.startsWith(content) && answer.length > content.length) {
-            const trimmed = answer.slice(content.length).replace(/^[\s\-—]+/, '').trim();
+            const trimmed = answer
+              .slice(content.length)
+              .replace(/^[\s\-—]+/, '')
+              .trim();
             if (trimmed) answer = trimmed;
           }
 
@@ -271,33 +335,49 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
           const updatedIso = new Date(Number(c.mod) > 1e8 ? Number(c.mod) * 1000 : now).toISOString();
           const studyReady = content.trim() && answer.trim() ? 1 : 0;
 
+          // 方案 A：待办区统一归入「默认」文件夹且不开启待办推送，避免污染待办树
           insertNode.run(
-            nodeId, defaultFolderId, title, content, answer, nodePos++,
+            nodeId,
+            defaultFolderId,
+            title,
+            content,
+            answer,
+            nodePos++,
             JSON.stringify({ anki: { sourceKey, cardId: cid, noteId: String(c.nid), ord } }),
-            createdIso, updatedIso, defaultFolderId, studyReady,
+            createdIso,
+            updatedIso,
+            defaultFolderId,
+            studyReady,
           );
 
           const deckKey = String(c.odid || c.did);
           const reviewDeckId = ankiDeckToReviewDeck.get(deckKey) ?? DEFAULT_REVIEW_DECK_ID;
           const stage = Math.max(0, Math.min(3, Number(c.type || 0)));
           const dueNum = Number(c.odid ? c.odue : c.due);
-          const dueAt = stage === 0
-            ? now
-            : stage === 2 || Number(c.queue) === 3 || dueNum < 1_000_000_000
-              ? dayStart + (dueNum - todayOffset) * 86400000
-              : dueNum * 1000;
+          const dueAt =
+            stage === 0
+              ? now
+              : stage === 2 || Number(c.queue) === 3 || dueNum < 1_000_000_000
+                ? dayStart + (dueNum - todayOffset) * 86400000
+                : dueNum * 1000;
 
           let cdata: Row = {};
-          try { cdata = JSON.parse(String(c.data || '{}')); } catch {}
+          try {
+            cdata = JSON.parse(String(c.data || '{}'));
+          } catch {}
           const ivl = Math.max(0, Number(c.ivl || 0));
           const factor = Number(c.factor || 2500);
           const stability = Number(cdata.s) > 0 ? Number(cdata.s) : stage === 0 ? 0 : Math.max(1, ivl || 1);
-          const difficulty = Number(cdata.d) > 0
-            ? Number(cdata.d)
-            : stage === 0 ? 0 : Math.max(1, Math.min(10, Number((11 - (factor - 1300) / 200).toFixed(2))));
-          const lastAt = stage === 0
-            ? null
-            : Number(cdata.lrt) * 1000 || lastReview.get(cid) || Math.min(now, dueAt - ivl * 86400000);
+          const difficulty =
+            Number(cdata.d) > 0
+              ? Number(cdata.d)
+              : stage === 0
+                ? 0
+                : Math.max(1, Math.min(10, Number((11 - (factor - 1300) / 200).toFixed(2))));
+          const lastAt =
+            stage === 0
+              ? null
+              : Number(cdata.lrt) * 1000 || lastReview.get(cid) || Math.min(now, dueAt - ivl * 86400000);
 
           const state = {
             cardId: nodeId,
@@ -313,19 +393,31 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
             learningStep: 0,
           };
 
-          repository.query(
-            `INSERT INTO review_cards(node_id,algorithm,algorithm_version,state,due_at,enabled,revision,updated_at,stage,review_deck_id)
+          repository
+            .query(
+              `INSERT INTO review_cards(node_id,algorithm,algorithm_version,state,due_at,enabled,revision,updated_at,stage,review_deck_id)
              VALUES(?,'fsrs','ts-fsrs/6.0.0:FSRS-6',?,?,?,0,?,?,?)`,
-          ).run(nodeId, JSON.stringify(state), dueAt, Number(c.queue) === -1 ? 0 : 1, now, stage, reviewDeckId);
+            )
+            .run(nodeId, JSON.stringify(state), dueAt, Number(c.queue) === -1 ? 0 : 1, now, stage, reviewDeckId);
 
           if (reviewDeckId !== DEFAULT_REVIEW_DECK_ID) {
-            recordMemoryEvent(repository, {
-              scope: 'review_deck_card', a: nodeId, b: '__membership__', state: 'on',
-              payload: { containerId: reviewDeckId },
-            }, now);
+            recordMemoryEvent(
+              repository,
+              {
+                scope: 'review_deck_card',
+                a: nodeId,
+                b: '__membership__',
+                state: 'on',
+                payload: { containerId: reviewDeckId },
+              },
+              now,
+            );
           }
 
-          repository.query('INSERT OR IGNORE INTO reading_state(node_id,due_at,enabled) VALUES(?,?,0)').run(nodeId, now);
+          // 待办推送默认关闭（enabled = 0）
+          repository
+            .query('INSERT OR IGNORE INTO reading_state(node_id,due_at,enabled) VALUES(?,?,0)')
+            .run(nodeId, now);
 
           for (const tag of splitTags(String(noteRow.tags || ''))) {
             insertTag.run(nodeId, tag);
@@ -347,13 +439,25 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
           rawLog.run(sourceKey, String(r.id), cid, nodeId, Number(r.id), JSON.stringify(r));
           if (nodeId && Number(r.ease) >= 1 && Number(r.ease) <= 4) {
             const eventId = `anki:${createHash('sha256').update(`${sourceKey}:${r.id}`).digest('hex')}`;
-            if (insertLog.run(eventId, nodeId, Number(r.id), Number(r.ease), 'anki:historical', 'null', 'null', JSON.stringify({ sourceKey, anki: r })).changes) {
+            if (
+              insertLog.run(
+                eventId,
+                nodeId,
+                Number(r.id),
+                Number(r.ease),
+                'anki:historical',
+                'null',
+                'null',
+                JSON.stringify({ sourceKey, anki: r }),
+              ).changes
+            ) {
               report.history += 1;
             }
           }
         }
 
-        repository.query('UPDATE anki_sources SET imported_at=?,details=? WHERE source_key=?')
+        repository
+          .query('UPDATE anki_sources SET imported_at=?,details=? WHERE source_key=?')
           .run(now, JSON.stringify({ report }), sourceKey);
         repository.setSetting('studySeededV3', true);
       });
@@ -371,7 +475,9 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
           const registered = repository.query('SELECT 1 FROM assets WHERE relative_path=?');
           for (const rel of copiedFiles) {
             if (registered.get(rel)) continue;
-            try { rmSync(join(repository.dataDir, 'assets', rel), { force: true }); } catch {}
+            try {
+              rmSync(join(repository.dataDir, 'assets', rel), { force: true });
+            } catch {}
           }
         });
       } catch {}
@@ -381,4 +487,3 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
     rmSync(tempRoot, { recursive: true, force: true });
   }
 }
-

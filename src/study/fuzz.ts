@@ -1,10 +1,16 @@
+/**
+ * 复习间隔随机抖动（fuzz）纯函数计算模块。
+ * 对齐 Anki main 的 states/fuzz.rs；这里不碰仓储、不碰状态，只有数字进数字出。
+ */
 
 export function fuzzDelta(interval: number): number {
   if (!(interval >= 2.5)) return 0;
-  return 1
-    + 0.15 * Math.max(0, Math.min(interval, 7) - 2.5)
-    + 0.10 * Math.max(0, Math.min(interval, 20) - 7)
-    + 0.05 * Math.max(0, interval - 20);
+  return (
+    1 +
+    0.15 * Math.max(0, Math.min(interval, 7) - 2.5) +
+    0.1 * Math.max(0, Math.min(interval, 20) - 7) +
+    0.05 * Math.max(0, interval - 20)
+  );
 }
 
 export function fuzzBounds(interval: number): [number, number] {
@@ -32,7 +38,10 @@ export function minimumReviewFuzzInterval(interval: number, previous: number, ma
 
 export function stableRandom(seed: string): number {
   let hash = 2166136261;
-  for (let i = 0; i < seed.length; i++) { hash ^= seed.charCodeAt(i); hash = Math.imul(hash, 16777619) >>> 0; }
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
   let a = (hash + 1831565813) >>> 0;
   let t = Math.imul(a ^ (a >>> 15), a | 1);
   t ^= t + Math.imul(t ^ (t >>> 7), t | 61);

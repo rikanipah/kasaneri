@@ -1,3 +1,4 @@
+/** 模态输入与删除确认对话框控制器。 */
 import { t } from '../core/i18n';
 
 export type AskFn = (
@@ -35,14 +36,20 @@ export function createAskDialog(getElement: <T extends HTMLElement = HTMLElement
       input.focus();
       input.select();
     }
-    return new Promise(resolve => prompt.addEventListener('close', () => {
-      const accepted = prompt.returnValue === 'accept';
-      const value = accepted ? (description ? 'confirmed' : input.value.trim() || null) : null;
-      if (accepted && options?.onDontAsk && dontAsk.checked) {
-        void options.onDontAsk().finally(() => resolve(value));
-      } else {
-        resolve(value);
-      }
-    }, { once: true }));
+    return new Promise(resolve =>
+      prompt.addEventListener(
+        'close',
+        () => {
+          const accepted = prompt.returnValue === 'accept';
+          const value = accepted ? (description ? 'confirmed' : input.value.trim() || null) : null;
+          if (accepted && options?.onDontAsk && dontAsk.checked) {
+            void options.onDontAsk().finally(() => resolve(value));
+          } else {
+            resolve(value);
+          }
+        },
+        { once: true },
+      ),
+    );
   };
 }

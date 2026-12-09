@@ -1,4 +1,5 @@
-import type {Locale} from '../../core/i18n';
+/** 定义新资料库使用引导的初始内容。 */
+import type { Locale } from '../../core/i18n';
 import incrementalReadingZh from './zh-CN/01-incremental-reading.md';
 import reviewZh from './zh-CN/02-review.md';
 import readingZh from './zh-CN/03-reading.md';
@@ -21,32 +22,32 @@ export interface OnboardingTopic {
 export const ONBOARDING_TOPICS: OnboardingTopic[] = [
   {
     id: 'incremental-reading',
-    title: {'zh-CN': '渐进阅读', en: 'Incremental Reading'},
-    content: {'zh-CN': incrementalReadingZh, en: incrementalReadingEn},
+    title: { 'zh-CN': '渐进阅读', en: 'Incremental Reading' },
+    content: { 'zh-CN': incrementalReadingZh, en: incrementalReadingEn },
   },
   {
     id: 'review',
-    title: {'zh-CN': '关于复习', en: 'Reviewing Test Cards'},
-    content: {'zh-CN': reviewZh, en: reviewEn},
+    title: { 'zh-CN': '关于复习', en: 'Reviewing Test Cards' },
+    content: { 'zh-CN': reviewZh, en: reviewEn },
   },
   {
     id: 'reading',
-    title: {'zh-CN': '关于待办', en: 'Working Through To-do'},
-    content: {'zh-CN': readingZh, en: readingEn},
+    title: { 'zh-CN': '关于待办', en: 'Working Through To-do' },
+    content: { 'zh-CN': readingZh, en: readingEn },
   },
   {
     id: 'directory-tree',
-    title: {'zh-CN': '待办树', en: 'Directory Tree'},
-    content: {'zh-CN': directoryTreeZh, en: directoryTreeEn},
+    title: { 'zh-CN': '待办树', en: 'Directory Tree' },
+    content: { 'zh-CN': directoryTreeZh, en: directoryTreeEn },
   },
   {
     id: 'memory-tree',
-    title: {'zh-CN': '关于关联树', en: 'Relationship Tree and Prerequisites'},
-    content: {'zh-CN': memoryTreeZh, en: memoryTreeEn},
+    title: { 'zh-CN': '关于关联树', en: 'Relationship Tree and Prerequisites' },
+    content: { 'zh-CN': memoryTreeZh, en: memoryTreeEn },
   },
   {
     id: 'markdown',
-    title: {'zh-CN': 'markdown示例', en: 'Markdown Examples'},
-    content: {'zh-CN': markdownZh, en: markdownEn},
+    title: { 'zh-CN': 'markdown示例', en: 'Markdown Examples' },
+    content: { 'zh-CN': markdownZh, en: markdownEn },
   },
 ];

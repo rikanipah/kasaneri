@@ -1,18 +1,18 @@
-import {createHash} from 'node:crypto';
-import {createReadStream} from 'node:fs';
-import {readFile, readdir, writeFile} from 'node:fs/promises';
-import {join, resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const manifestName = 'SHA256SUMS.txt';
 
 async function listFiles(directory, prefix = '') {
   const files = [];
-  for (const entry of await readdir(directory, {withFileTypes: true})) {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
     const relativePath = prefix + entry.name;
     if (relativePath === manifestName) continue;
     if (entry.isDirectory()) {
-      files.push(...await listFiles(join(directory, entry.name), relativePath + '/'));
+      files.push(...(await listFiles(join(directory, entry.name), relativePath + '/')));
     } else if (entry.isFile()) {
       files.push(relativePath);
     } else {
@@ -48,7 +48,7 @@ async function verifyWindowsChecksums(directory) {
   const files = await listFiles(directory);
   for (const relativePath of files) {
     if (!expected.has(relativePath)) throw Error(`发布包有额外文件：${relativePath}`);
-    if (await fileHash(join(directory, relativePath)) !== expected.get(relativePath)) {
+    if ((await fileHash(join(directory, relativePath))) !== expected.get(relativePath)) {
       throw Error(`校验不符：${relativePath}`);
     }
     expected.delete(relativePath);

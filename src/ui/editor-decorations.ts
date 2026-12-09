@@ -1,27 +1,61 @@
-import { countColumn, StateEffect, type EditorState, type Range as DecorationRange, type StateField, type Transaction } from '@codemirror/state';
+/** 构建编辑器实时预览装饰集：块级区间水合状态场 + 视口级行内插件。 */
+import {
+  countColumn,
+  StateEffect,
+  type EditorState,
+  type Range as DecorationRange,
+  type StateField,
+  type Transaction,
+} from '@codemirror/state';
 import { Decoration, type DecorationSet } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
 import { attachmentCharacter, type AttachmentObject } from '../core/attachment-document';
 import type { Anchor, HighlightVisibility } from '../core/model';
-import { externalUrl, TaskCheckbox, CodeBlockCopy, RichWidget, lastIndentGuideColumn, type AttachmentTarget } from './editor-widgets';
+import {
+  externalUrl,
+  TaskCheckbox,
+  CodeBlockCopy,
+  RichWidget,
+  lastIndentGuideColumn,
+  type AttachmentTarget,
+} from './editor-widgets';
 import { formulaMatches } from './editor-markdown';
 import { headingFoldControl } from './editor-headings';
 import { foldedCallouts, hiddenCalloutBody, quoteCallouts, QuoteCalloutMarker } from './editor-quotes';
 import { attachmentField } from './editor-attachments';
 import {
-  alignBlockWindowEnd, appendFastViewportMarkdown, expandToBlockBoundary, getDocScanCache,
-  hasGiantPipeTable, IntervalSet, isInsideFenceFast, LARGE_DOC_FAST_THRESHOLD, mergeIntervals,
-  mergeVisibleWindows, scanPipeTablesInWindow, shouldUseFastSyntaxMode, unhydratedGaps,
+  alignBlockWindowEnd,
+  appendFastViewportMarkdown,
+  expandToBlockBoundary,
+  getDocScanCache,
+  hasGiantPipeTable,
+  IntervalSet,
+  isInsideFenceFast,
+  LARGE_DOC_FAST_THRESHOLD,
+  mergeIntervals,
+  mergeVisibleWindows,
+  scanPipeTablesInWindow,
+  shouldUseFastSyntaxMode,
+  unhydratedGaps,
   type DocScanCache,
 } from './editor-fast-scan';
 import {
-  appendViewportAnchorHighlights, buildMathHighlight, collectPlacedAnchors, type PlacedAnchor,
+  appendViewportAnchorHighlights,
+  buildMathHighlight,
+  collectPlacedAnchors,
+  type PlacedAnchor,
 } from './editor-anchor-decorations';
 
 export {
-  collectPlacedAnchors, getDocScanCache, hasGiantPipeTable, LARGE_DOC_FAST_THRESHOLD,
-  mergeIntervals, shouldUseFastSyntaxMode, unhydratedGaps,
-  type DocScanCache, type PlacedAnchor,
+  collectPlacedAnchors,
+  getDocScanCache,
+  hasGiantPipeTable,
+  LARGE_DOC_FAST_THRESHOLD,
+  mergeIntervals,
+  shouldUseFastSyntaxMode,
+  unhydratedGaps,
+  type DocScanCache,
+  type PlacedAnchor,
 };
 
 export const BLOCK_HYDRATE_THRESHOLD = 64_000;
@@ -72,7 +106,8 @@ function makeEditHelpers(input: EditorDecorationInput) {
     }
     return false;
   };
-  const inCode = (position: number) => tree ? within(position, /Code|HTMLBlock/) : isInsideFenceFast(state.doc, position);
+  const inCode = (position: number) =>
+    tree ? within(position, /Code|HTMLBlock/) : isInsideFenceFast(state.doc, position);
   return { tree, fastMode, editing, escapedFormula, head, inside, touches, within, inCode };
 }
 
@@ -80,17 +115,29 @@ function pushMathSourceTokens(result: DecorationRange<Decoration>[], formulaStar
   result.push(Decoration.mark({ class: 'math-source' }).range(formulaStart, formulaStart + value.length));
   for (const token of value.matchAll(/\\[A-Za-z]+|\\[()[\]]|\$\$?|[{}]|\d+(?:\.\d+)?/g)) {
     const tokenText = token[0];
-    const className = /^\\[A-Za-z]/.test(tokenText) ? 'math-command'
-      : /^\d/.test(tokenText) ? 'math-number'
-      : /[{}]/.test(tokenText) ? 'math-brace'
-      : 'md-syntax-marker';
-    result.push(Decoration.mark({ class: className }).range(formulaStart + token.index!, formulaStart + token.index! + tokenText.length));
+    const className = /^\\[A-Za-z]/.test(tokenText)
+      ? 'math-command'
+      : /^\d/.test(tokenText)
+        ? 'math-number'
+        : /[{}]/.test(tokenText)
+          ? 'math-brace'
+          : 'md-syntax-marker';
+    result.push(
+      Decoration.mark({ class: className }).range(
+        formulaStart + token.index!,
+        formulaStart + token.index! + tokenText.length,
+      ),
+    );
   }
 }
 
 const blockMathPattern = /\\\[[\s\S]+?\\\]|(?<!\\)\$\$[\s\S]+?\$\$/g;
 
-export function collectBlockRanges(input: EditorDecorationInput, winFrom: number, winTo: number): DecorationRange<Decoration>[] {
+export function collectBlockRanges(
+  input: EditorDecorationInput,
+  winFrom: number,
+  winTo: number,
+): DecorationRange<Decoration>[] {
   const { state, mode, audioAutoplay, onNavigate, onImageContext } = input;
   const objects = state.field(attachmentField);
   const sourceMode = mode === 'source';
@@ -101,10 +148,16 @@ export function collectBlockRanges(input: EditorDecorationInput, winFrom: number
   const slice = state.doc.sliceString(winFrom, winTo);
 
   const addBlockRich = (
-    from: number, to: number, type: RichWidget['type'], value: string,
-    showSource = false, object?: AttachmentObject, quotePrefix?: RegExp,
+    from: number,
+    to: number,
+    type: RichWidget['type'],
+    value: string,
+    showSource = false,
+    object?: AttachmentObject,
+    quotePrefix?: RegExp,
   ) => {
-    const relFrom = Math.max(0, from - winFrom), relTo = Math.min(slice.length, to - winFrom);
+    const relFrom = Math.max(0, from - winFrom),
+      relTo = Math.min(slice.length, to - winFrom);
     const localSeg = slice.slice(relFrom, relTo);
     const idx = type === 'math' ? localSeg.indexOf(value) : 0;
     const formulaStart = type === 'math' ? from + (idx >= 0 ? idx : 0) : from;
@@ -113,20 +166,39 @@ export function collectBlockRanges(input: EditorDecorationInput, winFrom: number
     if (type === 'math') {
       const fence = value.startsWith('$$') || value.startsWith('\\') ? 2 : 1;
       let formula = value.slice(fence, -fence);
-      if (quotePrefix) formula = formula.split('\n').map((line, index) => index ? line.replace(quotePrefix, '') : line).join('\n');
+      if (quotePrefix)
+        formula = formula
+          .split('\n')
+          .map((line, index) => (index ? line.replace(quotePrefix, '') : line))
+          .join('\n');
       math = {
-        from: formulaStart, leadOffset: formulaStart - from, block: true, formula,
-        quoted: !!quotePrefix, editing: showSource, strong: false,
+        from: formulaStart,
+        leadOffset: formulaStart - from,
+        block: true,
+        formula,
+        quoted: !!quotePrefix,
+        editing: showSource,
+        strong: false,
         indent: !quotePrefix ? countColumn(state.doc.sliceString(from, formulaStart), state.tabSize) : 0,
       };
     }
     if (showSource && math) {
       pushMathSourceTokens(result, formulaStart, value);
     }
-    const highlight = math && !showSource ? buildMathHighlight(placed, formulaStart, formulaStart + value.length) : undefined;
+    const highlight =
+      math && !showSource ? buildMathHighlight(placed, formulaStart, formulaStart + value.length) : undefined;
     const widget = new RichWidget(
-      type, value, onNavigate, !!audioAutoplay, onImageContext, object,
-      type === 'media' && state.readOnly, math, highlight, type === 'markdown' ? from : undefined, !state.readOnly,
+      type,
+      value,
+      onNavigate,
+      !!audioAutoplay,
+      onImageContext,
+      object,
+      type === 'media' && state.readOnly,
+      math,
+      highlight,
+      type === 'markdown' ? from : undefined,
+      !state.readOnly,
     );
     if (showSource) {
       replaced.add(from, to);
@@ -174,12 +246,23 @@ export function collectBlockRanges(input: EditorDecorationInput, winFrom: number
         from: winFrom,
         to: winTo,
         enter: node => {
-          if (node.name === 'Table' && node.from >= winFrom && node.to <= winTo && !replaced.overlaps(node.from, node.to)) {
+          if (
+            node.name === 'Table' &&
+            node.from >= winFrom &&
+            node.to <= winTo &&
+            !replaced.overlaps(node.from, node.to)
+          ) {
             const lineFrom = state.doc.lineAt(node.from).from;
             const quoteDepth = (state.doc.sliceString(lineFrom, node.from).match(/>/g) ?? []).length;
             const markdown = state.doc.sliceString(node.from, node.to);
             const quotePrefix = new RegExp('^(?:[ \\t]*>[ \\t]?){' + quoteDepth + '}', 'gm');
-            addBlockRich(node.from, node.to, 'markdown', quoteDepth ? markdown.replace(quotePrefix, '') : markdown, false);
+            addBlockRich(
+              node.from,
+              node.to,
+              'markdown',
+              quoteDepth ? markdown.replace(quotePrefix, '') : markdown,
+              false,
+            );
             return false;
           }
         },
@@ -207,7 +290,13 @@ export function collectBlockRanges(input: EditorDecorationInput, winFrom: number
       if (/^[ \t]*(?:>[ \t]*)+$/.test(leading) && within(from, /^Blockquote$/)) {
         const depth = leading.match(/>/g)!.length;
         const prefix = new RegExp('^(?:[ \\t]*>[ \\t]?){' + depth + '}');
-        if (raw.split('\n').slice(1).every(line => prefix.test(line))) quotePrefix = prefix;
+        if (
+          raw
+            .split('\n')
+            .slice(1)
+            .every(line => prefix.test(line))
+        )
+          quotePrefix = prefix;
       }
       const startsBlock = !leading.trim() || !!quotePrefix;
       const isBlock = startsBlock || raw.startsWith('$$') || raw.includes('\n');
@@ -262,7 +351,9 @@ export function updateBlockDecorationState(
   }
   let decos = old.decos;
   let hydrated = tr.docChanged
-    ? mergeIntervals(old.hydrated.map(([a, b]) => [tr.changes.mapPos(a, -1), tr.changes.mapPos(b, 1)] as [number, number]))
+    ? mergeIntervals(
+        old.hydrated.map(([a, b]) => [tr.changes.mapPos(a, -1), tr.changes.mapPos(b, 1)] as [number, number]),
+      )
     : old.hydrated;
 
   for (const effect of tr.effects) {
@@ -288,7 +379,8 @@ export function updateBlockDecorationState(
     return { decos: buildBlockDecorations(input), hydrated: totalLen > 0 ? [[0, totalLen]] : [], totalLen };
   }
   if (tr.docChanged) {
-    let dirtyFrom = totalLen, dirtyTo = 0;
+    let dirtyFrom = totalLen,
+      dirtyTo = 0;
     tr.changes.iterChangedRanges((_fA, _tA, fB, tB) => {
       if (fB < dirtyFrom) dirtyFrom = fB;
       if (tB > dirtyTo) dirtyTo = tB;
@@ -325,7 +417,10 @@ export function updateBlockDecorations(
       const lStart = state.doc.lineAt(Math.max(0, selFrom)).from;
       const lEnd = state.doc.lineAt(Math.min(state.doc.length, selTo)).to;
       let hit = false;
-      old.between(lStart, lEnd, () => { hit = true; return false; });
+      old.between(lStart, lEnd, () => {
+        hit = true;
+        return false;
+      });
       if (hit) return true;
       const seg = state.doc.sliceString(lStart, lEnd);
       return seg.includes('$$') || seg.includes('\\[') || seg.includes('[!');
@@ -335,13 +430,15 @@ export function updateBlockDecorations(
     }
     const [aFrom, aTo] = expandToBlockBoundary(state.doc, prevSel.from, prevSel.to);
     const [bFrom, bTo] = expandToBlockBoundary(state.doc, nextSel.from, nextSel.to);
-    const winFrom = Math.min(aFrom, bFrom), winTo = Math.max(aTo, bTo);
+    const winFrom = Math.min(aFrom, bFrom),
+      winTo = Math.max(aTo, bTo);
     if (winTo - winFrom > 120_000) return buildBlockDecorations(input);
     const local = collectBlockRanges(input, winFrom, winTo);
     return old.update({ filter: (f, t) => !(f < winTo && t > winFrom), add: local, sort: true });
   }
 
-  let dirtyFrom = state.doc.length, dirtyTo = 0;
+  let dirtyFrom = state.doc.length,
+    dirtyTo = 0;
   tr.changes.iterChangedRanges((_fA, _tA, fB, tB) => {
     if (fB < dirtyFrom) dirtyFrom = fB;
     if (tB > dirtyTo) dirtyTo = tB;
@@ -387,8 +484,12 @@ export function buildViewportDecorations(
     });
 
     const addInlineRich = (
-      from: number, to: number, type: RichWidget['type'], value: string,
-      showSource = false, object?: AttachmentObject,
+      from: number,
+      to: number,
+      type: RichWidget['type'],
+      value: string,
+      showSource = false,
+      object?: AttachmentObject,
     ) => {
       if (replaced.overlaps(from, to) || (type !== 'media' && (sourceMode || inCode(from)))) return;
       let math: RichWidget['math'];
@@ -396,8 +497,14 @@ export function buildViewportDecorations(
         const fence = value.startsWith('$$') || value.startsWith('\\') ? 2 : 1;
         const formula = value.slice(fence, -fence);
         math = {
-          from, leadOffset: 0, block: false, formula, quoted: false, editing: showSource,
-          strong: within(from, /^StrongEmphasis$/), indent: 0,
+          from,
+          leadOffset: 0,
+          block: false,
+          formula,
+          quoted: false,
+          editing: showSource,
+          strong: within(from, /^StrongEmphasis$/),
+          indent: 0,
         };
       }
       if (showSource) {
@@ -407,8 +514,17 @@ export function buildViewportDecorations(
       }
       const highlight = math ? buildMathHighlight(placed, from, to) : undefined;
       const widget = new RichWidget(
-        type, value, onNavigate, !!audioAutoplay, onImageContext, object,
-        type === 'media' && state.readOnly, math, highlight, undefined, !state.readOnly,
+        type,
+        value,
+        onNavigate,
+        !!audioAutoplay,
+        onImageContext,
+        object,
+        type === 'media' && state.readOnly,
+        math,
+        highlight,
+        undefined,
+        !state.readOnly,
       );
       result.push(Decoration.replace({ widget }).range(from, to));
       replaced.add(from, to);
@@ -443,31 +559,58 @@ export function buildViewportDecorations(
           const headingMatch = /^(?:ATXHeading|SetextHeading)([1-6])$/.exec(node.name);
           if (headingMatch && !replaced.overlaps(node.from, node.to)) {
             const line = state.doc.lineAt(node.from);
-            const selected = state.selection.ranges.some(range => !range.empty && range.from < line.to && range.to > line.from);
-            const control = sourceMode ? null : headingFoldControl(state, { from: node.from, to: node.to, level: Number(headingMatch[1]), label: '' });
-            const classes = 'md-heading-line md-heading-line-' + headingMatch[1] + (selected ? ' md-heading-selected' : '')
-              + (control?.folded ? ' md-heading-folded' : '');
+            const selected = state.selection.ranges.some(
+              range => !range.empty && range.from < line.to && range.to > line.from,
+            );
+            const control = sourceMode
+              ? null
+              : headingFoldControl(state, { from: node.from, to: node.to, level: Number(headingMatch[1]), label: '' });
+            const classes =
+              'md-heading-line md-heading-line-' +
+              headingMatch[1] +
+              (selected ? ' md-heading-selected' : '') +
+              (control?.folded ? ' md-heading-folded' : '');
             result.push(Decoration.line({ class: classes }).range(line.from));
             if (control) result.push(Decoration.widget({ widget: control, side: -1 }).range(line.from));
           }
           if (sourceMode) return;
-          if (node.name === 'Escape' && !replaced.overlaps(node.from, node.to) && state.doc.sliceString(node.from, node.from + 1) === '\\') {
+          if (
+            node.name === 'Escape' &&
+            !replaced.overlaps(node.from, node.to) &&
+            state.doc.sliceString(node.from, node.from + 1) === '\\'
+          ) {
             const show = inside(node.from, node.to, true) || touches(node.from, node.to);
-            result.push((show ? Decoration.mark({ class: 'md-syntax-marker' }) : hiddenMarkdownMarker).range(node.from, node.from + 1));
+            result.push(
+              (show ? Decoration.mark({ class: 'md-syntax-marker' }) : hiddenMarkdownMarker).range(
+                node.from,
+                node.from + 1,
+              ),
+            );
           }
-          if (node.name === 'HorizontalRule' && !inside(node.from, node.to, true) && !selectedMarker(node.from, node.to) && !replaced.overlaps(node.from, node.to)) {
-            result.push(Decoration.line({ class: 'md-rule' }).range(state.doc.lineAt(node.from).from), Decoration.replace({}).range(node.from, node.to));
+          if (
+            node.name === 'HorizontalRule' &&
+            !inside(node.from, node.to, true) &&
+            !selectedMarker(node.from, node.to) &&
+            !replaced.overlaps(node.from, node.to)
+          ) {
+            result.push(
+              Decoration.line({ class: 'md-rule' }).range(state.doc.lineAt(node.from).from),
+              Decoration.replace({}).range(node.from, node.to),
+            );
             return false;
           }
           if (node.name === 'Blockquote') {
-            const first = state.doc.lineAt(Math.max(node.from, winFrom)), last = state.doc.lineAt(Math.min(node.to, winTo));
-            for (let line = first.number; line <= last.number; line++) quoteDepths.set(line, (quoteDepths.get(line) ?? 0) + 1);
+            const first = state.doc.lineAt(Math.max(node.from, winFrom)),
+              last = state.doc.lineAt(Math.min(node.to, winTo));
+            for (let line = first.number; line <= last.number; line++)
+              quoteDepths.set(line, (quoteDepths.get(line) ?? 0) + 1);
           }
           if (node.name === 'FencedCode') {
             const block = node.node;
             const [opening, closing] = block.getChildren('CodeMark');
             if (!opening) return false;
-            const first = state.doc.lineAt(opening.from), last = state.doc.lineAt(block.to);
+            const first = state.doc.lineAt(opening.from),
+              last = state.doc.lineAt(block.to);
             const visFirst = Math.max(first.number, state.doc.lineAt(winFrom).number);
             const visLast = Math.min(last.number, state.doc.lineAt(winTo).number);
             for (let number = visFirst; number <= visLast; number++) {
@@ -475,12 +618,17 @@ export function buildViewportDecorations(
             }
             if (first.from >= winFrom && first.from <= winTo) result.push(firstCodeLine.range(first.from));
             if (last.from >= winFrom && last.from <= winTo) result.push(lastCodeLine.range(last.from));
-            const active = inside(first.from, last.to, true) || selectedMarker(opening.from, first.to) ||
+            const active =
+              inside(first.from, last.to, true) ||
+              selectedMarker(opening.from, first.to) ||
               (!!closing && selectedMarker(closing.from, last.to));
             if (!active) {
               if (opening.from >= winFrom && first.to <= winTo) {
                 result.push(hiddenCodeFence.range(opening.from, first.to));
-                const code = block.getChildren('CodeText').map(part => state.doc.sliceString(part.from, part.to)).join('');
+                const code = block
+                  .getChildren('CodeText')
+                  .map(part => state.doc.sliceString(part.from, part.to))
+                  .join('');
                 const info = block.getChild('CodeInfo');
                 const language = info ? state.doc.sliceString(info.from, info.to).split(/\s+/, 1)[0] : '';
                 result.push(Decoration.widget({ widget: new CodeBlockCopy(code, language), side: 1 }).range(first.to));
@@ -502,19 +650,36 @@ export function buildViewportDecorations(
                 result.push(Decoration.mark({ class: 'plain-bracket-text' }).range(node.from, node.to));
                 return false;
               }
-              const address = state.doc.sliceString(target.from, target.to).replace(/^<|>$/g, '').replace(/\\([()])/g, '$1');
+              const address = state.doc
+                .sliceString(target.from, target.to)
+                .replace(/^<|>$/g, '')
+                .replace(/\\([()])/g, '$1');
               const url = externalUrl(address);
               if (url && open.to < close.from && !replaced.overlaps(node.from, node.to)) {
-                const showLinkSource = inside(node.from, node.to) || markers.some(mark => selectedMarker(mark.from, mark.to)) || selectedMarker(close.from, node.to);
-                result.push(Decoration.mark({
-                  class: showLinkSource ? 'md-editor-link' : 'md-editor-link md-editor-link-preview',
-                  attributes: { 'data-editor-link': url },
-                }).range(open.to, close.from));
-                if (!showLinkSource) result.push(hiddenMarkdownMarker.range(open.from, open.to), hiddenMarkdownMarker.range(close.from, node.to));
+                const showLinkSource =
+                  inside(node.from, node.to) ||
+                  markers.some(mark => selectedMarker(mark.from, mark.to)) ||
+                  selectedMarker(close.from, node.to);
+                result.push(
+                  Decoration.mark({
+                    class: showLinkSource ? 'md-editor-link' : 'md-editor-link md-editor-link-preview',
+                    attributes: { 'data-editor-link': url },
+                  }).range(open.to, close.from),
+                );
+                if (!showLinkSource)
+                  result.push(
+                    hiddenMarkdownMarker.range(open.from, open.to),
+                    hiddenMarkdownMarker.range(close.from, node.to),
+                  );
               }
             }
           }
-          if (node.name === 'Link' && !node.node.getChild('URL') && !replaced.overlaps(node.from, node.to) && state.doc.sliceString(node.to, node.to + 1) !== '(') {
+          if (
+            node.name === 'Link' &&
+            !node.node.getChild('URL') &&
+            !replaced.overlaps(node.from, node.to) &&
+            state.doc.sliceString(node.to, node.to + 1) !== '('
+          ) {
             result.push(Decoration.mark({ class: 'plain-bracket-text' }).range(node.from, node.to));
           }
           if (node.name === 'InlineCode' && !replaced.overlaps(node.from, node.to)) {
@@ -524,28 +689,51 @@ export function buildViewportDecorations(
             result.push(Decoration.mark({ class: 'md-highlight' }).range(node.from, node.to));
           }
           if (node.name === 'Task') {
-            const marker = node.node.getChild('TaskMarker'), bullet = node.node.parent?.getChild('ListMark');
-            if (marker && bullet && !replaced.overlaps(bullet.from, marker.to) && !inside(bullet.from, marker.to, true) && !selectedMarker(bullet.from, marker.to)) {
+            const marker = node.node.getChild('TaskMarker'),
+              bullet = node.node.parent?.getChild('ListMark');
+            if (
+              marker &&
+              bullet &&
+              !replaced.overlaps(bullet.from, marker.to) &&
+              !inside(bullet.from, marker.to, true) &&
+              !selectedMarker(bullet.from, marker.to)
+            ) {
               const checked = /x/i.test(state.doc.sliceString(marker.from + 1, marker.from + 2));
               const widget = new TaskCheckbox(marker.from, checked, state.readOnly);
               result.push(Decoration.replace({ widget }).range(bullet.from, marker.to));
-              if (checked && marker.to < node.to) result.push(Decoration.mark({ class: 'md-task-done' }).range(marker.to, node.to));
+              if (checked && marker.to < node.to)
+                result.push(Decoration.mark({ class: 'md-task-done' }).range(marker.to, node.to));
             }
           }
           if (node.name === 'ListMark') {
             listMarkerLines.add(state.doc.lineAt(node.from).from);
             const item = node.node.parent;
-            if (item?.parent?.name === 'BulletList' && !item.getChild('Task') && !replaced.overlaps(node.from, node.to) &&
-              !inside(node.from, node.to, true) && !selectedMarker(node.from, node.to)) {
+            if (
+              item?.parent?.name === 'BulletList' &&
+              !item.getChild('Task') &&
+              !replaced.overlaps(node.from, node.to) &&
+              !inside(node.from, node.to, true) &&
+              !selectedMarker(node.from, node.to)
+            ) {
               result.push(Decoration.mark({ class: 'md-list-bullet' }).range(node.from, node.to));
             }
           }
-          if (['HeaderMark', 'EmphasisMark', 'CodeMark', 'HighlightMark', 'StrikethroughMark', 'QuoteMark'].includes(node.name) && !replaced.overlaps(node.from, node.to)) {
+          if (
+            ['HeaderMark', 'EmphasisMark', 'CodeMark', 'HighlightMark', 'StrikethroughMark', 'QuoteMark'].includes(
+              node.name,
+            ) &&
+            !replaced.overlaps(node.from, node.to)
+          ) {
             const parent = node.node.parent || node.node;
             let end = node.to;
-            if ((node.name === 'HeaderMark' || node.name === 'QuoteMark') && state.doc.sliceString(end, end + 1) === ' ') end++;
+            if (
+              (node.name === 'HeaderMark' || node.name === 'QuoteMark') &&
+              state.doc.sliceString(end, end + 1) === ' '
+            )
+              end++;
             const line = state.doc.lineAt(node.from);
-            const show = inside(parent.from, parent.to, true) && head >= line.from && head <= line.to ||
+            const show =
+              (inside(parent.from, parent.to, true) && head >= line.from && head <= line.to) ||
               touches(Math.max(parent.from, line.from), Math.min(parent.to, line.to));
             const markerClass = node.name === 'QuoteMark' ? 'md-syntax-marker md-quote-marker' : 'md-syntax-marker';
             result.push((show ? Decoration.mark({ class: markerClass }) : hiddenMarkdownMarker).range(node.from, end));
@@ -553,16 +741,29 @@ export function buildViewportDecorations(
         },
       });
     } else if (!sourceMode) {
-      appendFastViewportMarkdown(state, winFrom, winTo, replaced, inside, touches, quoteDepths, codeLine, hiddenMarkdownMarker, result);
+      appendFastViewportMarkdown(
+        state,
+        winFrom,
+        winTo,
+        replaced,
+        inside,
+        touches,
+        quoteDepths,
+        codeLine,
+        hiddenMarkdownMarker,
+        result,
+      );
     }
 
     for (const [number, depth] of quoteDepths) {
       const line = state.doc.line(number);
       const showQuoteSource = inside(line.from, line.to, true) || touches(line.from, line.to);
-      result.push(Decoration.line({
-        class: 'md-quote' + (showQuoteSource ? ' md-quote-source' : ''),
-        attributes: { style: '--md-quote-depth:' + depth },
-      }).range(line.from));
+      result.push(
+        Decoration.line({
+          class: 'md-quote' + (showQuoteSource ? ' md-quote-source' : ''),
+          attributes: { style: '--md-quote-depth:' + depth },
+        }).range(line.from),
+      );
     }
 
     if (slice.includes('[')) {
@@ -583,10 +784,13 @@ export function buildViewportDecorations(
       if (leading && !replaced.overlaps(line.from, line.from + 1)) {
         const columns = countColumn(leading, state.tabSize);
         const lastGuide = lastIndentGuideColumn(columns);
-        result.push(Decoration.line({
-          class: lastGuide >= 0 && !listMarkerLines.has(line.from) ? 'md-indent-guide md-wrap-indent' : 'md-wrap-indent',
-          attributes: { style: '--md-indent-size:' + columns + ';--md-guide-last-column:' + lastGuide },
-        }).range(line.from));
+        result.push(
+          Decoration.line({
+            class:
+              lastGuide >= 0 && !listMarkerLines.has(line.from) ? 'md-indent-guide md-wrap-indent' : 'md-wrap-indent',
+            attributes: { style: '--md-indent-size:' + columns + ';--md-guide-last-column:' + lastGuide },
+          }).range(line.from),
+        );
       }
     }
 
@@ -600,7 +804,11 @@ export function buildEditorDecorations(input: EditorDecorationInput): Decoration
   const blocks = buildBlockDecorations(input);
   const inline = buildViewportDecorations(input, [{ from: 0, to: input.state.doc.length }], blocks);
   const combined: DecorationRange<Decoration>[] = [];
-  blocks.between(0, input.state.doc.length, (from, to, value) => { combined.push(value.range(from, to)); });
-  inline.between(0, input.state.doc.length, (from, to, value) => { combined.push(value.range(from, to)); });
+  blocks.between(0, input.state.doc.length, (from, to, value) => {
+    combined.push(value.range(from, to));
+  });
+  inline.between(0, input.state.doc.length, (from, to, value) => {
+    combined.push(value.range(from, to));
+  });
   return Decoration.set(combined, true);
 }

@@ -3,8 +3,8 @@ import { DEFAULT_REVIEW_DECK_ID } from '../core/model';
 import { splitTags, tagLabel } from '../core/tags';
 import { folderPaths, type FolderNode } from './folder-paths';
 
+/** 添加卡片窗口需要的外部能力；由 app.ts 注入，便于这一屏单独维护。 */
 export type AddCardDeps = {
-
   reviewDeckId: string | null;
   request: <T = any>(action: string, payload?: unknown) => Promise<T>;
   enqueue: (action: () => Promise<void>) => Promise<void>;
@@ -23,7 +23,11 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
 
   const kindSelect = document.createElement('select');
   kindSelect.name = 'kind';
-  for (const [value, label] of [['cloze', t('检测卡')], ['material', t('提取（问答卡）')], ['topic', t('主题')]] as const) {
+  for (const [value, label] of [
+    ['cloze', t('检测卡')],
+    ['material', t('提取（问答卡）')],
+    ['topic', t('主题')],
+  ] as const) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = label;
@@ -40,7 +44,8 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
   folderSelect.name = 'folder';
   const renderFolders = (preferred: string | null) => {
     folderSelect.replaceChildren(...folders.map(folder => new Option(folder.path, folder.id)));
-    folderSelect.value = [preferred, DEFAULT_REVIEW_DECK_ID].find(id => folders.some(folder => folder.id === id)) ?? folders[0]?.id ?? '';
+    folderSelect.value =
+      [preferred, DEFAULT_REVIEW_DECK_ID].find(id => folders.some(folder => folder.id === id)) ?? folders[0]?.id ?? '';
   };
   renderFolders(deps.reviewDeckId);
   const column = (label: string, control: HTMLElement) => {
@@ -114,7 +119,6 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     }
   };
   const commitTag = (value: string) => {
-
     let added = false;
     for (const tag of splitTags(value)) {
       if (tags.includes(tag)) continue;
@@ -185,7 +189,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     submit.disabled = true;
   }
   window.reading.onStudyChanged((_settings, _relations, zonesChanged) => {
-    if(!zonesChanged)return;
+    if (!zonesChanged) return;
     void deps.enqueue(async () => {
       folders = folderPaths(await deps.request<FolderNode[]>('zoneContainers', { zone: 'review' }));
       renderFolders(folderSelect.value);
@@ -246,7 +250,13 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     busy = true;
     try {
       await deps.enqueue(async () => {
-        const created = await deps.request<any>('create', { parentId: 'folder:unfiled', kind, ...(title ? { title } : {}), content, answer });
+        const created = await deps.request<any>('create', {
+          parentId: 'folder:unfiled',
+          kind,
+          ...(title ? { title } : {}),
+          content,
+          answer,
+        });
         const id = created?.node?.id;
         if (id) {
           if (kind === 'cloze') {

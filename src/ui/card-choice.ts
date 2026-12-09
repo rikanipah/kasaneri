@@ -1,6 +1,10 @@
 import { t } from '../core/i18n';
 import type { Material } from '../core/model';
 
+/**
+ * 「多张卡片压在同一处」时的一行卡片选项：左侧类型色块（记忆树同款、不带字母）+ 类型 · 标题。
+ * Ctrl+点高亮的 #link-picker 与高亮右键的多卡菜单共用，保证两处长得一样。
+ */
 export type CardChoiceKind = 'topic' | 'extract' | 'cloze' | 'related' | 'prerequisite';
 
 export type CardChoiceRow = {
@@ -23,8 +27,12 @@ export function cardChoiceRow(kind: CardChoiceKind, label: string): CardChoiceRo
   button.append(swatch, text);
   return {
     button,
-    setKind: value => { swatch.dataset.kind = value; },
-    setLabel: value => { text.textContent = value; },
+    setKind: value => {
+      swatch.dataset.kind = value;
+    },
+    setLabel: value => {
+      text.textContent = value;
+    },
   };
 }
 

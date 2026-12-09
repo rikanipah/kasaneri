@@ -1,3 +1,4 @@
+/** 卡片摘录与新建父卡协调逻辑。 */
 import { t } from '../core/i18n';
 import { projectDocument, type AttachmentDocument } from '../core/attachment-document';
 import type { Material, TreeNode } from '../core/model';
@@ -42,9 +43,10 @@ export async function safeParentId(
 export function createCardCreators(deps: CardCreationDeps) {
   const resolveParent = (id: string | null | undefined) => safeParentId(deps.request, id);
 
-  function directChildParent(draft:Draft|null,fromEditor=false):string|null{
-    const current=draft?.note.id??null,selected=deps.selectedTreeNode()?.id??null;
-    return fromEditor?current??selected:selected??current;
+  function directChildParent(draft: Draft | null, fromEditor = false): string | null {
+    const current = draft?.note.id ?? null,
+      selected = deps.selectedTreeNode()?.id ?? null;
+    return fromEditor ? (current ?? selected) : (selected ?? current);
   }
 
   async function createExcerpt(
@@ -54,12 +56,12 @@ export function createCardCreators(deps: CardCreationDeps) {
     from: number,
     to: number,
     document?: AttachmentDocument,
-    fromEditor=false,
+    fromEditor = false,
   ): Promise<void> {
     const source = draft ? (section === 'answer' ? draft.answer : draft.content) : '';
     const selected = document ? projectDocument(document) : to > from ? source.slice(from, to) : '';
     const hasSelection = !!selected.trim();
-    const targetParent=directChildParent(draft,fromEditor);
+    const targetParent = directChildParent(draft, fromEditor);
     void deps.enqueue(async () => {
       if (draft && deps.currentDraft() !== draft) return;
       if (draft) await deps.save();
@@ -69,10 +71,18 @@ export function createCardCreators(deps: CardCreationDeps) {
       const payload = {
         parentId,
         kind: kind === 'cloze' ? 'cloze' : 'material',
-        ...(hasSelection ? { content: selected, ...(document ? { documents: { content: document, answer: { text: '', objects: [] } } } : {}) } : {}),
+        ...(hasSelection
+          ? {
+              content: selected,
+              ...(document ? { documents: { content: document, answer: { text: '', objects: [] } } } : {}),
+            }
+          : {}),
         ...(kind === 'cloze' ? { answer: '' } : {}),
-        ...(hasSelection && draft && (section === 'answer' || (draft.note.kind !== 'cloze' && parentId === draft.note.id))
-          ? { from, to, section, revision: draft.note.revision, sourceId: draft.note.id } : {}),
+        ...(hasSelection &&
+        draft &&
+        (section === 'answer' || (draft.note.kind !== 'cloze' && parentId === draft.note.id))
+          ? { from, to, section, revision: draft.note.revision, sourceId: draft.note.id }
+          : {}),
       };
       const result = await deps.request<{ node: Material; undoable: boolean }>('create', payload);
       deps.recordCreation(result.node);
@@ -107,11 +117,20 @@ export function createCardCreators(deps: CardCreationDeps) {
         content: selected,
         ...(kind === 'cloze' ? { answer: '' } : {}),
       });
-      const moved = await deps.directoryMove('moveCards', { ids: [cardId], parentId: created.id, allowCardParent: true });
+      const moved = await deps.directoryMove('moveCards', {
+        ids: [cardId],
+        parentId: created.id,
+        allowCardParent: true,
+      });
       deps.recordUndo({
         run: async applied => {
           await deps.save();
-          await deps.directoryMove('restoreMovedCards', { previous: moved.moved, order: moved.order, expectedParentId: created.id, ...(moved.converted ? { converted: moved.converted } : {}) });
+          await deps.directoryMove('restoreMovedCards', {
+            previous: moved.moved,
+            order: moved.order,
+            expectedParentId: created.id,
+            ...(moved.converted ? { converted: moved.converted } : {}),
+          });
           await deps.trashRequest('undoCreation', { id: created.id });
           applied();
           deps.forgetDraft(created.id);
@@ -126,7 +145,9 @@ export function createCardCreators(deps: CardCreationDeps) {
       await deps.refreshCounts();
       await deps.save();
       if (jumpToParent) await deps.open(created.id);
-      deps.message(kind === 'cloze' ? t('已生成检测卡。') : kind === 'topic' ? t('已生成主题卡。') : t('已生成提取卡。'));
+      deps.message(
+        kind === 'cloze' ? t('已生成检测卡。') : kind === 'topic' ? t('已生成主题卡。') : t('已生成提取卡。'),
+      );
     });
   }
 

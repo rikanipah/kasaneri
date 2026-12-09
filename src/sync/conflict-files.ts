@@ -1,3 +1,4 @@
+/** 同步冲突文件与裁决历史的磁盘读写、归档及旧裁决迁移。 */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { appendFile, mkdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -19,7 +20,11 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
   let promotion: Promise<void> | undefined;
 
   function countConflicts(): number {
-    try { return readdirSync(conflictsDir).filter(name => name.endsWith('.json')).length; } catch { return 0; }
+    try {
+      return readdirSync(conflictsDir).filter(name => name.endsWith('.json')).length;
+    } catch {
+      return 0;
+    }
   }
 
   async function writeConflicts(list: any[], peer: string) {
@@ -42,10 +47,22 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
     } catch {}
   }
 
-  function readContentHistory(limit = 100): Array<{ at: number; nodeId: string; choice: string; versionId: string; title: string }> {
+  function readContentHistory(
+    limit = 100,
+  ): Array<{ at: number; nodeId: string; choice: string; versionId: string; title: string }> {
     try {
-      return readFileSync(contentHistoryFile, 'utf8').trim().split('\n').filter(Boolean).slice(-limit)
-        .map(line => { try { return JSON.parse(line); } catch { return null; } })
+      return readFileSync(contentHistoryFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .slice(-limit)
+        .map(line => {
+          try {
+            return JSON.parse(line);
+          } catch {
+            return null;
+          }
+        })
         .filter(Boolean)
         .map((item: any) => ({
           at: Number(item.at) || 0,
@@ -55,14 +72,19 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
           title: String(item.title || ''),
         }))
         .sort((a, b) => b.at - a.at);
-    } catch { return []; }
+    } catch {
+      return [];
+    }
   }
 
   async function archiveConflict(name: string, reason: string) {
     try {
       if (!isConflictFile(name)) return;
       const from = join(conflictsDir, name);
-      if (!existsSync(from)) { await call('syncArchiveConflict', { file: name, reason }); return; }
+      if (!existsSync(from)) {
+        await call('syncArchiveConflict', { file: name, reason });
+        return;
+      }
       const to = join(conflictsDir, 'resolved');
       await mkdir(to, { recursive: true });
       await rename(from, join(to, name));
@@ -78,49 +100,87 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
   }
 
   function promoteLegacyDecisions() {
-    return promotion ??= (async () => {
+    return (promotion ??= (async () => {
       const items = await call('syncLegacyDecisions');
       for (const { file, choice } of items) {
         if (!isConflictFile(file) || !existsSync(join(conflictsDir, file))) continue;
         try {
           const conflict = await readScheduleConflict(file);
           await call('syncResolveConflict', { file, choice, conflict });
-        } catch (error) { writeLog(t('同步历史选择'), error); }
+        } catch (error) {
+          writeLog(t('同步历史选择'), error);
+        }
       }
-    })().catch(error => { promotion = undefined; throw error; });
+    })().catch(error => {
+      promotion = undefined;
+      throw error;
+    }));
   }
 
   async function listScheduleConflicts(): Promise<SyncConflictItem[]> {
     try {
       let names: string[] = [];
-      try { await mkdir(conflictsDir, { recursive: true }); names = readdirSync(conflictsDir).filter(name => name.endsWith('.json')).sort().reverse(); }
-      catch {}
+      try {
+        await mkdir(conflictsDir, { recursive: true });
+        names = readdirSync(conflictsDir)
+          .filter(name => name.endsWith('.json'))
+          .sort()
+          .reverse();
+      } catch {}
       const rawFiles = names.map(name => {
         let info: any = {};
-        try { info = JSON.parse(readFileSync(join(conflictsDir, name), 'utf8')); } catch {}
+        try {
+          info = JSON.parse(readFileSync(join(conflictsDir, name), 'utf8'));
+        } catch {}
         return {
-          kind: 'schedule' as const, file: name, at: Number(info.at || 0), nodeId: String(info.nodeId || ''), peer: String(info.peer || ''), detail: info,
+          kind: 'schedule' as const,
+          file: name,
+          at: Number(info.at || 0),
+          nodeId: String(info.nodeId || ''),
+          peer: String(info.peer || ''),
+          detail: info,
           selectable: isConflictFile(name) && !!info.local && !!info.incoming,
         };
       });
-      for (const item of rawFiles) if (item.nodeId && isConflictFile(item.file)) {
-        await call('syncRememberConflict', { file: item.file, detail: item.detail, peer: item.peer });
-      }
+      for (const item of rawFiles)
+        if (item.nodeId && isConflictFile(item.file)) {
+          await call('syncRememberConflict', { file: item.file, detail: item.detail, peer: item.peer });
+        }
       const persisted = await call<StoredScheduleConflict[]>('syncConflictRecords');
       const byFile = new Map(rawFiles.map(item => [item.file, item]));
-      for (const record of persisted) byFile.set(record.file, {
-        kind: 'schedule', file: record.file, at: record.at,
-        nodeId: record.detail.nodeId, peer: record.peer, detail: record.detail, selectable: !!record.detail.local && !!record.detail.incoming,
-      });
+      for (const record of persisted)
+        byFile.set(record.file, {
+          kind: 'schedule',
+          file: record.file,
+          at: record.at,
+          nodeId: record.detail.nodeId,
+          peer: record.peer,
+          detail: record.detail,
+          selectable: !!record.detail.local && !!record.detail.incoming,
+        });
       const raw = [...byFile.values()].sort((a, b) => b.at - a.at || b.file.localeCompare(a.file));
-      const resolutions = await call('syncConflictResolutions', { items: raw.map(({ file, detail }) => ({ file, detail })) });
+      const resolutions = await call('syncConflictResolutions', {
+        items: raw.map(({ file, detail }) => ({ file, detail })),
+      });
       const items: SyncConflictItem[] = [];
       for (const item of raw) {
-        if (!item.nodeId) { await archiveConflict(item.file, '缺少卡片编号'); continue; }
+        if (!item.nodeId) {
+          await archiveConflict(item.file, '缺少卡片编号');
+          continue;
+        }
         const resolved = resolutions[item.file];
-        if (resolved?.resolution && !resolved.dispute) { await archiveConflict(item.file, '已经选择过'); continue; }
-        if (resolved?.dispute) { items.push({ ...item, ...resolved }); continue; }
-        if (!resolved?.resolution && await call('syncConflictObsolete', { conflict: item.detail }).catch(() => false)) {
+        if (resolved?.resolution && !resolved.dispute) {
+          await archiveConflict(item.file, '已经选择过');
+          continue;
+        }
+        if (resolved?.dispute) {
+          items.push({ ...item, ...resolved });
+          continue;
+        }
+        if (
+          !resolved?.resolution &&
+          (await call('syncConflictObsolete', { conflict: item.detail }).catch(() => false))
+        ) {
           await archiveConflict(item.file, '卡片在那之后又更新，两侧排程都已过期');
           continue;
         }
@@ -128,7 +188,9 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
       }
       onConflictCount(items.length);
       return items;
-    } catch { return []; }
+    } catch {
+      return [];
+    }
   }
 
   return {
