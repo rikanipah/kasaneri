@@ -1,13 +1,14 @@
-export const english:Readonly<Record<string,string>>={
+/** English messages shared by the app, its windows, and the library worker. */
+export const english: Readonly<Record<string, string>> = {
   '返回该卡片': 'Return to this card',
   '进入复习区': 'Open review workspace',
   '开始复习': 'Start review',
   '清除返回卡片': 'Clear return card',
 
-  '局域网发现对端': "Peer discovered on the LAN",
+  '局域网发现对端': 'Peer discovered on the LAN',
 
-  '{0} · {1}': "{0} · {1}",
-  '待写回 · {0} 张': "Waiting to write back · {0}",
+  '{0} · {1}': '{0} · {1}',
+  '待写回 · {0} 张': 'Waiting to write back · {0}',
   '结构冲突 · {0} 条': 'Structure conflicts · {0}',
   '结构冲突': 'Structure conflict',
   '结构冲突已变化，请刷新后再试。': 'The structure conflict changed. Refresh and try again.',
@@ -18,19 +19,20 @@ export const english:Readonly<Record<string,string>>={
   '已删除父卡并保留子卡。': 'Parent deleted and children kept.',
   '父卡有尚未处理的子卡，删除暂缓。': 'Deletion is paused because the parent card still has children.',
   '阻止删除的子卡（{0} 张）：{1}': 'Child cards blocking deletion ({0}): {1}',
-  '缺附件，等对端把附件传完会自动写回': "Missing attachments; it will apply once the peer finishes sending them",
-  '上级卡片还没同步过来': "The parent card has not synced yet",
-  '来源卡片还没同步过来': "The source card has not synced yet",
-  '正在编辑，先保存并关闭编辑窗口': "Being edited; save and close the editor first",
-  '两端结构不一致（类型或位置对不上）': "Structure differs between devices (kind or position)",
-  '版本还没收齐，再同步一次': "Version history is incomplete; sync again",
-  '删除还没写回': "Deletion not applied yet",
-  '标题为空，拒绝写回': "Refused: the title is empty",
-  '会形成层级环，已跳过': "Skipped: it would create a hierarchy cycle",
-  '原因未知': "Unknown reason",
-  '本机时钟比 {0} 快 {1} 秒': "This device is {1}s ahead of {0}",
-  '本机时钟比 {0} 慢 {1} 秒': "This device is {1}s behind {0}",
-  '，已超过 {0} 分钟的同步容差，本轮同步已暂停：请在两台机器上开启自动校时（Windows：设置 → 时间和语言 → 自动设置时间；Linux：sudo timedatectl set-ntp true）。': ", which exceeds the {0}-minute sync tolerance; this round is paused. Turn on automatic time sync on both machines (Windows: Settings → Time & language → Set time automatically; Linux: sudo timedatectl set-ntp true).",
+  '缺附件，等对端把附件传完会自动写回': 'Missing attachments; it will apply once the peer finishes sending them',
+  '上级卡片还没同步过来': 'The parent card has not synced yet',
+  '来源卡片还没同步过来': 'The source card has not synced yet',
+  '正在编辑，先保存并关闭编辑窗口': 'Being edited; save and close the editor first',
+  '两端结构不一致（类型或位置对不上）': 'Structure differs between devices (kind or position)',
+  '版本还没收齐，再同步一次': 'Version history is incomplete; sync again',
+  '删除还没写回': 'Deletion not applied yet',
+  '标题为空，拒绝写回': 'Refused: the title is empty',
+  '会形成层级环，已跳过': 'Skipped: it would create a hierarchy cycle',
+  '原因未知': 'Unknown reason',
+  '本机时钟比 {0} 快 {1} 秒': 'This device is {1}s ahead of {0}',
+  '本机时钟比 {0} 慢 {1} 秒': 'This device is {1}s behind {0}',
+  '，已超过 {0} 分钟的同步容差，本轮同步已暂停：请在两台机器上开启自动校时（Windows：设置 → 时间和语言 → 自动设置时间；Linux：sudo timedatectl set-ntp true）。':
+    ', which exceeds the {0}-minute sync tolerance; this round is paused. Turn on automatic time sync on both machines (Windows: Settings → Time & language → Set time automatically; Linux: sudo timedatectl set-ntp true).',
 
   '对端的卡片版本索引已重建，请再同步一次。': "The peer's card version index was rebuilt. Sync again.",
 
@@ -90,7 +92,8 @@ export const english:Readonly<Record<string,string>>={
   '资料库进程已退出（{0}）。': 'The library worker exited ({0}).',
   '资料库正在关闭。': 'The library is closing.',
   'Kasaneri 遇到问题': 'Kasaneri encountered a problem',
-  '程序内部出现异常，已写入日志：\n{0}\n\n{1}\n\n可以继续使用；如果反复出现，请把日志发给我。': 'An internal error occurred. The details were written to the log:\n{0}\n\n{1}\n\nYou can continue using Kasaneri. If the problem recurs, share the log with the developer.',
+  '程序内部出现异常，已写入日志：\n{0}\n\n{1}\n\n可以继续使用；如果反复出现，请把日志发给我。':
+    'An internal error occurred. The details were written to the log:\n{0}\n\n{1}\n\nYou can continue using Kasaneri. If the problem recurs, share the log with the developer.',
   '资料库正在切换。': 'The library is switching.',
   '资料库暂不可用。': 'The library is temporarily unavailable.',
   '同步写回重试': 'Retry applying synchronized content',
@@ -99,7 +102,8 @@ export const english:Readonly<Record<string,string>>={
   '无效的本机状态请求。': 'Invalid local UI state request.',
   '选择 Anki 导出包文件夹': 'Choose the Anki export folder',
   '选择 Anki collection.media 文件夹': 'Choose the Anki collection.media folder',
-  '无法读取网页图片，请下载后拖入或复制图片后粘贴。': 'Could not read the web image. Download it and drag it in, or copy and paste the image.',
+  '无法读取网页图片，请下载后拖入或复制图片后粘贴。':
+    'Could not read the web image. Download it and drag it in, or copy and paste the image.',
   '符合待办条件': 'Eligible for to-do',
   '今日待办可出': 'Available today after limits',
   '转为关联卡片': 'Convert to related card',
@@ -107,7 +111,8 @@ export const english:Readonly<Record<string,string>>={
   '转为关联同级卡': 'Convert to related sibling',
   '转为关联子卡': 'Convert to related child',
   '高亮已变化，请重新选择。': 'The highlight has changed. Select it again.',
-  '两张卡已有反向高亮，请先移除该高亮。': 'These cards already have a highlight in the opposite direction. Remove it first.',
+  '两张卡已有反向高亮，请先移除该高亮。':
+    'These cards already have a highlight in the opposite direction. Remove it first.',
   '目标卡片已不在所选直属范围。': 'The target card is no longer in the selected directory scope.',
   '加入关联树关联': 'Add to relationship tree as related',
   '加入关联树先修': 'Add to relationship tree as a prerequisite',
@@ -129,7 +134,8 @@ export const english:Readonly<Record<string,string>>={
   '新建体系文件夹': 'New system folder',
   '删除体系文件夹': 'Delete system folder',
   '删除牌组': 'Delete deck',
-  '删除「{0}」及其子级容器，将其中的卡片移至默认容器？': 'Delete “{0}” and its subfolders and move their cards to the default container?',
+  '删除「{0}」及其子级容器，将其中的卡片移至默认容器？':
+    'Delete “{0}” and its subfolders and move their cards to the default container?',
   '牌组设置': 'Deck settings',
   '重命名': 'Rename',
   '没有匹配的容器': 'No matching destinations',
@@ -142,7 +148,8 @@ export const english:Readonly<Record<string,string>>={
   '选择快照保存位置': 'Choose where to save the snapshot',
   '选择快照文件夹（含 manifest.json）': 'Choose the snapshot folder containing manifest.json',
   '重新打开原资料库': 'Reopen the original library',
-  '导入失败，原资料库已保留。请重启程序。': 'Import failed. The original library is intact. Restart Kasaneri to reopen it.',
+  '导入失败，原资料库已保留。请重启程序。':
+    'Import failed. The original library is intact. Restart Kasaneri to reopen it.',
   '找不到上次使用的资料库：{0}': 'The last used library could not be found: {0}',
   '选择备份文件夹': 'Choose a backup folder',
   '程序启动失败': 'Kasaneri could not start',
@@ -159,7 +166,8 @@ export const english:Readonly<Record<string,string>>={
   '不是本程序的快照。': 'This is not a Kasaneri snapshot.',
   '快照缺少资料库文件。': 'The snapshot is missing its library file.',
   '快照校验失败（sha256 不匹配）。': 'Snapshot verification failed (SHA-256 mismatch).',
-  '无法自动恢复原资料库。原资料库保存在 {0}': 'The original library could not be restored automatically. It is available at {0}',
+  '无法自动恢复原资料库。原资料库保存在 {0}':
+    'The original library could not be restored automatically. It is available at {0}',
   '未找到终端组件（node-pty），请重新安装程序。': 'The terminal component (node-pty) is missing. Reinstall Kasaneri.',
   '未命名': 'Untitled',
   '默认': 'Default',
@@ -254,7 +262,8 @@ export const english:Readonly<Record<string,string>>={
   '导入卡片缺少文件夹。': 'An imported card is missing its folder.',
   '目录包含循环关系。': 'The folder hierarchy contains a cycle.',
   '无效正文。': 'Invalid card body.',
-  '这篇卡片已在其他位置修改。当前编辑仍在窗口里，请复制内容后重新打开。': 'This card was changed elsewhere. Your edits are still in this window. Copy them before reopening the card.',
+  '这篇卡片已在其他位置修改。当前编辑仍在窗口里，请复制内容后重新打开。':
+    'This card was changed elsewhere. Your edits are still in this window. Copy them before reopening the card.',
   '卡片已变更，请重新检查同步版本。': 'The card has changed. Check the synchronized versions again.',
   '类型无效。': 'Invalid card type.',
   '父级已删除。': 'The parent has been deleted.',
@@ -294,7 +303,8 @@ export const english:Readonly<Record<string,string>>={
   '图片位置已变化，请重新打开图片。': 'The image position has changed. Reopen the image.',
   '图片附件不可用。': 'The image attachment is unavailable.',
   '{0} · 遮挡 {1}': '{0} · Occlusion {1}',
-  '检测卡里的遮挡图片已改变，请恢复该图片后再调整框。': 'The masked image in the test card has changed. Restore it before adjusting the region.',
+  '检测卡里的遮挡图片已改变，请恢复该图片后再调整框。':
+    'The masked image in the test card has changed. Restore it before adjusting the region.',
   '图片或卡片已变化，无法撤销遮挡。': 'The image or card has changed and the occlusion cannot be undone.',
   '附件不存在。': 'Attachment not found.',
   'Anki 导出卡片数量不一致。': 'The Anki export card count does not match.',
@@ -305,7 +315,8 @@ export const english:Readonly<Record<string,string>>={
   'Anki 子牌组缺少父级。': 'An Anki subdeck is missing its parent.',
   'Anki 牌组缺少选项预设。': 'An Anki deck is missing its options preset.',
   'Anki 卡片缺少牌组。': 'An Anki card is missing its deck.',
-  'Anki 已学卡片缺少可恢复的记忆状态：{0}': 'An Anki card with review history is missing a restorable memory state: {0}',
+  'Anki 已学卡片缺少可恢复的记忆状态：{0}':
+    'An Anki card with review history is missing a restorable memory state: {0}',
   '笔记属性无法解析：{0}': 'Could not parse note properties: {0}',
   '跳过属性异常的未登记笔记：{0}': 'Skipped an unregistered note with invalid properties: {0}',
   '存在重复材料编号：{0}': 'Duplicate material ID: {0}',
@@ -327,7 +338,8 @@ export const english:Readonly<Record<string,string>>={
   '启动配置无效。': 'Invalid launcher configuration.',
   '启动参数无效。': 'Invalid launch arguments.',
   '工作目录无效。': 'Invalid working directory.',
-  '训练期间牌组的 FSRS 设置已更新，请重新优化。': 'This deck’s FSRS settings changed during training. Run optimization again.',
+  '训练期间牌组的 FSRS 设置已更新，请重新优化。':
+    'This deck’s FSRS settings changed during training. Run optimization again.',
   '无效的数据操作。': 'Invalid data operation.',
   '牌组目录包含循环。': 'The deck hierarchy contains a cycle.',
   '牌组不存在或已删除。': 'The deck is missing or has been deleted.',
@@ -338,8 +350,10 @@ export const english:Readonly<Record<string,string>>={
   '先修设置无效。': 'Invalid prerequisite settings.',
   '先修设置已变化，请重新打开卡片信息。': 'The prerequisite settings changed. Reopen Card info.',
   '这条先修关系会形成循环。': 'This prerequisite would create a cycle.',
-  '两张卡片不能互为子卡片，这会形成循环。': 'These cards cannot be children of each other because that would create a cycle.',
-  '未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。': 'The FSRS optimizer (@open-spaced-repetition/binding) is missing. Reinstall Kasaneri and try again.',
+  '两张卡片不能互为子卡片，这会形成循环。':
+    'These cards cannot be children of each other because that would create a cycle.',
+  '未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。':
+    'The FSRS optimizer (@open-spaced-repetition/binding) is missing. Reinstall Kasaneri and try again.',
   '可用复习记录太少（至少 {0} 条），暂不优化。': 'Too few reviews to optimize (at least {0} required).',
   '没有可用的训练记录。': 'No training reviews are available.',
   '今天': 'Today',
@@ -381,7 +395,8 @@ export const english:Readonly<Record<string,string>>={
   '180–365 天': '180–365 days',
   '>365 天': '>365 days',
   '全部牌组': 'All decks',
-  '这张卡片的复习数据来自其他算法版本，需要迁移后使用。': 'This card’s review data uses a different scheduler version and must be migrated first.',
+  '这张卡片的复习数据来自其他算法版本，需要迁移后使用。':
+    'This card’s review data uses a different scheduler version and must be migrated first.',
   '复习日期无效。': 'Invalid review date.',
   '牌组': 'Deck',
   '全部待办': 'All To-do cards',
@@ -393,14 +408,17 @@ export const english:Readonly<Record<string,string>>={
   '复习状态已改变，请刷新。': 'The review state has changed. Refresh the session.',
   '请在检测卡复习中操作。': 'This action is available during test-card review.',
   '请选择检测卡。': 'Select a test card.',
-  '只有已复习且未暂停的检测卡可以记录遗忘。': 'You can record a lapse only for active test cards that have already been reviewed.',
+  '只有已复习且未暂停的检测卡可以记录遗忘。':
+    'You can record a lapse only for active test cards that have already been reviewed.',
   '请选择已填写题目和答案的检测卡。': 'Select a test card with a prompt and an answer.',
-  '所选子卡的关系或复习状态已变化，请重新选择。': 'The selected child card’s relationship or review state has changed. Select it again.',
+  '所选子卡的关系或复习状态已变化，请重新选择。':
+    'The selected child card’s relationship or review state has changed. Select it again.',
   '请在父卡的重来操作中选择子卡。': 'Choose child cards while rating their parent Again.',
   '评价无效。': 'Invalid rating.',
   '阅读操作无效。': 'Invalid reading action.',
   '这张卡片已删除。': 'This card has been deleted.',
-  '卡片类型或推送方式已改变，无法撤销此次复习。': 'This card’s type or scheduling mode has changed and the review cannot be undone.',
+  '卡片类型或推送方式已改变，无法撤销此次复习。':
+    'This card’s type or scheduling mode has changed and the review cannot be undone.',
   '推送状态之后已改变，无法撤销此次复习。': 'The To-do state has changed and this review cannot be undone.',
   '这张卡片之后又修改了排程，无法撤销。': 'The card was rescheduled afterward and cannot be undone.',
   '没有可撤销的复习。': 'No review to undo.',
@@ -426,20 +444,25 @@ export const english:Readonly<Record<string,string>>={
   '冲突中的复习排程不完整。': 'The conflicting review schedule is incomplete.',
   '冲突中的阅读排程不完整。': 'The conflicting reading schedule is incomplete.',
   '卡片已删除。': 'The card has been deleted.',
-  '卡片的复习排程已变化，旧冲突不能覆盖。': 'The card’s review schedule changed. This old conflict cannot overwrite it.',
+  '卡片的复习排程已变化，旧冲突不能覆盖。':
+    'The card’s review schedule changed. This old conflict cannot overwrite it.',
   '卡片的推送方式已改变。': 'The card’s To-do mode has changed.',
-  '卡片的阅读排程已变化，旧冲突不能覆盖。': 'The card’s reading schedule changed. This old conflict cannot overwrite it.',
+  '卡片的阅读排程已变化，旧冲突不能覆盖。':
+    'The card’s reading schedule changed. This old conflict cannot overwrite it.',
   '无法识别冲突类型。': 'Unrecognized conflict type.',
   '同步选择批次无效。': 'Invalid batch of sync choices.',
   '同步选择格式无效。': 'Invalid sync choice format.',
   '双方原始操作尚未齐全，或其中一条已撤销。': 'One of the original operations is missing or has been undone.',
-  '两端选择不同，已保留双方选择，请在冲突详情再次选择。': 'The two devices made different choices. Both are saved. Reopen the conflict details and choose again.',
+  '两端选择不同，已保留双方选择，请在冲突详情再次选择。':
+    'The two devices made different choices. Both are saved. Reopen the conflict details and choose again.',
   '冲突选择无效。': 'Invalid conflict choice.',
-  '这份记录缺少双方原始操作，无法应用。': 'This choice cannot be applied because the original operations from both sides are missing.',
+  '这份记录缺少双方原始操作，无法应用。':
+    'This choice cannot be applied because the original operations from both sides are missing.',
   '这份冲突已经选择过。': 'This conflict already has a saved choice.',
   '原始操作已改变或撤销，无法应用。': 'The original operation changed or was undone. This choice cannot be applied.',
   '同步历史选择': 'Sync history choices',
-  ' · 内容接收 {0} / 写入 {1} / 附件 {2} / 冲突 {3} / 待处理 {4}': ' · Received {0} versions / Applied {1} / Attachments {2} / Conflicts {3} / Pending {4}',
+  ' · 内容接收 {0} / 写入 {1} / 附件 {2} / 冲突 {3} / 待处理 {4}':
+    ' · Received {0} versions / Applied {1} / Attachments {2} / Conflicts {3} / Pending {4}',
   ' / 自动合并 {0}': ' / Auto-merged {0}',
   '卡片内容同步': 'Card content sync',
   '卡片内容同步失败 · {0}': 'Card content sync failed · {0}',
@@ -448,8 +471,10 @@ export const english:Readonly<Record<string,string>>={
   '对端时钟与推送数据不一致。': 'The peer’s clock does not match the pushed data.',
   '对端需更新才能接收再次选择的排程。': 'Update the peer before sending revised schedule choices.',
   '拉取 {0} 条 / 推送 {1} 条{2}': 'Pulled {0} / Pushed {1} operations{2}',
-  '口令不一致（401），请核对两台设备的同步口令。': 'The passphrases do not match (401). Check the sync passphrase on both devices.',
-  '同步请求时间超出容差，请校准两端系统时间。': 'The sync request time is out of range. Synchronize both system clocks.',
+  '口令不一致（401），请核对两台设备的同步口令。':
+    'The passphrases do not match (401). Check the sync passphrase on both devices.',
+  '同步请求时间超出容差，请校准两端系统时间。':
+    'The sync request time is out of range. Synchronize both system clocks.',
   '对端拒绝了重复的同步请求。': 'The peer rejected a repeated sync request.',
   '连接被拒绝，请检查对端程序和端口。': 'Connection refused. Check the peer application and port.',
   '连接超时，请检查对端和网络。': 'The connection timed out. Check the peer and network.',
@@ -466,7 +491,8 @@ export const english:Readonly<Record<string,string>>={
   '连接超时（5 秒）。': 'The connection timed out (5 seconds).',
   '对端返回 HTTP {0}。': 'The peer returned HTTP {0}.',
   '连接失败，请检查对端地址和网络。': 'Connection failed. Check the peer address and network.',
-  '对端时钟比本机快，请先校准系统时间（Windows：设置→时间和语言→立即同步；Linux：chrony/systemd-timesyncd）。': 'The peer’s clock is ahead of this device. Synchronize the system clocks using Windows Settings → Time & language → Sync now or chrony/systemd-timesyncd on Linux.',
+  '对端时钟比本机快，请先校准系统时间（Windows：设置→时间和语言→立即同步；Linux：chrony/systemd-timesyncd）。':
+    'The peer’s clock is ahead of this device. Synchronize the system clocks using Windows Settings → Time & language → Sync now or chrony/systemd-timesyncd on Linux.',
   '未知对端': 'Unknown peer',
   '同步中的排程状态无效。': 'Invalid schedule state in sync data.',
   '同步排程操作无效。': 'Invalid sync schedule operation.',
@@ -476,7 +502,8 @@ export const english:Readonly<Record<string,string>>={
   '{0}（快捷键 {1}）': '{0} (shortcut: {1})',
   '留存判定：暂存点，可在浏览卡片里取消或删除': 'On hold. Remove the hold or delete the card in the Card Browser.',
   '已完成': 'Done',
-  '这张卡片已完成：保留内容，不再出现在待办队列': 'This card is done. Its content stays in the library and it leaves the To-do queue.',
+  '这张卡片已完成：保留内容，不再出现在待办队列':
+    'This card is done. Its content stays in the library and it leaves the To-do queue.',
   '待办中': 'In To-do',
   '这张检测卡在待办队列里（复习尚未开启）': 'This test card is in To-do. Review is disabled for now.',
   '正文已变化，无法撤销这次编辑。': 'The body has changed and this edit cannot be undone.',
@@ -510,13 +537,15 @@ export const english:Readonly<Record<string,string>>={
   '仅删除此卡': 'Delete this card only',
   '删除全部卡片': 'Delete card and all descendants',
   '子级会保留并移到上一级。': 'Its children are kept and moved up one level.',
-  '子级会保留并移到上一级，其中的卡片会移入「默认」。': 'Its children are kept and moved up one level; cards among them move into Default.',
+  '子级会保留并移到上一级，其中的卡片会移入「默认」。':
+    'Its children are kept and moved up one level; cards among them move into Default.',
   '主题卡、提取卡和检测卡统称为卡片。': 'Topic, extract and test cards are collectively called cards.',
   '删除「{0}」？{1}可撤销（Ctrl+Z）或到垃圾桶恢复。': 'Delete “{0}”? {1}Press Ctrl+Z to undo or restore it from Trash.',
   '已撤销：卡片恢复暂停前的排程。': 'Undone: the schedule is restored as it was before pausing.',
   '已撤销删除：「{0}」': 'Restored “{0}”',
   '输入文件夹名称…': 'Enter a folder name…',
-  '↑↓ 选择 · Enter 移动 · Shift+Enter 新建文件夹并移入 · Esc 取消': '↑↓ Select · Enter Move · Shift+Enter Create folder and move · Esc Cancel',
+  '↑↓ 选择 · Enter 移动 · Shift+Enter 新建文件夹并移入 · Esc 取消':
+    '↑↓ Select · Enter Move · Shift+Enter Create folder and move · Esc Cancel',
   '没有匹配的文件夹（Shift+Enter 新建）': 'No matching folders (Shift+Enter to create one)',
   '插入附件…': 'Insert attachment…',
   '打开原图': 'Open original image',
@@ -599,7 +628,8 @@ export const english:Readonly<Record<string,string>>={
   '重置记忆信息…': 'Reset memory state…',
   '清空记忆记录…': 'Clear memory history…',
   '清空记忆记录': 'Clear memory history',
-  '删除「{0}」的全部评价记录，按新卡直接进入复习？此操作不能撤销。': 'Delete every review of “{0}” and restart it as a new card in review? This cannot be undone.',
+  '删除「{0}」的全部评价记录，按新卡直接进入复习？此操作不能撤销。':
+    'Delete every review of “{0}” and restart it as a new card in review? This cannot be undone.',
   '已清空评价记录，这张卡按新卡进入复习。': 'Memory history cleared. The card is queued as a new card.',
   '重置记忆信息': 'Reset memory state',
   '将「{0}」重置为 FSRS 新卡？保留历史复习记录。': 'Reset “{0}” to a new FSRS card? Review history will be kept.',
@@ -631,8 +661,10 @@ export const english:Readonly<Record<string,string>>={
   '撤销上次': 'Undo last action',
   '编辑': 'Edit',
   '「{0}」当前没有到期检测卡。': '“{0}” has no test cards due now.',
-  '当前没有到期卡片。可以继续编辑材料，或等待下一次学习步骤。': 'No cards are due now. You can keep editing materials or wait for the next learning step.',
-  '待办积压超出上限，已自动延后 {0} 项低优先级材料。': 'The To-do backlog exceeded its limit. Postponed {0} low-priority materials.',
+  '当前没有到期卡片。可以继续编辑材料，或等待下一次学习步骤。':
+    'No cards are due now. You can keep editing materials or wait for the next learning step.',
+  '待办积压超出上限，已自动延后 {0} 项低优先级材料。':
+    'The To-do backlog exceeded its limit. Postponed {0} low-priority materials.',
   '选择要一起重来的子卡（再按一次 1 确认）': 'Select child cards to rate Again too (press 1 again to confirm)',
   '不勾选 = 只重来当前卡；Esc 取消': 'Leave all unchecked to rate only this card. Esc cancels.',
   '上张卡片已进入待办暂停': 'The previous card was paused to To-do.',
@@ -643,13 +675,15 @@ export const english:Readonly<Record<string,string>>={
   '资料库请求超时（{0}）。': 'The library request timed out ({0}).',
   '从复习树中选择卡片。': 'Choose a card from the Review Tree.',
   '从体系树中选择卡片。': 'Choose a card from the System Tree.',
-  '本机已彻底删除这张卡片。可以保留删除，或用对端版本重建卡片。': 'This card was permanently deleted locally. Keep it deleted or rebuild it from the remote version.',
+  '本机已彻底删除这张卡片。可以保留删除，或用对端版本重建卡片。':
+    'This card was permanently deleted locally. Keep it deleted or rebuild it from the remote version.',
   '卡片还不能写回：{0}': 'The card cannot be applied yet: {0}',
   '请选择保留删除或重建卡片': 'Choose whether to keep the deletion or rebuild the card',
   '保留删除': 'Keep deleted',
   '重建卡片': 'Rebuild card',
   '容器已有内容，无法撤销新建。': 'The container has contents and cannot be removed by undo.',
-  '？冲突卡片会写入删除版本。Ctrl+Z 仅恢复移入垃圾桶的卡片。': '? Conflicted cards will receive a deletion version. Ctrl+Z restores only cards moved to Trash.',
+  '？冲突卡片会写入删除版本。Ctrl+Z 仅恢复移入垃圾桶的卡片。':
+    '? Conflicted cards will receive a deletion version. Ctrl+Z restores only cards moved to Trash.',
   '？删除后可 Ctrl+Z 撤销。': '? Press Ctrl+Z to undo after deletion.',
   '已删除 {0} 张卡片。': 'Deleted {0} cards.',
   '已删除 {0} 张卡片，可按 Ctrl+Z 撤销。': 'Deleted {0} cards. Press Ctrl+Z to undo.',
@@ -658,10 +692,12 @@ export const english:Readonly<Record<string,string>>={
   '展开待办树': 'Expand To-do Tree',
   '收起待办树': 'Collapse To-do Tree',
   '已搁置到下一个日切点': 'Buried until the next day starts',
-  '已加入留存判定：先放进暂存点，之后可在浏览卡片里取消或删除。': 'Card put on hold. Remove the hold or delete it later in the Card Browser.',
+  '已加入留存判定：先放进暂存点，之后可在浏览卡片里取消或删除。':
+    'Card put on hold. Remove the hold or delete it later in the Card Browser.',
   '已取消留存判定：卡片回到待办/复习流程。': 'Hold removed. The card can appear in To-do or Review again.',
   '已撤销：卡片回到留存判定。': 'Undone. The card is back on hold.',
-  '设置优先级（0–9，0 绝对优先、1 最高、9 最低）': 'Set priority (0–9, with 0 first, 1 highest regular priority, and 9 lowest)',
+  '设置优先级（0–9，0 绝对优先、1 最高、9 最低）':
+    'Set priority (0–9, with 0 first, 1 highest regular priority, and 9 lowest)',
   '优先级需为 0–9 的整数。': 'Priority must be a whole number from 0 to 9.',
   '提取（问答卡）': 'Extract (question and answer)',
   '留空则按正文自动生成': 'Leave blank to use the card body',
@@ -672,11 +708,13 @@ export const english:Readonly<Record<string,string>>={
   '位置': 'Location',
   '标题': 'Title',
   '正文': 'Body',
-  '还没有文件夹：请回主窗口右键目录空白处新建文件夹，再回来添加卡片。': 'No folders yet. Create one by right-clicking the empty To-do Tree in the main window.',
+  '还没有文件夹：请回主窗口右键目录空白处新建文件夹，再回来添加卡片。':
+    'No folders yet. Create one by right-clicking the empty To-do Tree in the main window.',
   '请先填写正文或标题。': 'Enter a title or body first.',
   '已添加，可继续添加下一张。': 'Card added. You can add another.',
   '这张卡片已被删除。': 'This card has been deleted.',
-  '展开文件夹选择内容，或在文件夹内右键新建。': 'Expand a folder to choose a card. Right-click the folder to create one.',
+  '展开文件夹选择内容，或在文件夹内右键新建。':
+    'Expand a folder to choose a card. Right-click the folder to create one.',
   '右键目录空白处新建文件夹。': 'Right-click an empty area of the To-do Tree to create a folder.',
   '新卡': 'New',
   '学习中': 'Learning',
@@ -729,8 +767,10 @@ export const english:Readonly<Record<string,string>>={
   '待办树提取': 'To-do Tree extract',
   '右键待办树中的提取卡片。': 'Right-click an extract in the To-do Tree.',
   '待办树检测卡': 'To-do Tree test card',
-  '右键待办树中的检测卡，包含记录遗忘和重置记忆。': 'Right-click a test card in the tree to see options including Record a lapse and Reset memory state.',
-  '右键浏览表格中的卡片。选项随卡片类型变化。': 'Right-click a card in the browser table. Items depend on the card type.',
+  '右键待办树中的检测卡，包含记录遗忘和重置记忆。':
+    'Right-click a test card in the tree to see options including Record a lapse and Reset memory state.',
+  '右键浏览表格中的卡片。选项随卡片类型变化。':
+    'Right-click a card in the browser table. Items depend on the card type.',
   '关联树': 'Relationship Tree',
   '右键关联树中的检测卡或关联卡片。': 'Right-click a test card or related card in the Relationship Tree.',
   '正文或答案': 'Body or answer',
@@ -739,7 +779,8 @@ export const english:Readonly<Record<string,string>>={
   '在可编辑的库内图片上右键。': 'Right-click a library image in the editor.',
   '右键菜单场景': 'Context menu location',
   '恢复此菜单默认': 'Reset this menu',
-  ' 勾选可将选项加回菜单。仅在适用时显示。': ' Check an item to put it back in the menu. Items appear where they apply.',
+  ' 勾选可将选项加回菜单。仅在适用时显示。':
+    ' Check an item to put it back in the menu. Items appear where they apply.',
   '上移': 'Move up',
   '下移': 'Move down',
   '附件缺失': 'Attachment missing',
@@ -787,9 +828,11 @@ export const english:Readonly<Record<string,string>>={
   '更多⌄': 'More⌄',
   '搁置到下一个日切点，明天重新出现': 'Bury until the next day starts',
   '暂停复习，卡片进入待办继续读': 'Pause review and keep working on the card in To-do',
-  '不确定要不要留在 IR 时先收进暂存点，可稍后在浏览卡片取消或删除': 'Put this card on hold. Remove the hold or delete the card later in the Card Browser.',
+  '不确定要不要留在 IR 时先收进暂存点，可稍后在浏览卡片取消或删除':
+    'Put this card on hold. Remove the hold or delete the card later in the Card Browser.',
   '图片遮挡': 'Image occlusion',
-  '拖动画框，按住 Shift 可重叠。选中后可移动，拖右下角可调大小。': 'Drag to draw a region. Hold Shift to overlap. Move a selected region or drag its lower-right corner to resize it.',
+  '拖动画框，按住 Shift 可重叠。选中后可移动，拖右下角可调大小。':
+    'Drag to draw a region. Hold Shift to overlap. Move a selected region or drag its lower-right corner to resize it.',
   '遮挡区域': 'Occlusion regions',
   '撤销': 'Undo',
   '从原图移除所选框，保留已生成的检测卡': 'Remove the selected region and keep the test cards already created',
@@ -803,15 +846,18 @@ export const english:Readonly<Record<string,string>>={
   '新资料库设置': 'New library settings',
   '自动备份新资料库': 'Automatically back up the new library',
   '启用新资料库的桌面同步': 'Enable desktop sync for the new library',
-  '打开已有库会沿用其设置。新库的对端可稍后在同步设置中添加。': 'An existing library keeps its settings. You can add peers for a new library later in Sync settings.',
+  '打开已有库会沿用其设置。新库的对端可稍后在同步设置中添加。':
+    'An existing library keeps its settings. You can add peers for a new library later in Sync settings.',
   '退出': 'Exit',
   '打开资料库': 'Open library',
   '附件管理': 'Attachment Manager',
-  '附件 {0} 个 · 占用 {1}；未被正文引用 {2} 个（{3}）；回收站 {4} 个': 'Attachments: {0} · Storage: {1} · Unreferenced: {2} ({3}) · In bin: {4}',
+  '附件 {0} 个 · 占用 {1}；未被正文引用 {2} 个（{3}）；回收站 {4} 个':
+    'Attachments: {0} · Storage: {1} · Unreferenced: {2} ({3}) · In bin: {4}',
   '未引用附件': 'Unreferenced attachments',
   '没有未引用附件。': 'There are no unreferenced attachments.',
   '全部移入附件回收站': 'Move all to the attachment bin',
-  '把未引用附件移到回收站？可从回收站恢复。': 'Move unreferenced attachments to the bin? You can restore them from there.',
+  '把未引用附件移到回收站？可从回收站恢复。':
+    'Move unreferenced attachments to the bin? You can restore them from there.',
   '已移入回收站 {0} 个（{1}）{2}': 'Moved to the bin: {0} ({1}){2}',
   '附件回收站': 'Attachment bin',
   '回收站是空的。': 'The bin is empty.',
@@ -830,14 +876,18 @@ export const english:Readonly<Record<string,string>>={
   '右键菜单': 'Context Menus',
   '帮助': 'Help',
   '帮助与说明': 'Help & notes',
-  'FSRS 只回答「下次隔几天」，不管那天已经排了多少张。同一天学的一批卡间隔相近，就会一起到期：可能某天 300 张、某天 12 张，忙的做不完、闲的没卡做。': 'FSRS only decides how many days to wait; it does not care how many cards already land on that day. Cards learned together tend to be scheduled together, so one day may get 300 reviews and the next only 12.',
-  '负载均衡在理想间隔周围的容差窗口里挑一天（基础 ±1 天，再按间隔加 15% / 10% / 5%），到期卡少的那天权重大，从而把未来每天的到期量摊平。': 'Load balancing picks a day inside the tolerance window around the ideal interval (at least ±1 day, plus 15% / 10% / 5% of the interval), favouring days with fewer cards due so the daily workload evens out.',
-  '它只改「排到哪一天」，不改记忆模型；挪动幅度永远在容差之内，今天已经到期的卡和今天的队列都不受影响。间隔超过 90 天的卡不参与。': 'It only changes which day a card lands on, never the memory model. The shift always stays inside the tolerance window, and cards already due today and today’s queue are untouched. Intervals over 90 days are not balanced.',
+  'FSRS 只回答「下次隔几天」，不管那天已经排了多少张。同一天学的一批卡间隔相近，就会一起到期：可能某天 300 张、某天 12 张，忙的做不完、闲的没卡做。':
+    'FSRS only decides how many days to wait; it does not care how many cards already land on that day. Cards learned together tend to be scheduled together, so one day may get 300 reviews and the next only 12.',
+  '负载均衡在理想间隔周围的容差窗口里挑一天（基础 ±1 天，再按间隔加 15% / 10% / 5%），到期卡少的那天权重大，从而把未来每天的到期量摊平。':
+    'Load balancing picks a day inside the tolerance window around the ideal interval (at least ±1 day, plus 15% / 10% / 5% of the interval), favouring days with fewer cards due so the daily workload evens out.',
+  '它只改「排到哪一天」，不改记忆模型；挪动幅度永远在容差之内，今天已经到期的卡和今天的队列都不受影响。间隔超过 90 天的卡不参与。':
+    'It only changes which day a card lands on, never the memory model. The shift always stays inside the tolerance window, and cards already due today and today’s queue are untouched. Intervals over 90 days are not balanced.',
   'Markdown 语法速查': 'Markdown reference',
   '标题与行内格式': 'Headings and inline formatting',
   '引用与列表': 'Quotes and lists',
   '代码块': 'Code block',
-  '语言名可省略。光标离开后可用代码块右上角的按钮复制代码。': 'The language name is optional. Move the cursor out of the code block to use its copy button.',
+  '语言名可省略。光标离开后可用代码块右上角的按钮复制代码。':
+    'The language name is optional. Move the cursor out of the code block to use its copy button.',
   '表格': 'Table',
   '拖动列': 'Drag column',
   '按列升序': 'Sort column ascending',
@@ -852,13 +902,16 @@ export const english:Readonly<Record<string,string>>={
   '该列居中对齐': 'Center column',
   '该列右对齐': 'Align column right',
   '网页和本地文件链接': 'Web and local file links',
-  '在正文或答案右键选择「插入外部文件链接…」可选取文件。点击带箭头的链接可打开目标。': 'Right-click the prompt or answer and choose Insert external file link to select a file. Click the link with the arrow to open its target.',
+  '在正文或答案右键选择「插入外部文件链接…」可选取文件。点击带箭头的链接可打开目标。':
+    'Right-click the prompt or answer and choose Insert external file link to select a file. Click the link with the arrow to open its target.',
   '行内公式': 'Inline math',
   '独立公式': 'Display math',
   '检测卡挖空': 'Test card blank',
-  '在检测内容中填 [...]，把被挖去的内容写到答案区。': 'Use [...] in the prompt and write the missing text in the answer.',
+  '在检测内容中填 [...]，把被挖去的内容写到答案区。':
+    'Use [...] in the prompt and write the missing text in the answer.',
   '图片和附件': 'Images and attachments',
-  '在编辑处拖入文件，或右键选择「插入附件…」。文件复制到资料库，图片拖动右下角可调整大小。': 'Drop a file into the editor or choose Insert attachment from the context menu. Files are copied into the library. Drag the corner of an image to resize it.',
+  '在编辑处拖入文件，或右键选择「插入附件…」。文件复制到资料库，图片拖动右下角可调整大小。':
+    'Drop a file into the editor or choose Insert attachment from the context menu. Files are copied into the library. Drag the corner of an image to resize it.',
   '待办设置': 'To-do settings',
   '文件夹路径 · {0}': 'Folder path · {0}',
   '待办优先级': 'To-do priority',
@@ -867,7 +920,8 @@ export const english:Readonly<Record<string,string>>={
   '搜索设置': 'Search settings',
   '关闭设置': 'Close Settings',
   '关闭（Esc）': 'Close (Esc)',
-  '点击输入框后按下组合键。复习评价键只在对应卡片中生效，文字编辑时保留正常输入。': 'Click a field and press the shortcut. Rating keys apply during review and do not interrupt text entry.',
+  '点击输入框后按下组合键。复习评价键只在对应卡片中生效，文字编辑时保留正常输入。':
+    'Click a field and press the shortcut. Rating keys apply during review and do not interrupt text entry.',
   '未绑定': 'Unassigned',
   '{0}快捷键': 'Shortcut for {0}',
   '清除': 'Clear',
@@ -878,7 +932,8 @@ export const english:Readonly<Record<string,string>>={
   '新卡片插入位置': 'New card insertion order',
   '顺序插入（旧卡片在前）': 'Sequential (oldest first)',
   '随机排列': 'Random',
-  '初学间隔里每一步到点后会再出现，走完才转成复习卡。': 'A card returns when each learning step is due. After the last step, it moves to review.',
+  '初学间隔里每一步到点后会再出现，走完才转成复习卡。':
+    'A card returns when each learning step is due. After the last step, it moves to review.',
   '每日上限': 'Daily limits',
   '每天最多新卡': 'New cards per day',
   '每天最多复习': 'Reviews per day',
@@ -887,13 +942,17 @@ export const english:Readonly<Record<string,string>>={
   '指定张数': 'Set a limit',
   '{0} · 张数': '{0} · Card count',
   '每日上限请输入 0 到 10000 之间的整数。': 'Enter a whole number from 0 to 10,000 for the daily limit.',
-  '0 张不出新卡或复习卡。已进入短期学习或重学的卡片不占用这两种额度。': 'Zero permits no new or review cards. Cards already learning or relearning do not use either allowance.',
-  '0 张不出卡。子牌组仍受各级父牌组的剩余额度限制。': 'Zero permits no cards. Subdecks remain subject to their parent decks’ remaining allowances.',
-  '读完、稍后和完成各占一张额度，置于末尾不占额度。每日额度在设置的日切时间重置。': 'Read, Later, and Done each use one slot. Move to end uses none. Allowances reset at the configured start of day.',
+  '0 张不出新卡或复习卡。已进入短期学习或重学的卡片不占用这两种额度。':
+    'Zero permits no new or review cards. Cards already learning or relearning do not use either allowance.',
+  '0 张不出卡。子牌组仍受各级父牌组的剩余额度限制。':
+    'Zero permits no cards. Subdecks remain subject to their parent decks’ remaining allowances.',
+  '读完、稍后和完成各占一张额度，置于末尾不占额度。每日额度在设置的日切时间重置。':
+    'Read, Later, and Done each use one slot. Move to end uses none. Allowances reset at the configured start of day.',
   '当前没有可处理的待办卡片。': 'No To-do cards are available now.',
   '「{0}」待处理 {1}': '“{0}”: {1} To-do cards available',
   '待办和记忆的学习日': 'Study day for reading and memory (start hour)',
-  '「新的一天」默认凌晨 4 点：每日上限从这里重新计数，搁置也是挪到下一个这个时间点。': 'The day starts at 4 a.m. by default. Daily limits reset then, and buried cards return at the next day boundary.',
+  '「新的一天」默认凌晨 4 点：每日上限从这里重新计数，搁置也是挪到下一个这个时间点。':
+    'The day starts at 4 a.m. by default. Daily limits reset then, and buried cards return at the next day boundary.',
   '遗忘': 'Lapses',
   '记忆难点（leech）阈值': 'Leech threshold',
   '记忆难点（leech）处理': 'Leech action',
@@ -902,12 +961,14 @@ export const english:Readonly<Record<string,string>>={
   '搁置新的关联卡片到次日': 'Bury related new cards until tomorrow',
   '搁置待复习的关联卡片到次日': 'Bury related review cards until tomorrow',
   '搁置跨日学习中的关联卡片到次日': 'Bury related interday learning cards until tomorrow',
-  '关联卡片＝关联树里与这张卡相连的父/子检测卡。有子卡被搁置时父卡会一起搁置，其它没被搁置的子卡不受影响；搁置只是挪到明天零点，不改记忆状态。': 'Related cards here are parent and child test cards in the Relationship Tree. Burying a child also buries its parent. Other children remain eligible. Burying delays the card until the next day starts and preserves its memory state.',
+  '关联卡片＝关联树里与这张卡相连的父/子检测卡。有子卡被搁置时父卡会一起搁置，其它没被搁置的子卡不受影响；搁置只是挪到明天零点，不改记忆状态。':
+    'Related cards here are parent and child test cards in the Relationship Tree. Burying a child also buries its parent. Other children remain eligible. Burying delays the card until the next day starts and preserves its memory state.',
   '记忆先修间隔（天）': 'Memory prerequisite interval (days)',
   '待办先修间隔（天）': 'Reading prerequisite interval (days)',
   '先修解锁': 'Prerequisites',
   '旧版先修连续评分次数': 'Legacy prerequisite rating streak',
-  '忘记次数达到阈值就按上面的方式处理；阈值 0 表示不判定。默认 8 次。': 'A card becomes a leech at the threshold. The default is 8 lapses. Set it to 0 to disable leech detection.',
+  '忘记次数达到阈值就按上面的方式处理；阈值 0 表示不判定。默认 8 次。':
+    'A card becomes a leech at the threshold. The default is 8 lapses. Set it to 0 to disable leech detection.',
   '展示顺序': 'Display order',
   '新学/复习的先后顺序': 'New card and review order',
   '学新与复习混合（默认）': 'Mix new cards and reviews (default)',
@@ -917,47 +978,61 @@ export const english:Readonly<Record<string,string>>={
   '最容易忘的先（默认）': 'Most likely to be forgotten first (default)',
   '按到期日期': 'Due date',
   '随机排列卡片': 'Random',
-  '学习/重学的卡片永远排在最前；「按到期日期」只影响复习卡的先后。': 'Learning and relearning cards always come first. Due date sorts the review cards.',
-  '牌组默认使用这里的参数。可右键文件夹单独调整。': 'Decks use these parameters by default. Right-click a folder to change its own settings.',
-  '此开关只影响当前牌组。未单独设置时使用全局默认值。': 'This switch applies to the current deck. Decks without an override use the global default.',
-  '牌组：{0}。自定义复习参数后，未单独设定的参数使用全局默认值。': 'Deck: {0}. Once customized, its other review parameters use the global defaults.',
+  '学习/重学的卡片永远排在最前；「按到期日期」只影响复习卡的先后。':
+    'Learning and relearning cards always come first. Due date sorts the review cards.',
+  '牌组默认使用这里的参数。可右键文件夹单独调整。':
+    'Decks use these parameters by default. Right-click a folder to change its own settings.',
+  '此开关只影响当前牌组。未单独设置时使用全局默认值。':
+    'This switch applies to the current deck. Decks without an override use the global default.',
+  '牌组：{0}。自定义复习参数后，未单独设定的参数使用全局默认值。':
+    'Deck: {0}. Once customized, its other review parameters use the global defaults.',
   '已达到此牌组的每日上限，请刷新队列。': 'This deck has reached a daily limit. Refresh the queue.',
   'FSRS 模型': 'FSRS model',
   '目标记忆率': 'Desired retention',
   '最长复习间隔（天）': 'Maximum interval (days)',
   '启用短期学习步骤': 'Enable short-term learning steps',
-  '默认启用：新卡按「初学间隔」按分钟再出现，走完才转成复习卡；关闭后新卡第一次回答就直接转成复习卡。关闭不会重置已有记忆状态。': 'Enabled by default. Learning steps bring a new card back after the configured minutes. Disabling fixed steps lets FSRS set its schedule from the first rating and preserves existing memory states.',
+  '默认启用：新卡按「初学间隔」按分钟再出现，走完才转成复习卡；关闭后新卡第一次回答就直接转成复习卡。关闭不会重置已有记忆状态。':
+    'Enabled by default. Learning steps bring a new card back after the configured minutes. Disabling fixed steps lets FSRS set its schedule from the first rating and preserves existing memory states.',
   '更改参数后重新计算到期日': 'Reschedule when parameters change',
-  'Anki 的「更改时将卡片重新排程」。打开后，保存 FSRS 参数会按新参数重算复习卡的到期日（不改记忆状态）；默认关闭。': 'Like Anki’s Reschedule cards on change, this recalculates the due dates of review cards when you save FSRS parameters and preserves their memory state.',
+  'Anki 的「更改时将卡片重新排程」。打开后，保存 FSRS 参数会按新参数重算复习卡的到期日（不改记忆状态）；默认关闭。':
+    'Like Anki’s Reschedule cards on change, this recalculates the due dates of review cards when you save FSRS parameters and preserves their memory state.',
   '负载均衡': 'Load balancing',
   '启用负载均衡': 'Enable load balancing',
-  '复习卡的下次到期日会在 fuzz 区间内按「到期量少」加权挑一天，把未来每天的到期量摊平；间隔超过 90 天的卡片不参与。这只影响下次到期日，不改变今天已到期的卡和今天的出卡顺序。': 'Within the fuzz range, a review card’s next due date is picked with a weighted random favouring days with fewer cards due, smoothing the daily workload. Intervals over 90 days are left alone. This only affects the next due date; cards already due today and today’s queue order are unchanged.',
+  '复习卡的下次到期日会在 fuzz 区间内按「到期量少」加权挑一天，把未来每天的到期量摊平；间隔超过 90 天的卡片不参与。这只影响下次到期日，不改变今天已到期的卡和今天的出卡顺序。':
+    'Within the fuzz range, a review card’s next due date is picked with a weighted random favouring days with fewer cards due, smoothing the daily workload. Intervals over 90 days are left alone. This only affects the next due date; cards already due today and today’s queue order are unchanged.',
   '负载均衡设置无效。': 'Invalid load balancing setting.',
   '复习间隔抖动设置无效。': 'Invalid review interval fuzz setting.',
   'FSRS 参数': 'FSRS parameters',
   '留空使用所选模型的默认参数': 'Leave blank to use the model defaults',
-  '参数沿用导入值，也可手动粘贴。切换模型时，可清空参数以使用该模型默认值；修改设置不重置已学进度。': 'Keep imported parameters or paste your own. After switching models, clear the field to use the new model’s defaults. Changes preserve learning progress.',
+  '参数沿用导入值，也可手动粘贴。切换模型时，可清空参数以使用该模型默认值；修改设置不重置已学进度。':
+    'Keep imported parameters or paste your own. After switching models, clear the field to use the new model’s defaults. Changes preserve learning progress.',
   '无法开始优化：{0}': 'Could not start optimization: {0}',
   '正在用全部符合条件的记录优化参数…': 'Optimizing parameters from all eligible reviews…',
   '正在本地计算参数优化… 已用 {0} 秒': 'Optimizing locally… Elapsed: {0} s',
-  '输入 {0} 张卡、{1} 条评价，生成 {2} 个训练样本。耗时 {3} 秒。点「填入优化参数」应用结果。': 'Processed {0} cards and {1} ratings into {2} training samples in {3} s. Choose Fill optimized parameters to use the result.',
+  '输入 {0} 张卡、{1} 条评价，生成 {2} 个训练样本。耗时 {3} 秒。点「填入优化参数」应用结果。':
+    'Processed {0} cards and {1} ratings into {2} training samples in {3} s. Choose Fill optimized parameters to use the result.',
   '正在统计记忆保留率…': 'Calculating retention…',
   '总通过率：{0}': 'Overall pass rate: {0}',
   '欠熟练（难度>5）：{0}': 'Less familiar (difficulty > 5): {0}',
   '已熟练（难度≤5）：{0}': 'More familiar (difficulty ≤ 5): {0}',
-  '记忆保留率（只计间隔≥1天的复习，{0} ms）——{1}': 'Retention (reviews with an interval of at least 1 day, {0} ms)——{1}',
+  '记忆保留率（只计间隔≥1天的复习，{0} ms）——{1}':
+    'Retention (reviews with an interval of at least 1 day, {0} ms)——{1}',
   '一键优化本牌组参数': 'Optimize this deck',
   '一键优化参数（实验性）': 'Optimize parameters (experimental)',
   '测算留存度': 'Estimate retention',
-  '根据本牌组（含子牌组）的复习历史训练参数（完整历史，本地计算）；结果只作预览，保存后才生效。其他牌组不受影响。': 'Trains on the full review history of this deck and its subdecks on this device. You can preview the result before saving it for this deck.',
-  '根据全部牌组的复习历史训练全局默认参数（完整历史，本地计算）；保存后生效。留存度为即时统计。': 'Trains global defaults locally using the full review history across all decks. Save to apply the results. The retention report reflects current reviews.',
+  '根据本牌组（含子牌组）的复习历史训练参数（完整历史，本地计算）；结果只作预览，保存后才生效。其他牌组不受影响。':
+    'Trains on the full review history of this deck and its subdecks on this device. You can preview the result before saving it for this deck.',
+  '根据全部牌组的复习历史训练全局默认参数（完整历史，本地计算）；保存后生效。留存度为即时统计。':
+    'Trains global defaults locally using the full review history across all decks. Save to apply the results. The retention report reflects current reviews.',
   '模拟复习工作量': 'Simulate review workload',
   '正在模拟未来 30 天…': 'Simulating the next 30 days…',
   '按 {0} 条历史评价的比例抽样': 'Sampling from {0} past ratings',
   '暂无历史，按每次答「良好」估算': 'No review history. The estimate uses Good for every rating.',
-  '{0} 张卡 · {1}。沿用首次到期日，每天处理到期卡，忽略分钟步骤。{2}': '{0} cards · {1}. The simulation starts from existing due dates, reviews due cards each day, and skips minute-based steps.{2}',
+  '{0} 张卡 · {1}。沿用首次到期日，每天处理到期卡，忽略分钟步骤。{2}':
+    '{0} cards · {1}. The simulation starts from existing due dates, reviews due cards each day, and skips minute-based steps.{2}',
   '一键全局优化（逐个牌组）': 'Optimize each deck',
-  '将对每个有复习记录的牌组分别训练并写入该牌组的参数（各牌组参数互不影响）。可能耗时数分钟，继续？': 'This trains and saves parameters separately for each deck with review history. It can take several minutes. Continue?',
+  '将对每个有复习记录的牌组分别训练并写入该牌组的参数（各牌组参数互不影响）。可能耗时数分钟，继续？':
+    'This trains and saves parameters separately for each deck with review history. It can take several minutes. Continue?',
   '正在读取牌组清单…': 'Loading decks…',
   '没有复习记录达到训练要求的牌组。': 'No deck has enough reviews for training.',
   '正在优化 {0}/{1}：{2}（{3} 条）…': 'Optimizing {0}/{1}: {2} ({3} reviews)…',
@@ -966,15 +1041,19 @@ export const english:Readonly<Record<string,string>>={
   '；失败 ': ' · Failed: ',
   ' 个：': ' · ',
   '{0}（{1} 条 / {2} 秒）': '{0} ({1} reviews / {2} s)',
-  '按各牌组当前的 FSRS 模型分别训练并保存参数。每组使用本级卡片的全部可用复习记录。': 'Each deck trains separately on its available reviews using its current FSRS model and saves the resulting parameters.',
+  '按各牌组当前的 FSRS 模型分别训练并保存参数。每组使用本级卡片的全部可用复习记录。':
+    'Each deck trains separately on its available reviews using its current FSRS model and saves the resulting parameters.',
   '填入优化参数': 'Fill optimized parameters',
   '无法填入参数：{0}': 'Could not fill parameters: {0}',
-  '已填入优化参数，检查后点“保存设置”生效（保存前不影响现有复习排程）。': 'Optimized parameters filled in. Check them and choose Save settings to apply them to the schedule.',
+  '已填入优化参数，检查后点“保存设置”生效（保存前不影响现有复习排程）。':
+    'Optimized parameters filled in. Check them and choose Save settings to apply them to the schedule.',
   '浅色': 'Light',
   '正文字号': 'Text size',
-  '工作区正文与卡片内容的字号（10–48px）。Ctrl+滚轮也能临时缩放。': 'Text size for the workspace and card body (10–48 px). Ctrl+scroll temporarily zooms the text.',
+  '工作区正文与卡片内容的字号（10–48px）。Ctrl+滚轮也能临时缩放。':
+    'Text size for the workspace and card body (10–48 px). Ctrl+scroll temporarily zooms the text.',
   '自定义样式': 'Custom styles',
-  '写标准 CSS（变量、选择器都行），保存后立即生效，留空表示不用。常用变量：--accent / --background-primary / --border / --text-normal。': 'Enter standard CSS or leave the field empty. Changes apply when saved. Available variables include --accent, --background-primary, --border, and --text-normal.',
+  '写标准 CSS（变量、选择器都行），保存后立即生效，留空表示不用。常用变量：--accent / --background-primary / --border / --text-normal。':
+    'Enter standard CSS or leave the field empty. Changes apply when saved. Available variables include --accent, --background-primary, --border, and --text-normal.',
   '语言': 'Language',
   '界面语言': 'Interface language',
   '简体中文': '简体中文',
@@ -982,16 +1061,20 @@ export const english:Readonly<Record<string,string>>={
   '语言偏好保存在本机，适用于所有窗口。': 'This device’s language setting applies to all Kasaneri windows.',
   '目录': 'Directory',
   '默认文件夹名称': 'Default folder name',
-  '资料库没有任何文件夹时自动创建这个文件夹；旧库的「未归类」会改成这里的名字。也可以直接在待办树里 F2 改。': 'Kasaneri creates this folder for a new library and uses this name for the old Unfiled folder. Press F2 to rename it in the To-do Tree.',
+  '资料库没有任何文件夹时自动创建这个文件夹；旧库的「未归类」会改成这里的名字。也可以直接在待办树里 F2 改。':
+    'Kasaneri creates this folder for a new library and uses this name for the old Unfiled folder. Press F2 to rename it in the To-do Tree.',
   '媒体': 'Media',
   '暂停卡片并添加 leech 标签': 'Suspend the card and add the leech tag',
-  '学习中（红色）的卡片在到期前这么多分钟内可以直接学，默认 20 分钟；填 0 表示必须等到点。': 'Learning cards can be studied up to this many minutes before they are due (Anki default 20). Set 0 to always wait.',
+  '学习中（红色）的卡片在到期前这么多分钟内可以直接学，默认 20 分钟；填 0 表示必须等到点。':
+    'Learning cards can be studied up to this many minutes before they are due (Anki default 20). Set 0 to always wait.',
   '例如：1m 10m（可写 s/m/h/d）': 'e.g. 1m 10m (s/m/h/d allowed)',
   '学习提前限制（分钟，0 关闭）': 'Learn ahead limit (minutes, 0 to disable)',
   '音频自动播放': 'Autoplay media',
-  '打开后，正文/卡片里的音频与视频会一出现就自动播放；关闭时需手动点播放。': 'Enable this to play audio and video when a card opens.',
+  '打开后，正文/卡片里的音频与视频会一出现就自动播放；关闭时需手动点播放。':
+    'Enable this to play audio and video when a card opens.',
   '删除前弹确认框': 'Confirm before deleting',
-  '默认关闭：点「删除卡片 / 删除文件夹」直接进垃圾桶。打开后每次删除都先问一次。两种方式都能用 Ctrl+Z 撤销，或到垃圾桶恢复。': 'By default, Delete card and Delete folder move items directly to Trash. This option adds a confirmation. In either mode, use Ctrl+Z or Trash to restore items.',
+  '默认关闭：点「删除卡片 / 删除文件夹」直接进垃圾桶。打开后每次删除都先问一次。两种方式都能用 Ctrl+Z 撤销，或到垃圾桶恢复。':
+    'By default, Delete card and Delete folder move items directly to Trash. This option adds a confirmation. In either mode, use Ctrl+Z or Trash to restore items.',
   '待办 · 按优先级阅读主题与提取': 'To-do · Read topics and extracts by priority',
   '快捷键 · 修改操作组合键': 'Shortcuts · Change key bindings',
   '数据': 'Data',
@@ -1004,10 +1087,12 @@ export const english:Readonly<Record<string,string>>={
   '导入完成，正在重启…': 'Import complete. Restarting…',
   '导入或补导 Anki…': 'Import or repair Anki…',
   '已核对 {0} 张 Anki 卡，仍缺 {1} 个附件。': 'Checked {0} Anki cards. Still missing: {1} attachments.',
-  '快照包含 data\\library\\ 的全部内容（资料库 + 附件），可拷贝到 Windows/Linux 另一台机器后用「导入快照」恢复；导入会先备份当前资料库再替换。': 'A snapshot contains the library and its attachments. Copy it to another Windows or Linux device and choose Import snapshot. Kasaneri backs up the current library before replacing it.',
+  '快照包含 data\\library\\ 的全部内容（资料库 + 附件），可拷贝到 Windows/Linux 另一台机器后用「导入快照」恢复；导入会先备份当前资料库再替换。':
+    'A snapshot contains the library and its attachments. Copy it to another Windows or Linux device and choose Import snapshot. Kasaneri backs up the current library before replacing it.',
   '首次阅读间隔（天）': 'First reading interval (days)',
   '「稍后」固定延期（天）': 'Fixed Later delay (days)',
-  '填 0 时沿用间隔增长。填正数时按固定天数延期，保留原阅读间隔和次数。': 'Use 0 to let the interval grow. A positive value delays the next reading by that many days and keeps the previous interval and reading count.',
+  '填 0 时沿用间隔增长。填正数时按固定天数延期，保留原阅读间隔和次数。':
+    'Use 0 to let the interval grow. A positive value delays the next reading by that many days and keeps the previous interval and reading count.',
   '默认优先级（1 高，9 低）': 'Default priority (1 high, 9 low)',
   '高低优先级的待办权重比': 'To-do weight ratio for high and low priorities',
   '当前项目 · {0}': 'Current item · {0}',
@@ -1064,8 +1149,10 @@ export const english:Readonly<Record<string,string>>={
   '未连接': 'Disconnected',
   '已连接': 'Connected',
   '启动时默认开启同步': 'Start sync on launch',
-  '使用可信局域网或 Tailscale 连接。两端时钟须保持一致。': 'Connect over a trusted local network or Tailscale. Keep both device clocks synchronized.',
-  '两台设备使用同一口令并互相添加对端地址。开启后每 60 秒静默同步。': 'Use the same passphrase and add each device as a peer on the other. Sync runs silently every 60 seconds when enabled.',
+  '使用可信局域网或 Tailscale 连接。两端时钟须保持一致。':
+    'Connect over a trusted local network or Tailscale. Keep both device clocks synchronized.',
+  '两台设备使用同一口令并互相添加对端地址。开启后每 60 秒静默同步。':
+    'Use the same passphrase and add each device as a peer on the other. Sync runs silently every 60 seconds when enabled.',
   '打开冲突文件': 'Open sync conflicts',
   '本机地址（把其中一条填到另一台机器的「对端」里）：': 'Local addresses (enter one under Peers on the other device)',
   '点击复制': 'Click to copy',
@@ -1088,10 +1175,12 @@ export const english:Readonly<Record<string,string>>={
   '对端地址': 'Peer address',
   '设备名（如：笔记本）': 'Device name (for example, Laptop)',
   '对端设备名': 'Peer device name',
-  '自动备份 = 定时把 data\\library 的完整快照导出到你选的文件夹（内容与「导出快照」一致：数据库 + 附件 + 缓存）。建议放到另一块磁盘或网盘同步目录。': 'Automatic backups export a full snapshot of the database, attachments, and cache to the folder you choose. You can select a separate disk or a cloud-synced folder.',
+  '自动备份 = 定时把 data\\library 的完整快照导出到你选的文件夹（内容与「导出快照」一致：数据库 + 附件 + 缓存）。建议放到另一块磁盘或网盘同步目录。':
+    'Automatic backups export a full snapshot of the database, attachments, and cache to the folder you choose. You can select a separate disk or a cloud-synced folder.',
   '正在读取备份设置…': 'Loading backup settings…',
   '从未': 'Never',
-  '文件夹：{0} · 间隔 {1} 小时 · 上次备份 {2} · 保留 {3}{4}{5}{6}': 'Folder: {0} · Every {1} h · Last backup: {2} · Keep: {3}{4}{5}{6}',
+  '文件夹：{0} · 间隔 {1} 小时 · 上次备份 {2} · 保留 {3}{4}{5}{6}':
+    'Folder: {0} · Every {1} h · Last backup: {2} · Keep: {3}{4}{5}{6}',
   '启用自动备份': 'Enable automatic backups',
   '间隔（小时）': 'Interval (hours)',
   '保留份数（0 = 不清理）': 'Snapshots to keep (0 keeps all)',
@@ -1100,14 +1189,19 @@ export const english:Readonly<Record<string,string>>={
   '已备份到：{0}': 'Backed up to: {0}',
   '备份失败：{0}': 'Backup failed: {0}',
   '打开备份文件夹': 'Open backup folder',
-  '备份文件是普通文件夹（Kasaneri-快照-<时间>），可以直接拷贝到另一台机器用「导入快照」恢复。': 'Each backup is a snapshot folder. You can copy it to another machine and select it with Import snapshot.',
-  '「保留份数」= 备份文件夹里最多留几份快照，超出时自动删最旧的；只删带 manifest.json 的快照目录，同文件夹里的其他内容不动。填 0 表示不清理。': 'The retention limit removes the oldest snapshot folders that contain manifest.json. Other files in the backup folder are kept. Use 0 to keep every snapshot.',
-  '用快捷键 Alt+A 新建主题、且没有选中卡片时，会直接创建在下面选定的「默认文件夹」里；选「跟随当前选中」则用待办树里选中的文件夹。': 'Alt+A creates a topic in the default folder selected below when no card is selected. To use the folder selected in the To-do Tree, choose Use current selection.',
+  '备份文件是普通文件夹（Kasaneri-快照-<时间>），可以直接拷贝到另一台机器用「导入快照」恢复。':
+    'Each backup is a snapshot folder. You can copy it to another machine and select it with Import snapshot.',
+  '「保留份数」= 备份文件夹里最多留几份快照，超出时自动删最旧的；只删带 manifest.json 的快照目录，同文件夹里的其他内容不动。填 0 表示不清理。':
+    'The retention limit removes the oldest snapshot folders that contain manifest.json. Other files in the backup folder are kept. Use 0 to keep every snapshot.',
+  '用快捷键 Alt+A 新建主题、且没有选中卡片时，会直接创建在下面选定的「默认文件夹」里；选「跟随当前选中」则用待办树里选中的文件夹。':
+    'Alt+A creates a topic in the default folder selected below when no card is selected. To use the folder selected in the To-do Tree, choose Use current selection.',
   '默认文件夹': 'Default folder',
   '跟随当前选中': 'Use current selection',
   '新建主题的默认文件夹': 'Default folder for new topics',
-  '「移至…」：右键任意卡片/文件夹 →「移至…」，输入或用 ↑↓ 选父级目录（输入框里可用 / 逐级定位，例如 Anime/1），回车即移动，之后待办树会自动展开并选中这张卡片。': 'Right-click a card or folder and choose Move to…. Type or use ↑↓ to select a parent folder. Use / to navigate each level, for example Anime/1. Press Enter to move the item and locate it in the To-do Tree.',
-  '删除的卡片先放进垃圾桶，可以恢复或彻底删除。超过保留天数后自动永久删除；启动时与每 6 小时检查一次。': 'Deleted cards go to Trash, where you can restore them or delete them permanently. Kasaneri removes expired items at startup and checks again every six hours.',
+  '「移至…」：右键任意卡片/文件夹 →「移至…」，输入或用 ↑↓ 选父级目录（输入框里可用 / 逐级定位，例如 Anime/1），回车即移动，之后待办树会自动展开并选中这张卡片。':
+    'Right-click a card or folder and choose Move to…. Type or use ↑↓ to select a parent folder. Use / to navigate each level, for example Anime/1. Press Enter to move the item and locate it in the To-do Tree.',
+  '删除的卡片先放进垃圾桶，可以恢复或彻底删除。超过保留天数后自动永久删除；启动时与每 6 小时检查一次。':
+    'Deleted cards go to Trash, where you can restore them or delete them permanently. Kasaneri removes expired items at startup and checks again every six hours.',
   '垃圾桶保留天数': 'Days to keep items in Trash',
   '当前垃圾桶': 'Current Trash',
   '正在统计…': 'Counting…',
@@ -1117,59 +1211,87 @@ export const english:Readonly<Record<string,string>>={
   ' 项，最早的删除于 ': ' items · Oldest deletion: ',
   '垃圾桶是空的。': 'Trash is empty.',
   '清理完成：永久删除 {0} 项。': 'Cleanup complete. Permanently deleted items: {0}.',
-  '「撤销删除」在正文没有可撤销编辑时可用 Ctrl+Z，或在垃圾桶里手动恢复。彻底删除会连同复习记录一起删除，不可恢复。': 'When the editor has no text edits to undo, Ctrl+Z restores the last deleted item. Items can also be restored from Trash. Permanent deletion includes the item’s review history.',
+  '「撤销删除」在正文没有可撤销编辑时可用 Ctrl+Z，或在垃圾桶里手动恢复。彻底删除会连同复习记录一起删除，不可恢复。':
+    'When the editor has no text edits to undo, Ctrl+Z restores the last deleted item. Items can also be restored from Trash. Permanent deletion includes the item’s review history.',
   '一、常用操作': 'Common tasks',
   '复习检测卡': 'Review test cards',
-  '空格显示答案，再按 1/2/3/4 评价：1 重来、2 困难、3 良好、4 简单。': 'Press Space to show the answer. Press 1 for Again, 2 for Hard, 3 for Good, or 4 for Easy.',
-  '提示条上的时间是「按这个评价，下次什么时候回来」。': 'The interval above each rating shows when the card will return if you choose that rating.',
+  '空格显示答案，再按 1/2/3/4 评价：1 重来、2 困难、3 良好、4 简单。':
+    'Press Space to show the answer. Press 1 for Again, 2 for Hard, 3 for Good, or 4 for Easy.',
+  '提示条上的时间是「按这个评价，下次什么时候回来」。':
+    'The interval above each rating shows when the card will return if you choose that rating.',
   '读待办材料': 'Read To-do materials',
-  'Alt+1 读完、Alt+2 稍后、Alt+3 置于末尾、Alt+4 完成、Alt+5 加入复习（检测卡）。': 'Alt+1 Read, Alt+2 Later, Alt+3 Move to end, Alt+4 Done, Alt+5 Add to review (test cards).',
-  'Alt+A / Alt+S / Alt+D 建立直属子卡，依次为主题、检测卡、提取卡。Alt+S 用选区作为正面，背面留空。': 'Alt+A / Alt+S / Alt+D create a direct child topic, test card, or extract, respectively. Alt+S uses the selection as the front and leaves the back blank.',
+  'Alt+1 读完、Alt+2 稍后、Alt+3 置于末尾、Alt+4 完成、Alt+5 加入复习（检测卡）。':
+    'Alt+1 Read, Alt+2 Later, Alt+3 Move to end, Alt+4 Done, Alt+5 Add to review (test cards).',
+  'Alt+A / Alt+S / Alt+D 建立直属子卡，依次为主题、检测卡、提取卡。Alt+S 用选区作为正面，背面留空。':
+    'Alt+A / Alt+S / Alt+D create a direct child topic, test card, or extract, respectively. Alt+S uses the selection as the front and leaves the back blank.',
   '新建直属子提取卡': 'New direct child extract',
   '新建直属子检测卡': 'New direct child test card',
   '新建直属子主题': 'New direct child topic',
   '新建直属父主题': 'New direct parent topic',
   '新建直属父检测卡': 'New direct parent test card',
   '新建直属父提取卡': 'New direct parent extract',
-  'Alt+Q / Alt+W / Alt+E 建立直属父卡，依次为主题、检测卡、提取卡。当前卡连同子树挂到新父卡下。选区复制到新卡正文，建完跳到新父卡。': 'Alt+Q / Alt+W / Alt+E create a direct parent topic, test card, or extract, respectively. The current card and its subtree move under the new parent. Selected text becomes the new card’s content, and the new parent opens.',
+  'Alt+Q / Alt+W / Alt+E 建立直属父卡，依次为主题、检测卡、提取卡。当前卡连同子树挂到新父卡下。选区复制到新卡正文，建完跳到新父卡。':
+    'Alt+Q / Alt+W / Alt+E create a direct parent topic, test card, or extract, respectively. The current card and its subtree move under the new parent. Selected text becomes the new card’s content, and the new parent opens.',
   '材料：加入复习': 'To-do: Add to review',
   '重新选择高亮区域': 'Reselect highlighted range',
   '同步至子卡片': 'Sync text to child card',
-  '读的时候随时能改正文、提取、生成子卡。': 'While reading you can edit the text, make extracts, and create child cards.',
+  '读的时候随时能改正文、提取、生成子卡。':
+    'While reading you can edit the text, make extracts, and create child cards.',
   '编辑与提取': 'Edit and extract',
-  '正文和答案自动保存，标题点一下就能改，失焦或回车生效。': 'The body and answer are saved automatically. Click a title to edit it and press Enter or leave the field to apply it.',
-  '图片、音频、视频直接拖入或粘贴；显示宽度按卡片保存。': 'Drag or paste images, audio, and video. Image display size is saved per card.',
+  '正文和答案自动保存，标题点一下就能改，失焦或回车生效。':
+    'The body and answer are saved automatically. Click a title to edit it and press Enter or leave the field to apply it.',
+  '图片、音频、视频直接拖入或粘贴；显示宽度按卡片保存。':
+    'Drag or paste images, audio, and video. Image display size is saved per card.',
   '入口在哪': 'Where to find things',
-  '所有命令都能改键，见设置→快捷键；右键菜单的项目可在设置→右键菜单里排序或隐藏。': 'Change key bindings under Settings → Shortcuts. Reorder or hide menu entries under Settings → Context Menus.',
+  '所有命令都能改键，见设置→快捷键；右键菜单的项目可在设置→右键菜单里排序或隐藏。':
+    'Change key bindings under Settings → Shortcuts. Reorder or hide menu entries under Settings → Context Menus.',
   '二、名词解释': 'Terms',
   '三种卡片': 'Card types',
-  '主题卡（topic）：一篇材料，比如教材的一节，可以再套子主题。': 'A topic is source material, such as a section of a textbook. A topic can contain subtopics.',
+  '主题卡（topic）：一篇材料，比如教材的一节，可以再套子主题。':
+    'A topic is source material, such as a section of a textbook. A topic can contain subtopics.',
   '两个队列': 'Queues',
   '四种「停」': 'Ways to pause or finish',
-  '留存判定：打上这个状态后复习和待办都不推送，相当于暂存点，之后在浏览卡片里决定留下还是删掉。': 'On hold removes the card from both queues. Use the Card Browser to decide whether to keep or delete it.',
-  '搁置：把到期日推到下一个日切点。待办按 Alt+=，复习按 =。': 'Bury delays the card until the next day starts. Use Alt+= in to-do and = in review.',
-  '已完成：在待办里点了「完成」，内容保留但不再推送。': 'Done leaves the content in the library and stops scheduling it in To-do.',
+  '留存判定：打上这个状态后复习和待办都不推送，相当于暂存点，之后在浏览卡片里决定留下还是删掉。':
+    'On hold removes the card from both queues. Use the Card Browser to decide whether to keep or delete it.',
+  '搁置：把到期日推到下一个日切点。待办按 Alt+=，复习按 =。':
+    'Bury delays the card until the next day starts. Use Alt+= in to-do and = in review.',
+  '已完成：在待办里点了「完成」，内容保留但不再推送。':
+    'Done leaves the content in the library and stops scheduling it in To-do.',
   'leech（难记）': 'Leech',
-  '同一张卡累计重来达到阈值（默认 8 次）就自动变成待办暂停，并打上 leech 标签；之后每半个阈值（默认 4 次）会再触发一次。': 'Once a card reaches the lapse threshold (8 by default) it is paused to To-do and tagged as a leech. After that it triggers again every half threshold (4 by default).',
-  '从待办加入复习时，已有排程、标签和历史记录会保留。': 'Enrolling a card from To-do preserves any existing schedule, tags, and history.',
-  '标签后面带累计重来次数，比如 leech(6)，一眼能看出循环了几轮；撤销掉的评价不算。': 'A tag such as leech(6) shows the total number of Again ratings across leech cycles. Undone ratings are excluded.',
-  '标签只会在手动删除、撤销那次触发它的评价、或同步覆盖时消失。': 'A leech tag disappears when you remove it, undo the rating that triggered it, or a sync update replaces it.',
+  '同一张卡累计重来达到阈值（默认 8 次）就自动变成待办暂停，并打上 leech 标签；之后每半个阈值（默认 4 次）会再触发一次。':
+    'Once a card reaches the lapse threshold (8 by default) it is paused to To-do and tagged as a leech. After that it triggers again every half threshold (4 by default).',
+  '从待办加入复习时，已有排程、标签和历史记录会保留。':
+    'Enrolling a card from To-do preserves any existing schedule, tags, and history.',
+  '标签后面带累计重来次数，比如 leech(6)，一眼能看出循环了几轮；撤销掉的评价不算。':
+    'A tag such as leech(6) shows the total number of Again ratings across leech cycles. Undone ratings are excluded.',
+  '标签只会在手动删除、撤销那次触发它的评价、或同步覆盖时消失。':
+    'A leech tag disappears when you remove it, undo the rating that triggered it, or a sync update replaces it.',
   '先修卡': 'Prerequisite cards',
-  '先修卡需要手动设置，仅用于检测卡之间的记忆先修。记忆门槛默认为 4 天，达标后才进入复习队列；待办推送不受先修限制。': 'Set prerequisites manually for memory dependencies between test cards. The default memory threshold is four days; To-do pushing is not gated by prerequisites.',
+  '先修卡需要手动设置，仅用于检测卡之间的记忆先修。记忆门槛默认为 4 天，达标后才进入复习队列；待办推送不受先修限制。':
+    'Set prerequisites manually for memory dependencies between test cards. The default memory threshold is four days; To-do pushing is not gated by prerequisites.',
   '优先级与推送': 'Priority and scheduling',
-  '增长因子 = 1.1 + (优先级 − 1) × 0.05：优先级 1 时读完只涨 10%，9 时涨 50%。': 'The growth factor is 1.1 + (priority − 1) × 0.05. Read increases the interval by 10% at priority 1 and by 50% at priority 9.',
-  '「自动推迟」会让低优先级、久未读的材料往后排，避免一次冒出太多。': 'When automatic postponement is enabled, older low-priority materials can be delayed to keep the queue manageable.',
+  '增长因子 = 1.1 + (优先级 − 1) × 0.05：优先级 1 时读完只涨 10%，9 时涨 50%。':
+    'The growth factor is 1.1 + (priority − 1) × 0.05. Read increases the interval by 10% at priority 1 and by 50% at priority 9.',
+  '「自动推迟」会让低优先级、久未读的材料往后排，避免一次冒出太多。':
+    'When automatic postponement is enabled, older low-priority materials can be delayed to keep the queue manageable.',
   '锚点与阅读点': 'Anchors and reading position',
-  '锚点：提取和挖空在原文留下的彩色标记，按住 Ctrl 点它能跳回原处。': 'An anchor is a colored marker left in the source by an extract or test card. Ctrl-click it to open the linked card.',
-  '阅读点：离开材料时记住读到哪，下次回到待办接着读。': 'Kasaneri remembers where you stopped reading so you can continue the next time the card appears in To-do.',
+  '锚点：提取和挖空在原文留下的彩色标记，按住 Ctrl 点它能跳回原处。':
+    'An anchor is a colored marker left in the source by an extract or test card. Ctrl-click it to open the linked card.',
+  '阅读点：离开材料时记住读到哪，下次回到待办接着读。':
+    'Kasaneri remembers where you stopped reading so you can continue the next time the card appears in To-do.',
   '数据与备份': 'Data and backups',
-  '整个资料库就是一个文件夹：library.sqlite（SQLite，WAL）、assets（附件按 sha256 去重）、cache（可重建的图片预览）。': 'A library is a folder with library.sqlite (SQLite in WAL mode), assets (attachments deduplicated by SHA-256), and cache (rebuildable image previews).',
-  '自动快照默认保留最近 14 份，也能做一份不退出程序的在线快照。': 'Automatic snapshots keep the latest 14 by default. You can also export a snapshot while Kasaneri is running.',
+  '整个资料库就是一个文件夹：library.sqlite（SQLite，WAL）、assets（附件按 sha256 去重）、cache（可重建的图片预览）。':
+    'A library is a folder with library.sqlite (SQLite in WAL mode), assets (attachments deduplicated by SHA-256), and cache (rebuildable image previews).',
+  '自动快照默认保留最近 14 份，也能做一份不退出程序的在线快照。':
+    'Automatic snapshots keep the latest 14 by default. You can also export a snapshot while Kasaneri is running.',
   '状态徽标': 'Status badges',
   '新卡 / 学习中 / 复习：FSRS 的正常状态。': 'New, Learning, and Review are FSRS states.',
-  '待办中：在待办队列里等阅读；未完成：检测卡还缺内容，不参与排程。': 'In To-do means the card is queued for reading. Incomplete test cards lack content needed for scheduling.',
-  '待办暂停 / 留存判定 / 已搁置 / 已完成：见上面「四种「停」」。': 'Pause to To-do, On hold, Buried, and Done are described above under Ways to pause or finish.',
-  '难记：命中 leech 阈值；冲突文件：同步发现两个版本，要在浏览卡片里选保留哪份。': 'Leech marks a difficult card that reached the lapse threshold. Sync conflicts need a version choice in the Card Browser.',
+  '待办中：在待办队列里等阅读；未完成：检测卡还缺内容，不参与排程。':
+    'In To-do means the card is queued for reading. Incomplete test cards lack content needed for scheduling.',
+  '待办暂停 / 留存判定 / 已搁置 / 已完成：见上面「四种「停」」。':
+    'Pause to To-do, On hold, Buried, and Done are described above under Ways to pause or finish.',
+  '难记：命中 leech 阈值；冲突文件：同步发现两个版本，要在浏览卡片里选保留哪份。':
+    'Leech marks a difficult card that reached the lapse threshold. Sync conflicts need a version choice in the Card Browser.',
   '先修卡片': 'Prerequisite cards',
   '添加先修': 'Add prerequisite',
   '查找先修卡片': 'Find prerequisite cards',
@@ -1189,7 +1311,8 @@ export const english:Readonly<Record<string,string>>={
   '暂无数据': 'No data yet',
   '{0} 天内：{1} 张卡片到期': '{0} days: {1} cards due',
   '累计：{0}': 'Cumulative: {0}',
-  '说明：绿色柱＝当天到期需要复习的张数（左轴）；灰色折线与其阴影＝从今天起逐日累计的到期总量（右轴）；勾选「积压」时今天的柱子包含已逾期未复习的卡片。': 'Green bars show cards due per day (left axis). The gray line shows the running total (right axis). With Backlog selected, today also includes overdue cards.',
+  '说明：绿色柱＝当天到期需要复习的张数（左轴）；灰色折线与其阴影＝从今天起逐日累计的到期总量（右轴）；勾选「积压」时今天的柱子包含已逾期未复习的卡片。':
+    'Green bars show cards due per day (left axis). The gray line shows the running total (right axis). With Backlog selected, today also includes overdue cards.',
   '卡片信息 · {0}': 'Card info · {0}',
   '{0} 小时': '{0} h',
   '{0} 分': '{0} min',
@@ -1225,17 +1348,20 @@ export const english:Readonly<Record<string,string>>={
   '用时': 'Time spent',
   '{0} 秒': '{0} s',
   '已撤销': 'Undone',
-  '按每次复习时的稳定性推算遗忘曲线；绿色=复习时仍高于目标记忆率，蓝色=已低于目标。': 'The forgetting curve uses stability at each review. Green marks reviews above the retention target. Blue marks reviews below it.',
+  '按每次复习时的稳定性推算遗忘曲线；绿色=复习时仍高于目标记忆率，蓝色=已低于目标。':
+    'The forgetting curve uses stability at each review. Green marks reviews above the retention target. Blue marks reviews below it.',
   '首周': 'First week',
   '首月': 'First month',
   '首年': 'First year',
-  '这张卡还没有可绘制的复习区间（需要至少一次带稳定性的复习）。': 'This card needs at least one review with a stability value to show a curve.',
+  '这张卡还没有可绘制的复习区间（需要至少一次带稳定性的复习）。':
+    'This card needs at least one review with a stability value to show a curve.',
   '遗忘曲线': 'Forgetting curve',
   '未来预测': 'Forecast',
   '预测时间范围：': 'Forecast period: ',
   '记忆曲线预测': 'Memory forecast',
   '{0} 天后': '{0} days from now',
-  '按当前牌组参数预测，假设期间不再复习；虚线为目标记忆率。': 'The projection uses current deck settings and assumes no reviews during the period. The dashed line is the retention target.',
+  '按当前牌组参数预测，假设期间不再复习；虚线为目标记忆率。':
+    'The projection uses current deck settings and assumes no reviews during the period. The dashed line is the retention target.',
   '尚无已学习的记忆状态，完成复习后显示预测。': 'Complete a review to establish a memory state and see the forecast.',
   '上一页': 'Previous page',
   '下一页': 'Next page',
@@ -1272,7 +1398,8 @@ export const english:Readonly<Record<string,string>>={
   '记忆稳定期分布（天）': 'Memory stability distribution (days)',
   '卡片难度分布（1–10）': 'Difficulty distribution (1–10)',
   '逐小时回答次数': 'Answers by hour',
-  '分布类图表按当前卡片状态统计（不是历史快照）；Anki 的日历热力图/日程表依赖它的牌组日历概念，这里不做。': 'Distribution charts use current card states. They update as you study.',
+  '分布类图表按当前卡片状态统计（不是历史快照）；Anki 的日历热力图/日程表依赖它的牌组日历概念，这里不做。':
+    'Distribution charts use current card states. They update as you study.',
   '主题与提取': 'Topics and extracts',
   '已停用待办': 'To-do disabled',
   '今天到期（含逾期）': 'Due today (including overdue)',
@@ -1283,7 +1410,8 @@ export const english:Readonly<Record<string,string>>={
   '未来到期待办': 'Upcoming To-do cards',
   '将来要到期的待办（30 天）': 'Upcoming To-do cards (30 days)',
   '每日阅读动作（{0} 天）': 'Reading actions per day ({0} days)',
-  '待办统计只统计主题/提取的阅读动作与到期数；检测卡属于复习统计。': 'To-do statistics count reading actions and due dates for topics and extracts. Test cards appear in Review statistics.',
+  '待办统计只统计主题/提取的阅读动作与到期数；检测卡属于复习统计。':
+    'To-do statistics count reading actions and due dates for topics and extracts. Test cards appear in Review statistics.',
   '进入': 'Start',
   '待处理 {0}': 'Pending: {0}',
   '全部文件夹待处理 {0}': 'Pending across all folders: {0}',
@@ -1299,10 +1427,12 @@ export const english:Readonly<Record<string,string>>={
   '稍后': 'Later',
   '置于末尾': 'Move to end',
   '完成': 'Done',
-  '这张卡片还有子卡片，先处理子卡片，或用正常删除流程。': 'This card has children. Handle them first or use the regular deletion command.',
+  '这张卡片还有子卡片，先处理子卡片，或用正常删除流程。':
+    'This card has children. Handle them first or use the regular deletion command.',
   '卡片版本还没收齐，再同步一次后再试。': 'Some versions are missing. Sync again and retry.',
   '卡片正在编辑，请先保存并关闭编辑窗口。': 'Save and close this card’s editor before continuing.',
-  '右键也能删除；处理完一张会自动跳到下一张': 'You can also delete from the right-click menu. The next conflict opens automatically.',
+  '右键也能删除；处理完一张会自动跳到下一张':
+    'You can also delete from the right-click menu. The next conflict opens automatically.',
   '正在处理…': 'Working…',
   '{0} 已跳到下一张。': '{0} Opened the next card.',
   '还有别的冲突没处理完，请继续选择。': 'Other conflicts still need a choice.',
@@ -1332,19 +1462,23 @@ export const english:Readonly<Record<string,string>>={
   'PID {0} · 退出终端或点关闭结束会话': 'PID {0} · Exit the terminal or close this window to end the session',
   '共 {0} 项（新的在前）': 'Total: {0} items (newest first)',
   '清空垃圾桶': 'Empty Trash',
-  '清空垃圾桶？将立即永久删除全部 {0} 项，内容与复习历史都会删除，无法恢复。': 'Empty Trash? This will permanently delete all {0} items and their review history. This cannot be undone.',
+  '清空垃圾桶？将立即永久删除全部 {0} 项，内容与复习历史都会删除，无法恢复。':
+    'Empty Trash? This will permanently delete all {0} items and their review history. This cannot be undone.',
   '已清空垃圾桶：永久删除 {0} 项。': 'Trash emptied. Permanently deleted items: {0}.',
   '已删除 {0} 项后出错：{1}': 'Deleted {0} items deleted before an error occurred: {1}',
-  '垃圾桶是空的。删除的卡片会先放到这里，可以恢复或彻底删除。': 'Trash is empty. Deleted cards appear here until they are restored or permanently removed.',
+  '垃圾桶是空的。删除的卡片会先放到这里，可以恢复或彻底删除。':
+    'Trash is empty. Deleted cards appear here until they are restored or permanently removed.',
   '（无标题）': '(untitled)',
   '已恢复「{0}」。': 'Restored “{0}”.',
   '查看': 'View',
   '\n\n—— 答案 ——\n{0}': '\n\n—— Answer ——\n{0}',
   '（这张卡片没有正文）': '(This card has no body)',
   '收起': 'Collapse',
-  '彻底删除「{0}」？内容与复习记录都会被删除，无法恢复。': 'Permanently delete “{0}” and its review history? This cannot be undone.',
+  '彻底删除「{0}」？内容与复习记录都会被删除，无法恢复。':
+    'Permanently delete “{0}” and its review history? This cannot be undone.',
   '已彻底删除「{0}」。': 'Permanently deleted “{0}”.',
-  '自动清理：超过保留天数后永久删除（保留天数在 设置 → 垃圾桶 里调整）。': 'Expired items are permanently deleted. Change the retention period under Settings → Trash.',
+  '自动清理：超过保留天数后永久删除（保留天数在 设置 → 垃圾桶 里调整）。':
+    'Expired items are permanently deleted. Change the retention period under Settings → Trash.',
   '加载更多…': 'Load more…',
   '折叠': 'Collapse',
   '展开': 'Expand',
@@ -1355,7 +1489,8 @@ export const english:Readonly<Record<string,string>>={
   ' / ': ' / ',
   ' / 冲突 {0}': ' / Conflict {0}',
   ' · 设置拉取 {0} / 推送 {1}': ' · Settings pull {0} / push {1}',
-  'FSRS 参数长度与当前 FSRS 模型不匹配，请先处理 FSRS 模型冲突。': 'The FSRS parameter length does not match the current FSRS model. Resolve the FSRS model conflict first.',
+  'FSRS 参数长度与当前 FSRS 模型不匹配，请先处理 FSRS 模型冲突。':
+    'The FSRS parameter length does not match the current FSRS model. Resolve the FSRS model conflict first.',
   'FSRS-6（默认，与 Anki 一致）': 'FSRS-6 (default, matches Anki)',
   'FSRS-7（实验性，默认权重未冻结）': 'FSRS-7 (experimental, default weights not final)',
   '{0} 项待选择': '{0} items to choose',
@@ -1367,7 +1502,8 @@ export const english:Readonly<Record<string,string>>={
   '仅今日追加新卡额度': 'Extra new-card limit for today',
   '今日复习（复习卡）': 'Reviewed today (review cards)',
   '今日学习（新卡/学习/重学）': 'Studied today (new/learning/relearning)',
-  '以下全局默认设置在两端同时被改成了不同值，请选择保留哪一端（选择后会同步给对端）：': 'These global defaults were changed to different values on both sides. Choose which side to keep (the choice syncs to the peer):',
+  '以下全局默认设置在两端同时被改成了不同值，请选择保留哪一端（选择后会同步给对端）：':
+    'These global defaults were changed to different values on both sides. Choose which side to keep (the choice syncs to the peer):',
   '位置最前的先': 'Earliest position first',
   '位置最后的先': 'Latest position first',
   '保留本机': 'Keep local',
@@ -1375,10 +1511,13 @@ export const english:Readonly<Record<string,string>>={
   '全量同步内容': 'Sync all content',
   '冲突记录已归档': 'Conflict archived',
   '初学间隔': 'Learning interval',
-  '删除选中的 {0} 项？可撤销（Ctrl+Z）或到垃圾桶恢复。': 'Delete the {0} selected items? Press Ctrl+Z to undo or restore them from Trash.',
+  '删除选中的 {0} 项？可撤销（Ctrl+Z）或到垃圾桶恢复。':
+    'Delete the {0} selected items? Press Ctrl+Z to undo or restore them from Trash.',
   '卡片': 'Card',
-  '卡片期间已有新的排程变化，未覆盖新状态；已按当前状态保持待办暂停。': 'The schedule changed during this card, so the newer state was kept; the card stays paused in To-do.',
-  '同步会交换复习/阅读记录、卡片内容（正文、标题、附件、增删）和全局默认复习/待办设置（牌组单独覆盖留在本机）。两边都改过的项目会保留双方值供手动选择。': 'Sync exchanges review and reading records, card content (text, titles, attachments, additions and deletions) and global review/To-do defaults (per-deck overrides stay local). Items changed on both sides keep both values for you to choose.',
+  '卡片期间已有新的排程变化，未覆盖新状态；已按当前状态保持待办暂停。':
+    'The schedule changed during this card, so the newer state was kept; the card stays paused in To-do.',
+  '同步会交换复习/阅读记录、卡片内容（正文、标题、附件、增删）和全局默认复习/待办设置（牌组单独覆盖留在本机）。两边都改过的项目会保留双方值供手动选择。':
+    'Sync exchanges review and reading records, card content (text, titles, attachments, additions and deletions) and global review/To-do defaults (per-deck overrides stay local). Items changed on both sides keep both values for you to choose.',
   '同步设置批次无效。': 'Invalid batch of synced settings.',
   '复习之前': 'Before review',
   '复习之后': 'After review',
@@ -1437,7 +1576,8 @@ export const english:Readonly<Record<string,string>>={
   '输入 / 搜索类型': 'Type / to search types',
   '这张卡片没有锚点。': 'This card has no anchor.',
   '采用对端': 'Use peer',
-  '里面的内容会一起进垃圾桶，恢复时整棵子树一起回来。': 'Its contents go to Trash too, and restoring brings the whole subtree back.',
+  '里面的内容会一起进垃圾桶，恢复时整棵子树一起回来。':
+    'Its contents go to Trash too, and restoring brings the whole subtree back.',
   '重学间隔': 'Relearning interval',
   '锚点区间为空。': 'The anchor range is empty.',
   '随机（当天稳定）': 'Random (stable within the day)',
@@ -1448,7 +1588,8 @@ export const english:Readonly<Record<string,string>>={
   '同步已停用': 'Sync is off',
   '同步未连接': 'Sync not connected',
   '{0} 个地址': '{0} address(es)',
-  '会扫描本机全部卡片、为缺失的卡片补建内容版本，然后立刻同步一轮。': 'Scans every card, builds missing content versions, then runs one sync round.',
+  '会扫描本机全部卡片、为缺失的卡片补建内容版本，然后立刻同步一轮。':
+    'Scans every card, builds missing content versions, then runs one sync round.',
   '＋ 添加地址': '+ Add address',
   '＋ 添加设备': '+ Add device',
   '✓ 成功 · {0}': '✓ Success · {0}',
@@ -1461,7 +1602,8 @@ export const english:Readonly<Record<string,string>>={
   '连接超时：中继握手没完成，请检查两端网络。': 'Connect timeout: relay handshake did not finish; check both networks.',
   '搜索卡片…（@Z 主题 / @J 检测 / @T 提取 / @B 标签）': 'Search cards… (@Z topic / @J cloze / @T extract / @B tag)',
   '查找材料（@Z 主题 / @J 检测 / @T 提取 / @B 标签）': 'Find a material (@Z topic / @J cloze / @T extract / @B tag)',
-  '搜索标题、正文或答案…（回车搜索；@Z 主题 / @J 检测 / @T 提取 / @B 标签）': 'Search title, body, or answer… (Enter; @Z topic / @J cloze / @T extract / @B tag)',
+  '搜索标题、正文或答案…（回车搜索；@Z 主题 / @J 检测 / @T 提取 / @B 标签）':
+    'Search title, body, or answer… (Enter; @Z topic / @J cloze / @T extract / @B tag)',
   '本机结构': 'Local structure',
   '对端结构变更': 'Incoming structure change',
   '待删除父卡': 'Parent pending deletion',
@@ -1523,53 +1665,90 @@ export const english:Readonly<Record<string,string>>={
   '选择': 'Choose',
   '新建牌组（可用 / 建子牌组）': 'New deck (use / for subdeck)',
   '新建体系文件夹（可用 / 建子文件夹）': 'New system folder (use / for subfolder)',
-  '待办树 / 复习树 / 体系树 · 展开或收起右侧树面板': 'Directory / Review / System Tree · Expand or collapse the right tree pane',
-  '进入复习区 · 打开独立复习窗口管理牌组与 FSRS 复习': 'Open Review Zone · Manage review decks and FSRS review in a dedicated window',
+  '待办树 / 复习树 / 体系树 · 展开或收起右侧树面板':
+    'Directory / Review / System Tree · Expand or collapse the right tree pane',
+  '进入复习区 · 打开独立复习窗口管理牌组与 FSRS 复习':
+    'Open Review Zone · Manage review decks and FSRS review in a dedicated window',
   '开始复习 · 在复习区启动或退出当前牌组 FSRS 复习': 'Start Review · Start or stop FSRS review for the active deck',
   '进入体系区 · 打开独立体系窗口整理提取卡': 'Open System Zone · Organize extract cards in a dedicated window',
   '返回待办区 · 回到主窗口并聚焦当前卡片': 'Return to To-do · Focus the main To-do window on the current card',
-  '浏览卡片 · 打开当前分区对应的浏览窗口（待办 / 复习 / 体系）': 'Browse Cards · Open the browser window for the active zone (To-do / Review / System)',
+  '浏览卡片 · 打开当前分区对应的浏览窗口（待办 / 复习 / 体系）':
+    'Browse Cards · Open the browser window for the active zone (To-do / Review / System)',
   '添加卡片 · 在复习区直接向指定牌组添加卡片': 'Add Card · Add cards directly into a chosen review deck',
   '设置 · 外观、默认复习与待办设置': 'Settings · Appearance, default review, and To-do preferences',
-  '待办区目录标题右侧的黄色、绿色、蓝色按钮分别筛选主题、提取和检测卡；复习树与体系树各自只显示检测卡或提取卡。': 'In the To-do tree header, yellow, green, and blue buttons filter topic, extract, and cloze cards; the Review and System trees each show only cloze or extract cards.',
+  '待办区目录标题右侧的黄色、绿色、蓝色按钮分别筛选主题、提取和检测卡；复习树与体系树各自只显示检测卡或提取卡。':
+    'In the To-do tree header, yellow, green, and blue buttons filter topic, extract, and cloze cards; the Review and System trees each show only cloze or extract cards.',
   '三区协作（待办区 · 复习区 · 体系区）': 'Three zones (To-do · Review · System)',
-  '待办区（主窗口）：用待办树按学习延展线组织文件夹、主题、提取和检测卡，负责渐进阅读、拆卡与待办推送。': 'To-do zone (main window): organizes folders, topics, extracts, and clozes along your reading flow for incremental reading and card splitting.',
-  '复习区（独立窗口）：用复习树管理多级复习牌组与扁平检测卡（内置置顶「默认牌组」），负责 FSRS 复习、牌组设置、牌组统计与添加卡片。': 'Review zone (separate window): manages nested review decks with flat cloze cards (plus a pinned Default Deck) for FSRS review, deck settings, deck statistics, and adding cards.',
-  '体系区（独立窗口）：用体系树管理多级体系文件夹与扁平提取卡（内置置顶「默认文件夹」），专门用于提取卡的归类整理。': 'System zone (separate window): manages nested system folders with flat extract cards (plus a pinned Default Folder) for organizing extracts.',
-  '三区共享同一份卡片正文、附件与右下角关联树；在复习区或体系区调整分类，不会改动待办待办树的原层级。': 'All three zones share one copy of card content, attachments, and the Relationship Tree; reorganizing decks or system folders never alters the To-do To-do Tree.',
-  '复习区和体系区右侧功能栏的「返回待办区」可随时跳回主窗口并聚焦当前卡片；在待办区切走后，底部保留「返回该卡片」按钮一键跳回。': 'Use "Return to To-do" on the action rail to jump back to the main window on the current card; after navigating away, "Return to this card" stays available at the bottom.',
-  '在复习区点「开始复习」进入 FSRS 队列；空格显示答案，再按 1/2/3/4 评价：1 重来、2 困难、3 良好、4 简单。': 'Click Start Review in the Review zone to enter the FSRS queue; press Space to reveal the answer, then 1 Again, 2 Hard, 3 Good, or 4 Easy.',
-  '底部「更多⌄」里有搁置、待办暂停、留存判定、撤销上次、浏览卡片；点「编辑」或 Alt+F 可在复习中直接修改正文与答案。': 'The bottom "More" menu provides Bury, Pause Review, Hold, Undo Last, and Browse; click Edit or press Alt+F to edit content and answer during review.',
-  'Ctrl+Z 撤销上一次操作，排程、归属、标签、改类型与目录/牌组操作均可回滚。': 'Ctrl+Z undoes the previous action, rolling back scheduling, deck/folder placement, tags, card kind changes, and tree operations.',
+  '待办区（主窗口）：用待办树按学习延展线组织文件夹、主题、提取和检测卡，负责渐进阅读、拆卡与待办推送。':
+    'To-do zone (main window): organizes folders, topics, extracts, and clozes along your reading flow for incremental reading and card splitting.',
+  '复习区（独立窗口）：用复习树管理多级复习牌组与扁平检测卡（内置置顶「默认牌组」），负责 FSRS 复习、牌组设置、牌组统计与添加卡片。':
+    'Review zone (separate window): manages nested review decks with flat cloze cards (plus a pinned Default Deck) for FSRS review, deck settings, deck statistics, and adding cards.',
+  '体系区（独立窗口）：用体系树管理多级体系文件夹与扁平提取卡（内置置顶「默认文件夹」），专门用于提取卡的归类整理。':
+    'System zone (separate window): manages nested system folders with flat extract cards (plus a pinned Default Folder) for organizing extracts.',
+  '三区共享同一份卡片正文、附件与右下角关联树；在复习区或体系区调整分类，不会改动待办待办树的原层级。':
+    'All three zones share one copy of card content, attachments, and the Relationship Tree; reorganizing decks or system folders never alters the To-do To-do Tree.',
+  '复习区和体系区右侧功能栏的「返回待办区」可随时跳回主窗口并聚焦当前卡片；在待办区切走后，底部保留「返回该卡片」按钮一键跳回。':
+    'Use "Return to To-do" on the action rail to jump back to the main window on the current card; after navigating away, "Return to this card" stays available at the bottom.',
+  '在复习区点「开始复习」进入 FSRS 队列；空格显示答案，再按 1/2/3/4 评价：1 重来、2 困难、3 良好、4 简单。':
+    'Click Start Review in the Review zone to enter the FSRS queue; press Space to reveal the answer, then 1 Again, 2 Hard, 3 Good, or 4 Easy.',
+  '底部「更多⌄」里有搁置、待办暂停、留存判定、撤销上次、浏览卡片；点「编辑」或 Alt+F 可在复习中直接修改正文与答案。':
+    'The bottom "More" menu provides Bury, Pause Review, Hold, Undo Last, and Browse; click Edit or press Alt+F to edit content and answer during review.',
+  'Ctrl+Z 撤销上一次操作，排程、归属、标签、改类型与目录/牌组操作均可回滚。':
+    'Ctrl+Z undoes the previous action, rolling back scheduling, deck/folder placement, tags, card kind changes, and tree operations.',
   '读待办材料与牌组归类': 'Reading To-do items & deck classification',
-  '待办可以直接编辑；Alt+1 读完、Alt+2 稍后、Alt+3 置于末尾、Alt+4 完成、Alt+5 加入复习（检测卡）。': 'To-do items are directly editable: Alt+1 Read, Alt+2 Later, Alt+3 Send to back, Alt+4 Done, Alt+5 Enroll in review (cloze).',
-  '点「加入复习」直接加入默认牌组，并保留原有记忆记录。': 'Select Add to Review to use the default deck and keep existing memory data.',
+  '待办可以直接编辑；Alt+1 读完、Alt+2 稍后、Alt+3 置于末尾、Alt+4 完成、Alt+5 加入复习（检测卡）。':
+    'To-do items are directly editable: Alt+1 Read, Alt+2 Later, Alt+3 Send to back, Alt+4 Done, Alt+5 Enroll in review (cloze).',
+  '点「加入复习」直接加入默认牌组，并保留原有记忆记录。':
+    'Select Add to Review to use the default deck and keep existing memory data.',
   '右键遍历整理': 'Right-click triage',
-  '在复习树右键任意牌组、或在体系树右键任意体系文件夹，点「遍历整理」即可逐张核查该容器下的直属卡片。': 'Right-click any review deck or system folder and choose "Triage cards" to step through its direct cards one by one.',
-  '控制条提供进度、最近 3 个目标快捷按钮、按路径搜索、移入并下一张、新建并移入（支持用 / 或 :: 建子级）、上一张、保留和退出遍历。': 'The triage bar shows progress, up to 3 recent targets, path search, Move & next, New & move (supports / or :: for sub-containers), Previous, Keep, and Exit triage.',
-  '复习区遍历时答案区保持展开可编辑；进入复习独立于遍历，无需先分类也能直接复习。': 'In the Review zone, the answer editor stays expanded and editable during triage; starting review is independent of triage.',
-  '新建的检测卡与提取卡会自动保留在待办待办树原位，同时自动登记到复习区「默认牌组」或体系区「默认文件夹」。': 'Newly split cloze and extract cards stay in place in the To-do To-do Tree while automatically registering in the Review Default Deck or System Default Folder.',
+  '在复习树右键任意牌组、或在体系树右键任意体系文件夹，点「遍历整理」即可逐张核查该容器下的直属卡片。':
+    'Right-click any review deck or system folder and choose "Triage cards" to step through its direct cards one by one.',
+  '控制条提供进度、最近 3 个目标快捷按钮、按路径搜索、移入并下一张、新建并移入（支持用 / 或 :: 建子级）、上一张、保留和退出遍历。':
+    'The triage bar shows progress, up to 3 recent targets, path search, Move & next, New & move (supports / or :: for sub-containers), Previous, Keep, and Exit triage.',
+  '复习区遍历时答案区保持展开可编辑；进入复习独立于遍历，无需先分类也能直接复习。':
+    'In the Review zone, the answer editor stays expanded and editable during triage; starting review is independent of triage.',
+  '新建的检测卡与提取卡会自动保留在待办待办树原位，同时自动登记到复习区「默认牌组」或体系区「默认文件夹」。':
+    'Newly split cloze and extract cards stay in place in the To-do To-do Tree while automatically registering in the Review Default Deck or System Default Folder.',
   '待办树、复习树、体系树与关联树': 'Directory, Review, System, and Relationship Trees',
-  '上层树：单击选中聚焦，双击有子项的容器或卡片展开一级，再双击收起；行左侧 +／− 也能收展。': 'Top trees: single-click selects, double-click expands or collapses one level; +/- toggles also expand or collapse.',
-  '复习树与体系树仅允许容器嵌套与扁平卡片，右键卡片可修改显示名、查看信息、聚焦到待办区/体系区、移至目标容器或删除卡片。': 'Review and System trees nest containers with flat cards; right-clicking a card offers Rename, Card info, Focus in To-do/System, Move to…, and Delete card.',
-  '关联树按顶部卡片显示待办树的直属层级，以及手动添加的先修和关联。': 'The Relationship Tree shows the focused card’s To-do hierarchy, plus manually added prerequisites and related links.',
+  '上层树：单击选中聚焦，双击有子项的容器或卡片展开一级，再双击收起；行左侧 +／− 也能收展。':
+    'Top trees: single-click selects, double-click expands or collapses one level; +/- toggles also expand or collapse.',
+  '复习树与体系树仅允许容器嵌套与扁平卡片，右键卡片可修改显示名、查看信息、聚焦到待办区/体系区、移至目标容器或删除卡片。':
+    'Review and System trees nest containers with flat cards; right-clicking a card offers Rename, Card info, Focus in To-do/System, Move to…, and Delete card.',
+  '关联树按顶部卡片显示待办树的直属层级，以及手动添加的先修和关联。':
+    'The Relationship Tree shows the focused card’s To-do hierarchy, plus manually added prerequisites and related links.',
   '分区浏览卡片': 'Zone-scoped card browser',
-  '从待办区、复习区、体系区打开「浏览卡片」会分别进入待办浏览、复习浏览和体系浏览，左侧筛选树与计数自动匹配对应分区。': 'Opening Browse Cards from To-do, Review, or System opens the matching browser with that zone’s container tree and counts.',
-  '搜索框输完按回车才查（拼音没选词时不会搜），支持 @Z 主题 / @J 检测 / @T 提取 / @B 标签。': 'Press Enter in the search box to query (safe for IME composition); supports @Z topic, @J cloze, @T extract, and @B tag.',
-  'Ctrl 多选、Shift 连选，底部可批量停止/恢复、移动、删除；双击一行在独立窗口编辑。': 'Use Ctrl/Shift for multi-select and batch pause/resume, move, or delete; double-click a row to edit in a solo window.',
-  '最右一列功能栏按分区精简：待办区含待办树、进入复习区、待办、进入体系区、待办浏览、新窗口、待办统计、垃圾桶、快捷键、设置；复习区含复习树、返回待办区、开始复习、复习浏览、添加卡片、复习统计、垃圾桶、快捷键、设置；体系区含体系树、返回待办区、体系浏览、垃圾桶、快捷键、设置。': 'The right action rail adapts per zone: To-do has Directory, Review Zone, To-do, System Zone, To-do Browser, New Window, To-do Stats, Trash, Shortcuts, Settings; Review has Review Tree, Return to To-do, Start Review, Review Browser, Add Card, Review Stats, Trash, Shortcuts, Settings; System has System Tree, Return to To-do, System Browser, Trash, Shortcuts, Settings.',
-  '工作区是左侧可编辑区域，检测卡上方是编辑区，下方是答案区；顶部面包屑按当前分区树显示路径。': 'The workspace is the editable area on the left (cloze cards split into front and answer); top breadcrumbs follow the active zone’s tree.',
-  '提取卡（extract）：从主题里摘出来的片段，自动登记到体系区默认文件夹，可继续读、再摘、再生成检测卡。': 'Extract card: a snippet extracted from a topic, automatically registered in the System Default Folder for further reading and splitting.',
-  '检测卡（cloze）：正文里有 [...] 挖空的卡片，自动登记到复习区默认牌组，走 FSRS 复习；没写答案或没挖空算「未完成」，不进队列。': 'Cloze card: a card with [...] cloze deletions, automatically registered in the Review Default Deck for FSRS review; missing content or answer marks it incomplete.',
-  '复习队列：只在复习区运行，按复习牌组与 FSRS 安排下一次复习。': 'Review queue: runs only in the Review zone, scheduling by review decks and FSRS.',
-  '待办队列：只在待办区运行，按待办文件夹的到期日和优先级推送，读的时候可以边读边优化材料。': 'To-do queue: runs only in the To-do zone, pushing by To-do folder due dates and priority while you refine materials.',
-  '两者独立会话、共享同一份卡片正文，排程与每日额度互不影响。': 'Both queues run independent sessions over the same card content with completely separate schedules and daily limits.',
-  '设置 → 默认复习 → 负载均衡 可以关掉；关掉后只剩每张卡各自的随机抖动（±1 天加 15% / 10% / 5%）。': 'You can disable this under Settings → Default Review → Load balancing, leaving only per-card fuzz (±1 day plus 15% / 10% / 5%).',
-  '待办暂停后，检测卡回到待办。点「加入复习」可直接回到默认牌组。': 'A paused test card returns to To-do. Select Add to Review to put it in the default review deck.',
-  '在卡片信息或关联树右键添加、移除先修。解锁后的卡片按各自的到期日进入队列。': 'Add or remove prerequisites in Card Info or the Relationship Tree context menu; unlocked cards enter their queues by due date.',
-  '优先级 0-9，0 是绝对优先，不设就继承上层待办文件夹；它不影响 FSRS，只影响待办推送间隔。': 'Priority 0–9 (0 is highest; unset inherits from parent To-do folders) affects only To-do intervals, never FSRS.',
-  '删除卡片都是软删除进垃圾桶，彻底删除之前会写一份 Markdown 快照；删除复习牌组或体系文件夹不会删卡，卡片自动回默认容器且支持 Ctrl+Z 撤回。': 'Deleting cards moves them to Trash (writing a Markdown snapshot before purge); deleting a review deck or system folder keeps all cards in the default container and can be undone with Ctrl+Z.',
-  '设置即时生效。全局默认值在「默认复习 / 默认待办」调整；单个复习牌组在复习树右键 →「牌组设置」，待办文件夹在待办树右键 →「设置」。': 'Changes take effect immediately. Adjust global defaults under Default Review / Default To-do; configure a review deck via Review Tree right-click → Deck settings, or a To-do folder via To-do Tree right-click → Settings.',
+  '从待办区、复习区、体系区打开「浏览卡片」会分别进入待办浏览、复习浏览和体系浏览，左侧筛选树与计数自动匹配对应分区。':
+    'Opening Browse Cards from To-do, Review, or System opens the matching browser with that zone’s container tree and counts.',
+  '搜索框输完按回车才查（拼音没选词时不会搜），支持 @Z 主题 / @J 检测 / @T 提取 / @B 标签。':
+    'Press Enter in the search box to query (safe for IME composition); supports @Z topic, @J cloze, @T extract, and @B tag.',
+  'Ctrl 多选、Shift 连选，底部可批量停止/恢复、移动、删除；双击一行在独立窗口编辑。':
+    'Use Ctrl/Shift for multi-select and batch pause/resume, move, or delete; double-click a row to edit in a solo window.',
+  '最右一列功能栏按分区精简：待办区含待办树、进入复习区、待办、进入体系区、待办浏览、新窗口、待办统计、垃圾桶、快捷键、设置；复习区含复习树、返回待办区、开始复习、复习浏览、添加卡片、复习统计、垃圾桶、快捷键、设置；体系区含体系树、返回待办区、体系浏览、垃圾桶、快捷键、设置。':
+    'The right action rail adapts per zone: To-do has Directory, Review Zone, To-do, System Zone, To-do Browser, New Window, To-do Stats, Trash, Shortcuts, Settings; Review has Review Tree, Return to To-do, Start Review, Review Browser, Add Card, Review Stats, Trash, Shortcuts, Settings; System has System Tree, Return to To-do, System Browser, Trash, Shortcuts, Settings.',
+  '工作区是左侧可编辑区域，检测卡上方是编辑区，下方是答案区；顶部面包屑按当前分区树显示路径。':
+    'The workspace is the editable area on the left (cloze cards split into front and answer); top breadcrumbs follow the active zone’s tree.',
+  '提取卡（extract）：从主题里摘出来的片段，自动登记到体系区默认文件夹，可继续读、再摘、再生成检测卡。':
+    'Extract card: a snippet extracted from a topic, automatically registered in the System Default Folder for further reading and splitting.',
+  '检测卡（cloze）：正文里有 [...] 挖空的卡片，自动登记到复习区默认牌组，走 FSRS 复习；没写答案或没挖空算「未完成」，不进队列。':
+    'Cloze card: a card with [...] cloze deletions, automatically registered in the Review Default Deck for FSRS review; missing content or answer marks it incomplete.',
+  '复习队列：只在复习区运行，按复习牌组与 FSRS 安排下一次复习。':
+    'Review queue: runs only in the Review zone, scheduling by review decks and FSRS.',
+  '待办队列：只在待办区运行，按待办文件夹的到期日和优先级推送，读的时候可以边读边优化材料。':
+    'To-do queue: runs only in the To-do zone, pushing by To-do folder due dates and priority while you refine materials.',
+  '两者独立会话、共享同一份卡片正文，排程与每日额度互不影响。':
+    'Both queues run independent sessions over the same card content with completely separate schedules and daily limits.',
+  '设置 → 默认复习 → 负载均衡 可以关掉；关掉后只剩每张卡各自的随机抖动（±1 天加 15% / 10% / 5%）。':
+    'You can disable this under Settings → Default Review → Load balancing, leaving only per-card fuzz (±1 day plus 15% / 10% / 5%).',
+  '待办暂停后，检测卡回到待办。点「加入复习」可直接回到默认牌组。':
+    'A paused test card returns to To-do. Select Add to Review to put it in the default review deck.',
+  '在卡片信息或关联树右键添加、移除先修。解锁后的卡片按各自的到期日进入队列。':
+    'Add or remove prerequisites in Card Info or the Relationship Tree context menu; unlocked cards enter their queues by due date.',
+  '优先级 0-9，0 是绝对优先，不设就继承上层待办文件夹；它不影响 FSRS，只影响待办推送间隔。':
+    'Priority 0–9 (0 is highest; unset inherits from parent To-do folders) affects only To-do intervals, never FSRS.',
+  '删除卡片都是软删除进垃圾桶，彻底删除之前会写一份 Markdown 快照；删除复习牌组或体系文件夹不会删卡，卡片自动回默认容器且支持 Ctrl+Z 撤回。':
+    'Deleting cards moves them to Trash (writing a Markdown snapshot before purge); deleting a review deck or system folder keeps all cards in the default container and can be undone with Ctrl+Z.',
+  '设置即时生效。全局默认值在「默认复习 / 默认待办」调整；单个复习牌组在复习树右键 →「牌组设置」，待办文件夹在待办树右键 →「设置」。':
+    'Changes take effect immediately. Adjust global defaults under Default Review / Default To-do; configure a review deck via Review Tree right-click → Deck settings, or a To-do folder via To-do Tree right-click → Settings.',
   '复习区': 'Review Zone',
   '体系区': 'System Zone',
   '立即重试': 'Retry now',
@@ -1577,7 +1756,8 @@ export const english:Readonly<Record<string,string>>={
   '已完成一轮重试。': 'Retry cycle completed.',
   '全量补同步': 'Full content resync',
   '已完成全量补同步。': 'Full content resync completed.',
-  '卡片内容已收到，但因依赖卡片/附件未就绪或正在编辑暂未写入本地；可点「立即重试」，若长时间不消失可点「全量补同步」。': 'Card content was received, but could not be written locally yet due to missing dependencies/attachments or an open editor. Click "Retry now", or use "Full content resync" if it persists.',
+  '卡片内容已收到，但因依赖卡片/附件未就绪或正在编辑暂未写入本地；可点「立即重试」，若长时间不消失可点「全量补同步」。':
+    'Card content was received, but could not be written locally yet due to missing dependencies/attachments or an open editor. Click "Retry now", or use "Full content resync" if it persists.',
   '有本地改动待同步…': 'Local changes waiting to sync…',
   '{0} 项冲突待处理': '{0} conflict(s) pending',
   '{0} 张卡片待写回': '{0} card(s) waiting to write back',
@@ -1599,13 +1779,15 @@ export const english:Readonly<Record<string,string>>={
   '导入': 'Import',
   '无效的 Anki 压缩包文件。': 'Invalid Anki package archive.',
   'Anki 数据库缺少 col 表。': 'Anki database is missing the col table.',
-  'Anki 压缩包中找不到 collection.anki2 / anki21 数据库。': 'Cannot find collection.anki2 / anki21 database inside the Anki package.',
+  'Anki 压缩包中找不到 collection.anki2 / anki21 数据库。':
+    'Cannot find collection.anki2 / anki21 database inside the Anki package.',
   '所选目录中找不到 collection.anki2 数据库。': 'Cannot find collection.anki2 database in the selected folder.',
   '请选择一个有效的文件夹。': 'Please choose a valid folder.',
   '选择 Anki 导出文件（.apkg / .colpkg）': 'Choose Anki package (.apkg / .colpkg)',
   '选择 Anki 配置目录（含 collection.anki2）': 'Choose Anki profile folder (with collection.anki2)',
   '选择 Markdown 文件夹': 'Choose Markdown folder',
-  'Anki 导入直接进入复习区（原默认牌组归入「默认牌组」）；Markdown 文件夹按原目录层级直接导入体系区。两者在待办区均归入「默认」且不开启待办推送，再次导入自动去重跳过。': 'Anki imports go straight into the Review zone (mapping Default to Default Deck); Markdown folders import into the System zone preserving subfolders. Both are placed in To-do Default without enabling To-do push, and re-importing skips duplicates.',
+  'Anki 导入直接进入复习区（原默认牌组归入「默认牌组」）；Markdown 文件夹按原目录层级直接导入体系区。两者在待办区均归入「默认」且不开启待办推送，再次导入自动去重跳过。':
+    'Anki imports go straight into the Review zone (mapping Default to Default Deck); Markdown folders import into the System zone preserving subfolders. Both are placed in To-do Default without enabling To-do push, and re-importing skips duplicates.',
   '导入 Anki 文件（.apkg / .colpkg）…': 'Import Anki package (.apkg / .colpkg)…',
   '导入 Anki 配置目录…': 'Import Anki profile folder…',
   '导入 Markdown 文件夹到体系区…': 'Import Markdown folder to System…',
@@ -1614,8 +1796,10 @@ export const english:Readonly<Record<string,string>>={
   '正在导入 Markdown 文件夹到体系区…': 'Importing Markdown folder into System…',
   '（缺失媒体 {0} 个）': ' ({0} missing media)',
   '（未找到本地附件 {0} 个）': ' ({0} missing local attachments)',
-  'Anki 导入完成：新增 {0} 张检测卡、跳过 {1} 张重复、新建 {2} 个复习牌组、{3} 条复习记录、{4} 个附件{5}': 'Anki import complete: {0} cards added, {1} duplicates skipped, {2} review decks created, {3} review logs, {4} attachments{5}',
-  'Markdown 导入完成：新增 {0} 张提取卡、跳过 {1} 张重复、新建 {2} 个体系文件夹、{3} 个附件{4}': 'Markdown import complete: {0} extract cards added, {1} duplicates skipped, {2} system folders created, {3} attachments{4}',
+  'Anki 导入完成：新增 {0} 张检测卡、跳过 {1} 张重复、新建 {2} 个复习牌组、{3} 条复习记录、{4} 个附件{5}':
+    'Anki import complete: {0} cards added, {1} duplicates skipped, {2} review decks created, {3} review logs, {4} attachments{5}',
+  'Markdown 导入完成：新增 {0} 张提取卡、跳过 {1} 张重复、新建 {2} 个体系文件夹、{3} 个附件{4}':
+    'Markdown import complete: {0} extract cards added, {1} duplicates skipped, {2} system folders created, {3} attachments{4}',
   '复制音频': 'Copy audio',
   '剪切音频': 'Cut audio',
   '已剪切': 'Cut to clipboard',
@@ -1635,7 +1819,8 @@ export const english:Readonly<Record<string,string>>={
   '今天尚未学习任何卡片。': 'No cards have been studied today.',
   '今天尚未处理任何待办卡片。': 'No to-do cards have been processed today.',
   '今日学习了 {0} 张卡片，用时 {1}（平均 {2} 秒/张）': 'Studied {0} cards in {1} today ({2}s/card)',
-  '今日处理了 {0} 次待办（读完 {1} · 稍后 {2} · 置于末尾 {3} · 完成 {4}）': 'Processed {0} to-do actions today (Read {1} · Later {2} · End {3} · Done {4})',
+  '今日处理了 {0} 次待办（读完 {1} · 稍后 {2} · 置于末尾 {3} · 完成 {4}）':
+    'Processed {0} to-do actions today (Read {1} · Later {2} · End {3} · Done {4})',
   '答对率：{0}%（学习 {1} · 复习 {2} · 重学 {3}）': 'Correct: {0}% (Learn {1} · Review {2} · Relearn {3})',
   '已熟练卡片正确率：{0}%（{1}/{2}）': 'Mature cards correct: {0}% ({1}/{2})',
   '保留率': 'Retention',

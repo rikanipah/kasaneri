@@ -1,5 +1,10 @@
+/**
+ * 功能功能分区契约与注册表。
+ *
+ * 规则：功能分区之间不互相 import，只能依赖 core 的端口；这里只登记「谁提供什么、谁依赖什么」，
+ * 启动时由 map 校验依赖是否都能被满足，缺一个就明确报错，而不是静默缺失。
+ */
 export type FeatureManifest = {
-
   id: string;
 
   title: string;

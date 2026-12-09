@@ -1,5 +1,6 @@
 import type { Anchor, Material, TreeNode } from '../core/model';
 
+/** 当前卡片在工作区里的「外壳」：面包屑、锚点高亮、跳回来源位置。 */
 export type WorkspaceViewDeps = {
   request: <T = any>(action: string, payload?: unknown) => Promise<T>;
   enqueue: (action: () => Promise<void>) => Promise<void>;
@@ -18,57 +19,65 @@ export type WorkspaceViewDeps = {
   pathFor?: (id: string) => Promise<TreeNode[]>;
 };
 
-let breadcrumbObserver:ResizeObserver|undefined;
+let breadcrumbObserver: ResizeObserver | undefined;
 
-export function clearBreadcrumbs():void{
+export function clearBreadcrumbs(): void {
   breadcrumbObserver?.disconnect();
-  breadcrumbObserver=undefined;
+  breadcrumbObserver = undefined;
   document.getElementById('breadcrumbs')?.replaceChildren();
 }
 
 export async function renderBreadcrumbs(deps: WorkspaceViewDeps, note: Material): Promise<void> {
   const rawPath = await (deps.pathFor ? deps.pathFor(note.id) : deps.request<TreeNode[]>('path', { id: note.id }));
   const path = rawPath.length ? rawPath : [note];
-  if(deps.currentDraft()?.note.id!==note.id)return;
+  if (deps.currentDraft()?.note.id !== note.id) return;
   const nav = document.getElementById('breadcrumbs')!;
   breadcrumbObserver?.disconnect();
-  const parts=path.map(node=>{
-    const name=Array.from(node.title);
-    const title=name.length>30?name.slice(0,29).join('')+'…':node.title;
-    const element=document.createElement(node.id===note.id||deps.plain()?'span':'button');
-    element.textContent=title;
-    element.title=node.title;
-    if(node.id===note.id)element.className='current';
-    else if(!deps.plain()){
-      if(node.kind==='folder'){
-        element.className='breadcrumb-folder';
-        element.onclick=()=>void deps.enqueue(async()=>{
-          deps.setActiveFolder(node.id);
-          await deps.tree.reveal(node.id);
-        });
-      }else element.onclick=()=>void deps.enqueue(()=>deps.open(node.id));
+  const parts = path.map(node => {
+    const name = Array.from(node.title);
+    const title = name.length > 30 ? name.slice(0, 29).join('') + '…' : node.title;
+    const element = document.createElement(node.id === note.id || deps.plain() ? 'span' : 'button');
+    element.textContent = title;
+    element.title = node.title;
+    if (node.id === note.id) element.className = 'current';
+    else if (!deps.plain()) {
+      if (node.kind === 'folder') {
+        element.className = 'breadcrumb-folder';
+        element.onclick = () =>
+          void deps.enqueue(async () => {
+            deps.setActiveFolder(node.id);
+            await deps.tree.reveal(node.id);
+          });
+      } else element.onclick = () => void deps.enqueue(() => deps.open(node.id));
     }
     return element;
   });
-  const display=(collapsed:boolean)=>{
-    const shown=collapsed?[...parts.slice(0,2),Object.assign(document.createElement('span'),{textContent:'…',className:'breadcrumb-ellipsis'}),...parts.slice(-2)]:parts;
+  const display = (collapsed: boolean) => {
+    const shown = collapsed
+      ? [
+          ...parts.slice(0, 2),
+          Object.assign(document.createElement('span'), { textContent: '…', className: 'breadcrumb-ellipsis' }),
+          ...parts.slice(-2),
+        ]
+      : parts;
     nav.replaceChildren();
-    for(const part of shown){
-      const slash=document.createElement('span');
-      slash.className='slash';slash.textContent='/';
-      nav.append(slash,part);
+    for (const part of shown) {
+      const slash = document.createElement('span');
+      slash.className = 'slash';
+      slash.textContent = '/';
+      nav.append(slash, part);
     }
   };
-  const layout=()=>{
-    if(deps.currentDraft()?.note.id!==note.id)return;
+  const layout = () => {
+    if (deps.currentDraft()?.note.id !== note.id) return;
     nav.classList.add('is-measuring');
     display(false);
-    const narrow=nav.scrollWidth>nav.clientWidth+1;
+    const narrow = nav.scrollWidth > nav.clientWidth + 1;
     nav.classList.remove('is-measuring');
-    if(path.length>4&&narrow)display(true);
+    if (path.length > 4 && narrow) display(true);
   };
   layout();
-  breadcrumbObserver=new ResizeObserver(layout);
+  breadcrumbObserver = new ResizeObserver(layout);
   breadcrumbObserver.observe(nav);
 }
 

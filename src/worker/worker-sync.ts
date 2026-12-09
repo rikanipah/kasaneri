@@ -1,9 +1,10 @@
+/** Worker 同步内容与冲突处理器：版本分页、写回、结构裁决与待处理统计。 */
 import { t } from '../core/i18n';
-import type { Repository } from './database';
+import type { Repository } from '../data/database';
 import type { DirectoryProjection } from '../folders/directory';
 import type { StudyService } from '../study/study';
 import type { ContentJournal } from '../sync/content-journal';
-import { readSyncChooseContent, readSyncDiscardContent, readSyncResolveStructure } from './contracts';
+import { readSyncChooseContent, readSyncDiscardContent, readSyncResolveStructure } from '../data/contracts';
 
 export interface SyncWorkerDeps {
   repository: Repository;
@@ -83,17 +84,29 @@ export async function handleSyncContentApply(deps: SyncWorkerDeps, payload: any)
   const missingAssets = new Set<string>();
   const editingIds: string[] = [];
   for (const { nodeId, result: outcome } of outcomes) {
-    if (outcome.status === 'pending' && outcome.reason === 'attachment') for (const id of outcome.ids) missingAssets.add(id);
+    if (outcome.status === 'pending' && outcome.reason === 'attachment')
+      for (const id of outcome.ids) missingAssets.add(id);
     if (outcome.status === 'pending' && outcome.reason === 'editing') editingIds.push(nodeId);
   }
-  const waiting = outcomes.filter(item => item.result.status === 'pending').slice(0, 200).map(item => {
-    const outcome = item.result as { reason?: string; ids?: string[] };
-    const node = deps.repository.getNode(item.nodeId, true) as { title?: string } | null;
-    const ids = outcome.ids ?? [];
-    const blockingCards = outcome.reason === 'children' ? ids.slice(0, 5)
-      .map(id => ({ id, title: deps.repository.getNode(id)?.title ?? '' })) : undefined;
-    return { nodeId: item.nodeId, reason: String(outcome.reason || ''), ids, title: String(node?.title || ''), blockingCards };
-  });
+  const waiting = outcomes
+    .filter(item => item.result.status === 'pending')
+    .slice(0, 200)
+    .map(item => {
+      const outcome = item.result as { reason?: string; ids?: string[] };
+      const node = deps.repository.getNode(item.nodeId, true) as { title?: string } | null;
+      const ids = outcome.ids ?? [];
+      const blockingCards =
+        outcome.reason === 'children'
+          ? ids.slice(0, 5).map(id => ({ id, title: deps.repository.getNode(id)?.title ?? '' }))
+          : undefined;
+      return {
+        nodeId: item.nodeId,
+        reason: String(outcome.reason || ''),
+        ids,
+        title: String(node?.title || ''),
+        blockingCards,
+      };
+    });
   return {
     applied: applied.length,
     merged: applied.filter(item => item.result.status === 'applied' && item.result.merged).length,

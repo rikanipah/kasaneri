@@ -5,6 +5,7 @@ import { folderPaths, type FolderNode } from './folder-paths';
 import type { Material, TreeNode } from '../core/model';
 import type { UndoEntry } from './undo-stack';
 
+/** 「移至…」「多选批量菜单」「批量删除」要调的界面动作。 */
 export type MovePickerDeps = {
   request: <T = any>(action: string, payload?: unknown) => Promise<T>;
   enqueue: (action: () => Promise<void>) => Promise<void>;
@@ -27,21 +28,28 @@ export type MovePickerDeps = {
 
 export async function openMovePicker(deps: MovePickerDeps, node: TreeNode): Promise<void> {
   const selected = deps.tree.selectedForMove(node);
-  return chooseMoveFolder(deps, parentId => selected.length > 1
-    ? deps.moveGroup(selected.map(item => item.id), parentId, undefined, true)
-    : deps.moveNode(node, parentId));
+  return chooseMoveFolder(deps, parentId =>
+    selected.length > 1
+      ? deps.moveGroup(
+          selected.map(item => item.id),
+          parentId,
+          undefined,
+          true,
+        )
+      : deps.moveNode(node, parentId),
+  );
 }
 
 export async function chooseMoveFolder(
   deps: MovePickerDeps,
   move: (parentId: string) => Promise<void>,
-  scoped?: {folders: FolderNode[]; excluded: Set<string>; root: boolean},
+  scoped?: { folders: FolderNode[]; excluded: Set<string>; root: boolean },
 ): Promise<void> {
   document.getElementById('move-picker')?.remove();
 
-  const raw = scoped?.folders ?? await deps.request<Array<FolderNode>>('folders');
+  const raw = scoped?.folders ?? (await deps.request<Array<FolderNode>>('folders'));
   const folders = folderPaths(raw).filter(folder => !scoped?.excluded.has(folder.id));
-  if (scoped?.root) folders.unshift({id:'',path:t('顶层')});
+  if (scoped?.root) folders.unshift({ id: '', path: t('顶层') });
   const overlay = document.createElement('div');
   overlay.id = 'move-picker';
   const box = document.createElement('div');
@@ -65,7 +73,10 @@ export async function chooseMoveFolder(
   const render = (keyword: string) => {
     list.replaceChildren();
 
-    const segments = keyword.split('/').map(part => part.trim().toLowerCase()).filter(Boolean);
+    const segments = keyword
+      .split('/')
+      .map(part => part.trim().toLowerCase())
+      .filter(Boolean);
     const matches = folders.filter(folder => {
       if (!segments.length) return true;
       const parts = folder.path.toLowerCase().split('/');
@@ -128,7 +139,11 @@ export async function chooseMoveFolder(
         void deps.enqueue(async () => {
           const name = input.value.trim() || t('新建文件夹');
           await deps.save();
-          const { node: created } = await deps.request<{ node: Material }>('create', { kind: 'folder', parentId: null, title: name });
+          const { node: created } = await deps.request<{ node: Material }>('create', {
+            kind: 'folder',
+            parentId: null,
+            title: name,
+          });
           deps.recordCreation(created);
           overlay.remove();
           await move(created.id);
@@ -150,7 +165,11 @@ export async function removeMany(deps: MovePickerDeps, nodes: TreeNode[]): Promi
   const targets = nodes.filter(node => node.id);
   if (!targets.length) return;
   if (deps.confirmDelete()) {
-    const confirmed = await deps.ask(t('删除全部卡片'), '', t('删除选中的 {0} 项？可撤销（Ctrl+Z）或到垃圾桶恢复。', targets.length));
+    const confirmed = await deps.ask(
+      t('删除全部卡片'),
+      '',
+      t('删除选中的 {0} 项？可撤销（Ctrl+Z）或到垃圾桶恢复。', targets.length),
+    );
     if (!confirmed) return;
   }
   await deps.enqueue(async () => {
@@ -166,7 +185,10 @@ export async function removeMany(deps: MovePickerDeps, nodes: TreeNode[]): Promi
     deps.recordUndo({
       run: async applied => {
         await deps.save();
-        for (const id of ids) await deps.request<{ parentId: string | null; title: string } | null>('trashRestore', { id }).catch(() => null);
+        for (const id of ids)
+          await deps
+            .request<{ parentId: string | null; title: string } | null>('trashRestore', { id })
+            .catch(() => null);
         applied();
         await deps.refreshAnchors();
         await deps.tree.refresh([...parents]);

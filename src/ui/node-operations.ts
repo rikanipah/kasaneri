@@ -1,3 +1,4 @@
+/** 节点搬移、拖为父级、删除撤销与外部启动命令协调逻辑。 */
 import { t } from '../core/i18n';
 import type { Anchor, LaunchRequest, Material, StudySnapshot, TreeNode } from '../core/model';
 import type { DirectoryMoveRequest } from '../data/directory-moves';
@@ -14,7 +15,12 @@ export interface NodeOperationsDeps {
   studyRequest: StudyRequest;
   enqueue: (action: () => Promise<void>) => Promise<void>;
   save: () => Promise<void>;
-  open: (id: string, source?: Anchor, force?: boolean, treeScroll?: 'center' | 'preserve' | 'selected') => Promise<void>;
+  open: (
+    id: string,
+    source?: Anchor,
+    force?: boolean,
+    treeScroll?: 'center' | 'preserve' | 'selected',
+  ) => Promise<void>;
   ask: (heading: string, initial: string, description?: string) => Promise<string | null>;
   message: (text: string) => void;
   confirmDelete: () => boolean;
@@ -99,7 +105,12 @@ export function createNodeOperations(deps: NodeOperationsDeps) {
     deps.recordUndo({
       run: async applied => {
         await deps.save();
-        await deps.directoryMove('restoreMove', { id: node.id, parentId: previous, expectedParentId: parentId, ...(converted ? { converted } : {}) });
+        await deps.directoryMove('restoreMove', {
+          id: node.id,
+          parentId: previous,
+          expectedParentId: parentId,
+          ...(converted ? { converted } : {}),
+        });
         applied();
         await refreshMovedNode(node.id, parentId, previous);
         deps.message(t('已把「{0}」移回原处。', node.title));
@@ -117,20 +128,39 @@ export function createNodeOperations(deps: NodeOperationsDeps) {
     afterPeer = false,
   ): Promise<void> {
     await deps.save();
-    const { moved: previous, order, converted } = await deps.directoryMove('moveCards', {
-      ids, parentId, peerId, includeFolders, allowCardParent, afterPeer,
+    const {
+      moved: previous,
+      order,
+      converted,
+    } = await deps.directoryMove('moveCards', {
+      ids,
+      parentId,
+      peerId,
+      includeFolders,
+      allowCardParent,
+      afterPeer,
     });
     if (!previous.length) return;
     const [first, ...others] = previous;
     const refresh = async () => {
-      await refreshMovedNode(first.id, first.parentId, parentId, others.map(item => item.parentId));
+      await refreshMovedNode(
+        first.id,
+        first.parentId,
+        parentId,
+        others.map(item => item.parentId),
+      );
       if (ids.length > 1 && includeFolders) deps.tree.selectMany(ids);
       if (deps.browser.visible) void deps.browser.refresh();
     };
     deps.recordUndo({
       run: async applied => {
         await deps.save();
-        await deps.directoryMove('restoreMovedCards', { previous, order, expectedParentId: parentId, ...(converted ? { converted } : {}) });
+        await deps.directoryMove('restoreMovedCards', {
+          previous,
+          order,
+          expectedParentId: parentId,
+          ...(converted ? { converted } : {}),
+        });
         applied();
         await refresh();
       },
@@ -195,7 +225,7 @@ export function createNodeOperations(deps: NodeOperationsDeps) {
       await deps.renderBreadcrumbs(live);
     } else {
       const folderId = deps.activeFolderId();
-      if (folderId && !deps.tree.nodes.has(folderId) && !await deps.request('get', { id: folderId })) {
+      if (folderId && !deps.tree.nodes.has(folderId) && !(await deps.request('get', { id: folderId }))) {
         deps.setActiveFolderId(null);
       }
     }
@@ -217,13 +247,24 @@ export function createNodeOperations(deps: NodeOperationsDeps) {
 
   async function remove(node: TreeNode, mode: 'single' | 'branch' = 'branch'): Promise<void> {
     if (deps.confirmDelete()) {
-      const title = node.kind === 'folder'
-        ? t(mode === 'single' ? '仅删除文件夹' : '删除整个文件夹')
-        : t(mode === 'single' ? '仅删除此卡' : '删除全部卡片');
-      const detail = !node.hasChildren ? '' : mode === 'single'
-        ? t(node.parentId === null ? '子级会保留并移到上一级，其中的卡片会移入「默认」。' : '子级会保留并移到上一级。')
-        : t('里面的内容会一起进垃圾桶，恢复时整棵子树一起回来。');
-      const confirmed = await deps.ask(title, '', t('删除「{0}」？{1}可撤销（Ctrl+Z）或到垃圾桶恢复。', node.title, detail));
+      const title =
+        node.kind === 'folder'
+          ? t(mode === 'single' ? '仅删除文件夹' : '删除整个文件夹')
+          : t(mode === 'single' ? '仅删除此卡' : '删除全部卡片');
+      const detail = !node.hasChildren
+        ? ''
+        : mode === 'single'
+          ? t(
+              node.parentId === null
+                ? '子级会保留并移到上一级，其中的卡片会移入「默认」。'
+                : '子级会保留并移到上一级。',
+            )
+          : t('里面的内容会一起进垃圾桶，恢复时整棵子树一起回来。');
+      const confirmed = await deps.ask(
+        title,
+        '',
+        t('删除「{0}」？{1}可撤销（Ctrl+Z）或到垃圾桶恢复。', node.title, detail),
+      );
       if (!confirmed) return;
     }
     await deps.enqueue(async () => {
@@ -239,8 +280,9 @@ export function createNodeOperations(deps: NodeOperationsDeps) {
           await deps.tree.refresh([null, restored.parentId, result.destinationId, node.id]);
           await deps.tree.reveal(node.id);
           if (deps.session.study) {
-            deps.session.study = await deps.studyRequest('reviewFocus', { id: node.id }).catch(() => null)
-              ?? await deps.request<StudySnapshot>('reviewRefresh');
+            deps.session.study =
+              (await deps.studyRequest('reviewFocus', { id: node.id }).catch(() => null)) ??
+              (await deps.request<StudySnapshot>('reviewRefresh'));
             await deps.session.present();
             if (deps.session.study?.item?.id !== node.id) await deps.open(node.id, undefined, true);
             await deps.tree.reveal(node.id);

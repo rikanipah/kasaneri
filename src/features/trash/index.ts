@@ -1,3 +1,4 @@
+/** 垃圾桶与附件管理分区：保留天数、垃圾桶清理及附件回收站弹窗。 */
 import { getLocale, t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
 import { TRASH_RETENTION_RANGE, type StudySettings } from '../../core/settings';
@@ -17,14 +18,22 @@ export const manifest = {
 export type TrashHelpers = {
   hint: (text: string) => void;
   section: (name: string) => HTMLElement;
-  field: (label: string, key: keyof StudySettings, type: 'number' | 'checkbox' | 'select' | 'text', options?: Array<[string, string]>, range?: [number, number, number]) => void;
+  field: (
+    label: string,
+    key: keyof StudySettings,
+    type: 'number' | 'checkbox' | 'select' | 'text',
+    options?: Array<[string, string]>,
+    range?: [number, number, number],
+  ) => void;
   retentionDays: () => number;
   closePreferences: () => void;
 };
 
 const formatBytes = (value: number) =>
-  value >= 1024 * 1024 ? (Math.round(value / 1024 / 1024 * 10) / 10) + ' MB'
-    : value >= 1024 ? Math.round(value / 1024) + ' KB'
+  value >= 1024 * 1024
+    ? Math.round((value / 1024 / 1024) * 10) / 10 + ' MB'
+    : value >= 1024
+      ? Math.round(value / 1024) + ' KB'
       : value + ' B';
 
 export async function openAttachmentManager(): Promise<void> {
@@ -42,8 +51,12 @@ export async function openAttachmentManager(): Promise<void> {
   const request: AssetTrashRequest = window.reading.request;
   let busy = false;
   let renderVersion = 0;
-  const report = (message: string) => { status.hidden = false; status.textContent = message; };
-  const fail = (reason: unknown) => report(errorText(reason).replace(/^Error invoking remote method 'reading:request': Error: /, ''));
+  const report = (message: string) => {
+    status.hidden = false;
+    status.textContent = message;
+  };
+  const fail = (reason: unknown) =>
+    report(errorText(reason).replace(/^Error invoking remote method 'reading:request': Error: /, ''));
   const writeButton = (button: HTMLButtonElement) => {
     button.dataset.assetWrite = '';
     button.disabled = busy;
@@ -53,9 +66,12 @@ export async function openAttachmentManager(): Promise<void> {
     busy = true;
     status.hidden = true;
     for (const button of body.querySelectorAll<HTMLButtonElement>('[data-asset-write]')) button.disabled = true;
-    try { await action(); await render(); }
-    catch (error) { fail(error); }
-    finally {
+    try {
+      await action();
+      await render();
+    } catch (error) {
+      fail(error);
+    } finally {
       busy = false;
       for (const button of body.querySelectorAll<HTMLButtonElement>('[data-asset-write]')) button.disabled = false;
     }
@@ -71,7 +87,14 @@ export async function openAttachmentManager(): Promise<void> {
     body.append(title);
     const note = document.createElement('p');
     note.className = 'preference-hint';
-    note.textContent = t('附件 {0} 个 · 占用 {1}；未被正文引用 {2} 个（{3}）；回收站 {4} 个', usage.count, formatBytes(usage.bytes), usage.unused, formatBytes(usage.unusedBytes), trashed.length);
+    note.textContent = t(
+      '附件 {0} 个 · 占用 {1}；未被正文引用 {2} 个（{3}）；回收站 {4} 个',
+      usage.count,
+      formatBytes(usage.bytes),
+      usage.unused,
+      formatBytes(usage.unusedBytes),
+      trashed.length,
+    );
     body.append(note);
     const unusedTitle = document.createElement('h4');
     unusedTitle.textContent = t('未引用附件');
@@ -106,7 +129,14 @@ export async function openAttachmentManager(): Promise<void> {
         if (!confirm(t('把未引用附件移到回收站？可从回收站恢复。'))) return;
         void mutate(async () => {
           const result = await request('assetTrashUnused');
-          report(t('已移入回收站 {0} 个（{1}）{2}', result.moved, formatBytes(result.bytes), result.missing ? t('，{0} 个文件缺失已跳过', result.missing) : ''));
+          report(
+            t(
+              '已移入回收站 {0} 个（{1}）{2}',
+              result.moved,
+              formatBytes(result.bytes),
+              result.missing ? t('，{0} 个文件缺失已跳过', result.missing) : '',
+            ),
+          );
         });
       };
       actions.append(clean);
@@ -135,13 +165,19 @@ export async function openAttachmentManager(): Promise<void> {
         restore.type = 'button';
         restore.textContent = t('恢复');
         writeButton(restore);
-        restore.onclick = () => void mutate(async () => { await request('assetRestore', { id: item.id }); });
+        restore.onclick = () =>
+          void mutate(async () => {
+            await request('assetRestore', { id: item.id });
+          });
         const purge = document.createElement('button');
         purge.type = 'button';
         purge.textContent = t('彻底删除');
         writeButton(purge);
         purge.onclick = () => {
-          if (confirm(t('彻底删除这个附件？不可恢复。'))) void mutate(async () => { await request('assetPurge', { id: item.id }); });
+          if (confirm(t('彻底删除这个附件？不可恢复。')))
+            void mutate(async () => {
+              await request('assetPurge', { id: item.id });
+            });
         };
         row.append(name, size, restore, purge);
         list.append(row);
@@ -158,8 +194,18 @@ export async function openAttachmentManager(): Promise<void> {
     body.append(footer);
   };
   const unsubscribe = window.reading.onAssetTrashChanged(() => void render().catch(fail));
-  dialog.addEventListener('close', () => { unsubscribe(); dialog.remove(); }, { once: true });
-  dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+  dialog.addEventListener(
+    'close',
+    () => {
+      unsubscribe();
+      dialog.remove();
+    },
+    { once: true },
+  );
+  dialog.addEventListener('cancel', event => {
+    event.preventDefault();
+    close();
+  });
   dialog.showModal();
   await render().catch(error => {
     fail(error);
@@ -193,27 +239,36 @@ export function renderTrash(helpers: TrashHelpers): void {
     try {
       const items = await window.reading.request<any[]>('trashList', { limit: 300 });
       trashNote.textContent = items.length
-        ? (t('共 ') + items.length + t(' 项，最早的删除于 ') + new Date(Math.min(...items.map(item => Number(item.deletedAt)))).toLocaleString(getLocale()) + '。')
+        ? t('共 ') +
+          items.length +
+          t(' 项，最早的删除于 ') +
+          new Date(Math.min(...items.map(item => Number(item.deletedAt)))).toLocaleString(getLocale()) +
+          '。'
         : t('垃圾桶是空的。');
     } catch (reason) {
       trashNote.textContent = reason instanceof Error ? reason.message : String(reason);
     }
   };
-  cleanButton.onclick = () => void (async () => {
-    cleanButton.disabled = true;
-    try {
-      const trashRequest: TrashRequest = window.reading.request;
-      const { purged } = await trashRequest('trashCleanup', { retentionDays: retentionDays() });
-      trashNote.textContent = t('清理完成：永久删除 {0} 项。', purged);
-    } catch (reason) {
-      trashNote.textContent = reason instanceof Error ? reason.message : String(reason);
-    } finally {
-      cleanButton.disabled = false;
-      void refreshTrash();
-    }
-  })();
+  cleanButton.onclick = () =>
+    void (async () => {
+      cleanButton.disabled = true;
+      try {
+        const trashRequest: TrashRequest = window.reading.request;
+        const { purged } = await trashRequest('trashCleanup', { retentionDays: retentionDays() });
+        trashNote.textContent = t('清理完成：永久删除 {0} 项。', purged);
+      } catch (reason) {
+        trashNote.textContent = reason instanceof Error ? reason.message : String(reason);
+      } finally {
+        cleanButton.disabled = false;
+        void refreshTrash();
+      }
+    })();
   trashRow.append(openButton, cleanButton, trashNote);
   trashGroup.append(trashRow);
   void refreshTrash();
-  hint(t('「撤销删除」在正文没有可撤销编辑时可用 Ctrl+Z，或在垃圾桶里手动恢复。彻底删除会连同复习记录一起删除，不可恢复。'));
+  hint(
+    t(
+      '「撤销删除」在正文没有可撤销编辑时可用 Ctrl+Z，或在垃圾桶里手动恢复。彻底删除会连同复习记录一起删除，不可恢复。',
+    ),
+  );
 }

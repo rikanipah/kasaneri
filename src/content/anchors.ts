@@ -1,5 +1,12 @@
 import type { Anchor } from '../core/model';
 
+/**
+ * 锚点：从正文里的一段文字，到「能不能在被编辑后找回它」的全部逻辑。
+ * 锚点定位与编辑重算层，独立于卡片正文渲染管道。
+ *
+ * 一条锚点由一组字符区间表示，高亮锁定最初锚定的文字——
+ * 在中间插入内容会把它断成两段，删掉文字只会缩短或丢掉对应那段，不再整段扩缩。
+ */
 
 export type AnchorRange = { start: number; end: number };
 
@@ -71,9 +78,11 @@ function mapLine(
   oldLine: { start: number; text: string },
   newLine: { start: number; text: string },
 ): void {
-  const from = oldLine.start, to = newLine.start;
+  const from = oldLine.start,
+    to = newLine.start;
   for (let offset = 0; offset < oldLine.text.length; offset++) map[from + offset] = to + offset;
-  const oldTail = from + oldLine.text.length, newTail = to + newLine.text.length;
+  const oldTail = from + oldLine.text.length,
+    newTail = to + newLine.text.length;
   if (oldText[oldTail] === '\n' && newText[newTail] === '\n') map[oldTail] = newTail;
 }
 
@@ -83,19 +92,31 @@ function buildCharMap(oldText: string, newText: string): Int32Array {
     for (let index = 0; index < oldText.length; index++) map[index] = index;
     return map;
   }
-  const oldLines = splitLines(oldText), newLines = splitLines(newText);
+  const oldLines = splitLines(oldText),
+    newLines = splitLines(newText);
 
   const shared = Math.min(oldLines.length, newLines.length);
   let prefixLines = 0;
   while (prefixLines < shared && oldLines[prefixLines].text === newLines[prefixLines].text) prefixLines++;
   let suffixLines = 0;
-  while (suffixLines < shared - prefixLines
-    && oldLines[oldLines.length - 1 - suffixLines].text === newLines[newLines.length - 1 - suffixLines].text) suffixLines++;
+  while (
+    suffixLines < shared - prefixLines &&
+    oldLines[oldLines.length - 1 - suffixLines].text === newLines[newLines.length - 1 - suffixLines].text
+  )
+    suffixLines++;
   for (let index = 0; index < prefixLines; index++) mapLine(map, oldText, newText, oldLines[index], newLines[index]);
   for (let index = 0; index < suffixLines; index++)
-    mapLine(map, oldText, newText, oldLines[oldLines.length - suffixLines + index], newLines[newLines.length - suffixLines + index]);
+    mapLine(
+      map,
+      oldText,
+      newText,
+      oldLines[oldLines.length - suffixLines + index],
+      newLines[newLines.length - suffixLines + index],
+    );
   mapLines(
-    map, oldText, newText,
+    map,
+    oldText,
+    newText,
     oldLines.slice(prefixLines, oldLines.length - suffixLines),
     newLines.slice(prefixLines, newLines.length - suffixLines),
     lineStartAt(oldLines, oldLines.length - suffixLines, oldText.length),
@@ -120,16 +141,20 @@ function mapLines(
   }
   const anchors = uniqueLineAnchors(oldLines, newLines);
   if (!anchors.length) {
-
     mapBlock(map, oldText, oldLines[0].start, oldEnd, newText, newLines[0].start, newEnd);
     return;
   }
-  let oldAt = 0, newAt = 0;
+  let oldAt = 0,
+    newAt = 0;
   for (const [oldIndex, newIndex] of anchors) {
     mapLines(
-      map, oldText, newText,
-      oldLines.slice(oldAt, oldIndex), newLines.slice(newAt, newIndex),
-      lineStartAt(oldLines, oldIndex, oldEnd), lineStartAt(newLines, newIndex, newEnd),
+      map,
+      oldText,
+      newText,
+      oldLines.slice(oldAt, oldIndex),
+      newLines.slice(newAt, newIndex),
+      lineStartAt(oldLines, oldIndex, oldEnd),
+      lineStartAt(newLines, newIndex, newEnd),
     );
     mapLine(map, oldText, newText, oldLines[oldIndex], newLines[newIndex]);
     oldAt = oldIndex + 1;
@@ -147,17 +172,21 @@ function mapLinesByLcs(
   oldEnd: number,
   newEnd: number,
 ): void {
-  const rows = oldLines.length, columns = newLines.length;
+  const rows = oldLines.length,
+    columns = newLines.length;
   const table = new Uint16Array((rows + 1) * (columns + 1));
   for (let i = rows - 1; i >= 0; i--) {
     for (let j = columns - 1; j >= 0; j--) {
-      table[i * (columns + 1) + j] = oldLines[i].text === newLines[j].text
-        ? table[(i + 1) * (columns + 1) + j + 1] + 1
-        : Math.max(table[(i + 1) * (columns + 1) + j], table[i * (columns + 1) + j + 1]);
+      table[i * (columns + 1) + j] =
+        oldLines[i].text === newLines[j].text
+          ? table[(i + 1) * (columns + 1) + j + 1] + 1
+          : Math.max(table[(i + 1) * (columns + 1) + j], table[i * (columns + 1) + j + 1]);
     }
   }
-  let i = 0, j = 0;
-  let blockOldStart = 0, blockNewStart = 0;
+  let i = 0,
+    j = 0;
+  let blockOldStart = 0,
+    blockNewStart = 0;
   const flushBlock = (oldLineIndex: number, newLineIndex: number) => {
     const oldFrom = lineStartAt(oldLines, blockOldStart, oldEnd);
     const oldTo = lineStartAt(oldLines, oldLineIndex, oldEnd);
@@ -169,8 +198,10 @@ function mapLinesByLcs(
     if (oldLines[i].text === newLines[j].text) {
       flushBlock(i, j);
       mapLine(map, oldText, newText, oldLines[i], newLines[j]);
-      i++; j++;
-      blockOldStart = i; blockNewStart = j;
+      i++;
+      j++;
+      blockOldStart = i;
+      blockNewStart = j;
       continue;
     }
     if (table[(i + 1) * (columns + 1) + j] >= table[i * (columns + 1) + j + 1]) i++;
@@ -183,7 +214,8 @@ function uniqueLineAnchors(
   oldLines: Array<{ start: number; text: string }>,
   newLines: Array<{ start: number; text: string }>,
 ): Array<[number, number]> {
-  const oldCount = new Map<string, number>(), newCount = new Map<string, number>();
+  const oldCount = new Map<string, number>(),
+    newCount = new Map<string, number>();
   for (const line of oldLines) oldCount.set(line.text, (oldCount.get(line.text) ?? 0) + 1);
   for (const line of newLines) newCount.set(line.text, (newCount.get(line.text) ?? 0) + 1);
   const newAt = new Map<string, number>();
@@ -202,7 +234,8 @@ function uniqueLineAnchors(
   const previous = new Int32Array(pairs.length).fill(-1);
   for (let index = 0; index < pairs.length; index++) {
     const value = pairs[index][1];
-    let low = 0, high = pileTops.length;
+    let low = 0,
+      high = pileTops.length;
     while (low < high) {
       const mid = (low + high) >> 1;
       if (pairs[pileTops[mid]][1] < value) low = mid + 1;
@@ -213,42 +246,58 @@ function uniqueLineAnchors(
     else pileTops[low] = index;
   }
   const anchors: Array<[number, number]> = [];
-  for (let at = pileTops.length ? pileTops[pileTops.length - 1] : -1; at >= 0; at = previous[at]) anchors.push(pairs[at]);
+  for (let at = pileTops.length ? pileTops[pileTops.length - 1] : -1; at >= 0; at = previous[at])
+    anchors.push(pairs[at]);
   return anchors.reverse();
 }
 
-function mapBlock(map: Int32Array, oldText: string, oldFrom: number, oldTo: number, newText: string, newFrom: number, newTo: number): void {
-  const oldBlock = oldText.slice(oldFrom, oldTo), newBlock = newText.slice(newFrom, newTo);
+function mapBlock(
+  map: Int32Array,
+  oldText: string,
+  oldFrom: number,
+  oldTo: number,
+  newText: string,
+  newFrom: number,
+  newTo: number,
+): void {
+  const oldBlock = oldText.slice(oldFrom, oldTo),
+    newBlock = newText.slice(newFrom, newTo);
   if (!oldBlock.length || !newBlock.length) return;
   const limit = Math.min(oldBlock.length, newBlock.length);
   let prefix = 0;
   while (prefix < limit && oldBlock[prefix] === newBlock[prefix]) prefix++;
   let suffix = 0;
-  while (suffix < limit - prefix && oldBlock[oldBlock.length - 1 - suffix] === newBlock[newBlock.length - 1 - suffix]) suffix++;
+  while (suffix < limit - prefix && oldBlock[oldBlock.length - 1 - suffix] === newBlock[newBlock.length - 1 - suffix])
+    suffix++;
   const unchanged = prefix + suffix;
-  const worthLcs = oldBlock.length + newBlock.length - 2 * unchanged > 0
-    && oldBlock.length * newBlock.length <= 4_000_000
-    && (unchanged === 0 || oldBlock.length > 2000 || newBlock.length > 2000);
+  const worthLcs =
+    oldBlock.length + newBlock.length - 2 * unchanged > 0 &&
+    oldBlock.length * newBlock.length <= 4_000_000 &&
+    (unchanged === 0 || oldBlock.length > 2000 || newBlock.length > 2000);
   if (worthLcs) {
-
-    const rows = oldBlock.length, columns = newBlock.length;
+    const rows = oldBlock.length,
+      columns = newBlock.length;
     const table = new Uint32Array((rows + 1) * (columns + 1));
     for (let i = rows - 1; i >= 0; i--)
       for (let j = columns - 1; j >= 0; j--)
-        table[i * (columns + 1) + j] = oldBlock[i] === newBlock[j]
-          ? table[(i + 1) * (columns + 1) + j + 1] + 1
-          : Math.max(table[(i + 1) * (columns + 1) + j], table[i * (columns + 1) + j + 1]);
-    let i = 0, j = 0;
+        table[i * (columns + 1) + j] =
+          oldBlock[i] === newBlock[j]
+            ? table[(i + 1) * (columns + 1) + j + 1] + 1
+            : Math.max(table[(i + 1) * (columns + 1) + j], table[i * (columns + 1) + j + 1]);
+    let i = 0,
+      j = 0;
     while (i < rows && j < columns) {
-      if (oldBlock[i] === newBlock[j]) { map[oldFrom + i] = newFrom + j; i++; j++; }
-      else if (table[(i + 1) * (columns + 1) + j] >= table[i * (columns + 1) + j + 1]) i++;
+      if (oldBlock[i] === newBlock[j]) {
+        map[oldFrom + i] = newFrom + j;
+        i++;
+        j++;
+      } else if (table[(i + 1) * (columns + 1) + j] >= table[i * (columns + 1) + j + 1]) i++;
       else j++;
     }
     return;
   }
   for (let offset = 0; offset < prefix; offset++) map[oldFrom + offset] = newFrom + offset;
-  for (let offset = 0; offset < suffix; offset++)
-    map[oldTo - suffix + offset] = newTo - suffix + offset;
+  for (let offset = 0; offset < suffix; offset++) map[oldTo - suffix + offset] = newTo - suffix + offset;
 }
 
 export function remapAnchor(oldText: string, newText: string, anchor: Anchor): Anchor | null {
@@ -261,7 +310,10 @@ export function remapAnchor(oldText: string, newText: string, anchor: Anchor): A
     let current: AnchorRange | null = null;
     for (let at = range.start; at < range.end && at < map.length; at++) {
       const target = map[at];
-      if (target < 0) { current = null; continue; }
+      if (target < 0) {
+        current = null;
+        continue;
+      }
       if (current && target === current.end) current.end = target + 1;
       else {
         current = { start: target, end: target + 1 };
@@ -277,12 +329,13 @@ export function remapAnchor(oldText: string, newText: string, anchor: Anchor): A
     if (last && segment.start <= last.end) last.end = Math.max(last.end, segment.end);
     else merged.push({ ...segment });
   }
-  const first = merged[0], last = merged[merged.length - 1];
+  const first = merged[0],
+    last = merged[merged.length - 1];
   const quote = merged.map(segment => newText.slice(segment.start, segment.end)).join('');
 
   if (merged.length === 1 && quote === anchor.quote) {
-    const intact = newText.slice(0, first.start).endsWith(anchor.prefix)
-      && newText.startsWith(anchor.suffix, first.end);
+    const intact =
+      newText.slice(0, first.start).endsWith(anchor.prefix) && newText.startsWith(anchor.suffix, first.end);
     if (!intact) {
       const at = locateAnchor(newText, anchor);
       if (at >= 0 && at !== first.start) {
@@ -314,25 +367,30 @@ export function locateAnchor(text: string, anchor: Anchor): number {
   const hits: number[] = [];
   for (let at = text.indexOf(anchor.quote); at >= 0; at = text.indexOf(anchor.quote, at + 1)) hits.push(at);
   if (hits.length === 1) return hits[0];
-  const contextual = hits.filter(at =>
-    text.slice(0, at).endsWith(anchor.prefix) && text.startsWith(anchor.suffix, at + anchor.quote.length));
+  const contextual = hits.filter(
+    at => text.slice(0, at).endsWith(anchor.prefix) && text.startsWith(anchor.suffix, at + anchor.quote.length),
+  );
   if (contextual.length === 1) return contextual[0];
   return anchor.start !== undefined && contextual.includes(anchor.start) ? anchor.start : -1;
 }
 
 export function resolveRanges(text: string, anchor: Anchor, currentStamp?: string): AnchorRange[] {
   const ranges = anchorRanges(anchor);
-  if (currentStamp !== undefined && anchor.stamp === currentStamp && ranges.length > 0
-    && ranges.every(range => range.end <= text.length)) {
+  if (
+    currentStamp !== undefined &&
+    anchor.stamp === currentStamp &&
+    ranges.length > 0 &&
+    ranges.every(range => range.end <= text.length)
+  ) {
     return ranges;
   }
-  const intact = ranges.length > 0
-    && ranges.every(range => range.end <= text.length)
-    && ranges.map(range => text.slice(range.start, range.end)).join('') === anchor.quote;
+  const intact =
+    ranges.length > 0 &&
+    ranges.every(range => range.end <= text.length) &&
+    ranges.map(range => text.slice(range.start, range.end)).join('') === anchor.quote;
   if (intact) return ranges;
   const at = locateAnchor(text, anchor);
   if (at < 0) {
-
     if (anchor.stamp) return [];
     return ranges.filter(range => range.end <= text.length);
   }
@@ -342,7 +400,9 @@ export function resolveRanges(text: string, anchor: Anchor, currentStamp?: strin
 export function anchorSpans(text: string, anchor: Anchor, currentStamp?: string): AnchorRange[] {
   const ranges = resolveRanges(text, anchor, currentStamp);
   if (!ranges.length) return [];
-  const visible = ranges.filter(range => range.start < text.length && range.end <= text.length && range.end > range.start);
+  const visible = ranges.filter(
+    range => range.start < text.length && range.end <= text.length && range.end > range.start,
+  );
   if (visible.length) return visible;
 
   const at = locateAnchor(text, anchor);
@@ -358,7 +418,10 @@ export function transformRanges(ranges: readonly AnchorRange[], changes: readonl
   for (const change of changes) {
     const next: AnchorRange[] = [];
     for (const segment of segments) {
-      if (change.toA <= segment.start || change.fromA >= segment.end) { next.push(segment); continue; }
+      if (change.toA <= segment.start || change.fromA >= segment.end) {
+        next.push(segment);
+        continue;
+      }
       if (segment.start < change.fromA) next.push({ start: segment.start, end: change.fromA });
       if (change.toA < segment.end) next.push({ start: Math.max(change.toA, segment.start), end: segment.end });
     }
@@ -370,14 +433,18 @@ export function transformRanges(ranges: readonly AnchorRange[], changes: readonl
     let delta = 0;
     for (const change of changes) {
       if (point < change.fromA) return point + change.fromB - change.fromA;
-      if (point > change.toA) { delta = change.toB - change.toA; continue; }
+      if (point > change.toA) {
+        delta = change.toB - change.toA;
+        continue;
+      }
       return rightSticky ? change.toB : change.fromB;
     }
     return point + delta;
   };
   const mapped: AnchorRange[] = [];
   for (const segment of segments) {
-    const start = mapPoint(segment.start, true), end = mapPoint(segment.end, false);
+    const start = mapPoint(segment.start, true),
+      end = mapPoint(segment.end, false);
     if (end > start) mapped.push({ start, end });
   }
   mapped.sort((left, right) => left.start - right.start);

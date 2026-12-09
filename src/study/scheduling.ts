@@ -1,10 +1,11 @@
+/** 计算间隔抖动与负载均衡，管理到期负载缓存。 */
 import { constrainedFuzzBounds, stableRandom } from './fuzz';
-import { dayStartMs,offsetStudyDayStart,studyDayInterval } from '../core/study-day';
+import { dayStartMs, offsetStudyDayStart, studyDayInterval } from '../core/study-day';
 import type { StudySettings } from '../core/settings';
 import type { Repository } from '../data/database';
 import type { Material } from '../core/model';
 
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 export type LoadBalanceCache = { dayStart: number; counts: Map<string, Map<number, number>> };
 
 export class Scheduling {
@@ -25,15 +26,17 @@ export class Scheduling {
     const dayStart = dayStartMs(now, hour);
     if (this.cache?.dayStart === dayStart) return this.cache;
     const counts = new Map<string, Map<number, number>>();
-    const rows = this.repository.query(`SELECT r.review_deck_id AS deckId,r.due_at AS dueAt,count(*) AS count
+    const rows = this.repository
+      .query(`SELECT r.review_deck_id AS deckId,r.due_at AS dueAt,count(*) AS count
       FROM review_cards r
       WHERE r.enabled=1 AND r.eligible=1 AND r.stage=2 AND r.due_at>=? AND r.due_at<?
-      GROUP BY r.review_deck_id,r.due_at`).all(dayStart, offsetStudyDayStart(now, hour, 100)) as Row[];
+      GROUP BY r.review_deck_id,r.due_at`)
+      .all(dayStart, offsetStudyDayStart(now, hour, 100)) as Row[];
     for (const row of rows) {
       const key = this.presetKeyFor(String(row.deckId));
       const day = studyDayInterval(dayStart, Number(row.dueAt), hour);
       let bucket = counts.get(key);
-      if (!bucket) counts.set(key, bucket = new Map());
+      if (!bucket) counts.set(key, (bucket = new Map()));
       bucket.set(day, (bucket.get(day) || 0) + Number(row.count));
     }
     this.cache = { dayStart, counts };
@@ -49,13 +52,21 @@ export class Scheduling {
     const day = studyDayInterval(cache.dayStart, at, this.settings().dayStartHour);
     if (day < 0 || day >= 100) return;
     let bucket = cache.counts.get(presetKey);
-    if (!bucket) cache.counts.set(presetKey, bucket = new Map());
+    if (!bucket) cache.counts.set(presetKey, (bucket = new Map()));
     const next = (bucket.get(day) || 0) + delta;
     if (next > 0) bucket.set(day, next);
     else bucket.delete(day);
   }
 
-  reviewIntervalDays(node: Material, reviewDeckId: string, raw: number, minimum: number, maximum: number, now: number, reps: number): number {
+  reviewIntervalDays(
+    node: Material,
+    reviewDeckId: string,
+    raw: number,
+    minimum: number,
+    maximum: number,
+    now: number,
+    reps: number,
+  ): number {
     const ideal = Math.min(maximum, Math.max(minimum, Math.round(raw)));
     const [lower, upper] = constrainedFuzzBounds(raw, minimum, maximum);
     const balanced = this.balancedInterval(node.id, reviewDeckId, lower, upper, now, reps, ideal);
@@ -65,7 +76,15 @@ export class Scheduling {
     return lower + Math.floor(factor * (1 + upper - lower));
   }
 
-  private balancedInterval(nodeId: string, reviewDeckId: string, lower: number, upper: number, now: number, reps: number, ideal: number): number | null {
+  private balancedInterval(
+    nodeId: string,
+    reviewDeckId: string,
+    lower: number,
+    upper: number,
+    now: number,
+    reps: number,
+    ideal: number,
+  ): number | null {
     if (this.settings().loadBalance !== true) return null;
     if (ideal > 90 || lower > 90) return null;
     if (upper <= lower) return null;

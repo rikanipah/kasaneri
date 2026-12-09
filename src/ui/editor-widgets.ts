@@ -8,7 +8,14 @@ import { projectedOffset, type AttachmentObject } from '../core/attachment-docum
 import { positionBox } from './image-occlusion';
 import { renderer, renderFormula } from './editor-markdown';
 import { destroyRenderedTable, editRenderedTable } from './editor-table';
-import { assetInfo, attachmentField, discardedWidgets, editorMedia, setAttachmentObjects, startAutomaticPlayback } from './editor-attachments';
+import {
+  assetInfo,
+  attachmentField,
+  discardedWidgets,
+  editorMedia,
+  setAttachmentObjects,
+  startAutomaticPlayback,
+} from './editor-attachments';
 import { setIcon } from './icons';
 
 export interface AttachmentTarget {
@@ -32,7 +39,11 @@ export function lastIndentGuideColumn(columns: number): number {
 
 export function externalUrl(value: string): string | null {
   if (!/^(?:https?|file):\/\//i.test(value)) return null;
-  try { return new URL(value).href; } catch { return null; }
+  try {
+    return new URL(value).href;
+  } catch {
+    return null;
+  }
 }
 
 export function decorateExternalLink(link: HTMLAnchorElement, url: string): void {
@@ -47,7 +58,11 @@ export function decorateExternalLink(link: HTMLAnchorElement, url: string): void
 }
 
 export class TaskCheckbox extends WidgetType {
-  constructor(readonly from: number, readonly checked: boolean, readonly readOnly: boolean) {
+  constructor(
+    readonly from: number,
+    readonly checked: boolean,
+    readonly readOnly: boolean,
+  ) {
     super();
   }
 
@@ -65,14 +80,20 @@ export class TaskCheckbox extends WidgetType {
     checkbox.addEventListener('mousedown', event => event.preventDefault());
     checkbox.addEventListener('change', () => {
       if (view.state.readOnly) return;
-      view.dispatch({ changes: { from: this.from + 1, to: this.from + 2, insert: checkbox.checked ? 'x' : ' ' }, userEvent: 'input.task' });
+      view.dispatch({
+        changes: { from: this.from + 1, to: this.from + 2, insert: checkbox.checked ? 'x' : ' ' },
+        userEvent: 'input.task',
+      });
     });
     return checkbox;
   }
 }
 
 export class CodeBlockCopy extends WidgetType {
-  constructor(readonly code: string, readonly language: string) {
+  constructor(
+    readonly code: string,
+    readonly language: string,
+  ) {
     super();
   }
 
@@ -116,7 +137,12 @@ export class CodeBlockCopy extends WidgetType {
   }
 }
 
-export function paintMathSelection(element: HTMLElement, state: EditorState, view?: EditorView, fallbackFrom?: number): void {
+export function paintMathSelection(
+  element: HTMLElement,
+  state: EditorState,
+  view?: EditorView,
+  fallbackFrom?: number,
+): void {
   let from = fallbackFrom ?? Number(element.dataset.mathFrom);
   const len = Number(element.dataset.mathLen);
   if (view && element.isConnected && Number.isFinite(len)) {
@@ -126,9 +152,10 @@ export function paintMathSelection(element: HTMLElement, state: EditorState, vie
     } catch {}
   }
   const to = Number.isFinite(len) && len > 0 ? from + len : Number(element.dataset.mathTo);
-  element.classList.toggle('has-math-selection', state.selection.ranges.some(
-    range => !range.empty && range.from < to && range.to > from
-  ));
+  element.classList.toggle(
+    'has-math-selection',
+    state.selection.ranges.some(range => !range.empty && range.from < to && range.to > from),
+  );
 }
 
 const pendingTables = new WeakMap<HTMLElement, { flush: () => void; cancel: () => void }>();
@@ -145,27 +172,52 @@ function decorateLinksIn(root: ParentNode): void {
 }
 
 export class RichWidget extends WidgetType {
-  constructor(readonly type: 'math' | 'markdown' | 'media' | 'link', readonly value: string,
+  constructor(
+    readonly type: 'math' | 'markdown' | 'media' | 'link',
+    readonly value: string,
     readonly onNavigate: (id: string) => void,
-    readonly autoplay = false, readonly onImageContext?: (event: MouseEvent, attachment: AttachmentTarget) => void,
-    readonly attachment?: AttachmentObject, readonly mediaReadOnly = false,
-    readonly math?: { from: number; leadOffset?: number; block: boolean; indent: number; quoted: boolean; formula: string; editing: boolean; strong?: boolean },
-    readonly highlight?: { types: string[]; ids: string; prerequisiteIds: string }, readonly tableFrom?: number,
+    readonly autoplay = false,
+    readonly onImageContext?: (event: MouseEvent, attachment: AttachmentTarget) => void,
+    readonly attachment?: AttachmentObject,
+    readonly mediaReadOnly = false,
+    readonly math?: {
+      from: number;
+      leadOffset?: number;
+      block: boolean;
+      indent: number;
+      quoted: boolean;
+      formula: string;
+      editing: boolean;
+      strong?: boolean;
+    },
+    readonly highlight?: { types: string[]; ids: string; prerequisiteIds: string },
+    readonly tableFrom?: number,
 
-    readonly editable = true) {
+    readonly editable = true,
+  ) {
     super();
   }
   eq(other: RichWidget): boolean {
-    return this.type === other.type && this.value === other.value && this.autoplay === other.autoplay &&
-      this.attachment?.at === other.attachment?.at && this.attachment?.embed === other.attachment?.embed && this.mediaReadOnly === other.mediaReadOnly &&
+    return (
+      this.type === other.type &&
+      this.value === other.value &&
+      this.autoplay === other.autoplay &&
+      this.attachment?.at === other.attachment?.at &&
+      this.attachment?.embed === other.attachment?.embed &&
+      this.mediaReadOnly === other.mediaReadOnly &&
       this.editable === other.editable &&
       (this.math?.leadOffset ?? 0) === (other.math?.leadOffset ?? 0) &&
-      this.math?.block === other.math?.block && this.math?.indent === other.math?.indent &&
-      this.math?.quoted === other.math?.quoted && this.math?.formula === other.math?.formula && this.math?.editing === other.math?.editing &&
+      this.math?.block === other.math?.block &&
+      this.math?.indent === other.math?.indent &&
+      this.math?.quoted === other.math?.quoted &&
+      this.math?.formula === other.math?.formula &&
+      this.math?.editing === other.math?.editing &&
       Boolean(this.math?.strong) === Boolean(other.math?.strong) &&
-      this.highlight?.types.join(',') === other.highlight?.types.join(',') && this.highlight?.ids === other.highlight?.ids &&
+      this.highlight?.types.join(',') === other.highlight?.types.join(',') &&
+      this.highlight?.ids === other.highlight?.ids &&
       this.highlight?.prerequisiteIds === other.highlight?.prerequisiteIds &&
-      (this.tableFrom !== undefined) === (other.tableFrom !== undefined);
+      (this.tableFrom !== undefined) === (other.tableFrom !== undefined)
+    );
   }
   toDOM(view: EditorView): HTMLElement {
     const wrapper = document.createElement(this.type === 'markdown' ? 'div' : 'span');
@@ -187,10 +239,12 @@ export class RichWidget extends WidgetType {
         }
       }
       const display = this.math?.block === true;
-      try { wrapper.innerHTML = renderFormula(this.math!.formula, display); }
-      catch {
+      try {
+        wrapper.innerHTML = renderFormula(this.math!.formula, display);
+      } catch {
         const fallback = document.createElement('span');
-        fallback.className = 'katex-error'; fallback.textContent = this.value;
+        fallback.className = 'katex-error';
+        fallback.textContent = this.value;
         wrapper.append(fallback);
       }
       if (this.math && !this.math.editing) {
@@ -201,13 +255,18 @@ export class RichWidget extends WidgetType {
         paintMathSelection(wrapper, view.state, view, this.math.from);
       }
       if (this.highlight && this.highlight.types.length) {
-        const targets = this.math?.block ? wrapper.querySelectorAll<HTMLElement>('.katex-display > .katex > .katex-html,.katex-tag,.katex-error') : [wrapper];
+        const targets = this.math?.block
+          ? wrapper.querySelectorAll<HTMLElement>('.katex-display > .katex > .katex-html,.katex-tag,.katex-error')
+          : [wrapper];
         const { types, ids, prerequisiteIds } = this.highlight;
         const primaryType = types[types.length - 1];
-        const background = [...types].reverse().map(kind => {
-          const token = `var(--highlight-${kind}, var(--highlight-default))`;
-          return `linear-gradient(${token}, ${token})`;
-        }).join(', ');
+        const background = [...types]
+          .reverse()
+          .map(kind => {
+            const token = `var(--highlight-${kind}, var(--highlight-default))`;
+            return `linear-gradient(${token}, ${token})`;
+          })
+          .join(', ');
         for (const target of targets) {
           target.classList.add('irtree-extracted', 'irtree-extracted-' + primaryType, 'math-highlight-run');
           target.style.setProperty('--math-highlight-paint', background);
@@ -226,7 +285,8 @@ export class RichWidget extends WidgetType {
         const fragment = DOMPurify.sanitize(renderer.render(initialMd).trimEnd(), { RETURN_DOM_FRAGMENT: true });
         wrapper.replaceChildren(fragment);
         decorateLinksIn(wrapper);
-        if (this.tableFrom !== undefined) editRenderedTable(wrapper, view, this.tableFrom, () => pendingTables.get(wrapper)?.flush());
+        if (this.tableFrom !== undefined)
+          editRenderedTable(wrapper, view, this.tableFrom, () => pendingTables.get(wrapper)?.flush());
         const table = wrapper.querySelector('table');
         const tbody = table?.tBodies[0];
         if (tbody) {
@@ -244,8 +304,14 @@ export class RichWidget extends WidgetType {
           tbody.append(sentinel);
 
           const cleanup = () => {
-            if (observer) { observer.disconnect(); observer = null; }
-            if (scrollCleanup) { scrollCleanup(); scrollCleanup = null; }
+            if (observer) {
+              observer.disconnect();
+              observer = null;
+            }
+            if (scrollCleanup) {
+              scrollCleanup();
+              scrollCleanup = null;
+            }
             if (sentinel.parentNode) sentinel.remove();
             pendingTables.delete(wrapper);
           };
@@ -274,15 +340,24 @@ export class RichWidget extends WidgetType {
           };
 
           if (typeof IntersectionObserver !== 'undefined') {
-            observer = new IntersectionObserver(entries => {
-              if (discardedWidgets.has(wrapper)) { cleanup(); return; }
-              if (entries.some(e => e.isIntersecting)) appendChunk(CHUNK_TABLE_ROWS);
-            }, { rootMargin: '600px 0px' });
+            observer = new IntersectionObserver(
+              entries => {
+                if (discardedWidgets.has(wrapper)) {
+                  cleanup();
+                  return;
+                }
+                if (entries.some(e => e.isIntersecting)) appendChunk(CHUNK_TABLE_ROWS);
+              },
+              { rootMargin: '600px 0px' },
+            );
             observer.observe(sentinel);
           } else {
             const scrollEl = view.scrollDOM;
             const onScroll = () => {
-              if (discardedWidgets.has(wrapper)) { cleanup(); return; }
+              if (discardedWidgets.has(wrapper)) {
+                cleanup();
+                return;
+              }
               const sRect = sentinel.getBoundingClientRect();
               const vRect = scrollEl.getBoundingClientRect();
               if (sRect.top <= vRect.bottom + 600) appendChunk(CHUNK_TABLE_ROWS);
@@ -304,7 +379,8 @@ export class RichWidget extends WidgetType {
       } else {
         const fragment = DOMPurify.sanitize(renderer.render(this.value).trimEnd(), { RETURN_DOM_FRAGMENT: true });
         wrapper.replaceChildren(fragment);
-        if (this.tableFrom !== undefined) editRenderedTable(wrapper, view, this.tableFrom, () => pendingTables.get(wrapper)?.flush());
+        if (this.tableFrom !== undefined)
+          editRenderedTable(wrapper, view, this.tableFrom, () => pendingTables.get(wrapper)?.flush());
         decorateLinksIn(wrapper);
       }
     } else if (this.type === 'link') {
@@ -312,130 +388,213 @@ export class RichWidget extends WidgetType {
       const link = document.createElement('a');
       link.href = '#';
       link.textContent = match?.[2] || match?.[1] || this.value;
-      link.onclick = event => { event.preventDefault(); if (match) this.onNavigate(match[1]); };
+      link.onclick = event => {
+        event.preventDefault();
+        if (match) this.onNavigate(match[1]);
+      };
       wrapper.append(link);
     } else {
       const object = this.attachment;
       const embed = object?.embed;
       if (!object || !embed) return wrapper;
       wrapper.classList.add('reading-media');
-      wrapper.textContent = ''; wrapper.style.minHeight = '22px';
+      wrapper.textContent = '';
+      wrapper.style.minHeight = '22px';
       const id = embed.assetId;
-      assetInfo(id).then(asset => {
-        if (discardedWidgets.has(wrapper)) return;
-        if (!asset) { wrapper.textContent = t('附件缺失'); return; }
-        wrapper.replaceChildren();
-        const url = window.reading.mediaUrl(id), filename = embed.name || asset.filename;
-        const isImage = asset.mime.startsWith('image/');
-        const current = () => !discardedWidgets.has(wrapper) && view.dom.isConnected && !view.state.readOnly &&
-          view.state.field(attachmentField).find(entry => entry.at === object.at && entry.embed === embed);
-        const updateEmbed = (patch: Partial<AssetEmbed>) => {
-          const item = current(); if (!item) return;
-          const objects = view.state.field(attachmentField).map(entry => entry === item ? { ...entry, embed: { ...embed, ...patch } } : entry);
-          view.dispatch({ effects: setAttachmentObjects.of(objects), userEvent: 'input.attachment', annotations: isolateHistory.of('full') });
-        };
-        wrapper.oncontextmenu = event => {
-          const item = current();
-          if (!item || !this.onImageContext) return;
-          event.preventDefault(); event.stopPropagation();
-          const image = wrapper.querySelector('img');
-          this.onImageContext(event, {
-            from: projectedOffset(view.state.field(attachmentField), item.at), token: formatAssetEmbed(embed),
-            url: image?.src || url, filename, assetId: id, isImage, isAudio: asset.mime.startsWith('audio/'),
-            readOnly: view.state.readOnly, masked: !!embed.mask,
-            rename: name => { const next = name.trim(); if (next && next !== filename) updateEmbed({ name: next }); },
-            removeReference: () => {
-              if (!current()) return;
-              view.dispatch({
-                changes: { from: item.at, to: item.at + 1 }, selection: { anchor: item.at },
-                userEvent: 'delete', annotations: isolateHistory.of('full'),
-              });
-              view.focus();
-            },
-          });
-        };
-        if (isImage) {
-          const image = document.createElement('img');
-          const requestedWidth = Number(embed.display.match(/^\d+/)?.[0]) || 0;
-          image.loading = 'lazy'; image.decoding = 'async'; image.src = url + '?preview=' + (requestedWidth > 1600 ? 3200 : 1600); image.alt = filename;
-          image.draggable = false;
-          image.onload = () => view.requestMeasure();
-          const savedWidth = embed.display.match(/^(\d+)(?:x\d+)?$/)?.[1];
-          if (savedWidth) image.style.width = savedWidth + 'px';
-          const commitWidth = (width: number) => { if (String(width) !== embed.display) updateEmbed({ display: String(width) }); };
-          const handle = document.createElement('button'); handle.className = 'image-resize-handle';
-          handle.setAttribute('aria-label', t('拖动调整图片大小'));
-          handle.onpointerdown = event => {
-            if (event.button !== 0 || view.state.readOnly) return;
-            event.preventDefault(); event.stopPropagation(); handle.setPointerCapture(event.pointerId);
-            if (!current()) return;
-            const original = image.getBoundingClientRect(), x = event.clientX, y = event.clientY;
-            let width = Math.round(original.width);
-            wrapper.classList.add('is-resizing');
-            const move = (move: PointerEvent) => {
-              if (move.pointerId !== event.pointerId) return;
-              const dx = move.clientX - x, dy = (move.clientY - y) * (image.naturalWidth / (image.naturalHeight || 1));
-              width = Math.max(64, Math.min(4096, Math.round(original.width + (Math.abs(dx) >= Math.abs(dy) ? dx : dy))));
-              image.style.width = width + 'px';
-            };
-            const finish = () => {
-              window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', finish);
-              window.removeEventListener('pointercancel', finish); window.removeEventListener('blur', finish);
-              wrapper.classList.remove('is-resizing'); commitWidth(width);
-            };
-            window.addEventListener('pointermove', move); window.addEventListener('pointerup', finish);
-            window.addEventListener('pointercancel', finish); window.addEventListener('blur', finish);
-          };
-          handle.onkeydown = event => {
-            if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-            event.preventDefault(); event.stopPropagation();
-            commitWidth(Math.max(64, Math.min(4096, Math.round(image.getBoundingClientRect().width) + (event.key === 'ArrowLeft' ? -20 : 20))));
-          };
-          wrapper.classList.add('reading-image');
-          if (embed.mask) {
-            const frame = document.createElement('span'); frame.className = 'reading-image-frame';
-            const mask = document.createElement('span'); mask.className = 'reading-image-mask'; mask.setAttribute('aria-hidden', 'true');
-            positionBox(mask, embed.mask);
-            frame.append(image, mask); wrapper.append(frame);
-          } else wrapper.append(image);
-          wrapper.append(handle);
-          handle.hidden = this.mediaReadOnly;
-        } else if (asset.mime.startsWith('audio/') || asset.mime.startsWith('video/')) {
-          const tag = asset.mime.startsWith('audio/') ? 'audio' : 'video';
-          let mediaCache = editorMedia.get(view);
-          if (!mediaCache) { mediaCache = new Map(); editorMedia.set(view, mediaCache); }
-          let media = mediaCache.get(asset.id);
-          if (!media || media.tagName.toLowerCase() !== tag) {
-            media = document.createElement(tag); media.controls = true; media.preload = 'metadata'; media.src = url;
-            if (media instanceof HTMLVideoElement) { media.style.width = '640px'; media.style.aspectRatio = '16 / 9'; }
-            media.onloadedmetadata = () => view.requestMeasure();
-            mediaCache.set(asset.id, media);
-            if (mediaCache.size > 24) mediaCache.delete(mediaCache.keys().next().value!);
+      assetInfo(id)
+        .then(asset => {
+          if (discardedWidgets.has(wrapper)) return;
+          if (!asset) {
+            wrapper.textContent = t('附件缺失');
+            return;
           }
-          const expanded = media.dataset.expanded === '1';
-          media.controls = expanded;
-          if (!expanded) {
-            const play = document.createElement('button');
-            play.type = 'button'; play.className = 'media-play'; play.textContent = '▶'; play.title = t('播放 / 重播（点开可调进度）');
-            play.onclick = event => {
+          wrapper.replaceChildren();
+          const url = window.reading.mediaUrl(id),
+            filename = embed.name || asset.filename;
+          const isImage = asset.mime.startsWith('image/');
+          const current = () =>
+            !discardedWidgets.has(wrapper) &&
+            view.dom.isConnected &&
+            !view.state.readOnly &&
+            view.state.field(attachmentField).find(entry => entry.at === object.at && entry.embed === embed);
+          const updateEmbed = (patch: Partial<AssetEmbed>) => {
+            const item = current();
+            if (!item) return;
+            const objects = view.state
+              .field(attachmentField)
+              .map(entry => (entry === item ? { ...entry, embed: { ...embed, ...patch } } : entry));
+            view.dispatch({
+              effects: setAttachmentObjects.of(objects),
+              userEvent: 'input.attachment',
+              annotations: isolateHistory.of('full'),
+            });
+          };
+          wrapper.oncontextmenu = event => {
+            const item = current();
+            if (!item || !this.onImageContext) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const image = wrapper.querySelector('img');
+            this.onImageContext(event, {
+              from: projectedOffset(view.state.field(attachmentField), item.at),
+              token: formatAssetEmbed(embed),
+              url: image?.src || url,
+              filename,
+              assetId: id,
+              isImage,
+              isAudio: asset.mime.startsWith('audio/'),
+              readOnly: view.state.readOnly,
+              masked: !!embed.mask,
+              rename: name => {
+                const next = name.trim();
+                if (next && next !== filename) updateEmbed({ name: next });
+              },
+              removeReference: () => {
+                if (!current()) return;
+                view.dispatch({
+                  changes: { from: item.at, to: item.at + 1 },
+                  selection: { anchor: item.at },
+                  userEvent: 'delete',
+                  annotations: isolateHistory.of('full'),
+                });
+                view.focus();
+              },
+            });
+          };
+          if (isImage) {
+            const image = document.createElement('img');
+            const requestedWidth = Number(embed.display.match(/^\d+/)?.[0]) || 0;
+            image.loading = 'lazy';
+            image.decoding = 'async';
+            image.src = url + '?preview=' + (requestedWidth > 1600 ? 3200 : 1600);
+            image.alt = filename;
+            image.draggable = false;
+            image.onload = () => view.requestMeasure();
+            const savedWidth = embed.display.match(/^(\d+)(?:x\d+)?$/)?.[1];
+            if (savedWidth) image.style.width = savedWidth + 'px';
+            const commitWidth = (width: number) => {
+              if (String(width) !== embed.display) updateEmbed({ display: String(width) });
+            };
+            const handle = document.createElement('button');
+            handle.className = 'image-resize-handle';
+            handle.setAttribute('aria-label', t('拖动调整图片大小'));
+            handle.onpointerdown = event => {
+              if (event.button !== 0 || view.state.readOnly) return;
+              event.preventDefault();
               event.stopPropagation();
-              media!.dataset.expanded = '1'; media!.controls = true; play.remove();
-              const result = media!.play?.(); if (result) void result.catch(() => {});
+              handle.setPointerCapture(event.pointerId);
+              if (!current()) return;
+              const original = image.getBoundingClientRect(),
+                x = event.clientX,
+                y = event.clientY;
+              let width = Math.round(original.width);
+              wrapper.classList.add('is-resizing');
+              const move = (move: PointerEvent) => {
+                if (move.pointerId !== event.pointerId) return;
+                const dx = move.clientX - x,
+                  dy = (move.clientY - y) * (image.naturalWidth / (image.naturalHeight || 1));
+                width = Math.max(
+                  64,
+                  Math.min(4096, Math.round(original.width + (Math.abs(dx) >= Math.abs(dy) ? dx : dy))),
+                );
+                image.style.width = width + 'px';
+              };
+              const finish = () => {
+                window.removeEventListener('pointermove', move);
+                window.removeEventListener('pointerup', finish);
+                window.removeEventListener('pointercancel', finish);
+                window.removeEventListener('blur', finish);
+                wrapper.classList.remove('is-resizing');
+                commitWidth(width);
+              };
+              window.addEventListener('pointermove', move);
+              window.addEventListener('pointerup', finish);
+              window.addEventListener('pointercancel', finish);
+              window.addEventListener('blur', finish);
             };
-            wrapper.append(play);
+            handle.onkeydown = event => {
+              if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              commitWidth(
+                Math.max(
+                  64,
+                  Math.min(
+                    4096,
+                    Math.round(image.getBoundingClientRect().width) + (event.key === 'ArrowLeft' ? -20 : 20),
+                  ),
+                ),
+              );
+            };
+            wrapper.classList.add('reading-image');
+            if (embed.mask) {
+              const frame = document.createElement('span');
+              frame.className = 'reading-image-frame';
+              const mask = document.createElement('span');
+              mask.className = 'reading-image-mask';
+              mask.setAttribute('aria-hidden', 'true');
+              positionBox(mask, embed.mask);
+              frame.append(image, mask);
+              wrapper.append(frame);
+            } else wrapper.append(image);
+            wrapper.append(handle);
+            handle.hidden = this.mediaReadOnly;
+          } else if (asset.mime.startsWith('audio/') || asset.mime.startsWith('video/')) {
+            const tag = asset.mime.startsWith('audio/') ? 'audio' : 'video';
+            let mediaCache = editorMedia.get(view);
+            if (!mediaCache) {
+              mediaCache = new Map();
+              editorMedia.set(view, mediaCache);
+            }
+            let media = mediaCache.get(asset.id);
+            if (!media || media.tagName.toLowerCase() !== tag) {
+              media = document.createElement(tag);
+              media.controls = true;
+              media.preload = 'metadata';
+              media.src = url;
+              if (media instanceof HTMLVideoElement) {
+                media.style.width = '640px';
+                media.style.aspectRatio = '16 / 9';
+              }
+              media.onloadedmetadata = () => view.requestMeasure();
+              mediaCache.set(asset.id, media);
+              if (mediaCache.size > 24) mediaCache.delete(mediaCache.keys().next().value!);
+            }
+            const expanded = media.dataset.expanded === '1';
+            media.controls = expanded;
+            if (!expanded) {
+              const play = document.createElement('button');
+              play.type = 'button';
+              play.className = 'media-play';
+              play.textContent = '▶';
+              play.title = t('播放 / 重播（点开可调进度）');
+              play.onclick = event => {
+                event.stopPropagation();
+                media!.dataset.expanded = '1';
+                media!.controls = true;
+                play.remove();
+                const result = media!.play?.();
+                if (result) void result.catch(() => {});
+              };
+              wrapper.append(play);
+            }
+            wrapper.append(media);
+            if (this.autoplay) {
+              media.dataset.autoPlayback = '';
+              startAutomaticPlayback(media);
+            }
+          } else {
+            const link = document.createElement('a');
+            link.textContent = filename;
+            link.href = url;
+            link.download = filename;
+            wrapper.append(link);
           }
-          wrapper.append(media);
-          if (this.autoplay) {
-            media.dataset.autoPlayback = '';
-            startAutomaticPlayback(media);
-          }
-        } else {
-          const link = document.createElement('a');
-          link.textContent = filename; link.href = url; link.download = filename;
-          wrapper.append(link);
-        }
-        view.requestMeasure();
-      }).catch(() => { wrapper.textContent = t('附件载入失败'); });
+          view.requestMeasure();
+        })
+        .catch(() => {
+          wrapper.textContent = t('附件载入失败');
+        });
     }
     const math = this.math;
     if (math) {
@@ -449,7 +608,10 @@ export class RichWidget extends WidgetType {
           } catch {}
         }
         const delimiter = this.value.startsWith('\\') || this.value.startsWith('$$') ? 2 : 1;
-        view.dispatch({ selection: { anchor: base + delimiter, head: base + this.value.length - delimiter }, userEvent: 'select.formula' });
+        view.dispatch({
+          selection: { anchor: base + delimiter, head: base + this.value.length - delimiter },
+          userEvent: 'select.formula',
+        });
         view.focus();
       };
       wrapper.onmousedown = event => {
@@ -466,7 +628,10 @@ export class RichWidget extends WidgetType {
         edit.className = 'math-source-button';
         edit.textContent = '</>';
         edit.setAttribute('aria-label', t('编辑公式源码'));
-        edit.onclick = event => { event.stopPropagation(); selectBody(); };
+        edit.onclick = event => {
+          event.stopPropagation();
+          selectBody();
+        };
         wrapper.append(edit);
       }
     }
@@ -494,7 +659,8 @@ export class RichWidget extends WidgetType {
     pendingTables.get(dom)?.cancel();
     if (this.tableFrom !== undefined) destroyRenderedTable(dom);
     for (const media of dom.querySelectorAll('audio,video')) {
-      const player = media as HTMLMediaElement; player.pause();
+      const player = media as HTMLMediaElement;
+      player.pause();
     }
     for (const image of dom.querySelectorAll('img')) image.removeAttribute('src');
   }

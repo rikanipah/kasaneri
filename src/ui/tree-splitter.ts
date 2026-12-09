@@ -1,9 +1,14 @@
+/** 待办树与记忆树上下分栏拖拽及比例持久化。 */
 
 export function clampTreeSplit(value: number): number {
   return Math.round(Math.max(15, Math.min(85, value)));
 }
 
-export function mountTreeSplitter(divider: HTMLElement, directoryPanel: HTMLElement, storageKey = 'ir.treeSplit'): void {
+export function mountTreeSplitter(
+  divider: HTMLElement,
+  directoryPanel: HTMLElement,
+  storageKey = 'ir.treeSplit',
+): void {
   let treeSplit = 62;
   const resizeTrees = (value: number) => {
     treeSplit = clampTreeSplit(value);
@@ -16,7 +21,9 @@ export function mountTreeSplitter(divider: HTMLElement, directoryPanel: HTMLElem
   } catch {}
   resizeTrees(treeSplit);
   const saveTreeSplit = () => {
-    try { localStorage.setItem(storageKey, String(treeSplit)); } catch {}
+    try {
+      localStorage.setItem(storageKey, String(treeSplit));
+    } catch {}
   };
   divider.onpointerdown = event => {
     if (event.button !== 0) return;
@@ -26,7 +33,7 @@ export function mountTreeSplitter(divider: HTMLElement, directoryPanel: HTMLElem
     if (!divider.hasPointerCapture(event.pointerId)) return;
     const bounds = directoryPanel.getBoundingClientRect();
     const available = bounds.height - divider.offsetHeight;
-    if (available > 0) resizeTrees((event.clientY - bounds.top - divider.offsetHeight / 2) / available * 100);
+    if (available > 0) resizeTrees(((event.clientY - bounds.top - divider.offsetHeight / 2) / available) * 100);
   };
   divider.onlostpointercapture = saveTreeSplit;
   divider.onkeydown = event => {

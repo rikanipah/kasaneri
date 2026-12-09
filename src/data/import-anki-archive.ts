@@ -1,9 +1,10 @@
+/** Anki 压缩包（.apkg/.colpkg）解压、媒体索引解析与 HTML/模板转 Markdown 辅助。 */
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { inflateRawSync, zstdDecompressSync } from 'node:zlib';
 import { t } from '../core/i18n';
 
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
@@ -14,12 +15,16 @@ export function maybeDecompressZstd(buf: Buffer): Buffer {
   return buf;
 }
 
+/** 极简零依赖 ZIP 读取器（支持 STORE 与 DEFLATE，拒绝路径穿越）。 */
 export function readZipEntries(archivePath: string): Map<string, Buffer> {
   const buf = readFileSync(archivePath);
   let eocd = -1;
   const minOffset = Math.max(0, buf.length - 65557);
   for (let i = buf.length - 22; i >= minOffset; i -= 1) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
   }
   if (eocd < 0) throw Error(t('无效的 Anki 压缩包文件。'));
   const entryCount = buf.readUInt16LE(eocd + 10);
@@ -48,31 +53,40 @@ export function readZipEntries(archivePath: string): Map<string, Buffer> {
   return entries;
 }
 
+/** 解析新版 Anki 23.10+ protobuf MediaEntries（repeated field 1: message { field 1: string name }）。 */
 function parseMediaProtobuf(data: Buffer): Map<string, string> {
   const result = new Map<string, string>();
   const readVarint = (b: Buffer, off: number): [number, number] => {
-    let val = 0, shift = 0, i = off;
+    let val = 0,
+      shift = 0,
+      i = off;
     while (i < b.length) {
       const byte = b[i++]!;
-      val += (byte & 0x7f) * (2 ** shift);
+      val += (byte & 0x7f) * 2 ** shift;
       if ((byte & 0x80) === 0) break;
       shift += 7;
     }
     return [val, i];
   };
-  let pos = 0, index = 0;
+  let pos = 0,
+    index = 0;
   while (pos < data.length) {
-    const [tag, next] = readVarint(data, pos); pos = next;
-    const field = tag >>> 3, wire = tag & 7;
+    const [tag, next] = readVarint(data, pos);
+    pos = next;
+    const field = tag >>> 3,
+      wire = tag & 7;
     if (wire === 2) {
       const [len, start] = readVarint(data, pos);
       const slice = data.subarray(start, start + len);
       pos = start + len;
       if (field === 1) {
-        let ep = 0, name = '';
+        let ep = 0,
+          name = '';
         while (ep < slice.length) {
-          const [etag, enext] = readVarint(slice, ep); ep = enext;
-          const efield = etag >>> 3, ewire = etag & 7;
+          const [etag, enext] = readVarint(slice, ep);
+          ep = enext;
+          const efield = etag >>> 3,
+            ewire = etag & 7;
           if (ewire === 2) {
             const [elen, estart] = readVarint(slice, ep);
             if (efield === 1) name = slice.subarray(estart, estart + elen).toString('utf8');
@@ -142,26 +156,36 @@ export function htmlToMarkdown(html: string, registerMedia: (name: string) => st
     .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, '`$1`')
     .replace(/<hr\s*\/?>/gi, '\n---\n')
     .replace(/<[^>]+>/g, '');
-  text = decodeHtmlEntities(text).replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  text = decodeHtmlEntities(text)
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
   return text;
 }
 
 export function renderClozeSide(source: string, ord: number, reveal: boolean): string {
   const target = ord + 1;
-  return source.replace(/\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/g, (_, num: string, body: string, hint?: string) => {
-    if (Number(num) !== target) return body;
-    if (reveal) return `**${body}**`;
-    return hint ? `[${hint}]` : '[...]';
-  });
+  return source.replace(
+    /\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/g,
+    (_, num: string, body: string, hint?: string) => {
+      if (Number(num) !== target) return body;
+      if (reveal) return `**${body}**`;
+      return hint ? `[${hint}]` : '[...]';
+    },
+  );
 }
 
 export function renderTemplate(template: string, fields: Map<string, string>, frontSide = ''): string {
   let out = template.replace(/\{\{FrontSide\}\}/g, frontSide);
+  // 条件块 {{#Field}}...{{/Field}} 与 {{^Field}}...{{/Field}}
   for (let pass = 0; pass < 3; pass += 1) {
-    out = out.replace(/\{\{([#^])([^}]+)\}\}([\s\S]*?)\{\{\/\2\}\}/g, (_, op: string, rawName: string, inner: string) => {
-      const val = (fields.get(rawName.trim()) ?? '').trim();
-      return (op === '#' ? Boolean(val) : !val) ? inner : '';
-    });
+    out = out.replace(
+      /\{\{([#^])([^}]+)\}\}([\s\S]*?)\{\{\/\2\}\}/g,
+      (_, op: string, rawName: string, inner: string) => {
+        const val = (fields.get(rawName.trim()) ?? '').trim();
+        return (op === '#' ? Boolean(val) : !val) ? inner : '';
+      },
+    );
   }
   out = out.replace(/\{\{(?:[^}:]+:)?([^}]+)\}\}/g, (_, rawName: string) => {
     const name = rawName.trim();
@@ -184,7 +208,12 @@ export function isAnkiDefaultDeck(deckId: string, name: string): boolean {
   return deckId === '1' || name === 'Default' || name === '默认';
 }
 
-interface ParsedDeck { id: string; name: string; conf: string; desiredRetention?: number }
+interface ParsedDeck {
+  id: string;
+  name: string;
+  conf: string;
+  desiredRetention?: number;
+}
 interface ParsedModel {
   id: string;
   isCloze: boolean;
@@ -205,7 +234,12 @@ export function readAnkiCollectionMeta(ankiDb: DatabaseSync): {
   const rawDecks = JSON.parse(String(col.decks || '{}')) as Record<string, Row>;
   for (const [key, d] of Object.entries(rawDecks)) {
     const id = String(d.id ?? key);
-    deckMap.set(id, { id, name: String(d.name || 'Default'), conf: String(d.conf ?? '1'), desiredRetention: d.desiredRetention });
+    deckMap.set(id, {
+      id,
+      name: String(d.name || 'Default'),
+      conf: String(d.conf ?? '1'),
+      desiredRetention: typeof d.desiredRetention === 'number' ? d.desiredRetention : undefined,
+    });
   }
   const hasDecksTable = ankiDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decks'").get();
   if (hasDecksTable) {
@@ -228,7 +262,9 @@ export function readAnkiCollectionMeta(ankiDb: DatabaseSync): {
       id,
       isCloze: Number(m.type) === 1,
       fields: Array.isArray(m.flds) ? m.flds.map((f: Row) => String(f.name || '')) : [],
-      templates: Array.isArray(m.tmpls) ? m.tmpls.map((tp: Row) => ({ qfmt: String(tp.qfmt || ''), afmt: String(tp.afmt || '') })) : [],
+      templates: Array.isArray(m.tmpls)
+        ? m.tmpls.map((tp: Row) => ({ qfmt: String(tp.qfmt || ''), afmt: String(tp.afmt || '') }))
+        : [],
     });
   }
   const hasNotetypes = ankiDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notetypes'").get();
@@ -256,3 +292,4 @@ export function readAnkiCollectionMeta(ankiDb: DatabaseSync): {
   return { crt, decks: [...deckMap.values()], deckConfigs, models };
 }
 
+/** 从 .apkg/.colpkg 或本机 Anki 配置目录直接导入到复习区（待办区归入「默认」且不开启待办推送）。 */

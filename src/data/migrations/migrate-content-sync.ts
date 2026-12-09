@@ -1,7 +1,10 @@
-import type {Repository} from '../database';
+import type { Repository } from '../database';
 
-export function migrateContentSync(repository:Repository):void{
-  const db=repository.db;
+// 卡片内容同步相关表迁移（schema 12）。
+// sync_content_versions.created_at 记录版本首次入库时间（毫秒）；Anki 式合并按它挑较新的版本，
+// 两边算出的赢家一致，合并结果才会收敛。
+export function migrateContentSync(repository: Repository): void {
+  const db = repository.db;
   db.exec(`
     CREATE TABLE IF NOT EXISTS sync_content_versions(
       version_id TEXT PRIMARY KEY,node_id TEXT NOT NULL,parents TEXT NOT NULL,value TEXT NOT NULL,
@@ -34,14 +37,20 @@ export function migrateContentSync(repository:Repository):void{
     END;
   `);
 
-  const versionColumns=repository.query('PRAGMA table_info(sync_content_versions)').all().map(row=>String(row.name));
-  if(!versionColumns.includes('created_at')){
+  const versionColumns = repository
+    .query('PRAGMA table_info(sync_content_versions)')
+    .all()
+    .map(row => String(row.name));
+  if (!versionColumns.includes('created_at')) {
     db.exec(`ALTER TABLE sync_content_versions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
       UPDATE sync_content_versions SET created_at=CAST(strftime('%s','now') AS INTEGER)*1000 WHERE created_at=0;`);
   }
 
-  const localColumns=repository.query('PRAGMA table_info(sync_content_local)').all().map(row=>String(row.name));
-  if(!localColumns.includes('applied_version_id')){
+  const localColumns = repository
+    .query('PRAGMA table_info(sync_content_local)')
+    .all()
+    .map(row => String(row.name));
+  if (!localColumns.includes('applied_version_id')) {
     db.exec(`ALTER TABLE sync_content_local ADD COLUMN applied_version_id TEXT REFERENCES sync_content_versions(version_id);
       UPDATE sync_content_local SET applied_version_id=version_id
       WHERE applied_version_id IS NULL AND node_id NOT IN(

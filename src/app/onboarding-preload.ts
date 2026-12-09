@@ -1,3 +1,4 @@
+/** 首次启动窗口与主进程之间的受限通信桥（内置精简双语文案，避免打包整张主界面词表）。 */
 import { ipcRenderer } from 'electron';
 
 const ONBOARDING_EN: Record<string, string> = {
@@ -8,7 +9,8 @@ const ONBOARDING_EN: Record<string, string> = {
   '新资料库设置': 'New library settings',
   '自动备份新资料库': 'Automatically back up the new library',
   '启用新资料库的桌面同步': 'Enable desktop sync for the new library',
-  '打开已有库会沿用其设置。新库的对端可稍后在同步设置中添加。': 'An existing library keeps its settings. You can add peers for a new library later in Sync settings.',
+  '打开已有库会沿用其设置。新库的对端可稍后在同步设置中添加。':
+    'An existing library keeps its settings. You can add peers for a new library later in Sync settings.',
   '退出': 'Exit',
   '打开资料库': 'Open library',
 };
@@ -41,20 +43,32 @@ window.addEventListener('DOMContentLoaded', () => {
     const message = reason instanceof Error ? reason.message : String(reason);
     error.textContent = message.replace(/^Error invoking remote method .*?: Error: /u, '');
   };
-  void ipcRenderer.invoke('onboarding:default').then(value => { if (!path.value) path.value = value; }).catch(showError);
+  void ipcRenderer
+    .invoke('onboarding:default')
+    .then(value => {
+      if (!path.value) path.value = value;
+    })
+    .catch(showError);
   document.querySelector<HTMLButtonElement>('#choose')!.onclick = async () => {
     try {
       const chosen = await ipcRenderer.invoke('onboarding:choose');
       if (chosen) path.value = chosen;
-    } catch (reason) { showError(reason); }
+    } catch (reason) {
+      showError(reason);
+    }
   };
-  document.querySelector<HTMLButtonElement>('#cancel')!.onclick = () => void ipcRenderer.invoke('onboarding:cancel').catch(showError);
+  document.querySelector<HTMLButtonElement>('#cancel')!.onclick = () =>
+    void ipcRenderer.invoke('onboarding:cancel').catch(showError);
   form.onsubmit = async event => {
     event.preventDefault();
     const submit = document.querySelector<HTMLButtonElement>('button[type=submit]')!;
     submit.disabled = true;
     error.textContent = '';
-    try { await ipcRenderer.invoke('onboarding:submit', { path: path.value, backup: backup.checked, sync: sync.checked }); }
-    catch (reason) { showError(reason); submit.disabled = false; }
+    try {
+      await ipcRenderer.invoke('onboarding:submit', { path: path.value, backup: backup.checked, sync: sync.checked });
+    } catch (reason) {
+      showError(reason);
+      submit.disabled = false;
+    }
   };
 });

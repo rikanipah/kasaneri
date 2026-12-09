@@ -1,3 +1,4 @@
+/** 高帧率力导向图谱引擎：扁平 TypedArray + 视口裁剪 + LOD 标签避让与空间网格命中。 */
 import { GraphPhysicsSolver, type GraphPhysicsBuffers } from './graph-physics';
 
 export interface EngineNode {
@@ -32,8 +33,16 @@ export interface GraphEngineCallbacks {
 }
 
 const FOLDER_PALETTE = [
-  '#a9dbc2', '#7eafff', '#f2d680', '#e08a7a', '#b89bf5',
-  '#76d1d8', '#e8a87c', '#c3d97c', '#d896c8', '#89b4fa',
+  '#a9dbc2',
+  '#7eafff',
+  '#f2d680',
+  '#e08a7a',
+  '#b89bf5',
+  '#76d1d8',
+  '#e8a87c',
+  '#c3d97c',
+  '#d896c8',
+  '#89b4fa',
 ];
 
 const KIND_NESTED = 0;
@@ -56,6 +65,7 @@ export class ForceGraphEngine {
   private nodeColorIdx = new Uint8Array(0);
   private centerIndex = -1;
 
+  // Flat typed arrays for zero-GC physics & rendering
   private x: Float32Array = new Float32Array(0);
   private y: Float32Array = new Float32Array(0);
   private vx: Float32Array = new Float32Array(0);
@@ -71,6 +81,7 @@ export class ForceGraphEngine {
   private kindStart = [0, 0, 0];
   private kindEnd = [0, 0, 0];
 
+  // Spatial hit-test grid (64x64 zero-GC) & pixel occupancy bitmap
   private readonly gridDim = 64;
   private gridHead = new Int32Array(64 * 64);
   private gridNext = new Int32Array(0);
@@ -81,6 +92,7 @@ export class ForceGraphEngine {
   private gridDirty = true;
   private pixelGrid = new Uint8Array(0);
 
+  // Camera & interaction
   private width = 800;
   private height = 600;
   private dpr = 1;
@@ -168,7 +180,10 @@ export class ForceGraphEngine {
       idx = this.idToIndex.get(id);
     } else {
       for (let i = 0; i < this.nodes.length; i++) {
-        if (this.nodes[i].id === id) { idx = i; break; }
+        if (this.nodes[i].id === id) {
+          idx = i;
+          break;
+        }
       }
     }
     if (idx !== undefined) this.focusNodeByIndex(idx);
@@ -186,11 +201,16 @@ export class ForceGraphEngine {
   resetView() {
     const n = this.nodes.length;
     if (!n) {
-      this.camX = 0; this.camY = 0; this.zoom = 1;
+      this.camX = 0;
+      this.camY = 0;
+      this.zoom = 1;
       this.requestFrame();
       return;
     }
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let minX = Infinity,
+      maxX = -Infinity,
+      minY = Infinity,
+      maxY = -Infinity;
     let count = 0;
     for (let i = 0; i < n; i++) {
       if (!this.visible[i]) continue;
@@ -201,7 +221,9 @@ export class ForceGraphEngine {
       if (this.y[i] > maxY) maxY = this.y[i];
     }
     if (!count) {
-      this.camX = 0; this.camY = 0; this.zoom = 1;
+      this.camX = 0;
+      this.camY = 0;
+      this.zoom = 1;
     } else {
       this.camX = (minX + maxX) * 0.5;
       this.camY = (minY + maxY) * 0.5;
@@ -263,9 +285,11 @@ export class ForceGraphEngine {
     }
     this.centerIndex = centerIdx;
 
+    // O(N + F) counting-bucket grouping by folder for connected & orphan nodes
     const connCounts = new Int32Array(folderCount);
     const orphCounts = new Int32Array(folderCount);
-    let connTotal = 0, orphTotal = 0;
+    let connTotal = 0,
+      orphTotal = 0;
     for (let i = 0; i < n; i++) {
       if (nodes[i].degree > 0 || i === centerIdx) {
         connCounts[nodeFolderIdx[i]]++;
@@ -319,6 +343,7 @@ export class ForceGraphEngine {
       this.radius[idx] = 6.5;
     }
 
+    // Build compact kind-partitioned edge arrays (CSR adjacency built lazily on focus)
     const rawCount = packedEdges ? packedEdges.src.length : edges.length;
     const tmpSrc = new Int32Array(rawCount);
     const tmpDst = new Int32Array(rawCount);
@@ -327,9 +352,12 @@ export class ForceGraphEngine {
     let edgeLen = 0;
 
     if (packedEdges) {
-      const pSrc = packedEdges.src, pDst = packedEdges.dst, pKind = packedEdges.kind;
+      const pSrc = packedEdges.src,
+        pDst = packedEdges.dst,
+        pKind = packedEdges.kind;
       for (let i = 0; i < rawCount; i++) {
-        const s = pSrc[i], t = pDst[i];
+        const s = pSrc[i],
+          t = pDst[i];
         if (s >= n || t >= n || s === t) continue;
         const k = pKind[i] <= 2 ? pKind[i] : KIND_RELATED;
         tmpSrc[edgeLen] = s;
@@ -352,6 +380,7 @@ export class ForceGraphEngine {
       }
     }
 
+    // Partition edges into 3 contiguous kind slices
     this.kindStart = [0, kindCounts[0], kindCounts[0] + kindCounts[1]];
     this.kindEnd = [kindCounts[0], kindCounts[0] + kindCounts[1], edgeLen];
     const writeAt = [this.kindStart[0], this.kindStart[1], this.kindStart[2]];
@@ -372,6 +401,7 @@ export class ForceGraphEngine {
     this.adjNeighbors = new Int32Array(0);
     this.adjEdgeKind = new Uint8Array(0);
 
+    // O(N + D) counting sort descending by degree so LOD labels & occupancy prioritize hubs
     const degCap = Math.min(maxDeg, 65535);
     const degCounts = new Int32Array(degCap + 1);
     for (let i = 0; i < n; i++) {
@@ -408,14 +438,17 @@ export class ForceGraphEngine {
         this.gridDirty = true;
         this.requestFrame();
       },
-      () => { this.alpha = 0; },
+      () => {
+        this.alpha = 0;
+      },
     );
     this.resetView();
     this.requestFrame();
   }
 
   getVisibleCounts(): { nodes: number; edges: number } {
-    let nc = 0, ec = 0;
+    let nc = 0,
+      ec = 0;
     for (let i = 0; i < this.visible.length; i++) if (this.visible[i]) nc++;
     for (let i = 0; i < this.edgeVisible.length; i++) if (this.edgeVisible[i]) ec++;
     return { nodes: nc, edges: ec };
@@ -427,7 +460,8 @@ export class ForceGraphEngine {
     const deg = new Int32Array(n);
     for (let i = 0; i < m; i++) {
       const k = this.edgeKind[i];
-      const on = (k === KIND_NESTED && this.opts.showNested) ||
+      const on =
+        (k === KIND_NESTED && this.opts.showNested) ||
         (k === KIND_RELATED && this.opts.showRelated) ||
         (k === KIND_MEMORY && this.opts.showMemory);
       this.edgeVisible[i] = on ? 1 : 0;
@@ -497,7 +531,9 @@ export class ForceGraphEngine {
     this.adjEdgeKind = new Uint8Array(totalAdj);
     const adjCursor = new Int32Array(this.adjStart.subarray(0, n));
     for (let i = 0; i < m; i++) {
-      const s = this.edgeSrc[i], t = this.edgeDst[i], k = this.edgeKind[i];
+      const s = this.edgeSrc[i],
+        t = this.edgeDst[i],
+        k = this.edgeKind[i];
       const ps = adjCursor[s]++;
       this.adjNeighbors[ps] = t;
       this.adjEdgeKind[ps] = k;
@@ -513,24 +549,35 @@ export class ForceGraphEngine {
     const m = this.edgeSrc.length;
     if (m > 2_000_000) {
       const edges: Array<[number, number]> = [];
-      const src = this.edgeSrc, dst = this.edgeDst, kind = this.edgeKind, vis = this.edgeVisible;
+      const src = this.edgeSrc,
+        dst = this.edgeDst,
+        kind = this.edgeKind,
+        vis = this.edgeVisible;
       for (let i = 0; i < m; i++) {
         if (!vis[i]) continue;
-        const s = src[i], t = dst[i];
-        if (s === focusIdx) { neighbors.add(t); edges.push([t, kind[i]]); }
-        else if (t === focusIdx) { neighbors.add(s); edges.push([s, kind[i]]); }
+        const s = src[i],
+          t = dst[i];
+        if (s === focusIdx) {
+          neighbors.add(t);
+          edges.push([t, kind[i]]);
+        } else if (t === focusIdx) {
+          neighbors.add(s);
+          edges.push([s, kind[i]]);
+        }
       }
       return { neighbors, edges };
     }
     this.ensureAdjacency();
-    const a0 = this.adjStart[focusIdx], a1 = this.adjStart[focusIdx + 1];
+    const a0 = this.adjStart[focusIdx],
+      a1 = this.adjStart[focusIdx + 1];
     for (let i = a0; i < a1; i++) neighbors.add(this.adjNeighbors[i]);
     return { neighbors, edges: null };
   }
 
   private render() {
     const ctx = this.ctx;
-    const w = this.width, h = this.height;
+    const w = this.width,
+      h = this.height;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.fillStyle = '#1c1c1c';
     ctx.fillRect(0, 0, w, h);
@@ -538,9 +585,11 @@ export class ForceGraphEngine {
     const n = this.nodes.length;
     if (!n) return;
 
-    const halfW = w * 0.5, halfH = h * 0.5;
+    const halfW = w * 0.5,
+      halfH = h * 0.5;
     const z = this.zoom;
-    const cx = this.camX, cy = this.camY;
+    const cx = this.camX,
+      cy = this.camY;
     const minWX = cx - (halfW + 40) / z;
     const maxWX = cx + (halfW + 40) / z;
     const minWY = cy - (halfH + 40) / z;
@@ -556,10 +605,12 @@ export class ForceGraphEngine {
     }
     const hasSearch = this.searchMatches.size > 0;
 
+    // 1. Draw edges using pre-partitioned kind slices & LOD cap
     const m = this.edgeSrc.length;
-    const edgeStep = (z < 0.35 && m > 60000) ? Math.max(1, Math.ceil(m / 45000)) : 1;
+    const edgeStep = z < 0.35 && m > 60000 ? Math.max(1, Math.ceil(m / 45000)) : 1;
     const drawEdgeSlice = (kind: number, color: string, lineWidth: number) => {
-      const start = this.kindStart[kind], end = this.kindEnd[kind];
+      const start = this.kindStart[kind],
+        end = this.kindEnd[kind];
       if (start >= end) return;
       ctx.beginPath();
       ctx.strokeStyle = color;
@@ -567,13 +618,24 @@ export class ForceGraphEngine {
       let any = false;
       for (let i = start; i < end; i += edgeStep) {
         if (!this.edgeVisible[i]) continue;
-        const s = this.edgeSrc[i], t = this.edgeDst[i];
+        const s = this.edgeSrc[i],
+          t = this.edgeDst[i];
         if (focusIdx !== -1 && (s === focusIdx || t === focusIdx)) continue;
-        const x1 = this.x[s], y1 = this.y[s], x2 = this.x[t], y2 = this.y[t];
-        if ((x1 < minWX && x2 < minWX) || (x1 > maxWX && x2 > maxWX) ||
-            (y1 < minWY && y2 < minWY) || (y1 > maxWY && y2 > maxWY)) continue;
-        const sx1 = (x1 - cx) * z + halfW, sy1 = (y1 - cy) * z + halfH;
-        const sx2 = (x2 - cx) * z + halfW, sy2 = (y2 - cy) * z + halfH;
+        const x1 = this.x[s],
+          y1 = this.y[s],
+          x2 = this.x[t],
+          y2 = this.y[t];
+        if (
+          (x1 < minWX && x2 < minWX) ||
+          (x1 > maxWX && x2 > maxWX) ||
+          (y1 < minWY && y2 < minWY) ||
+          (y1 > maxWY && y2 > maxWY)
+        )
+          continue;
+        const sx1 = (x1 - cx) * z + halfW,
+          sy1 = (y1 - cy) * z + halfH;
+        const sx2 = (x2 - cx) * z + halfW,
+          sy2 = (y2 - cy) * z + halfH;
         ctx.moveTo(sx1, sy1);
         ctx.lineTo(sx2, sy2);
         any = true;
@@ -587,6 +649,7 @@ export class ForceGraphEngine {
     drawEdgeSlice(KIND_RELATED, `rgba(224,108,90,${dimAlpha})`, baseW);
     drawEdgeSlice(KIND_MEMORY, `rgba(180,150,239,${dimAlpha})`, baseW);
 
+    // Focus edges via lazy CSR or linear scan for massive edge sets
     if (focusIdx !== -1) {
       const fx = (this.x[focusIdx] - cx) * z + halfW;
       const fy = (this.y[focusIdx] - cy) * z + halfH;
@@ -611,7 +674,8 @@ export class ForceGraphEngine {
           if (any) ctx.stroke();
         }
       } else {
-        const a0 = this.adjStart[focusIdx], a1 = this.adjStart[focusIdx + 1];
+        const a0 = this.adjStart[focusIdx],
+          a1 = this.adjStart[focusIdx + 1];
         for (let k = 0; k < 3; k++) {
           if (!kindOn[k]) continue;
           ctx.beginPath();
@@ -632,6 +696,7 @@ export class ForceGraphEngine {
       }
     }
 
+    // 2. Draw nodes with screen-space 2x2px occupancy culling & batched rect LOD
     const useLod = n > 10000;
     const gridW = Math.ceil(w / 2) + 1;
     const gridH = Math.ceil(h / 2) + 1;
@@ -644,7 +709,8 @@ export class ForceGraphEngine {
     for (let k = 0; k < n; k++) {
       const i = order ? order[k] : k;
       if (!this.visible[i]) continue;
-      const wx = this.x[i], wy = this.y[i];
+      const wx = this.x[i],
+        wy = this.y[i];
       if (wx < minWX || wx > maxWX || wy < minWY || wy > maxWY) continue;
       const sx = (wx - cx) * z + halfW;
       const sy = (wy - cy) * z + halfH;
@@ -656,7 +722,8 @@ export class ForceGraphEngine {
       const dimmed = (neighbors && !isNeighbor) || (hasSearch && !isMatch && !isFocus);
 
       if (useLod && !isFocus && !isMatch && i !== this.centerIndex && sr < 4.5) {
-        const gx = (sx * 0.5) | 0, gy = (sy * 0.5) | 0;
+        const gx = (sx * 0.5) | 0,
+          gy = (sy * 0.5) | 0;
         if (gx >= 0 && gx < gridW && gy >= 0 && gy < gridH) {
           const cell = gy * gridW + gx;
           if (this.pixelGrid[cell]) continue;
@@ -685,6 +752,7 @@ export class ForceGraphEngine {
     }
     ctx.globalAlpha = 1;
 
+    // 3. LOD labels with smooth zoom fade & screen-space AABB collision avoidance
     const labelFade = Math.max(0, Math.min(1, (z - 0.52) / 0.45));
     const showLabelsThreshold = labelFade > 0.05 || focusIdx !== -1 || hasSearch;
     if (showLabelsThreshold) {
@@ -698,7 +766,8 @@ export class ForceGraphEngine {
 
       const tryDrawLabel = (idx: number, force = false) => {
         if (!this.visible[idx]) return;
-        const wx = this.x[idx], wy = this.y[idx];
+        const wx = this.x[idx],
+          wy = this.y[idx];
         if (wx < minWX || wx > maxWX || wy < minWY || wy > maxWY) return;
         const sx = (wx - cx) * z + halfW;
         const sy = (wy - cy) * z + halfH;
@@ -707,8 +776,10 @@ export class ForceGraphEngine {
         const limit = force ? 24 : 16;
         const label = raw.length > limit ? raw.slice(0, limit - 1) + '…' : raw;
         const tw = ctx.measureText(label).width;
-        const bx1 = sx - tw * 0.5 - 6, by1 = sy + sr + 5;
-        const bx2 = sx + tw * 0.5 + 6, by2 = by1 + fontSize + 5;
+        const bx1 = sx - tw * 0.5 - 6,
+          by1 = sy + sr + 5;
+        const bx2 = sx + tw * 0.5 + 6,
+          by2 = by1 + fontSize + 5;
         if (!force) {
           for (let k = 0; k < boxes.length; k++) {
             const b = boxes[k];
@@ -776,16 +847,16 @@ export class ForceGraphEngine {
     const rect = this.canvas.getBoundingClientRect();
     const sx = clientX - rect.left;
     const sy = clientY - rect.top;
-    return [
-      (sx - this.width * 0.5) / this.zoom + this.camX,
-      (sy - this.height * 0.5) / this.zoom + this.camY,
-    ];
+    return [(sx - this.width * 0.5) / this.zoom + this.camX, (sy - this.height * 0.5) / this.zoom + this.camY];
   }
 
   private rebuildSpatialGrid() {
     const n = this.nodes.length;
     this.gridHead.fill(-1);
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let minX = Infinity,
+      maxX = -Infinity,
+      minY = Infinity,
+      maxY = -Infinity;
     for (let i = 0; i < n; i++) {
       if (!this.visible[i]) continue;
       if (this.x[i] < minX) minX = this.x[i];
@@ -793,7 +864,10 @@ export class ForceGraphEngine {
       if (this.y[i] < minY) minY = this.y[i];
       if (this.y[i] > maxY) maxY = this.y[i];
     }
-    if (!Number.isFinite(minX)) { this.gridDirty = false; return; }
+    if (!Number.isFinite(minX)) {
+      this.gridDirty = false;
+      return;
+    }
     const dim = this.gridDim;
     this.gridMinX = minX;
     this.gridMinY = minY;
@@ -825,10 +899,14 @@ export class ForceGraphEngine {
       for (let gy = Math.max(0, cy - 1); gy <= Math.min(dim - 1, cy + 1); gy++) {
         for (let gx = Math.max(0, cx - 1); gx <= Math.min(dim - 1, cx + 1); gx++) {
           for (let i = this.gridHead[gy * dim + gx]; i !== -1; i = this.gridNext[i]) {
-            const dx = wx - this.x[i], dy = wy - this.y[i];
+            const dx = wx - this.x[i],
+              dy = wy - this.y[i];
             const hitR = this.radius[i] / zoomDiv + pad;
             const dSq = dx * dx + dy * dy;
-            if (dSq <= hitR * hitR && dSq < bestDistSq) { bestDistSq = dSq; best = i; }
+            if (dSq <= hitR * hitR && dSq < bestDistSq) {
+              bestDistSq = dSq;
+              best = i;
+            }
           }
         }
       }
@@ -859,18 +937,22 @@ export class ForceGraphEngine {
   }
 
   private bindEvents() {
-    this.canvas.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      const [wxBefore, wyBefore] = this.screenToWorld(e.clientX, e.clientY);
-      const factor = Math.exp(-e.deltaY * 0.0014);
-      this.zoom = Math.max(0.06, Math.min(6, this.zoom * factor));
-      const [wxAfter, wyAfter] = this.screenToWorld(e.clientX, e.clientY);
-      this.camX += wxBefore - wxAfter;
-      this.camY += wyBefore - wyAfter;
-      this.requestFrame();
-    }, { passive: false });
+    this.canvas.addEventListener(
+      'wheel',
+      e => {
+        e.preventDefault();
+        const [wxBefore, wyBefore] = this.screenToWorld(e.clientX, e.clientY);
+        const factor = Math.exp(-e.deltaY * 0.0014);
+        this.zoom = Math.max(0.06, Math.min(6, this.zoom * factor));
+        const [wxAfter, wyAfter] = this.screenToWorld(e.clientX, e.clientY);
+        this.camX += wxBefore - wxAfter;
+        this.camY += wyBefore - wyAfter;
+        this.requestFrame();
+      },
+      { passive: false },
+    );
 
-    this.canvas.addEventListener('pointerdown', (e) => {
+    this.canvas.addEventListener('pointerdown', e => {
       if (e.button !== 0) return;
       this.canvas.setPointerCapture(e.pointerId);
       this.pointerDownX = e.clientX;
@@ -890,7 +972,7 @@ export class ForceGraphEngine {
       this.requestFrame();
     });
 
-    this.canvas.addEventListener('pointermove', (e) => {
+    this.canvas.addEventListener('pointermove', e => {
       const dx = e.clientX - this.lastPointerX;
       const dy = e.clientY - this.lastPointerY;
       this.lastPointerX = e.clientX;
@@ -938,12 +1020,12 @@ export class ForceGraphEngine {
     this.canvas.addEventListener('pointerup', endPointer);
     this.canvas.addEventListener('pointercancel', endPointer);
 
-    this.canvas.addEventListener('dblclick', (e) => {
+    this.canvas.addEventListener('dblclick', e => {
       const hit = this.hitTest(e.clientX, e.clientY);
       if (hit !== -1) this.cb.onOpen?.(this.nodes[hit]);
     });
 
-    this.canvas.addEventListener('contextmenu', (e) => {
+    this.canvas.addEventListener('contextmenu', e => {
       e.preventDefault();
       const hit = this.hitTest(e.clientX, e.clientY);
       if (hit !== -1) this.cb.onContextMenu?.(this.nodes[hit], e.clientX, e.clientY);
