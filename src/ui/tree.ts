@@ -9,16 +9,12 @@ export interface TreeActions {
   select:(node:TreeNode)=>void;
   context:(node:TreeNode|null,event:MouseEvent)=>void;
   move:(nodes:TreeNode[],parentId:string|null,peerId?:string,allowCardParent?:boolean,afterPeer?:boolean)=>void;
-
   moveAsParent:(nodes:TreeNode[],target:TreeNode)=>void;
   rename:(node:TreeNode)=>void;
-
   deselect?:()=>void;
   previewOutside?:(drag:{ids:string[];x:number;y:number}|null)=>void;
-
   dropOutside?:(ids:string[],x:number,y:number)=>boolean;
 }
-
 export interface DirectoryTreeOptions {
   request?:(action:ActionName,payload:any)=>Promise<any>;
   open?:(node:TreeNode)=>void;
@@ -47,6 +43,7 @@ export class DirectoryTree {
   private generation=0;
 
   private static readonly doubleClickDelay=600;
+  private static readonly maxScrollPx=16_000_000;
   private lastClick:{id:string;at:number}={id:'',at:0};
   private lastToggle:{id:string;at:number}={id:'',at:0};
   readonly rowHeight=28;
@@ -122,18 +119,28 @@ export class DirectoryTree {
   }
   async reset():Promise<void>{
     this.generation++;
-    if(this.expanded.size){
-      if(!await this.loadAllBranches())return;
-    }else{
-      this.cache.clear();
-      this.nodes.clear();
-      await this.load(null);
+    const generation=this.generation;
+    const open=[...this.expanded];
+    this.cache.clear();
+    this.nodes.clear();
+    await this.load(null);
+    if(generation!==this.generation)return;
+    if(open.length){
+      const batchSize=16;
+      for(let i=0;i<open.length;i+=batchSize){
+        await Promise.all(open.slice(i,i+batchSize).map(id=>this.load(id)));
+        if(generation!==this.generation)return;
+      }
+      for(const id of open){
+        if(!this.nodes.has(id))this.expanded.delete(id);
+      }
     }
     this.flatten();if(this.selection.anchor)await this.reveal(this.selection.anchor);
   }
 
   async expandAll(maxRows=Infinity):Promise<void>{
-    if(!await this.loadAllBranches())return;
+    const maxNodes=Number.isFinite(maxRows)?Math.max(Math.floor(maxRows)*2,50000):50000;
+    if(!await this.loadAllBranches(maxNodes))return;
     const roots=this.cache.get(this.key(null))?.items??[];
     const visible=[...roots];
     for(let at=0;at<visible.length;at++){
@@ -151,9 +158,9 @@ export class DirectoryTree {
     this.flatten();
   }
 
-  private async loadAllBranches():Promise<boolean>{
+  private async loadAllBranches(maxNodes?:number):Promise<boolean>{
     const generation=this.generation;
-    const branches=await this.request<DirectoryBranch[]>('directoryBranches',{types:this.types});
+    const branches=await this.request<DirectoryBranch[]>('directoryBranches',{types:this.types,...(maxNodes?{maxNodes}:{})});
     if(generation!==this.generation)return false;
     this.generation++;
     const previousNodes=new Map(this.nodes);
@@ -241,7 +248,6 @@ export class DirectoryTree {
   async refresh(parentIds:Array<string|null>,expandId?:string):Promise<void>{
     if(expandId)this.expanded.add(expandId);
 
-    if(this.options.allowCardNesting!==false&&this.types.length<3){await this.reset();return;}
     const branches=new Set(parentIds);
 
     for(const id of parentIds){
@@ -288,8 +294,8 @@ export class DirectoryTree {
 
       const rowTop=at*this.rowHeight;
       const centered=rowTop-this.host.clientHeight/2+this.rowHeight/2;
-      const max=Math.max(0,this.host.scrollHeight-this.host.clientHeight);
-      this.host.scrollTop=Math.max(0,Math.min(centered,max));
+      const {scale,maxPhys}=this.scrollMetrics();
+      this.host.scrollTop=Math.max(0,Math.min(centered/scale,maxPhys));
 
       const maxLeft=Math.max(0,this.host.scrollWidth-this.host.clientWidth);
       this.host.scrollLeft=Math.max(0,Math.min(this.flattened[at].depth*20,maxLeft));
@@ -336,9 +342,20 @@ export class DirectoryTree {
       const countsWidth=row.node.kind==='folder'?48:0;
       this.maxRowWidth=Math.max(this.maxRowWidth,row.depth*20+titleWidth+52+countsWidth);
     }
-    this.spacer.style.height=(result.length*this.rowHeight)+'px';
+    const {physHeight}=this.scrollMetrics();
+    this.spacer.style.height=physHeight+'px';
     this.layout();
     this.render();
+  }
+
+  private scrollMetrics(){
+    const rawHeight=this.flattened.length*this.rowHeight;
+    const physHeight=Math.min(rawHeight,DirectoryTree.maxScrollPx);
+    const clientHeight=this.host.clientHeight||0;
+    const maxPhys=Math.max(0,physHeight-clientHeight);
+    const maxRaw=Math.max(0,rawHeight-clientHeight);
+    const scale=rawHeight>DirectoryTree.maxScrollPx&&maxPhys>0?maxRaw/maxPhys:1;
+    return {rawHeight,physHeight,scale,maxPhys};
   }
 
   private layout():void{
@@ -349,25 +366,31 @@ export class DirectoryTree {
   }
 
   private render():void{
-    const first=Math.max(0,Math.floor(this.host.scrollTop/this.rowHeight)-8);
+    const {scale}=this.scrollMetrics();
+    const virtualTop=this.host.scrollTop*scale;
+    const first=Math.max(0,Math.floor(virtualTop/this.rowHeight)-8);
     const count=Math.ceil(this.host.clientHeight/this.rowHeight)+16;
+    const baseTop=Math.round(this.host.scrollTop-(virtualTop-first*this.rowHeight));
+    this.layer.style.transform=`translateY(${baseTop}px)`;
     const elements:HTMLElement[]=[],keep=new Set<string>();
     for(let index=first;index<Math.min(this.flattened.length,first+count);index++){
       const row=this.flattened[index];
       const key=row.node?'node:'+row.node.id:'more:'+row.parentId;
       const selected=!!row.node&&this.selection.includes(row.node.id);
-      const signature=JSON.stringify([index,row.depth,row.last,row.ancestors,row.parentId,row.node?.title,row.node?.kind,
+      const signature=JSON.stringify([row.depth,row.last,row.ancestors,row.parentId,row.node?.title,row.node?.kind,
         row.node?.hasChildren,row.node?.sourceId,row.node?.parentId,this.expanded.has(row.node?.id||''),row.node?.kind==='folder'?[this.countsMode,this.counts[row.node.id]]:null]);
+      const rowTop=((index-first)*this.rowHeight)+'px';
       keep.add(key);
       const previous=this.rendered.get(key);
       if(previous?.signature===signature){
+        previous.element.style.top=rowTop;
         previous.element.classList.toggle('is-active',selected);
         elements.push(previous.element);continue;
       }
       const element=document.createElement('div');
       this.rendered.set(key,{element,signature});
       element.className='tree-row'+(selected?' is-active':'');
-      element.style.top=index*this.rowHeight+'px';
+      element.style.top=rowTop;
       element.style.paddingLeft=(row.depth*20+3)+'px';
       if(row.depth){
         row.ancestors.forEach((last,depth)=>{
@@ -597,3 +620,4 @@ export class DirectoryTree {
   }
 
 }
+

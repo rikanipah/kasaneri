@@ -7,15 +7,16 @@ import {migrateLibrary} from './migrations';
 import {SqlCore} from './connection';
 import {SettingsRepository} from './repositories/settings-repo';
 import {ZoneContainersRepository} from './repositories/zone-containers-repo';
-import {NodeRepository,metadataColumns,fingerprint} from './repositories/node-repo';
+import {NodeRepository,treeMetadataColumns,fingerprint} from './repositories/node-repo';
 import {TrashStore} from './trash-store';
 import {AssetRepository} from './repositories/asset-repo';
+import {flushFtsDirty} from './fts-sync';
 import {recordMemoryEvent} from '../sync/memory-ops';
 import type { Anchor, Asset, ChildrenPage, CreateInput, DirectedHighlightInput, Material, NodeInput, SaveInput, TreeNode } from '../core/model';
 import type {SettingsConflict,SettingsReceiveResult,SettingsSnapshot} from '../settings/sync';
 import type {StudySettings} from '../settings';
 
-export {metadataColumns,nodeColumns} from './repositories/node-repo';
+export {metadataColumns,nodeColumns,treeColumns,treeMetadataColumns} from './repositories/node-repo';
 
 export class Repository {
   private readonly sql:SqlCore;
@@ -49,6 +50,7 @@ export class Repository {
   get db():DatabaseSync { return this.sql.db; }
   query(sql: string): StatementSync { return this.sql.query(sql); }
   transaction<T>(fn: () => T): T { return this.sql.transaction(fn); }
+  flushFtsDirty(): number { return flushFtsDirty(this.sql); }
 
   getSetting(key: string): unknown { return this.sql.getSetting(key); }
 
@@ -137,37 +139,43 @@ export class Repository {
     const toNodes=(rows:any[])=>rows.map(row=>({...row,hasChildren:Boolean(row.hasChildren)})) as unknown as TreeNode[];
     const filter=clauses.map(clause=>' AND '+clause).join('');
 
-    if(!keyword)return toNodes(this.query(`SELECT ${metadataColumns} FROM nodes n
+    if(!keyword)return toNodes(this.query(`SELECT ${treeMetadataColumns} FROM nodes n
       WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
       ORDER BY n.position,n.id LIMIT ?`).all(...filterArgs,limit));
+    this.flushFtsDirty();
     const terms=keyword.split(/\s+/u).filter(Boolean);
     const termsJson=JSON.stringify(terms);
-    const rows=this.query(`SELECT ${metadataColumns} FROM nodes n
+    const rows=this.query(`SELECT ${treeMetadataColumns} FROM nodes n
       WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
         AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(n.title),value)=0)
       ORDER BY (lower(n.title)=?) DESC,(instr(lower(n.title),?)=1) DESC,n.position,n.id LIMIT ?`)
       .all(...filterArgs,termsJson,keyword,keyword,limit);
     if(terms.length&&rows.length<limit){
-      const grams=new Set<string>();
+      const longTerms:string[]=[],shortTerms:string[]=[];
       for(const term of terms){
-        const chars=Array.from(term);
-        for(let i=0;i<=chars.length-3;i++)grams.add(chars.slice(i,i+3).join(''));
+        if(Array.from(term).length>=3)longTerms.push(term);
+        else shortTerms.push(term);
       }
       const seenJson=JSON.stringify(rows.map(row=>row.id));
-      const exactMatch=`AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(n.title),value)=0 AND instr(lower(n.content),value)=0 AND instr(lower(n.answer),value)=0)`;
-      if(grams.size){
-        const expression=[...grams].map(gram=>'"'+gram.replaceAll('"','""')+'"').join(' AND ');
-        rows.push(...this.query(`SELECT ${metadataColumns} FROM nodes_substrings f JOIN nodes n ON n.rowid=f.rowid
+      const shortExact=shortTerms.length
+        ?`AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(n.title),value)=0 AND instr(lower(n.content),value)=0 AND instr(lower(n.answer),value)=0)`
+        :'';
+      if(longTerms.length){
+        const expression='{title content answer} : ('+longTerms.map(term=>'"'+term.replaceAll('"','""')+'"').join(' AND ')+')';
+        const args:any[]=[expression,...filterArgs];
+        if(shortTerms.length)args.push(JSON.stringify(shortTerms));
+        args.push(seenJson,limit-rows.length);
+        rows.push(...this.query(`SELECT ${treeMetadataColumns} FROM nodes_substrings f JOIN nodes n ON n.rowid=f.rowid
           WHERE nodes_substrings MATCH ? AND n.deleted_at IS NULL AND n.kind<>'folder'${filter}
-            ${exactMatch}
+            ${shortExact}
             AND n.id NOT IN(SELECT value FROM json_each(?)) ORDER BY n.position,n.id LIMIT ?`)
-          .all(expression,...filterArgs,termsJson,seenJson,limit-rows.length));
+          .all(...args));
       }else{
-        rows.push(...this.query(`SELECT ${metadataColumns} FROM nodes n
+        rows.push(...this.query(`SELECT ${treeMetadataColumns} FROM nodes n
           WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
-            ${exactMatch}
+            ${shortExact}
             AND n.id NOT IN(SELECT value FROM json_each(?)) ORDER BY n.position,n.id LIMIT ?`)
-          .all(...filterArgs,termsJson,seenJson,limit-rows.length));
+          .all(...filterArgs,JSON.stringify(shortTerms),seenJson,limit-rows.length));
       }
     }
     return toNodes(rows);

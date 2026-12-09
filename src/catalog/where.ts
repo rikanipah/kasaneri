@@ -163,10 +163,10 @@ export function buildWhere(context:WhereContext,input:WhereInput):{where:string;
 
       const tagged=`EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`;
       if(characters.length>=3){
-        const grams=new Set(Array.from({length:characters.length-2},(_,index)=>characters.slice(index,index+3).join('')));
-
-        parts.push(`((n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH ?) AND ${like}) OR ${tagged})`);
-        values.push([...grams].map(gram=>'"'+gram.replaceAll('"','""')+'"').join(' AND '),value,value,value,value,value);
+        const ftsPhrase='"'+cleanTerm.replaceAll('"','""')+'"';
+        const candidateSql=`n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH ? UNION SELECT tn.rowid FROM node_tags t JOIN nodes tn ON tn.id=t.node_id WHERE t.tag LIKE ? ESCAPE '\\')`;
+        parts.push(`(${candidateSql})`);
+        values.push(ftsPhrase,value);
         continue;
       }
       parts.push(`(${like} OR ${tagged})`);

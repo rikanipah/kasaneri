@@ -88,7 +88,13 @@ await Promise.all([
 
 copyTree('src/ui/index.html', 'dist/index.html');
 copyTree('src/ui/onboarding.html', 'dist/onboarding.html');
-copyTree('src/ui/styles.css', 'dist/styles.css');
+function bundleCss(entry, output) {
+  const dir = dirname(resolve(entry));
+  const raw = readFileSync(entry, 'utf8');
+  const merged = raw.replace(/^@import\s+['"](\.[^'"]+)['"]\s*;\s*$/gm, (_m, rel) => readFileSync(resolve(dir, rel), 'utf8'));
+  writeFileSync(output, merged);
+}
+bundleCss('src/ui/styles.css', 'dist/styles.css');
 copyTree('src/ui/fonts', 'dist/fonts');
 mkdirSync('dist/katex', { recursive: true });
 copyTree('node_modules/katex/dist/katex.min.css', 'dist/katex/katex.min.css');

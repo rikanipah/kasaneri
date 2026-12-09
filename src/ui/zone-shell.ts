@@ -7,7 +7,7 @@ import { renderStudyToggles } from './study-controls';
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
 export type ZoneShellDeps = {
-  mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add';
+  mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add' | 'stats' | 'graph';
   zone: ZoneKind | null;
   enqueue: (action: () => Promise<void>) => Promise<void>;
   save: () => Promise<void>;
@@ -43,6 +43,7 @@ export function mountZoneShell(deps: ZoneShellDeps): void {
   const systemButton = element('open-system');
   const newWindowButton = element('new-window');
   const addCardButton = element('open-add-card');
+  const graphButton = element('open-graph');
   const statisticsButton = element('open-statistics');
 
   returnTodo.hidden = zone === null;
@@ -51,6 +52,7 @@ export function mountZoneShell(deps: ZoneShellDeps): void {
   systemButton.hidden = mode !== 'main';
   newWindowButton.hidden = mode !== 'main';
   addCardButton.hidden = mode !== 'review';
+  graphButton.hidden = mode !== 'system';
   statisticsButton.hidden = mode === 'system';
 
   renderStudyToggles(null, deps.shortcutTitle, mode === 'main');
@@ -81,6 +83,10 @@ export function mountZoneShell(deps: ZoneShellDeps): void {
   element('open-browser').onclick = () => void window.reading.openBrowserWindow(undefined, deps.focusedCard(), deps.zone ?? 'main').catch(() => {});
   newWindowButton.onclick = () => window.reading.windowAction('new');
   addCardButton.onclick = () => void window.reading.openAddCardWindow(deps.activeReviewDeck() || DEFAULT_REVIEW_DECK_ID).catch(() => {});
+  graphButton.onclick = () => void window.reading.openGraphWindow({
+    scope: 'global',
+    centerId: deps.focusedCard(),
+  }).catch(() => {});
   statisticsButton.onclick = () => void deps.openStatistics(mode === 'review' ? deps.activeReviewDeck() : deps.focusedFolder());
   element('open-trash').onclick = () => void deps.openTrash();
   element('open-settings').onclick = () => void deps.openPreferences('settings');

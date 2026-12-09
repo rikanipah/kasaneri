@@ -4,6 +4,11 @@ import type {ActionName,PrerequisiteChange} from '../core/model';
 import type {StudyRequest} from '../study/contracts';
 import {tagLabel} from '../core/tags';
 import {prerequisiteSection} from './prerequisites';
+import {
+  hideStatsTooltip,renderAddedCard,renderAnswerButtonsCard,renderCalendarCard,renderCardCountsCard,
+  renderDifficultyCard,renderFutureDueCard,renderHourlyCard,renderIntervalDistributionCard,
+  renderReadingTodayCard,renderRetrievabilityCard,renderReviewsCard,renderTodayCard,renderTrueRetentionCard,
+} from './statistics-charts';
 
 function dayKey(offset:number):string{
   const time=new Date(Date.now()+offset*86400000);
@@ -32,8 +37,8 @@ export class StatisticsDialog {
   this.footer.append(close);
   this.dialog.append(this.content,this.footer);document.body.append(this.dialog);
  }
- clear(){this.activeCard=null;this.sequence++;this.historyCleanup?.();this.historyCleanup=null;this.content.replaceChildren();}
- private begin(title:string){this.activeCard=null;this.historyCleanup?.();this.historyCleanup=null;this.content.replaceChildren();const header=el('div','','statistics-heading'),heading=el('h3',title);header.append(heading);this.content.append(header);if(!this.embedded&&!this.dialog.open)this.dialog.showModal();}
+ clear(){hideStatsTooltip();this.activeCard=null;this.sequence++;this.historyCleanup?.();this.historyCleanup=null;this.content.replaceChildren();}
+ private begin(title:string){hideStatsTooltip();this.activeCard=null;this.historyCleanup?.();this.historyCleanup=null;this.content.replaceChildren();const header=el('div','','statistics-heading'),heading=el('h3',title);header.append(heading);this.content.append(header);if(!this.embedded&&!this.dialog.open)this.dialog.showModal();}
 
  private tabs(folderId:string|undefined,days:number,active:'review'|'reading'){
   const bar=el('div','','statistics-tabs');
@@ -108,69 +113,67 @@ export class StatisticsDialog {
   section.append(svg);void xMax;return section;
  }
 
- private cumulativeChart(title:string,points:Array<{x:number;y:number;label:string}>){
-  const section=el('section','','statistics-chart');section.append(el('h4',title));
-  if(!points.length){section.append(el('p',t('暂无数据'),'preference-hint'));return section;}
-  const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');
-  const width=800,height=260,left=58,right=736,top=14,bottom=214;
-  svg.setAttribute('viewBox',`0 0 ${width} ${height}`);svg.setAttribute('role','img');svg.setAttribute('aria-label',title);
-  const shape=(tag:string,attrs:Record<string,string|number>,text?:string)=>{const node=document.createElementNS(ns,tag);for(const [k,v] of Object.entries(attrs))node.setAttribute(k,String(v));if(text)node.textContent=text;svg.append(node);return node;};
-  const cumulative:number[]=[];let running=0;
-  for(const point of points){running+=point.y;cumulative.push(running);}
-  const maxBar=Math.max(1,...points.map(point=>point.y)),maxCum=Math.max(1,running);
-  const band=(right-left)/Math.max(1,points.length);
-  const x=(index:number)=>left+band*(index+0.5),yBar=(value:number)=>bottom-(value/maxBar)*(bottom-top),yCum=(value:number)=>bottom-(value/maxCum)*(bottom-top);
-  for(let i=0;i<=4;i++){
-    const value=maxBar*i/4;shape('line',{x1:left,x2:right,y1:yBar(value),y2:yBar(value),stroke:'var(--border)'});
-    shape('text',{x:left-8,y:yBar(value)+4,'text-anchor':'end',fill:'var(--text-muted)','font-size':11},String(Math.round(value)));
-    const cum=maxCum*i/4;shape('text',{x:right+8,y:yCum(cum)+4,fill:'#8f8f8f','font-size':11},String(Math.round(cum)));
-  }
+ private scopeBar(opts:{
+   mode:'review'|'reading';
+   folderId?:string;
+   items:Array<{id:string;path:string}>;
+   span:'year'|'all';
+   query:string;
+   onChange:(next:{folderId?:string;span:'year'|'all';query:string})=>void;
+ }):HTMLElement{
+   const bar=el('div','','stats-scope-bar');
+   const row1=el('div','','stats-scope-row');
+   const singleLabel=opts.mode==='review'?t('牌组'):t('目录');
+   const fallbackId=opts.folderId??opts.items[0]?.id;
+   const scopeGroup=`stats-scope-${opts.mode}-${this.sequence}`;
+   const spanGroup=`stats-span-${opts.mode}-${this.sequence}`;
 
-  const area='M'+x(0)+','+bottom+' '+points.map((_,index)=>'L'+x(index)+','+yCum(cumulative[index]!)).join(' ')+' L'+x(points.length-1)+','+bottom+' Z';
+   const mkRadio=(name:string,labelText:string,checked:boolean,disabled:boolean,onSelect:()=>void)=>{
+     const wrap=el('label','','stats-radio-label');
+     const input=document.createElement('input');
+     input.type='radio';input.name=name;input.checked=checked;input.disabled=disabled;
+     input.onchange=()=>{if(input.checked)onSelect();};
+     wrap.append(input,document.createTextNode(labelText));
+     return wrap;
+   };
 
-  shape('path',{d:area,fill:'#e6e6e6','fill-opacity':0.07,stroke:'none'});
-  shape('path',{d:points.map((_,index)=>(index?'L':'M')+x(index)+','+yCum(cumulative[index]!)).join(' '),stroke:'#f5f5f5','stroke-width':1.2,'stroke-opacity':0.95,fill:'none','stroke-linejoin':'round'});
+   const select=document.createElement('select');
+   select.className='stats-deck-select';
+   select.append(new Option(opts.mode==='review'?t('全部牌组'):t('全部目录'),''));
+   for(const item of opts.items)select.append(new Option(item.path,item.id));
+   select.value=opts.folderId??'';
 
-  const barWidth=Math.max(2,Math.min(22,band*0.62));
-  const barElements:SVGRectElement[]=[];
-  points.forEach((point,index)=>{
-    const bar=shape('rect',{x:x(index)-barWidth/2,y:yBar(point.y),width:barWidth,height:Math.max(0,bottom-yBar(point.y)),rx:1.5,fill:'#7bc47f','fill-opacity':0.62});
-    barElements.push(bar as SVGRectElement);
-  });
+   const search=document.createElement('input');
+   search.type='search';
+   search.className='stats-search-input';
+   search.value=opts.query;
+   search.placeholder=t('筛选语法，如 tag:xxx（回车应用）');
 
-  const marker=shape('rect',{x:left,y:top,width:band,height:bottom-top,fill:'#ffffff','fill-opacity':0.13,stroke:'none'}) as SVGRectElement;
-  marker.setAttribute('visibility','hidden');
-  const overlay=shape('rect',{x:left,y:top,width:right-left,height:bottom-top,fill:'transparent'});
-  const tooltip=el('div','','statistics-tooltip');tooltip.hidden=true;section.append(tooltip);
-  let activeIndex=-1;
-  overlay.addEventListener('mousemove',event=>{
-    const rect=svg.getBoundingClientRect(),scale=width/rect.width,svgX=(event.clientX-rect.left)*scale;
-    const index=Math.max(0,Math.min(points.length-1,Math.floor((svgX-left)/band)));
+   const emit=(folderId:string|undefined,span:'year'|'all',query:string)=>opts.onChange({folderId,span,query});
+   const singleRadio=mkRadio(scopeGroup,singleLabel,Boolean(opts.folderId),!fallbackId,()=>{
+     if(fallbackId)emit(fallbackId,opts.span,search.value.trim());
+   });
+   const allRadio=mkRadio(scopeGroup,t('全部'),!opts.folderId,false,()=>{
+     emit(undefined,opts.span,search.value.trim());
+   });
+   select.onchange=()=>emit(select.value||undefined,opts.span,search.value.trim());
+   search.addEventListener('keydown',ev=>{
+     if(ev.key==='Enter'){ev.preventDefault();emit(select.value||undefined,opts.span,search.value.trim());}
+   });
+   search.addEventListener('search',()=>{
+     if(!search.value.trim()&&opts.query)emit(select.value||undefined,opts.span,'');
+   });
 
-    if(index!==activeIndex){
-      marker.setAttribute('x',String(left+band*index));
-      marker.setAttribute('visibility','visible');
-      barElements[activeIndex]?.setAttribute('fill-opacity','0.62');
-      barElements[index].setAttribute('fill-opacity','0.95');
-      activeIndex=index;
-      tooltip.hidden=false;
-      tooltip.replaceChildren(el('div',t('{0} 天内：{1} 张卡片到期',(index+1),number(points[index]!.y))),el('div',t('累计：{0}',number(cumulative[index]!))));
-    }
-    const sectionRect=section.getBoundingClientRect();
-    tooltip.style.left=Math.min(Math.max(8,event.clientX-sectionRect.left+12),Math.max(8,section.clientWidth-150))+'px';
-    tooltip.style.top=Math.max(8,event.clientY-sectionRect.top-46)+'px';
-  });
-  overlay.addEventListener('mouseleave',()=>{
-    tooltip.hidden=true;marker.setAttribute('visibility','hidden');
-    barElements[activeIndex]?.setAttribute('fill-opacity','0.62');
-    activeIndex=-1;
-  });
-  shape('text',{x:left,y:238,fill:'var(--text-muted)','font-size':11},t('今天'));
-  shape('text',{x:right,y:238,'text-anchor':'end',fill:'var(--text-muted)','font-size':11},points.at(-1)!.label);
-  section.append(svg);
+   row1.append(singleRadio,allRadio,select,search);
 
-  section.append(el('p',t('说明：绿色柱＝当天到期需要复习的张数（左轴）；灰色折线与其阴影＝从今天起逐日累计的到期总量（右轴）；勾选「积压」时今天的柱子包含已逾期未复习的卡片。'),'preference-hint'));
-  return section;
+   const row2=el('div','','stats-scope-row');
+   row2.append(
+     mkRadio(spanGroup,t('近一年'),opts.span==='year',false,()=>emit(select.value||undefined,'year',search.value.trim())),
+     mkRadio(spanGroup,t('全部'),opts.span==='all',false,()=>emit(select.value||undefined,'all',search.value.trim())),
+   );
+
+   bar.append(row1,row2);
+   return bar;
  }
  async refreshCard(){
   if(!this.dialog.open||!this.activeCard)return;
@@ -365,102 +368,60 @@ export class StatisticsDialog {
   if(loaded<total)observer.observe(sentinel);
 
  }
- async openOverview(folderId?:string,days=30){
-  const sequence=++this.sequence,data=await this.request('statistics',{folderId,days});if(sequence!==this.sequence)return;this.begin(t('统计 · {0}',data.title));this.tabs(folderId,days,'review');
-  const metrics=el('div','','statistics-metrics');for(const [key,label] of [['total',t('卡片总数')],['tests',t('检测卡')],['newCards',t('FSRS 新卡')],['learned',t('已学复习卡')],['pushing',t('待办中')],['suspended',t('暂停复习')],['leeches',t('难记卡片')]])this.metric(metrics,label,data.summary[key]);
-  const answers=data.ratings.reduce((sum:number,row:any)=>sum+row.count,0),forgot=data.ratings.find((row:any)=>row.rating===1)?.count||0;
+ async openOverview(folderId?:string,days=30,options?:{span?:'year'|'all';query?:string}){
+  const span=options?.span==='all'?'all':'year';
+  const query=options?.query??'';
+  const sequence=++this.sequence,data=await this.request('statistics',{folderId,days,span,query});
+  if(sequence!==this.sequence)return;
+  this.begin(t('统计 · {0}',data.title));
+  this.tabs(folderId,days,'review');
+  this.content.append(this.scopeBar({
+    mode:'review',
+    folderId,
+    items:data.decks||[],
+    span,
+    query,
+    onChange:next=>void this.openOverview(next.folderId,days,{span:next.span,query:next.query}),
+  }));
 
-  const todayStats=data.today||{review:0,learning:0};
-  this.metric(metrics,t('今日复习（复习卡）'),todayStats.review);
-  this.metric(metrics,t('今日学习（新卡/学习/重学）'),todayStats.learning);
-  this.metric(metrics,t('期间回答次数'),answers);this.metric(metrics,t('期间答对率'),answers?number((answers-forgot)/answers*100)+'%':'—');
-
-  this.metric(metrics,t('学习天数'),(data.studiedDays??0)+' / '+days);
-  this.metric(metrics,t('平均（含未学习天）'),t('{0} 次/天',number(answers/days)));
-  this.metric(metrics,t('平均（只计学习天）'),data.studiedDays?t('{0} 次/天',number(answers/data.studiedDays)):'—');
-  this.content.append(metrics);
-
-  const RANGES=[{label:t('1 个月'),span:30},{label:t('3 个月'),span:90},{label:t('1 年'),span:365},{label:t('全部'),span:3650}];
-
-  const rangeChart=(title:string,valueOf:(index:number)=>number,color:string,totalLabel:string)=>{
-    const wrapper=el('div','','');
-    const controls=el('div','','chart-range');
-    const host=el('div','','');
-    const draw=(span:number)=>{
-
-      const rows=Array.from({length:span},(_,index)=>({x:index,y:valueOf(index-(span-1)),label:dayKey(index-(span-1))}));
-      const total=rows.reduce((sum,row)=>sum+row.y,0);
-      host.replaceChildren();
-      host.append(this.chart(t('{0}（{1} 天）',title,span),rows,'bars',undefined,undefined,color));
-      host.append(el('p',t('{0}：{1} · 平均 {2} 次/天',totalLabel,total,number(total/span)),'preference-hint'));
-    };
-    for(const range of RANGES){
-      const button=el('button',range.label) as HTMLButtonElement;button.className='range-button';
-      button.onclick=()=>{for(const other of controls.querySelectorAll('button'))other.classList.remove('is-active');
-        button.classList.add('is-active');draw(range.span);};
-      if(range.span===30)button.classList.add('is-active');
-      controls.append(button);
-    }
-    wrapper.append(controls,host);draw(30);
-    return wrapper;
-  };
-  const forecast=(data.forecast||[]) as Array<{day:string;count:number}>;
-  const added=(data.added||[]) as Array<{day:string;count:number}>;
-  const daily=(data.daily||[]) as Array<{day:string;answers:number}>;
-  const forecastByDay=new Map(forecast.map(row=>[row.day,row.count]));
-  const answersByDay=new Map(daily.map(row=>[row.day,row.answers]));
-  const addedByDay=new Map(added.map(row=>[row.day,row.count]));
-  const forecastValue=(index:number)=>Number(forecastByDay.get(dayKey(index))||0);
-  const answersValue=(index:number)=>Number(answersByDay.get(dayKey(index))||0);
-  const addedValue=(index:number)=>Number(addedByDay.get(dayKey(index))||0);
-  const totalForecast=forecast.reduce((sum,row)=>sum+Number(row.count||0),0);
-  const tomorrow=forecastValue(1),dueToday=forecastValue(0);
-  const forecastMetrics=el('div','','statistics-metrics');
-  this.metric(forecastMetrics,t('总计到期'),t('{0} 次复习',totalForecast));
-  this.metric(forecastMetrics,t('平均（全部）'),t('{0} 次/天',number(totalForecast/3650)));
-  this.metric(forecastMetrics,t('今天（含逾期）'),dueToday);
-  this.metric(forecastMetrics,t('明天到期'),tomorrow);
-  this.metric(forecastMetrics,t('每日工作量'),dueToday+tomorrow);
-  this.content.append(el('h4',t('到期预测')),forecastMetrics);
-
-  {
-    const wrapper=el('div','',''),controls=el('div','','chart-range'),host=el('div','','');
-    const backlogLabel=el('label','');const backlog=(el('input') as HTMLInputElement);backlog.type='checkbox';backlog.checked=true;
-    const backlogText=el('span',t('积压'));backlogLabel.append(backlog,backlogText);
-    const draw=(span:number)=>{
-      const rows=Array.from({length:span},(_,index)=>({x:index,y:backlog.checked||index>0?forecastValue(index):0,label:dayKey(index)}));
-      host.replaceChildren(this.cumulativeChart(t('将来到期的复习数目（{0} 天）',span),rows));
-    };
-    for(const range of RANGES){
-      const button=el('button',range.label) as HTMLButtonElement;button.className='range-button';
-      button.onclick=()=>{for(const other of controls.querySelectorAll('button'))other.classList.remove('is-active');
-        button.classList.add('is-active');draw(range.span);};
-      if(range.span===30)button.classList.add('is-active');
-      controls.append(button);
-    }
-    backlog.onchange=()=>{const active=controls.querySelector('button.is-active') as HTMLButtonElement|null;
-      draw(RANGES.find(range=>range.label===active?.textContent)?.span||30);};
-    controls.append(backlogLabel);wrapper.append(host);this.content.append(controls,wrapper);draw(30);
-  }
-  this.content.append(rangeChart(t('每日回答次数'),answersValue,'#b496ef',t('本区间回答')));
-  this.content.append(rangeChart(t('每日新增卡片'),addedValue,'#7fb2ff',t('本区间新增')));
-
-  const palette=['#b496ef','#7fb2ff','#6fd3c7','#e0a86e','#ef8fb6','#9ad36f'];
-  let colorIndex=0;
-  const bars=(title:string,rows:Array<{label:string;count:number}>)=>this.content.append(this.chart(title,rows.map((row,index)=>({x:index,y:Number(row.count),label:row.label})),'bars',undefined,undefined,palette[colorIndex++%palette.length]));
-  const buttons=data.buttons||{again:0,hard:0,good:0,easy:0};
-  bars(t('回答按钮'),[{label:t('重来'),count:buttons.again},{label:t('困难'),count:buttons.hard},{label:t('良好'),count:buttons.good},{label:t('简单'),count:buttons.easy}]);
-  bars(t('复习间隔分布'),data.intervalBuckets||[]);
-  bars(t('记忆稳定期分布（天）'),data.stabilityBuckets||[]);
-  bars(t('卡片难度分布（1–10）'),data.difficultyBuckets||[]);
-  bars(t('逐小时回答次数'),data.hourly||[]);
-  const ratings=el('p',data.ratings.map((r:any)=>['',t('重来'),t('困难'),t('良好'),t('简单')][r.rating]+' '+r.count).join(' · '),'preference-hint');this.content.append(ratings);
-  this.content.append(el('p',t('分布类图表按当前卡片状态统计（不是历史快照）；Anki 的日历热力图/日程表依赖它的牌组日历概念，这里不做。'),'preference-hint'));
+  this.content.append(
+    renderTodayCard(data.todayDetail),
+    renderFutureDueCard(data.futureDue),
+    renderCalendarCard(data.calendar||{},t('次复习')),
+    renderReviewsCard(data.reviews,span),
+    renderCardCountsCard(data.cardCounts),
+    renderIntervalDistributionCard(data.intervals,t('复习间隔'),t('复习卡片再次出现前的间隔。'),t('间隔中位数')),
+    renderIntervalDistributionCard(data.stability,t('卡片记忆稳定期'),t('记忆可提取性下降至 90% 的时间间隔。'),t('记忆稳定期中位数')),
+    renderDifficultyCard(data.difficulty),
+    renderRetrievabilityCard(data.retrievability),
+    renderTrueRetentionCard(data.trueRetention,span),
+    renderHourlyCard(data.hourlyBreakdown,span),
+    renderAnswerButtonsCard(data.answerButtons,span),
+    renderAddedCard(data.addedDays,span),
+  );
  }
 
- async openReading(folderId?:string,days=30){
-  const sequence=++this.sequence,data=await this.request('readingStatistics',{folderId,days});if(sequence!==this.sequence)return;
-  this.begin(t('统计 · {0}',data.title));this.tabs(folderId,days,'reading');
+ async openReading(folderId?:string,days=30,options?:{span?:'year'|'all';query?:string}){
+  const span=options?.span==='all'?'all':'year';
+  const query=options?.query??'';
+  const sequence=++this.sequence,data=await this.request('readingStatistics',{folderId,days,span,query});
+  if(sequence!==this.sequence)return;
+  this.begin(t('统计 · {0}',data.title));
+  this.tabs(folderId,days,'reading');
+  this.content.append(this.scopeBar({
+    mode:'reading',
+    folderId,
+    items:data.folders||[],
+    span,
+    query,
+    onChange:next=>void this.openReading(next.folderId,days,{span:next.span,query:next.query}),
+  }));
+
+  this.content.append(
+    renderReadingTodayCard(data.todayDetail),
+    renderCalendarCard(data.calendar||{},t('次待办')),
+  );
+
   const metrics=el('div','','statistics-metrics'),summary=data.summary||{};
   for(const [key,label] of [['total',t('主题与提取')],['topics',t('主题')],['materials',t('提取')],['pushing',t('待办中')],['stopped',t('已停用待办')],['completed',t('已完成')],['eligible',t('符合待办条件')],['dueToday',t('今天到期（含逾期）')],['availableToday',t('今日待办可出')]])this.metric(metrics,label,summary[key]);
   const actions=Number(data.actions?.reduce?.((sum:number,row:any)=>sum+Number(row.count||0),0)||0);

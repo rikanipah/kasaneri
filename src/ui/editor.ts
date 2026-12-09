@@ -1,137 +1,48 @@
 import { t } from '../core/i18n';
-import {webImageUrl} from '../core/web-image';
-import { ChangeSet, Compartment, countColumn, EditorSelection, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state';
-import { EditorView, drawSelection, dropCursor, highlightActiveLine, keymap, type DecorationSet } from '@codemirror/view';
-import { defaultKeymap, history, historyField, historyKeymap, insertNewlineKeepIndent, invertedEffects, isolateHistory, undoDepth } from '@codemirror/commands';
+import { ChangeSet, Compartment, EditorSelection, EditorState, StateField, Transaction } from '@codemirror/state';
+import { EditorView, ViewPlugin, drawSelection, dropCursor, highlightActiveLine, keymap, type DecorationSet, type ViewUpdate } from '@codemirror/view';
+import { defaultKeymap, history, historyField, historyKeymap, invertedEffects, isolateHistory, undoDepth } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
-import { codeFolding,foldEffect,unfoldEffect,unfoldAll,HighlightStyle, indentUnit, syntaxHighlighting, syntaxTree } from '@codemirror/language';
-import { tags } from '@lezer/highlight';
-import { anchorSpans, transformRanges, type DocumentChange } from '../content/anchors';
-import { attachmentCharacter,documentOffset,projectDocument,projectedOffset,readLegacyDocument,validAttachmentDocument,
-  type AttachmentDocument } from '../core/attachment-document';
+import { codeFolding,foldEffect,unfoldEffect,unfoldAll,indentUnit,syntaxHighlighting,syntaxTree } from '@codemirror/language';
+import { anchorSpans, documentStamp, transformRanges, type DocumentChange } from '../content/anchors';
+import { documentOffset,projectDocument,projectedOffset,readLegacyDocument,type AttachmentDocument } from '../core/attachment-document';
 import type { Anchor, AnchorRangeUpdate, Asset, HighlightVisibility } from '../core/model';
 import { mergeTextAnchorEdits, type TextAnchorEdit } from './undo-stack';
 import { RichWidget, paintMathSelection, indentationWidth, type AttachmentTarget } from './editor-widgets';
 import { adjacentMarkup,fileLink,latexMarkdownExtension } from './editor-markdown';
 import {moveTableCell} from './editor-table';
 import {foldedCallouts,hiddenCalloutBody,toggleQuoteCallout} from './editor-quotes';
-import { attachmentField,mapAttachments,resetAutoplay,setAttachmentObjects,startAutomaticPlayback } from './editor-attachments';
-import { buildEditorDecorations, hiddenMarkdownMarker } from './editor-decorations';
+import { attachmentField,resetAutoplay,setAttachmentObjects,startAutomaticPlayback } from './editor-attachments';
+import {
+  buildViewportDecorations, collectPlacedAnchors, createBlockDecorationState, hasGiantPipeTable,
+  hiddenMarkdownMarker, hydrateBlocksEffect, shouldUseFastSyntaxMode, unhydratedGaps, updateBlockDecorationState,
+  type BlockDecorationState, type PlacedAnchor,
+} from './editor-decorations';
+import {
+  changeIndentation, continueIndentedParagraph, escapeFormula, escapedFormulaField,
+  focusChanged, focusedField, highlightDelimiter, highlighting, redraw, singleStrikeDelimiter,
+  type EditorMode, type EditorOptions,
+} from './editor-setup';
+import {
+  copyEditorObjects, droppedImageSource, insertAttachmentsIntoEditor, insertFileLinkIntoEditor,
+  pasteEditorObjects, pickEditorAttachments, type EditorClipboardHost,
+} from './editor-clipboard';
 
-export type { AttachmentTarget };
-
-export type EditorMode='live'|'source'|'reading';
-
-export interface EditorOptions {
-  value:string;
-  document?:AttachmentDocument;
-  label:string;
-  section:'question'|'answer';
-  anchors:Anchor[];
-  highlights?:Partial<HighlightVisibility>;
-  textOnlyCursor?:boolean;
-  readOnly?:boolean;
-  mode?:EditorMode;
-  snapshot?:any;
-  onStructureChange?:()=>void;
-  onChange:(value:string,typing:boolean,document:AttachmentDocument,composition?:string,anchors?:TextAnchorEdit[])=>void;
-
-  audioAutoplay?:boolean;
-  onNavigate:(id:string)=>void;
-
-  onNavigateChoice?:(ids:string[],at:{x:number,y:number},types:Record<string,string>)=>void;
-  onInsertMenu:(event:MouseEvent,attachment:()=>void,fileLink:()=>void)=>void;
-  onAnchorContext?:(event:MouseEvent,ids:Array<{id:string;prerequisite:boolean}>,section:EditorOptions['section'])=>void;
-
-  onSelectionContext?:(event:MouseEvent,section:EditorOptions['section'],from:number,to:number)=>void;
-
-  onSelectionDrag?:(event:{section:EditorOptions['section'];from:number;to:number;x:number;y:number;phase:'move'|'drop'|'end'})=>boolean;
-  onImageContext?:(event:MouseEvent,attachment:AttachmentTarget)=>void;
-  onAttachments:(files:File[])=>Promise<Asset[]>;
-  onError:(message:string)=>void;
-
-}
-const redraw=StateEffect.define<void>();
-const focusChanged=StateEffect.define<boolean>();
-const focusedField=StateField.define<boolean>({create:()=>false,update:(value,tr)=>{for(const effect of tr.effects)if(effect.is(focusChanged))value=effect.value;return value;}});
-const escapeFormula=StateEffect.define<number|null>();
-const escapedFormulaField=StateField.define<number|null>({
-  create:()=>null,
-  update:(value,tr)=>{
-    for(const effect of tr.effects)if(effect.is(escapeFormula))return effect.value;
-    if(tr.docChanged||(tr.selection&&!tr.isUserEvent('select.formula')))return null;
-    return value;
-  },
-});
-
-const clipboardAttachmentType='application/x-kasaneri-attachments';
-
-const highlighting=HighlightStyle.define([
-  {tag:tags.heading1,fontSize:'1.8em',fontWeight:'700'},
-  {tag:tags.heading2,fontSize:'1.5em',fontWeight:'650'},
-  {tag:tags.heading3,fontSize:'1.25em',fontWeight:'650'},
-  {tag:tags.heading,fontWeight:'650'},
-  {tag:tags.strong,fontWeight:'700'},
-  {tag:tags.emphasis,fontStyle:'italic'},
-  {tag:tags.strikethrough,textDecoration:'line-through'},
-  {tag:tags.link,color:'var(--markdown-link)',textDecoration:'underline'},
-  {tag:tags.monospace,fontFamily:'var(--font-monospace)',color:'var(--text-normal)'},
-  {tag:tags.quote,color:'var(--text-muted)'},
-  {tag:tags.processingInstruction,color:'var(--text-faint)'},
-]);
-
-const highlightDelimiter={resolve:'Highlight',mark:'HighlightMark'};
-const singleStrikeDelimiter={resolve:'Strikethrough',mark:'StrikethroughMark'};
-
-function continueIndentedParagraph(view:EditorView):boolean{
-  const {state}=view,{main}=state.selection;
-  if(state.readOnly||!main.empty||!/^[ \t]/.test(state.doc.lineAt(main.head).text))return false;
-  for(let node=syntaxTree(state).resolveInner(main.head,-1);node.parent;node=node.parent){
-    if(/^(FencedCode|ListItem|Blockquote|Table|HTMLBlock)$/.test(node.name))return false;
-  }
-  return insertNewlineKeepIndent(view);
-}
-
-function changeIndentation(view:EditorView,outdent=false):boolean{
-  const {state}=view;
-  if(state.readOnly)return false;
-  const width=state.facet(indentUnit).length;
-  const update=state.changeByRange(range=>{
-    const first=state.doc.lineAt(range.from),last=state.doc.lineAt(range.to);
-    const endLine=last.number-(first.number<last.number&&range.to===last.from?1:0);
-    const edits:Array<{from:number;to:number;insert:string}>=[];
-    for(let number=first.number;number<=endLine;number++){
-      const line=state.doc.line(number);
-      const indent=/^[ \t]*/.exec(line.text)![0];
-      const column=countColumn(indent,state.tabSize);
-      const target=outdent?Math.max(0,column-(column%width||width)):column+width-column%width;
-      let keep=0,keptColumn=0;
-      while(keep<indent.length){
-        const next=keptColumn+(indent[keep]==='\t'?state.tabSize-keptColumn%state.tabSize:1);
-        if(next>target)break;
-        keptColumn=next;keep++;
-      }
-      if(keep!==indent.length||keptColumn!==target)edits.push({
-        from:line.from+keep,to:line.from+indent.length,insert:' '.repeat(target-keptColumn),
-      });
-    }
-    const changes=state.changes(edits);
-    if(range.empty)return {changes,range:EditorSelection.cursor(changes.mapPos(range.head,1))};
-    const from=changes.mapPos(range.from,-1),to=changes.mapPos(range.to,1);
-    return {changes,range:range.anchor<=range.head?EditorSelection.range(from,to):EditorSelection.range(to,from)};
-  });
-  view.dispatch({...update,userEvent:outdent?'delete.dedent':'input.indent',scrollIntoView:true});
-  return true;
-}
+export type { AttachmentTarget, EditorMode, EditorOptions };
 
 export class ReadingEditor {
   readonly view:EditorView;
   private options:EditorOptions;
   private readonly editability=new Compartment();
+  private readonly syntaxCompartment=new Compartment();
+  private syntaxMode:'full'|'no-table'|'fast'='full';
   private destroyed=false;
 
   private liveRanges=new Map<string,{start:number;end:number}[]>();
   private anchorEdits=new WeakMap<Transaction,TextAnchorEdit[]>();
+  private cachedPlaced:PlacedAnchor[]|null=null;
+  private cachedPlacedDoc:EditorState['doc']|null=null;
+  private cachedPlacedObjects:unknown=null;
 
   private liveDirected=new Map<string,{start:number;end:number}[]>();
   private livePrerequisite=new Map<string,{start:number;end:number}[]>();
@@ -143,27 +54,18 @@ export class ReadingEditor {
   private undoPending=false;
   private compositionId:string|undefined;
   private mousePoint:{x:number;y:number;target:Element|null}|null=null;
+  private pendingChangeTimer=0;
+  private pendingChangeEmit:(()=>void)|null=null;
 
-  constructor(host:HTMLElement,options:EditorOptions){
-    this.options=options;
-    const initial=options.document?.objects.length?options.document:readLegacyDocument(options.value);
-    const decorationField=StateField.define<DecorationSet>({
-      create:state=>this.decorations(state),
-      update:(old,tr)=>{
-
-        if(tr.docChanged)this.trackAnchorChanges(tr);
-        return tr.docChanged||tr.selection||tr.effects.some(effect=>effect.is(redraw)||effect.is(escapeFormula)||effect.is(setAttachmentObjects)||effect.is(foldEffect)||effect.is(unfoldEffect)||effect.is(toggleQuoteCallout))
-          ||syntaxTree(tr.startState)!==syntaxTree(tr.state)?this.decorations(tr.state):old;
-      },
-      provide:field=>EditorView.decorations.from(field),
-    });
-    const extensions=[
-      history({newGroupDelay:800}),focusedField,escapedFormulaField,foldedCallouts,this.editability.of(this.modeExtensions()),EditorView.lineWrapping,markdown({base:markdownLanguage,extensions:[
+  private syntaxExtensions(mode:'full'|'no-table'|'fast'){
+    if(mode==='fast')return [];
+    const remove=mode==='no-table'?['IndentedCode','Table']:['IndentedCode'];
+    return [
+      markdown({base:markdownLanguage,extensions:[
         {parseInline:[adjacentMarkup]},
         latexMarkdownExtension,
         {
-
-          remove:['IndentedCode'],
+          remove,
           defineNodes:['Highlight','HighlightMark'],
           parseInline:[{name:'SingleStrikethrough',after:'Strikethrough',parse(cx,next,at){
             if(next!==126||cx.char(at-1)===126||cx.char(at+1)===126)return -1;
@@ -174,12 +76,89 @@ export class ReadingEditor {
             return cx.addDelimiter(highlightDelimiter,at,at+2,!/\s/.test(String.fromCharCode(cx.char(at+2))),!/\s/.test(String.fromCharCode(cx.char(at-1))));
           }}],
         },
-      ]}),syntaxHighlighting(highlighting),attachmentField.init(()=>initial.objects),codeFolding({placeholderText:'…'}),
-      highlightActiveLine(),decorationField,drawSelection(),dropCursor(),
+      ]}),
+      syntaxHighlighting(highlighting),
+      codeFolding({placeholderText:'…'}),
+    ];
+  }
+
+  constructor(host:HTMLElement,options:EditorOptions){
+    this.options=options;
+    const initial=options.document?.objects.length?options.document:readLegacyDocument(options.value);
+    this.syntaxMode=shouldUseFastSyntaxMode(initial.text)?'fast':hasGiantPipeTable(initial.text)?'no-table':'full';
+    const hasStructuralEffect=(tr:Transaction)=>tr.effects.some(effect=>
+      effect.is(redraw)||effect.is(escapeFormula)||effect.is(setAttachmentObjects)||effect.is(foldEffect)||effect.is(unfoldEffect)||effect.is(toggleQuoteCallout));
+    const hasHydrateEffect=(tr:Transaction)=>tr.effects.some(effect=>effect.is(hydrateBlocksEffect));
+    const blockDecorationField=StateField.define<BlockDecorationState>({
+      create:state=>createBlockDecorationState(this.decorationInput(state)),
+      update:(old,tr)=>{
+        if(tr.docChanged)this.trackAnchorChanges(tr);
+        if(tr.startState.field(attachmentField)!==tr.state.field(attachmentField))this.cachedPlaced=null;
+        const structural=hasStructuralEffect(tr);
+        const hydrate=hasHydrateEffect(tr);
+        const treeChanged=this.syntaxMode!=='fast'&&syntaxTree(tr.startState)!==syntaxTree(tr.state);
+        if(!tr.docChanged&&!tr.selection&&!structural&&!treeChanged&&!hydrate)return old;
+        return updateBlockDecorationState(old,tr,this.decorationInput(tr.state),structural||(treeChanged&&tr.state.doc.length<=50_000));
+      },
+      provide:field=>EditorView.decorations.from(field,val=>val.decos),
+    });
+    const editor=this;
+    const hydrateViewport=(view:EditorView)=>{
+      const bState=view.state.field(blockDecorationField);
+      if(bState.totalLen<=0)return;
+      if(bState.hydrated.length===1&&bState.hydrated[0][0]===0&&bState.hydrated[0][1]>=bState.totalLen)return;
+      let needFrom=Infinity,needTo=0;
+      for(const r of view.visibleRanges){
+        const vFrom=Math.max(0,r.from-12_000),vTo=Math.min(bState.totalLen,r.to+12_000);
+        for(const [gFrom,gTo] of unhydratedGaps(bState.hydrated,vFrom,vTo)){
+          if(gFrom<needFrom)needFrom=gFrom;
+          if(gTo>needTo)needTo=gTo;
+        }
+      }
+      if(needTo>needFrom){
+        queueMicrotask(()=>{
+          if(editor.destroyed)return;
+          const cur=view.state.field(blockDecorationField);
+          if(!unhydratedGaps(cur.hydrated,needFrom,needTo).length)return;
+          view.dispatch({
+            effects:hydrateBlocksEffect.of({from:needFrom,to:needTo}),
+            annotations:Transaction.addToHistory.of(false),
+          });
+        });
+      }
+    };
+    const inlineDecorationPlugin=ViewPlugin.fromClass(class {
+      decorations:DecorationSet;
+      constructor(view:EditorView){
+        this.decorations=buildViewportDecorations(editor.decorationInput(view.state),view.visibleRanges,view.state.field(blockDecorationField).decos);
+        hydrateViewport(view);
+      }
+      update(update:ViewUpdate){
+        const structural=update.transactions.some(hasStructuralEffect);
+        const hydrated=update.transactions.some(hasHydrateEffect);
+        const treeChanged=editor.syntaxMode!=='fast'&&syntaxTree(update.startState)!==syntaxTree(update.state);
+        if(update.docChanged||update.viewportChanged||update.selectionSet||structural||hydrated||treeChanged){
+          const bState=update.state.field(blockDecorationField);
+          this.decorations=buildViewportDecorations(editor.decorationInput(update.state),update.view.visibleRanges,bState.decos);
+          hydrateViewport(update.view);
+        }
+      }
+    },{decorations:plugin=>plugin.decorations});
+    const allDecorations=(view:EditorView):DecorationSet[]=>{
+      const sets=[view.state.field(blockDecorationField).decos];
+      const inline=view.plugin(inlineDecorationPlugin)?.decorations;
+      if(inline)sets.push(inline);
+      return sets;
+    };
+    const atomicFilter=(_from:number,_to:number,value:any)=>
+      value===hiddenMarkdownMarker||value===hiddenCalloutBody||value.spec.widget?.type==='media'||value.spec.widget?.tableFrom!==undefined;
+    const extensions=[
+      history({newGroupDelay:800}),focusedField,escapedFormulaField,foldedCallouts,this.editability.of(this.modeExtensions()),EditorView.lineWrapping,
+      this.syntaxCompartment.of(this.syntaxExtensions(this.syntaxMode)),attachmentField.init(()=>initial.objects),
+      highlightActiveLine(),blockDecorationField,inlineDecorationPlugin,drawSelection(),dropCursor(),
       invertedEffects.of(tr=>tr.startState.field(attachmentField)!==tr.state.field(attachmentField)?[setAttachmentObjects.of(tr.startState.field(attachmentField))]:[]),
-      EditorView.atomicRanges.of(view=>view.state.field(decorationField).update({
-        filter:(_from,_to,value)=>value===hiddenMarkdownMarker||value===hiddenCalloutBody||value.spec.widget?.type==='media'||value.spec.widget?.tableFrom!==undefined,
-      })),
+      EditorView.atomicRanges.of(view=>view.state.field(blockDecorationField).decos.update({filter:atomicFilter})),
+      EditorView.atomicRanges.of(view=>(view.plugin(inlineDecorationPlugin)?.decorations??view.state.field(blockDecorationField).decos).update({filter:atomicFilter})),
       EditorState.transactionFilter.of(tr=>this.undoPending&&!tr.isUserEvent('undo.workspace')&&
         (tr.docChanged||tr.effects.some(effect=>effect.is(setAttachmentObjects)))?[]:tr),
       EditorState.phrases.of({
@@ -190,10 +169,10 @@ export class ReadingEditor {
       EditorView.contentAttributes.of({'aria-label':options.label,spellcheck:'false',tabindex:'0'}),
       EditorState.tabSize.of(indentationWidth),indentUnit.of(' '.repeat(indentationWidth)),
       keymap.of([
-        {key:'ArrowRight',run:view=>this.leaveFormula(view,view.state.field(decorationField),true)},
-        {key:'Escape',run:view=>this.leaveFormula(view,view.state.field(decorationField),false)},
-        {key:'ArrowUp',run:view=>this.moveVerticalCursor(view,false,view.state.field(decorationField))},
-        {key:'ArrowDown',run:view=>this.moveVerticalCursor(view,true,view.state.field(decorationField))},
+        {key:'ArrowRight',run:view=>this.leaveFormula(view,allDecorations(view),true)},
+        {key:'Escape',run:view=>this.leaveFormula(view,allDecorations(view),false)},
+        {key:'ArrowUp',run:view=>this.moveVerticalCursor(view,false,allDecorations(view))},
+        {key:'ArrowDown',run:view=>this.moveVerticalCursor(view,true,allDecorations(view))},
         {key:'Enter',run:continueIndentedParagraph},
         {key:'Tab',run:view=>moveTableCell(view,1)||changeIndentation(view),shift:view=>moveTableCell(view,-1)||changeIndentation(view,true)},
         ...defaultKeymap,...historyKeymap,
@@ -209,25 +188,55 @@ export class ReadingEditor {
       EditorView.updateListener.of(update=>{
         if(update.selectionSet||update.docChanged){
           for(const formula of update.view.contentDOM.querySelectorAll<HTMLElement>('.reading-rich-math[data-math-from]')){
-            paintMathSelection(formula,update.state);
+            paintMathSelection(formula,update.state,update.view);
           }
         }
-        if(update.docChanged||update.selectionSet||syntaxTree(update.startState)!==syntaxTree(update.state))options.onStructureChange?.();
+        if(update.docChanged){
+          const len=update.state.doc.length;
+          const lines=update.state.doc.lines;
+          if(this.syntaxMode!=='fast'&&(len>350_000||lines>14_000)){
+            this.syntaxMode='fast';
+            queueMicrotask(()=>{if(!this.destroyed)update.view.dispatch({effects:this.syntaxCompartment.reconfigure(this.syntaxExtensions('fast'))});});
+          }else if(this.syntaxMode==='fast'&&len<250_000&&lines<10_000){
+            this.syntaxMode='full';
+            queueMicrotask(()=>{if(!this.destroyed)update.view.dispatch({effects:this.syntaxCompartment.reconfigure(this.syntaxExtensions('full'))});});
+          }
+        }
+        if(update.docChanged||update.selectionSet||(this.syntaxMode!=='fast'&&syntaxTree(update.startState)!==syntaxTree(update.state)))options.onStructureChange?.();
 
         if(update.transactions.some(tr=>tr.isUserEvent('undo.workspace')))return;
         const objects=update.state.field(attachmentField);
         if(update.docChanged||objects!==update.startState.field(attachmentField)){
-          const document={text:update.state.doc.toString(),objects};
+          const typing=update.transactions.every(tr=>tr.isUserEvent('input.type'));
           const composing=update.view.composing||update.transactions.some(tr=>tr.isUserEvent('input.type.compose'));
           if(composing&&!this.compositionId)this.compositionId=crypto.randomUUID();
           const anchors=mergeTextAnchorEdits(update.transactions.flatMap(tr=>this.anchorEdits.get(tr)??[]));
-          options.onChange(projectDocument(document),update.transactions.every(tr=>tr.isUserEvent('input.type')),document,composing?this.compositionId:undefined,anchors);
+          const emit=()=>{
+            const state=this.view.state;
+            const currentObjects=state.field(attachmentField);
+            const document={text:state.doc.toString(),objects:currentObjects};
+            options.onChange(projectDocument(document),typing,document,composing?this.compositionId:undefined,anchors);
+          };
+          if(update.state.doc.length>200_000&&typing&&!objects.length&&!composing&&!anchors.length){
+            window.clearTimeout(this.pendingChangeTimer);
+            this.pendingChangeEmit=emit;
+            this.pendingChangeTimer=window.setTimeout(()=>{
+              this.pendingChangeTimer=0;
+              const fn=this.pendingChangeEmit;
+              this.pendingChangeEmit=null;
+              if(!this.destroyed&&fn)fn();
+            },120);
+          }else{
+            this.flushPendingChange();
+            const document={text:update.state.doc.toString(),objects};
+            options.onChange(projectDocument(document),typing,document,composing?this.compositionId:undefined,anchors);
+          }
         }
       }),
       EditorView.domEventHandlers({
         compositionstart:()=>{this.compositionId=crypto.randomUUID();return false;},
         focus:(_,view)=>{queueMicrotask(()=>{if(!this.destroyed)view.dispatch({effects:[focusChanged.of(true),redraw.of()]});});return false;},
-        blur:(_,view)=>{queueMicrotask(()=>{if(!this.destroyed)view.dispatch({effects:[focusChanged.of(false),redraw.of()]});});return false;},
+        blur:(_,view)=>{this.flushPendingChange();queueMicrotask(()=>{if(!this.destroyed)view.dispatch({effects:[focusChanged.of(false),redraw.of()]});});return false;},
 
         mousedown:(event)=>{
           if(event.button===0&&event.ctrlKey&&(event.target as Element)?.closest('[data-editor-link]')){
@@ -369,35 +378,52 @@ export class ReadingEditor {
     },{capture:true,signal});
   }
 
-  private leaveFormula(view:EditorView,decorations:DecorationSet,selectionOnly:boolean):boolean{
+  private flushPendingChange():void{
+    if(!this.pendingChangeTimer)return;
+    window.clearTimeout(this.pendingChangeTimer);
+    this.pendingChangeTimer=0;
+    const fn=this.pendingChangeEmit;
+    this.pendingChangeEmit=null;
+    if(!this.destroyed&&fn)fn();
+  }
+
+  private leaveFormula(view:EditorView,decorationsList:DecorationSet[],selectionOnly:boolean):boolean{
     const range=view.state.selection.main;
     let end:number|undefined;
-    decorations.between(range.from,range.to,(from,to,{spec})=>{
-      if(spec.class!=='math-source'||range.from<from||range.to>to)return;
-      const start=view.state.sliceDoc(from,from+2);
-      const fence=start==='$$'||start.startsWith('\\')?2:1;
-      if(selectionOnly&&(range.from!==from+fence||range.to!==to-fence))return;
-      end=to;
-      return false;
-    });
+    for(const decorations of decorationsList){
+      decorations.between(range.from,range.to,(from,to,{spec})=>{
+        if(spec.class!=='math-source'||range.from<from||range.to>to)return;
+        const start=view.state.sliceDoc(from,from+2);
+        const fence=start==='$$'||start.startsWith('\\')?2:1;
+        if(selectionOnly&&(range.from!==from+fence||range.to!==to-fence))return;
+        end=to;
+        return false;
+      });
+      if(end!==undefined)break;
+    }
     if(end===undefined)return false;
     view.dispatch({selection:{anchor:end},effects:escapeFormula.of(end),userEvent:'select.formula'});
     return true;
   }
 
-  private moveVerticalCursor(view:EditorView,forward:boolean,decorations:DecorationSet):boolean{
+  private moveVerticalCursor(view:EditorView,forward:boolean,decorationsList:DecorationSet[]):boolean{
     const {selection}=view.state;
     const current=selection.main;
     if(view.state.readOnly||selection.ranges.length!==1||!current.empty)return false;
     let next=view.moveVertically(current,forward);
     if(next.head===current.head)next=view.moveToLineBoundary(current,forward);
-    decorations.between(next.head,next.head,(from,to,{spec})=>{
-      if(spec.widget instanceof RichWidget&&spec.widget.math&&next.head>from&&next.head<=to&&
-        (current.head<from||current.head>to)){
-        next=EditorSelection.cursor(from,1,undefined,next.goalColumn);
-        return false;
-      }
-    });
+    for(const decorations of decorationsList){
+      let adjusted=false;
+      decorations.between(next.head,next.head,(from,to,{spec})=>{
+        if(spec.widget instanceof RichWidget&&spec.widget.math&&next.head>from&&next.head<=to&&
+          (current.head<from||current.head>to)){
+          next=EditorSelection.cursor(from,1,undefined,next.goalColumn);
+          adjusted=true;
+          return false;
+        }
+      });
+      if(adjusted)break;
+    }
     const moved=EditorSelection.create([next]);
     if(moved.eq(selection,true))return false;
     view.dispatch({selection:moved,scrollIntoView:true,userEvent:'select'});
@@ -464,129 +490,44 @@ export class ReadingEditor {
     this.cursorFrame=0;this.mousePoint=null;this.view?.dom.classList.remove('is-over-text');
   }
 
-  private droppedImageSource(transfer:DataTransfer|null):string|null{
-    if(!transfer)return null;
-
-    const template=document.createElement('template');
-    template.innerHTML=transfer.getData('text/html');
-    const image=template.content.querySelector('img');
-    const source=image?.getAttribute('src')?.trim();
-    const uri=transfer.getData('text/uri-list').split(/\r?\n/).find(line=>line.trim()&&!line.startsWith('#'))?.trim();
-    if(source&&(webImageUrl(source)||/^data:image\//i.test(source)))return source;
-    if(uri&&(webImageUrl(uri)||/^data:image\//i.test(uri)))return uri;
-    return image?source||'unsupported-image':null;
+  private clipboardHost():EditorClipboardHost{
+    return {view:this.view,isDestroyed:()=>this.destroyed,onAttachments:this.options.onAttachments,onError:this.options.onError};
   }
-
+  private droppedImageSource(transfer:DataTransfer|null):string|null{return droppedImageSource(transfer);}
   private handleFiles(files:FileList|null|undefined,event:Event):boolean {
-    if(this.view.state.readOnly)return false;
-    if(!files?.length)return false;
+    if(this.view.state.readOnly||!files?.length)return false;
     event.preventDefault();
     const {from,to}=this.view.state.selection.main;
     void this.insertFiles(Array.from(files),from,to,true);
     return true;
   }
-  private pickAttachments(at:number):void{
-    if(this.destroyed||this.view.state.readOnly)return;
-    const input=document.createElement('input');
-    input.type='file';input.multiple=true;input.hidden=true;
-    input.addEventListener('change',()=>{
-      const files=Array.from(input.files||[]);
-      input.remove();
-      if(files.length)void this.insertFiles(files,at,at,false);
-    },{once:true});
-    input.addEventListener('cancel',()=>input.remove(),{once:true});
-    document.body.append(input);
-    input.click();
-  }
-  private async insertFileLink(at:number):Promise<void>{
-    const before=this.view.state.doc;
-    try{
-      const file=await window.reading.request<{name:string;url:string}|null>('pickFileLink');
-      if(!file||this.destroyed||this.view.state.readOnly)return;
-      if(this.view.state.doc!==before)at=this.view.state.selection.main.head;
-      const name=file.name.replace(/[\r\n]/g,' ').replace(/[\\[\]`*_~!<&]/g,'\\$&');
-      const insert='['+name+'](<'+file.url+'>)';
-      this.view.dispatch({changes:{from:at,insert},selection:{anchor:at+insert.length},userEvent:'input'});
-      this.view.focus();
-    }catch(error){this.options.onError(error instanceof Error?error.message:String(error));}
-  }
-
+  private pickAttachments(at:number):void{pickEditorAttachments(this.clipboardHost(),at);}
+  private insertFileLink(at:number):Promise<void>{return insertFileLinkIntoEditor(this.clipboardHost(),at);}
   private insertFiles(files:File[],from:number,to:number,replace:boolean):Promise<void>{
     return this.insertAttachments(()=>this.options.onAttachments(files),from,to,replace);
   }
-
-  private async insertAttachments(load:()=>Promise<Asset[]>,from:number,to:number,replace:boolean):Promise<void>{
-    if(this.destroyed||this.view.state.readOnly)return;
-    const before=this.view.state.doc;
-    try{
-      const filesInLibrary=await load();
-      if(this.destroyed||this.view.state.readOnly||!filesInLibrary.length)return;
-      if(this.view.state.doc!==before){
-        const selection=this.view.state.selection.main;
-        from=replace?selection.from:selection.head;
-        to=replace?selection.to:selection.head;
-      }
-      const insert='\n'+filesInLibrary.map(()=>attachmentCharacter).join('\n')+'\n';
-      const objects=filesInLibrary.map((asset,index)=>({at:index*2+1,embed:{assetId:asset.id,display:'',boxes:[],mask:null}}));
-      this.insertDocument(from,to,{text:insert,objects});
-      this.view.focus();
-    }catch(error){this.options.onError(error instanceof Error?error.message:String(error));}
+  private insertAttachments(load:()=>Promise<Asset[]>,from:number,to:number,replace:boolean):Promise<void>{
+    return insertAttachmentsIntoEditor(this.clipboardHost(),load,from,to,replace);
   }
+  private copyObjects(event:ClipboardEvent,cut:boolean):boolean{return copyEditorObjects(this.view,event,cut);}
+  private pasteObjects(event:ClipboardEvent):boolean{return pasteEditorObjects(this.view,event);}
 
-  private insertDocument(from:number,to:number,document:AttachmentDocument):void{
-    const state=this.view.state;
-    const changes=state.changes({from,to,insert:document.text});
-    const objects=mapAttachments(state.field(attachmentField),changes)
-      .concat(document.objects.map(entry=>({...entry,at:entry.at+from}))).sort((a,b)=>a.at-b.at);
-    this.view.dispatch({changes,effects:setAttachmentObjects.of(objects),selection:{anchor:from+document.text.length},
-      userEvent:'input.paste',annotations:isolateHistory.of('full')});
-  }
-
-  private copyObjects(event:ClipboardEvent,cut:boolean):boolean{
-    const state=this.view.state,{from,to}=state.selection.main;
-    const objects=state.field(attachmentField).filter(entry=>entry.at>=from&&entry.at<to)
-      .map(entry=>({...entry,at:entry.at-from}));
-    if(!event.clipboardData)return false;
-    const text=state.doc.sliceString(from,to);
-    if(!objects.length)return false;
-    event.preventDefault();
-    event.clipboardData.setData('text/plain',text.replaceAll(attachmentCharacter,''));
-    event.clipboardData.setData(clipboardAttachmentType,JSON.stringify({text,objects}));
-    if(cut&&!state.readOnly)this.view.dispatch({changes:{from,to},userEvent:'delete.cut',annotations:isolateHistory.of('full')});
-    return true;
-  }
-
-  private pasteObjects(event:ClipboardEvent):boolean{
-    if(this.view.state.readOnly)return false;
-    const raw=event.clipboardData?.getData(clipboardAttachmentType);
-    let document:AttachmentDocument|null=null;
-    if(raw){
-      try{
-        const parsed=JSON.parse(raw) as AttachmentDocument;
-        if(validAttachmentDocument(parsed))document=parsed;
-      }catch{}
-    }
-    if(!document){
-      const plain=event.clipboardData?.getData('text/plain')||'';
-      if(plain.includes('![[asset:')){
-        const parsed=readLegacyDocument(plain);
-        if(parsed.objects.length)document=parsed;
-      }
-    }
-    if(!document)return false;
-    event.preventDefault();
-    const {from,to}=this.view.state.selection.main;
-    this.insertDocument(from,to,document);
-    return true;
-  }
-
-  private decorations(state:EditorState):DecorationSet {
-    return buildEditorDecorations({
+  private decorationInput(state:EditorState){
+    const objects=state.field(attachmentField);
+    const base={
       state,mode:this.options.mode,section:this.options.section,anchors:this.options.anchors,
       highlights:this.options.highlights,audioAutoplay:this.options.audioAutoplay,mousePress:this.mousePress,
-      focusedField,escapedFormulaField,anchorMap:anchor=>this.anchorMap(anchor),
+      focusedField,escapedFormulaField,anchorMap:(anchor:Anchor)=>this.anchorMap(anchor),
       onNavigate:this.options.onNavigate,onImageContext:this.options.onImageContext,
-    });
+      fastMode:this.syntaxMode==='fast',
+      bypassTableAst:this.syntaxMode!=='full',
+    };
+    if(!this.cachedPlaced||this.cachedPlacedDoc!==state.doc||this.cachedPlacedObjects!==objects){
+      this.cachedPlaced=collectPlacedAnchors(base);
+      this.cachedPlacedDoc=state.doc;
+      this.cachedPlacedObjects=objects;
+    }
+    return {...base,placedAnchors:this.cachedPlaced};
   }
 
   private anchorIdsAt(target:EventTarget|null):string[]{
@@ -698,12 +639,14 @@ export class ReadingEditor {
 
   setAnchors(anchors:Anchor[]):void {
     this.options.anchors=anchors;
+    this.cachedPlaced=null;
     for(const [,live] of this.liveAnchorMaps())live.clear();
 
     const source=projectDocument({text:this.view.state.doc.toString(),objects:this.view.state.field(attachmentField)});
+    const currentStamp=documentStamp(source);
     for(const anchor of anchors){
       if(!anchor.nodeId||(anchor.section??'question')!==this.options.section)continue;
-      const ranges=anchorSpans(source,anchor);
+      const ranges=anchorSpans(source,anchor,currentStamp);
       if(!ranges.length)continue;
       this.anchorMap(anchor).set(anchor.nodeId,ranges);
     }
@@ -722,24 +665,30 @@ export class ReadingEditor {
     if(!this.liveAnchorMaps().some(([,live])=>live.size))return;
     const before=transaction.startState.field(attachmentField),after=transaction.state.field(attachmentField);
     const changes:DocumentChange[]=[];
-    transaction.changes.iterChanges((fromA,toA,fromB,toB)=>changes.push({
-      fromA:projectedOffset(before,fromA),toA:projectedOffset(before,toA),
-      fromB:projectedOffset(after,fromB),toB:projectedOffset(after,toB),
-    }));
+    let minFromA=Infinity;
+    transaction.changes.iterChanges((fromA,toA,fromB,toB)=>{
+      const pFromA=projectedOffset(before,fromA);
+      if(pFromA<minFromA)minFromA=pFromA;
+      changes.push({
+        fromA:pFromA,toA:projectedOffset(before,toA),
+        fromB:projectedOffset(after,fromB),toB:projectedOffset(after,toB),
+      });
+    });
+    if(!changes.length)return;
     const edits:TextAnchorEdit[]=[];
     for(const [directed,live] of this.liveAnchorMaps()){
       for(const [id,ranges] of live){
-        if(!ranges.length)continue;
+        if(!ranges.length||ranges[ranges.length-1].end<=minFromA)continue;
         const next=transformRanges(ranges,changes);
         if(next.length===ranges.length&&next.every(({start,end},i)=>start===ranges[i].start&&end===ranges[i].end))continue;
         live.set(id,next);
         edits.push({id,directed,ranges,expected:next});
       }
     }
-    if(edits.length)this.anchorEdits.set(transaction,edits);
+    if(edits.length){this.cachedPlaced=null;this.anchorEdits.set(transaction,edits);}
   }
 
-  setHighlights(value:Partial<HighlightVisibility>){this.options.highlights=value;this.view.dispatch({effects:redraw.of()});}
+  setHighlights(value:Partial<HighlightVisibility>){this.options.highlights=value;this.cachedPlaced=null;this.view.dispatch({effects:redraw.of()});}
   selectSource(anchor:Anchor):boolean {
     const {state}=this.view;
     const source=projectDocument({text:state.doc.toString(),objects:state.field(attachmentField)});
@@ -752,6 +701,7 @@ export class ReadingEditor {
     this.view.focus();return true;
   }
   destroy():void {
+    this.flushPendingChange();
     this.destroyed=true;
     this.mouseEvents.abort();
     cancelAnimationFrame(this.selectionFrame);

@@ -7,7 +7,7 @@ import type { StudySession } from './session';
 import type { WorkspaceEditor } from './workspace-editor';
 
 export type WindowEventsDeps = {
-  mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add';
+  mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add' | 'stats' | 'graph';
   zone: 'review' | 'system' | null;
   hasZoneTree: boolean;
   soloBrowser: boolean;

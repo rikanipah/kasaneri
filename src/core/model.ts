@@ -319,6 +319,8 @@ export interface ReadingBridge {
   cardPickerOptions():Promise<CardPickOptions|null>;
   finishCardSelection(selection:string|string[]|null):Promise<boolean>;
   openAddCardWindow(reviewDeckId?:string|null): Promise<boolean>;
+  openStatisticsWindow(folderId?:string|null,tab?:'review'|'reading'): Promise<boolean>;
+  openGraphWindow(options?:{scope?:'global'|'local';centerId?:string|null;folderId?:string|null}): Promise<boolean>;
   openReviewWindow(deckId?:string|null):Promise<boolean>;
   openSystemWindow(folderId?:string|null):Promise<boolean>;
   focusTodoCard(cardId?:string|null):Promise<boolean>;

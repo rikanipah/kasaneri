@@ -116,11 +116,32 @@ export class CodeBlockCopy extends WidgetType {
   }
 }
 
-export function paintMathSelection(element: HTMLElement, state: EditorState): void {
-  const from = Number(element.dataset.mathFrom), to = Number(element.dataset.mathTo);
+export function paintMathSelection(element: HTMLElement, state: EditorState, view?: EditorView, fallbackFrom?: number): void {
+  let from = fallbackFrom ?? Number(element.dataset.mathFrom);
+  const len = Number(element.dataset.mathLen);
+  if (view && element.isConnected && Number.isFinite(len)) {
+    try {
+      const pos = view.posAtDOM(element);
+      if (pos >= 0) from = pos + Number(element.dataset.mathLead || 0);
+    } catch {}
+  }
+  const to = Number.isFinite(len) && len > 0 ? from + len : Number(element.dataset.mathTo);
   element.classList.toggle('has-math-selection', state.selection.ranges.some(
     range => !range.empty && range.from < to && range.to > from
   ));
+}
+
+const pendingTables = new WeakMap<HTMLElement, { flush: () => void; cancel: () => void }>();
+
+export function flushPendingTableRows(wrapper: HTMLElement): void {
+  pendingTables.get(wrapper)?.flush();
+}
+
+function decorateLinksIn(root: ParentNode): void {
+  for (const link of root.querySelectorAll('a')) {
+    const url = externalUrl(link.dataset.fileLink || link.getAttribute('href') || '');
+    if (url) decorateExternalLink(link, url);
+  }
 }
 
 export class RichWidget extends WidgetType {
@@ -128,7 +149,7 @@ export class RichWidget extends WidgetType {
     readonly onNavigate: (id: string) => void,
     readonly autoplay = false, readonly onImageContext?: (event: MouseEvent, attachment: AttachmentTarget) => void,
     readonly attachment?: AttachmentObject, readonly mediaReadOnly = false,
-    readonly math?: { from: number; block: boolean; indent: number; quoted: boolean; formula: string; editing: boolean; strong?: boolean },
+    readonly math?: { from: number; leadOffset?: number; block: boolean; indent: number; quoted: boolean; formula: string; editing: boolean; strong?: boolean },
     readonly highlight?: { types: string[]; ids: string; prerequisiteIds: string }, readonly tableFrom?: number,
 
     readonly editable = true) {
@@ -138,11 +159,13 @@ export class RichWidget extends WidgetType {
     return this.type === other.type && this.value === other.value && this.autoplay === other.autoplay &&
       this.attachment?.at === other.attachment?.at && this.attachment?.embed === other.attachment?.embed && this.mediaReadOnly === other.mediaReadOnly &&
       this.editable === other.editable &&
-      this.math?.from === other.math?.from && this.math?.block === other.math?.block && this.math?.indent === other.math?.indent &&
+      (this.math?.leadOffset ?? 0) === (other.math?.leadOffset ?? 0) &&
+      this.math?.block === other.math?.block && this.math?.indent === other.math?.indent &&
       this.math?.quoted === other.math?.quoted && this.math?.formula === other.math?.formula && this.math?.editing === other.math?.editing &&
       Boolean(this.math?.strong) === Boolean(other.math?.strong) &&
       this.highlight?.types.join(',') === other.highlight?.types.join(',') && this.highlight?.ids === other.highlight?.ids &&
-      this.highlight?.prerequisiteIds === other.highlight?.prerequisiteIds && this.tableFrom === other.tableFrom;
+      this.highlight?.prerequisiteIds === other.highlight?.prerequisiteIds &&
+      (this.tableFrom !== undefined) === (other.tableFrom !== undefined);
   }
   toDOM(view: EditorView): HTMLElement {
     const wrapper = document.createElement(this.type === 'markdown' ? 'div' : 'span');
@@ -170,16 +193,15 @@ export class RichWidget extends WidgetType {
         fallback.className = 'katex-error'; fallback.textContent = this.value;
         wrapper.append(fallback);
       }
-      for (const glyph of wrapper.querySelectorAll<HTMLElement>('.katex-html span, .katex-error')) {
-        if (!glyph.children.length && glyph.textContent?.replace(/[\s\u200b]/g, '')) glyph.classList.add('math-highlight-glyph');
-      }
       if (this.math && !this.math.editing) {
         wrapper.dataset.mathFrom = String(this.math.from);
         wrapper.dataset.mathTo = String(this.math.from + this.value.length);
-        paintMathSelection(wrapper, view.state);
+        wrapper.dataset.mathLead = String(this.math.leadOffset ?? 0);
+        wrapper.dataset.mathLen = String(this.value.length);
+        paintMathSelection(wrapper, view.state, view, this.math.from);
       }
       if (this.highlight && this.highlight.types.length) {
-        const targets = this.math?.block ? wrapper.querySelectorAll<HTMLElement>('.katex-html > .katex-base,.katex-tag,.katex-error') : [wrapper];
+        const targets = this.math?.block ? wrapper.querySelectorAll<HTMLElement>('.katex-display > .katex > .katex-html,.katex-tag,.katex-error') : [wrapper];
         const { types, ids, prerequisiteIds } = this.highlight;
         const primaryType = types[types.length - 1];
         const background = [...types].reverse().map(kind => {
@@ -194,11 +216,96 @@ export class RichWidget extends WidgetType {
         }
       }
     } else if (this.type === 'markdown') {
-      wrapper.innerHTML = DOMPurify.sanitize(renderer.render(this.value).trimEnd());
-      if (this.tableFrom !== undefined) editRenderedTable(wrapper, view, this.tableFrom);
-      for (const link of wrapper.querySelectorAll('a')) {
-        const url = externalUrl(link.dataset.fileLink || link.getAttribute('href') || '');
-        if (url) decorateExternalLink(link, url);
+      const lines = this.tableFrom !== undefined ? this.value.split('\n') : null;
+      const INITIAL_TABLE_ROWS = 80;
+      const CHUNK_TABLE_ROWS = 120;
+      if (lines && lines.length > INITIAL_TABLE_ROWS + 4) {
+        const header = lines[0] + '\n' + lines[1];
+        const bodyLines = lines.slice(2);
+        const initialMd = header + '\n' + bodyLines.slice(0, INITIAL_TABLE_ROWS).join('\n');
+        const fragment = DOMPurify.sanitize(renderer.render(initialMd).trimEnd(), { RETURN_DOM_FRAGMENT: true });
+        wrapper.replaceChildren(fragment);
+        decorateLinksIn(wrapper);
+        if (this.tableFrom !== undefined) editRenderedTable(wrapper, view, this.tableFrom, () => pendingTables.get(wrapper)?.flush());
+        const table = wrapper.querySelector('table');
+        const tbody = table?.tBodies[0];
+        if (tbody) {
+          let cursor = INITIAL_TABLE_ROWS;
+          let observer: IntersectionObserver | null = null;
+          let scrollCleanup: (() => void) | null = null;
+          const colCount = Math.max(1, table.rows[0]?.cells.length || 1);
+          const sentinel = document.createElement('tr');
+          sentinel.className = 'md-table-sentinel';
+          const td = document.createElement('td');
+          td.colSpan = colCount;
+          td.style.cssText = 'height:24px;opacity:0.55;text-align:center;font-size:12px;';
+          td.textContent = `… (+${bodyLines.length - cursor})`;
+          sentinel.append(td);
+          tbody.append(sentinel);
+
+          const cleanup = () => {
+            if (observer) { observer.disconnect(); observer = null; }
+            if (scrollCleanup) { scrollCleanup(); scrollCleanup = null; }
+            if (sentinel.parentNode) sentinel.remove();
+            pendingTables.delete(wrapper);
+          };
+
+          const appendChunk = (size: number) => {
+            if (cursor >= bodyLines.length || discardedWidgets.has(wrapper)) {
+              cleanup();
+              return;
+            }
+            const slice = bodyLines.slice(cursor, cursor + size);
+            cursor += slice.length;
+            const chunkMd = header + '\n' + slice.join('\n');
+            const chunkFrag = DOMPurify.sanitize(renderer.render(chunkMd).trimEnd(), { RETURN_DOM_FRAGMENT: true });
+            const chunkBody = chunkFrag.querySelector('tbody');
+            if (chunkBody) {
+              decorateLinksIn(chunkBody);
+              const rows = Array.from(chunkBody.children);
+              for (const r of rows) tbody.insertBefore(r, sentinel);
+            }
+            if (cursor >= bodyLines.length) {
+              cleanup();
+              view.requestMeasure();
+            } else {
+              td.textContent = `… (+${bodyLines.length - cursor})`;
+            }
+          };
+
+          if (typeof IntersectionObserver !== 'undefined') {
+            observer = new IntersectionObserver(entries => {
+              if (discardedWidgets.has(wrapper)) { cleanup(); return; }
+              if (entries.some(e => e.isIntersecting)) appendChunk(CHUNK_TABLE_ROWS);
+            }, { rootMargin: '600px 0px' });
+            observer.observe(sentinel);
+          } else {
+            const scrollEl = view.scrollDOM;
+            const onScroll = () => {
+              if (discardedWidgets.has(wrapper)) { cleanup(); return; }
+              const sRect = sentinel.getBoundingClientRect();
+              const vRect = scrollEl.getBoundingClientRect();
+              if (sRect.top <= vRect.bottom + 600) appendChunk(CHUNK_TABLE_ROWS);
+            };
+            scrollEl.addEventListener('scroll', onScroll, { passive: true });
+            scrollCleanup = () => scrollEl.removeEventListener('scroll', onScroll);
+          }
+
+          pendingTables.set(wrapper, {
+            flush: () => {
+              while (cursor < bodyLines.length && !discardedWidgets.has(wrapper)) {
+                appendChunk(bodyLines.length - cursor);
+              }
+              cleanup();
+            },
+            cancel: cleanup,
+          });
+        }
+      } else {
+        const fragment = DOMPurify.sanitize(renderer.render(this.value).trimEnd(), { RETURN_DOM_FRAGMENT: true });
+        wrapper.replaceChildren(fragment);
+        if (this.tableFrom !== undefined) editRenderedTable(wrapper, view, this.tableFrom, () => pendingTables.get(wrapper)?.flush());
+        decorateLinksIn(wrapper);
       }
     } else if (this.type === 'link') {
       const match = this.value.match(/^\[\[([^|\]]+)(?:\|([^\]]*))?\]\]$/);
@@ -334,8 +441,15 @@ export class RichWidget extends WidgetType {
     if (math) {
       const selectBody = () => {
         if (view.state.readOnly) return;
+        let base = math.from;
+        if (wrapper.isConnected) {
+          try {
+            const livePos = view.posAtDOM(wrapper);
+            if (livePos >= 0) base = livePos + (math.leadOffset ?? 0);
+          } catch {}
+        }
         const delimiter = this.value.startsWith('\\') || this.value.startsWith('$$') ? 2 : 1;
-        view.dispatch({ selection: { anchor: math.from + delimiter, head: math.from + this.value.length - delimiter }, userEvent: 'select.formula' });
+        view.dispatch({ selection: { anchor: base + delimiter, head: base + this.value.length - delimiter }, userEvent: 'select.formula' });
         view.focus();
       };
       wrapper.onmousedown = event => {
@@ -377,6 +491,7 @@ export class RichWidget extends WidgetType {
   }
   destroy(dom: HTMLElement): void {
     discardedWidgets.add(dom);
+    pendingTables.get(dom)?.cancel();
     if (this.tableFrom !== undefined) destroyRenderedTable(dom);
     for (const media of dom.querySelectorAll('audio,video')) {
       const player = media as HTMLMediaElement; player.pause();

@@ -37,6 +37,41 @@ function segments(path:unknown):string[]{
   return parts;
 }
 
+const legacyAssetRef=/\[\[asset:([^|\]]+)/g;
+
+export function extractNodeAssetIds(content:string,answer:string,contentObjects:string,answerObjects:string):string[]{
+  const ids=new Set<string>();
+  for(const encoded of [contentObjects,answerObjects]){
+    if(!encoded||encoded==='[]')continue;
+    try{
+      const parsed=JSON.parse(encoded) as Array<{embed?:{assetId?:string}}>;
+      if(Array.isArray(parsed)){
+        for(const item of parsed){
+          const id=item?.embed?.assetId;
+          if(typeof id==='string'&&id)ids.add(id);
+        }
+      }
+    }catch{}
+  }
+  for(const text of [content,answer]){
+    if(!text||!text.includes('[[asset:'))continue;
+    legacyAssetRef.lastIndex=0;
+    let match:RegExpExecArray|null;
+    while((match=legacyAssetRef.exec(text))!==null){
+      if(match[1])ids.add(match[1]);
+    }
+  }
+  return [...ids];
+}
+
+export function syncNodeAssets(sql:SqlCore,nodeId:string,body:{content:string;answer:string;content_objects:string;answer_objects:string}):void{
+  sql.query('DELETE FROM node_assets WHERE node_id=?').run(nodeId);
+  const ids=extractNodeAssetIds(body.content,body.answer,body.content_objects,body.answer_objects);
+  if(!ids.length)return;
+  const insert=sql.query('INSERT OR IGNORE INTO node_assets(node_id,asset_id) VALUES(?,?)');
+  for(const assetId of ids)insert.run(nodeId,assetId);
+}
+
 export class AssetRepository {
   constructor(private readonly sql: SqlCore, private readonly dataDir: string, private readonly trashDir: string) {}
 
@@ -153,20 +188,29 @@ export class AssetRepository {
   private readAssetTrash():TrashedAsset[]{this.recoverTrash();return this.readManifest();}
 
   assetUsage(limit=200){
-    const totals=this.sql.query('SELECT count(*) n,COALESCE(SUM(size),0) bytes FROM assets').get()!;
-    const unused=this.unusedAssets(limit),trashedItems=this.trashedAssets();
-    return {count:Number(totals.n),bytes:Number(totals.bytes),unused:unused.total,unusedBytes:unused.bytes,
-      items:unused.items,trashed:trashedItems.length,trashedItems};
+    const summary=this.sql.query(`SELECT total_count,total_bytes,total_count-ref_count AS unused_count,total_bytes-ref_bytes AS unused_bytes
+      FROM asset_totals WHERE id=1`).get()!;
+    const rows=this.sql.query(`SELECT a.id,a.filename,a.mime,a.size,a.relative_path AS relativePath FROM assets a
+      WHERE NOT EXISTS(SELECT 1 FROM node_assets na WHERE na.asset_id=a.id)
+      ORDER BY a.size DESC,a.filename LIMIT ?`).all(limit) as unknown as Asset[];
+    const trashedItems=this.trashedAssets();
+    return {
+      count:Number(summary.total_count),
+      bytes:Number(summary.total_bytes),
+      unused:Number(summary.unused_count),
+      unusedBytes:Number(summary.unused_bytes),
+      items:rows,
+      trashed:trashedItems.length,
+      trashedItems,
+    };
   }
   unusedAssets(limit=200){
     const rows=this.sql.query(`SELECT a.id,a.filename,a.mime,a.size,a.relative_path AS relativePath FROM assets a
-      WHERE NOT EXISTS(SELECT 1 FROM nodes n WHERE instr(n.content,'[[asset:'||a.id)>0 OR instr(n.answer,'[[asset:'||a.id)>0
-        OR instr(n.content_objects,'"assetId":"'||a.id||'"')>0 OR instr(n.answer_objects,'"assetId":"'||a.id||'"')>0)
+      WHERE NOT EXISTS(SELECT 1 FROM node_assets na WHERE na.asset_id=a.id)
       ORDER BY a.size DESC,a.filename LIMIT ?`).all(limit) as unknown as Asset[];
-    const totals=this.sql.query(`SELECT count(*) n,COALESCE(SUM(size),0) bytes FROM assets a
-      WHERE NOT EXISTS(SELECT 1 FROM nodes n WHERE instr(n.content,'[[asset:'||a.id)>0 OR instr(n.answer,'[[asset:'||a.id)>0
-        OR instr(n.content_objects,'"assetId":"'||a.id||'"')>0 OR instr(n.answer_objects,'"assetId":"'||a.id||'"')>0)`).get()!;
-    return {total:Number(totals.n),bytes:Number(totals.bytes),items:rows};
+    const summary=this.sql.query(`SELECT total_count-ref_count AS unused_count,total_bytes-ref_bytes AS unused_bytes
+      FROM asset_totals WHERE id=1`).get()!;
+    return {total:Number(summary.unused_count),bytes:Number(summary.unused_bytes),items:rows};
   }
   trashUnusedAssets(){
     const entries=this.readAssetTrash();
@@ -229,8 +273,7 @@ export class AssetRepository {
   }
   private checkAssetPurge(entry:TrashedAsset):void{
     const {id}=entry;
-    const referenced=this.sql.query("SELECT 1 FROM nodes WHERE instr(content,'[[asset:'||?)>0 OR instr(answer,'[[asset:'||?)>0 "+
-      "OR instr(content_objects,'\"assetId\":\"'||?||'\"')>0 OR instr(answer_objects,'\"assetId\":\"'||?||'\"')>0 LIMIT 1").get(id,id,id,id);
+    const referenced=this.sql.query('SELECT 1 FROM node_assets WHERE asset_id=? LIMIT 1').get(id);
     const active=this.getAsset(id);
     if(referenced&&(!active||!sameFile(this.assetFile(active.relativePath),this.archiveFile(entry))))
       throw Error(t('附件仍被卡片引用，请先恢复。'));
