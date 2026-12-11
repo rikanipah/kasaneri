@@ -1,21 +1,18 @@
-/** 渲染同步配置、连接状态和设备列表。 */
+/** 渲染重做后的同步界面：状态总览、按库选择同步、连接与对端设备、冲突与可折叠诊断。 */
 import { hasPeerBuildMismatch } from '../../core/build-identity';
-import { getLocale, t } from '../../core/i18n';
-import { preferenceHint } from '../../ui/preference-kit';
-import { createConflictList } from './conflicts';
-import { createConflictManager } from './conflict-manager';
-import type { SyncDraft, SyncPanelState, SyncStatus } from './panel-state';
 import { errorText } from '../../core/errors';
+import { getLocale, t } from '../../core/i18n';
+import type { LibraryRegistry } from '../../core/model';
+import { preferenceHint } from '../../ui/preference-kit';
+import { createConflictManager } from './conflict-manager';
+import { createConflictList } from './conflicts';
+import type { SyncDraft, SyncPanelState, SyncStatus } from './panel-state';
 
 export type SyncPanelDeps = {
   hint: (text: string) => void;
-
   section: (name: string) => HTMLElement;
-
   rerender: () => void;
-
   openConflicts: (nodeId?: string) => void;
-
   reloadDraft: (isActive: () => boolean) => Promise<void>;
 };
 
@@ -55,10 +52,228 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   const { section, hint } = deps;
 
   let enableInput: HTMLInputElement | null = null;
+  let activeLibraryName = '';
+
+  const ago = (time: number) => {
+    if (!time) return '—';
+    const seconds = Math.max(0, Math.round((Date.now() - time) / 1000));
+    if (seconds < 60) return t('{0} 秒前', seconds);
+    if (seconds < 3600) return t('{0} 分钟前', Math.round(seconds / 60));
+    return t('{0} 小时前', Math.round(seconds / 3600));
+  };
+
+  // 1. 顶部状态总览卡片（Hero）
+  const hero = document.createElement('div');
+  hero.className = 'sync-hero';
+  const heroMain = document.createElement('div');
+  heroMain.className = 'sync-hero-main';
+  const heroBadge = document.createElement('div');
+  heroBadge.className = 'sync-hero-badge';
+  const heroDot = document.createElement('span');
+  heroDot.className = 'sync-hero-dot';
+  const heroTitle = document.createElement('strong');
+  heroTitle.className = 'sync-hero-title';
+  const heroLibPill = document.createElement('span');
+  heroLibPill.className = 'sync-hero-pill';
+  heroBadge.append(heroDot, heroTitle, heroLibPill);
+  const heroMeta = document.createElement('div');
+  heroMeta.className = 'sync-hero-meta';
+  heroMain.append(heroBadge, heroMeta);
+
+  const heroActions = document.createElement('div');
+  heroActions.className = 'sync-hero-actions';
+  const syncNowButton = document.createElement('button');
+  syncNowButton.type = 'button';
+  syncNowButton.className = 'primary';
+  syncNowButton.textContent = t('立即同步');
+  const fullSyncButton = document.createElement('button');
+  fullSyncButton.type = 'button';
+  fullSyncButton.textContent = t('全量同步内容');
+  heroActions.append(syncNowButton, fullSyncButton);
+  hero.append(heroMain, heroActions);
+  host.append(hero);
+
+  const fullSyncHint = preferenceHint('');
+  fullSyncHint.hidden = true;
+  host.append(fullSyncHint);
+
+  const fullSyncConfirm = document.createElement('div');
+  fullSyncConfirm.className = 'sync-confirm';
+  fullSyncConfirm.hidden = true;
+  const fullSyncConfirmText = document.createElement('span');
+  fullSyncConfirmText.textContent = t('会扫描本机全部卡片、为缺失的卡片补建内容版本，然后立刻同步一轮。');
+  const fullSyncOk = document.createElement('button');
+  fullSyncOk.type = 'button';
+  fullSyncOk.className = 'primary';
+  fullSyncOk.textContent = t('确定');
+  const fullSyncCancel = document.createElement('button');
+  fullSyncCancel.type = 'button';
+  fullSyncCancel.textContent = t('取消');
+  fullSyncConfirm.append(fullSyncConfirmText, fullSyncOk, fullSyncCancel);
+  host.append(fullSyncConfirm);
+
+  // 2. 冲突管理（仅在有冲突时展示）
+  const status = document.createElement('div');
+  status.className = 'sync-status';
+  const isActive = () => hero.isConnected && Boolean(hero.closest('dialog')?.open);
+  let version = 0;
+  let pendingUpdates = 0;
+  let refreshing = false;
+  const update = async <T>(action: (isCurrent: () => boolean) => Promise<T>): Promise<T> => {
+    const currentVersion = ++version;
+    pendingUpdates++;
+    try {
+      return await action(() => isActive() && currentVersion === version);
+    } finally {
+      pendingUpdates--;
+    }
+  };
+
+  const conflictList = createConflictList({
+    section,
+    state,
+    resolve: (key, choice) =>
+      update(async isCurrent => {
+        await window.reading.syncResolveSettingsConflict(key, choice);
+        await deps.reloadDraft(isActive);
+        if (!isCurrent()) return;
+        const [nextState, nextConflicts] = await Promise.all([
+          window.reading.syncStatus(),
+          window.reading.syncSettingsConflicts(),
+        ]);
+        if (isCurrent()) {
+          renderStatus(nextState);
+          conflictList.render(nextConflicts);
+        }
+      }),
+  });
+  conflictList.render(state.conflicts);
+
+  const conflictManager = createConflictManager({
+    section,
+    openConflicts: nodeId => deps.openConflicts(nodeId),
+    retryPending: async () => {
+      const next = await window.reading.syncNow();
+      if (isActive()) renderStatus(next);
+    },
+    fullSync: async () => {
+      const next = await window.reading.syncFullContent();
+      if (isActive()) renderStatus(next);
+    },
+  });
+
+  // 3. 按库选择同步（多库独立勾选）
+  const librarySection = section(t('同步的资料库'));
+  const libraryHint = preferenceHint(t('勾选需要参与多端同步的资料库；未勾选的库仅保存在本机，不会参与同步。'));
+  const libraryList = document.createElement('div');
+  libraryList.className = 'sync-library-list';
+  librarySection.append(libraryHint, libraryList);
+
+  const renderLibraries = (registry: LibraryRegistry): void => {
+    const active = registry.libraries.find(item => item.id === registry.activeId) ?? registry.libraries[0];
+    activeLibraryName = active?.name || '';
+    heroLibPill.textContent = activeLibraryName ? t('当前库：{0}', activeLibraryName) : '';
+    heroLibPill.hidden = !activeLibraryName;
+
+    libraryList.replaceChildren();
+    for (const entry of registry.libraries) {
+      const row = document.createElement('label');
+      row.className = 'sync-library-row' + (entry.id === registry.activeId ? ' is-current' : '');
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = entry.syncEnabled !== false;
+      const info = document.createElement('span');
+      info.className = 'sync-library-info';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'sync-library-name';
+      nameSpan.textContent = entry.name;
+      info.append(nameSpan);
+      if (entry.id === registry.activeId) {
+        const tag = document.createElement('span');
+        tag.className = 'sync-library-badge';
+        tag.textContent = t('当前库');
+        info.append(tag);
+      }
+      if (entry.path) {
+        const pathSpan = document.createElement('span');
+        pathSpan.className = 'sync-library-path';
+        pathSpan.textContent = entry.path;
+        info.append(pathSpan);
+      }
+      check.onchange = async () => {
+        check.disabled = true;
+        try {
+          const res = await window.reading.librariesSetSync(entry.id, check.checked);
+          if (!isActive()) return;
+          renderLibraries(res.registry);
+          if (entry.id === res.registry.activeId) {
+            const nextState = await window.reading.syncStatus();
+            if (isActive()) renderStatus(nextState);
+          }
+        } catch (reason) {
+          check.checked = !check.checked;
+          fullSyncHint.hidden = false;
+          fullSyncHint.textContent = errorText(reason);
+        } finally {
+          check.disabled = false;
+        }
+      };
+      row.append(check, info);
+      libraryList.append(row);
+    }
+  };
+
+  void window.reading
+    .librariesList()
+    .then(reg => {
+      if (isActive()) renderLibraries(reg);
+    })
+    .catch(() => {});
+
+  // 4. 诊断区渲染（填入可折叠面板 + 更新 Hero）
+  const diagnostics = document.createElement('details');
+  diagnostics.className = 'sync-diagnostics';
+  const diagSummary = document.createElement('summary');
+  diagSummary.textContent = t('连接详情与同步日志');
+  diagnostics.append(diagSummary, status);
+
   const renderStatus = (next: SyncStatus): void => {
     state.status = next;
     conflictManager.renderPending(next.status.pendingItems ?? []);
     if (enableInput) enableInput.checked = !!next.config.enabled;
+
+    const libEnabled = next.librarySyncEnabled !== false;
+    const enabled = !!next.config.enabled;
+    const peers: any[] = next.config.peers || [];
+    const connected = enabled && libEnabled && !!next.status.connected;
+    const running = !!next.status.running;
+
+    heroDot.className = 'sync-hero-dot';
+    if (!libEnabled) {
+      heroDot.classList.add('is-paused');
+      heroTitle.textContent = t('当前资料库未启用同步');
+    } else if (!enabled) {
+      heroDot.classList.add('is-paused');
+      heroTitle.textContent = t('已停止同步');
+    } else if (running) {
+      heroDot.classList.add('is-running');
+      heroTitle.textContent = t('正在同步…');
+    } else if (connected) {
+      heroDot.classList.add('is-ok');
+      heroTitle.textContent = t('已连接');
+    } else {
+      heroDot.classList.add('is-warn');
+      heroTitle.textContent = peers.length ? t('未连接') : t('等待添加对端设备');
+    }
+
+    const lastOkText = next.status.lastOk ? t('上次成功：{0}', ago(next.status.lastOk)) : t('还没有成功同步过');
+    const countsText = t('拉取 {0} 条 · 推送 {1} 条', next.status.pulled, next.status.pushed);
+    heroMeta.textContent = [lastOkText, countsText].join('  ·  ');
+
+    const canSyncNow = enabled && libEnabled && !running;
+    syncNowButton.disabled = !canSyncNow;
+    fullSyncButton.disabled = !libEnabled || running;
+
     const lines = document.createDocumentFragment();
     const row = (label: string, value: string, cls = '') => {
       const line = document.createElement('div');
@@ -73,37 +288,11 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
       lines.append(line);
     };
 
-    if (next.status.running) row(t('进度'), t('正在同步…'), 'info');
-    const ago = (time: number) => {
-      if (!time) return '—';
-      const seconds = Math.max(0, Math.round((Date.now() - time) / 1000));
-      if (seconds < 60) return t('{0} 秒前', seconds);
-      if (seconds < 3600) return t('{0} 分钟前', Math.round(seconds / 60));
-      return t('{0} 小时前', Math.round(seconds / 3600));
-    };
-    const enabled = !!next.config.enabled;
-    const peers: any[] = next.config.peers || [];
-    const connected = enabled && !!next.status.connected;
-    row(t('状态'), enabled ? (connected ? t('已连接') : t('未连接')) : t('已停止同步'), connected ? 'ok' : '');
-    row(
-      t('上次成功'),
-      next.status.lastOk
-        ? new Date(next.status.lastOk).toLocaleTimeString(getLocale()) + '（' + ago(next.status.lastOk) + '）'
-        : t('还没有成功同步过'),
-    );
-    if (enabled && peers.length) {
+    if (enabled && libEnabled && peers.length) {
       row(t('上次检查'), next.status.lastCheck ? ago(next.status.lastCheck) : t('尚未检查'));
     }
     row(t('设备名'), next.deviceName || state.name || t('（未设置）'));
     row(t('本机 ID'), next.deviceId.slice(0, 8) + '…');
-    row(
-      t('对端'),
-      peers.length
-        ? peers
-            .map((peer: any) => (peer.name === peer.address ? peer.name : peer.name + '（' + peer.address + '）'))
-            .join('、')
-        : t('未添加'),
-    );
 
     const syncState: any = next.status;
     const peerVersions: Record<string, string> = syncState.peerVersions || {};
@@ -111,21 +300,24 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     const localText = localVersion + (syncState.build?.commit ? ' · ' + syncState.build.commit.slice(0, 8) : '');
     const remoteText = Object.entries(peerVersions)
       .map(
-        ([address, version]) =>
+        ([address, ver]) =>
           address +
           '=' +
-          version +
+          ver +
           (syncState.peerBuilds?.[address]?.commit ? ' · ' + syncState.peerBuilds[address].commit.slice(0, 8) : ''),
       )
       .join(' · ');
+    const mismatch = hasPeerBuildMismatch(
+      String(syncState.version || ''),
+      syncState.build,
+      peerVersions,
+      syncState.peerBuilds,
+    );
     row(
       t('版本'),
       remoteText ? localText + ' · ' + remoteText : t('{0}（还没有连过对端）', localText),
-      hasPeerBuildMismatch(String(syncState.version || ''), syncState.build, peerVersions, syncState.peerBuilds)
-        ? 'error'
-        : '',
+      mismatch ? 'error' : '',
     );
-    row(t('累计'), t('拉取 {0} 条 · 推送 {1} 条', next.status.pulled, next.status.pushed));
 
     const failures = next.status.failures;
     if (failures && failures.total) {
@@ -147,8 +339,8 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
       }
     }
     if (next.settingsConflicts) row(t('设置冲突'), t('{0} 项待选择', next.settingsConflicts), 'error');
-    const logsAll: any[] = next.status.logs || [];
 
+    const logsAll: any[] = next.status.logs || [];
     const results: any[] = (next.status as any).peers || [];
     for (const peer of peers) {
       const result = results.find((item: any) => item.address === peer.address);
@@ -172,6 +364,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
         result ? (result.ok ? 'ok' : 'error') : fallback ? (fallback.ok ? 'ok' : 'error') : '',
       );
     }
+
     const logs: any[] = (next.status.logs || []).slice(0, 10);
     if (logs.length) {
       const list = document.createElement('div');
@@ -208,34 +401,18 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
         const time = document.createElement('span');
         time.className = 'sync-log-time';
         time.textContent = new Date(entry.at).toLocaleTimeString(getLocale());
-        const peer = document.createElement('span');
-        peer.className = 'sync-log-peer';
-        peer.textContent = entry.peer;
-        const message = document.createElement('span');
-        message.className = 'sync-log-message';
-        message.textContent = (entry.ok ? '✓ ' : '✗ ') + entry.message + (entry.ms ? '（' + entry.ms + ' ms）' : '');
-        line.append(time, peer, message);
+        const peerEl = document.createElement('span');
+        peerEl.className = 'sync-log-peer';
+        peerEl.textContent = entry.peer;
+        const msg = document.createElement('span');
+        msg.className = 'sync-log-message';
+        msg.textContent = (entry.ok ? '✓ ' : '✗ ') + entry.message + (entry.ms ? '（' + entry.ms + ' ms）' : '');
+        line.append(time, peerEl, msg);
         list.append(line);
       }
       lines.append(list);
     }
     status.replaceChildren(lines);
-  };
-
-  const status = document.createElement('div');
-  status.className = 'sync-status';
-  const isActive = () => status.isConnected && Boolean(status.closest('dialog')?.open);
-  let version = 0;
-  let pendingUpdates = 0;
-  let refreshing = false;
-  const update = async <T>(action: (isCurrent: () => boolean) => Promise<T>): Promise<T> => {
-    const currentVersion = ++version;
-    pendingUpdates++;
-    try {
-      return await action(() => isActive() && currentVersion === version);
-    } finally {
-      pendingUpdates--;
-    }
   };
 
   const refresh = async () => {
@@ -279,80 +456,27 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
         renderAddresses(next);
         return true;
       } catch (reason) {
-        status.replaceChildren();
-        const error = document.createElement('div');
-        error.className = 'sync-status-line error';
-        error.textContent = errorText(reason);
-        status.append(error);
+        fullSyncHint.hidden = false;
+        fullSyncHint.textContent = errorText(reason);
       }
     });
-  const topBar = document.createElement('div');
-  topBar.className = 'sync-topbar';
-  const fullSyncButton = document.createElement('button');
-  fullSyncButton.type = 'button';
-  fullSyncButton.textContent = t('全量同步内容');
-  topBar.append(fullSyncButton);
-  host.append(topBar);
-  const fullSyncHint = preferenceHint('');
-  fullSyncHint.hidden = true;
-  host.append(fullSyncHint);
-  const syncNotes = document.createElement('div');
-  syncNotes.className = 'preference-hint';
-  syncNotes.append(
-    t(
-      '同步会交换复习/阅读记录、卡片内容（正文、标题、附件、增删）和全局默认复习/待办设置（牌组单独覆盖留在本机）。两边都改过的项目会保留双方值供手动选择。',
-    ),
-    document.createElement('br'),
-    t('使用可信局域网或 Tailscale 连接。两端时钟须保持一致。'),
-  );
-  host.append(syncNotes);
-  const conflictList = createConflictList({
-    section,
-    state,
-    resolve: (key, choice) =>
-      update(async isCurrent => {
-        await window.reading.syncResolveSettingsConflict(key, choice);
-        await deps.reloadDraft(isActive);
-        if (!isCurrent()) return;
-        const [nextState, nextConflicts] = await Promise.all([
-          window.reading.syncStatus(),
-          window.reading.syncSettingsConflicts(),
-        ]);
-        if (isCurrent()) {
-          renderStatus(nextState);
-          conflictList.render(nextConflicts);
-        }
-      }),
-  });
-  conflictList.render(state.conflicts);
 
-  const conflictManager = createConflictManager({
-    section,
-    openConflicts: nodeId => deps.openConflicts(nodeId),
-    retryPending: async () => {
-      const next = await window.reading.syncNow();
-      if (isActive()) renderStatus(next);
-    },
-    fullSync: async () => {
-      const next = await window.reading.syncFullContent();
-      if (isActive()) renderStatus(next);
-    },
-  });
+  syncNowButton.onclick = () =>
+    void update(async isCurrent => {
+      syncNowButton.disabled = true;
+      fullSyncHint.hidden = false;
+      fullSyncHint.textContent = t('正在同步…');
+      try {
+        const next = await window.reading.syncNow();
+        if (isCurrent()) renderStatus(next);
+        fullSyncHint.textContent = t('已完成一轮同步。');
+      } catch (reason) {
+        fullSyncHint.textContent = errorText(reason);
+      } finally {
+        if (isCurrent()) syncNowButton.disabled = false;
+      }
+    });
 
-  const fullSyncConfirm = document.createElement('div');
-  fullSyncConfirm.className = 'sync-confirm';
-  fullSyncConfirm.hidden = true;
-  const fullSyncConfirmText = document.createElement('span');
-  fullSyncConfirmText.textContent = t('会扫描本机全部卡片、为缺失的卡片补建内容版本，然后立刻同步一轮。');
-  const fullSyncOk = document.createElement('button');
-  fullSyncOk.type = 'button';
-  fullSyncOk.className = 'primary';
-  fullSyncOk.textContent = t('确定');
-  const fullSyncCancel = document.createElement('button');
-  fullSyncCancel.type = 'button';
-  fullSyncCancel.textContent = t('取消');
-  fullSyncConfirm.append(fullSyncConfirmText, fullSyncOk, fullSyncCancel);
-  host.append(fullSyncConfirm);
   const runFullSync = () =>
     update(async isCurrent => {
       fullSyncButton.disabled = true;
@@ -383,46 +507,15 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     fullSyncConfirm.hidden = true;
     runFullSync();
   };
-  const statusGroup = section(t('状态'));
-  statusGroup.append(status);
-  renderStatus(initialSync);
 
-  const addressBox = document.createElement('div');
-  const addressTitle = document.createElement('p');
-  addressTitle.className = 'preference-hint';
-  addressTitle.textContent = t('本机地址（把其中一条填到另一台机器的「对端」里）：');
-  const addressList = document.createElement('div');
-  addressList.className = 'sync-addresses';
-  addressBox.append(addressTitle, addressList);
-  statusGroup.append(addressBox);
-  const renderAddresses = (next: SyncStatus): void => {
-    const addresses: Array<{ address: string; kind: string }> = next.addresses || [];
-    const port = next.port || next.config.port;
-    const rows = addresses.map(item => {
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'sync-address';
-      const address = item.address + ':' + port;
-      row.textContent = address + '（' + item.kind + '）';
-      row.title = t('点击复制');
-      row.onclick = () => {
-        void navigator.clipboard.writeText(address);
-        row.textContent = t('已复制 {0}', address);
-      };
-      return row;
-    });
-    addressList.replaceChildren(...(rows.length ? rows : [preferenceHint(t('没有检测到可用网卡地址。'))]));
-  };
-  renderAddresses(initialSync);
-
-  const connection = section(t('连接'));
+  // 5. 连接配置
+  const connection = section(t('连接设置'));
   const enableRow = document.createElement('label');
   enableRow.className = 'setting-row';
   const enableText = document.createElement('span');
   enableText.textContent = t('启用同步');
   const enable = document.createElement('input');
   enable.type = 'checkbox';
-
   enable.checked = state.status?.config.enabled ?? state.draft.startEnabled;
   enable.onchange = async () => {
     enable.disabled = true;
@@ -436,6 +529,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   enableRow.append(enableText, enable);
   enableInput = enable;
   connection.append(enableRow);
+
   const portRow = document.createElement('label');
   portRow.className = 'setting-row';
   const portText = document.createElement('span');
@@ -451,6 +545,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   };
   portRow.append(portText, port);
   connection.append(portRow);
+
   const keyRow = document.createElement('div');
   keyRow.className = 'setting-row';
   const keyText = document.createElement('label');
@@ -494,8 +589,38 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   nameRow.append(nameText, deviceNameInput);
   connection.append(nameRow);
 
-  const peers = section(t('对端设备'));
+  const addressBox = document.createElement('div');
+  addressBox.className = 'sync-address-box';
+  const addressTitle = document.createElement('p');
+  addressTitle.className = 'preference-hint';
+  addressTitle.textContent = t('本机地址（把其中一条填到另一台机器的「对端」里）：');
+  const addressList = document.createElement('div');
+  addressList.className = 'sync-addresses';
+  addressBox.append(addressTitle, addressList);
+  connection.append(addressBox);
 
+  const renderAddresses = (next: SyncStatus): void => {
+    const addresses: Array<{ address: string; kind: string }> = next.addresses || [];
+    const listenPort = next.port || next.config.port;
+    const rows = addresses.map(item => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'sync-address';
+      const address = item.address + ':' + listenPort;
+      row.textContent = address + '（' + item.kind + '）';
+      row.title = t('点击复制');
+      row.onclick = () => {
+        void navigator.clipboard.writeText(address);
+        row.textContent = t('已复制 {0}', address);
+      };
+      return row;
+    });
+    addressList.replaceChildren(...(rows.length ? rows : [preferenceHint(t('没有检测到可用网卡地址。'))]));
+  };
+  renderAddresses(initialSync);
+
+  // 6. 对端设备管理
+  const peers = section(t('对端设备'));
   type DeviceGroup = { name: string; peers: Array<{ name: string; address: string }> };
   const groups: DeviceGroup[] = [];
   for (const peer of state.draft.peers) {
@@ -510,7 +635,6 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
       if (saved && isActive()) deps.rerender();
     });
   };
-
   const rebuild = (target: DeviceGroup, name: string, addresses: string[]) => {
     const next: Array<{ name: string; address: string }> = [];
     for (const group of groups) {
@@ -519,16 +643,16 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     }
     return next;
   };
-  function buildEditor(host: HTMLElement, group: DeviceGroup): void {
-    const nameRow = document.createElement('label');
-    nameRow.className = 'setting-row';
-    const nameText = document.createElement('span');
-    nameText.textContent = t('设备名');
+  function buildEditor(editorHost: HTMLElement, group: DeviceGroup): void {
+    const gNameRow = document.createElement('label');
+    gNameRow.className = 'setting-row';
+    const gNameText = document.createElement('span');
+    gNameText.textContent = t('设备名');
     const nameInput = document.createElement('input');
     nameInput.type = 'text';
     nameInput.value = group.name;
     nameInput.setAttribute('aria-label', t('设备名'));
-    nameRow.append(nameText, nameInput);
+    gNameRow.append(gNameText, nameInput);
     const list = document.createElement('div');
     list.className = 'sync-device-editor-list';
     const draft = group.peers.map(peer => peer.address);
@@ -590,10 +714,10 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     cancel.type = 'button';
     cancel.textContent = t('取消');
     cancel.onclick = () => {
-      host.hidden = true;
+      editorHost.hidden = true;
     };
     actions.append(save, cancel);
-    host.append(nameRow, list, addRow, actions);
+    editorHost.append(gNameRow, list, addRow, actions);
   }
   if (!groups.length) {
     const empty = document.createElement('p');
@@ -629,9 +753,9 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     for (const peer of group.peers) {
       const row = document.createElement('div');
       row.className = 'sync-address-row';
-      const host = document.createElement('span');
-      host.className = 'sync-peer-host';
-      host.textContent = peer.address;
+      const peerHost = document.createElement('span');
+      peerHost.className = 'sync-peer-host';
+      peerHost.textContent = peer.address;
       const test = document.createElement('button');
       test.type = 'button';
       test.textContent = t('测试连接');
@@ -649,7 +773,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
           test.disabled = false;
         }
       };
-      row.append(host, test, result);
+      row.append(peerHost, test, result);
       addresses.append(row);
     }
 
@@ -693,5 +817,11 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   };
   addDeviceButtonRow.append(newDeviceName, newDeviceAddress, addDeviceButton);
   peers.append(addDeviceButtonRow);
-  hint(t('两台设备使用同一口令并互相添加对端地址。开启后每 60 秒静默同步。'));
+
+  // 7. 底部可折叠诊断详情
+  host.append(diagnostics);
+  renderStatus(initialSync);
+  if ((initialSync.status.failures?.total ?? 0) > 0) diagnostics.open = true;
+
+  hint(t('使用可信局域网或 Tailscale 连接，两端填写相同口令并互相添加对端地址。开启后每 60 秒静默同步。'));
 }

@@ -4,6 +4,7 @@ import { titleFrom } from '../../core/card';
 import type { Repository } from '../database';
 import { migrateContentSync } from './migrate-content-sync';
 import { migrateMemoryPrerequisites } from './migrate-memory-prerequisites';
+import { inHistory } from './schema-location';
 
 export function migrateV7ToV39(repository: Repository, version: number): void {
   if (version < 7)
@@ -389,7 +390,7 @@ export function migrateV7ToV39(repository: Repository, version: number): void {
   if (version < 32)
     repository.transaction(() => {
       repository.db.exec(`
-      CREATE INDEX IF NOT EXISTS study_node_operations ON study_operations(node_id, session_id, reviewed_at);
+      ${inHistory(repository, 'study_operations') ? '' : 'CREATE INDEX IF NOT EXISTS study_node_operations ON study_operations(node_id, session_id, reviewed_at);'}
       CREATE INDEX IF NOT EXISTS sync_content_dag ON sync_content_versions(node_id, version_id, parents, created_at);
       PRAGMA user_version=32;
     `);

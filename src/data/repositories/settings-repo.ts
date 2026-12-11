@@ -46,7 +46,9 @@ export class SettingsRepository {
       try {
         const parsed = JSON.parse(String(row.ancestors || '[]'));
         if (Array.isArray(parsed)) ancestors = mergeAncestors(parsed);
-      } catch {}
+      } catch {
+        // 损坏祖先列表降级为空数组
+      }
       map.set(String(row.key), {
         updatedAt: Number(row.updated_at) || 0,
         deviceId: String(row.device_id || ''),
@@ -376,7 +378,9 @@ export class SettingsRepository {
           peer: String(item.peer || ''),
           detectedAt: Number(item.detectedAt) || 0,
         });
-      } catch {}
+      } catch {
+        // 单条损坏冲突设置跳过，保留其余冲突列表
+      }
     }
     return list;
   }

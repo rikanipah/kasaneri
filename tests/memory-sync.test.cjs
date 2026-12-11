@@ -277,7 +277,7 @@ test('回收关系事件后重启仍避免新版对端重传，并兼容旧端',
   // 从 schema 30 的库启动，迁移只新增回收编号表并保留事件与关系。
   a.db.exec('DROP TABLE retired_memory_events; PRAGMA user_version=30');
   a.close();a=new Repository(join(root,'a'));
-  assert.equal(a.info().schemaVersion,42);
+  assert.equal(a.info().schemaVersion,46);
   assert.equal(collectSyncIds(a,true).length,4);
   assert.deepEqual(prerequisites(a),latest);
 

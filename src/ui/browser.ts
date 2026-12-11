@@ -27,6 +27,7 @@ interface BrowserActions {
   openWindow: (id: string) => void;
   setEnabled: (ids: string[], enabled: boolean) => Promise<void>;
   move: (ids: string[]) => Promise<void>;
+  exportCards?: (ids: string[], anchor: HTMLElement) => Promise<void>;
   moveTree: TreeActions['move'];
   moveAsParent: TreeActions['moveAsParent'];
   remove: (ids: string[]) => Promise<void>;
@@ -87,7 +88,7 @@ export class CardBrowser {
         <aside id="browser-information" aria-label="${t('卡片信息')}"></aside></div>
       <div class="browser-footer"><button id="browser-refresh">${t('刷新')}</button><button id="browser-add">${t('添加卡片')}</button>
         <button id="browser-enabled" disabled>${t('暂停')}</button><button id="browser-resume" hidden>${t('加入 / 恢复')}</button>
-        <button id="browser-move" disabled>${t('移至…')}</button><button id="browser-delete" class="danger" disabled>${t('删除')}</button>
+        <button id="browser-move" disabled>${t('移至…')}</button><button id="browser-export" disabled hidden>${t('导出…')}</button><button id="browser-delete" class="danger" disabled>${t('删除')}</button>
         <span id="browser-selection" class="browser-hint" aria-live="polite"></span></div>`;
     this.title = document.createElement('div');
     this.title.id = 'browser-title';
@@ -195,6 +196,12 @@ export class CardBrowser {
       void this.actions.run(async () => {
         const ids = this.selectedCards().map(node => node.id);
         if (ids.length) await this.actions.move(ids);
+      });
+    const exportBtn = this.element('browser-export');
+    exportBtn.onclick = () =>
+      void this.actions.run(async () => {
+        const ids = [...this.selectedIds].filter(id => !this.nodes.get(id)?.deletedAt);
+        if (ids.length && this.actions.exportCards) await this.actions.exportCards(ids, exportBtn);
       });
     this.element('browser-delete').onclick = () =>
       void this.actions.run(async () => {
@@ -352,6 +359,10 @@ export class CardBrowser {
       !nodes.some(node => !this.enabled(node)) ||
       nodes.some(node => !this.enabled(node) && node.kind === 'cloze' && !node.reviewReady);
     (this.element('browser-move') as HTMLButtonElement).disabled = !nodes.length;
+    const exportBtn = this.element('browser-export') as HTMLButtonElement;
+    const allowExport = this.zone === 'main' && !this.pickOptions && Boolean(this.actions.exportCards);
+    exportBtn.hidden = !allowExport;
+    exportBtn.disabled = !allowExport || ![...this.selectedIds].some(id => !this.nodes.get(id)?.deletedAt);
     (this.element('browser-delete') as HTMLButtonElement).disabled = !nodes.length;
     const heading = this.zone === 'review' ? t('复习浏览') : this.zone === 'system' ? t('体系浏览') : t('待办浏览');
     const text = this.selectedIds.size
@@ -454,20 +465,24 @@ export class CardBrowser {
         direction = table.direction;
       const items: CatalogRow[] = [];
       let total = 0;
-      do {
-        const page = await window.reading.request<CatalogPage>('catalog', {
+      let cursor: CatalogQuery['cursor'] = null;
+      for (;;) {
+        const page: CatalogPage = await window.reading.request<CatalogPage>('catalog', {
           ...input,
           sort,
           direction,
           offset: items.length,
           limit: reviewPageSize,
           countTotal: items.length === 0,
+          ...(cursor ? { cursor } : {}),
         });
         if (sequence !== this.sequence || !this.visible) return null;
         if (!items.length) total = page.total;
         items.push(...page.items);
         if (page.items.length < reviewPageSize) break;
-      } while (items.length < total);
+        cursor = page.nextCursor ?? null;
+        if (items.length >= total) break;
+      }
       return items;
     };
     let items = await load(query);

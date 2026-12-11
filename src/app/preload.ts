@@ -83,6 +83,19 @@ const bridge: ReadingBridge = {
 
   exportSnapshot: target => ipcRenderer.invoke('reading:snapshot:export', target),
   importSnapshot: source => ipcRenderer.invoke('reading:snapshot:import', source),
+  librariesList: () => ipcRenderer.invoke('reading:libraries-list'),
+  librariesCreate: (name, customPath) => ipcRenderer.invoke('reading:libraries-create', name, customPath),
+  librariesOpenFolder: folderPath => ipcRenderer.invoke('reading:libraries-open-folder', folderPath),
+  librariesRename: (id, name) => ipcRenderer.invoke('reading:libraries-rename', id, name),
+  librariesSetSync: (id, enabled) => ipcRenderer.invoke('reading:libraries-set-sync', id, enabled),
+  librariesRemove: id => ipcRenderer.invoke('reading:libraries-remove', id),
+  librariesSwitch: id => ipcRenderer.invoke('reading:libraries-switch', id),
+  librariesExport: target => ipcRenderer.invoke('reading:libraries-export', target),
+  librariesExportToLibrary: targetLibraryId =>
+    ipcRenderer.invoke('reading:libraries-export-to-library', targetLibraryId),
+  librariesExportCards: options => ipcRenderer.invoke('reading:libraries-export-cards', options),
+  librariesImportNew: source => ipcRenderer.invoke('reading:libraries-import-new', source),
+  librariesImportMerge: source => ipcRenderer.invoke('reading:libraries-import-merge', source),
 
   syncConfigure: config => ipcRenderer.invoke('sync:configure', config),
   syncNow: () => ipcRenderer.invoke('sync:now'),

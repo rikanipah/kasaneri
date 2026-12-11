@@ -57,6 +57,7 @@ export async function optimizeParameters(
     timezone?: string | number;
     nextDayStartsAt?: number;
     maxRows?: number;
+    ignoreRevlogsBefore?: string | number | null;
   },
 ): Promise<OptimizeResult> {
   const begin = Date.now();
@@ -78,6 +79,18 @@ export async function optimizeParameters(
   if (input.folderId) {
     conditions.push(input.includeDescendants === false ? 'r.review_deck_id=?' : inReviewDeck);
     args.push(String(input.folderId));
+  }
+  if (input.ignoreRevlogsBefore) {
+    const cutoffMs =
+      typeof input.ignoreRevlogsBefore === 'number'
+        ? input.ignoreRevlogsBefore
+        : /^\d{4}-\d{2}-\d{2}$/.test(String(input.ignoreRevlogsBefore).trim())
+          ? Date.parse(String(input.ignoreRevlogsBefore).trim() + 'T00:00:00Z')
+          : 0;
+    if (Number.isFinite(cutoffMs) && cutoffMs > 0) {
+      conditions.push('l.reviewed_at>=?');
+      args.push(cutoffMs);
+    }
   }
   const rows = repository
     .query(`SELECT l.node_id,l.reviewed_at,l.rating,l.before_state,l.details
@@ -273,5 +286,95 @@ export function retentionReport(
       mature: toRow('mature', t('成熟卡（间隔≥21 天）'), mature),
     },
     durationMs: Date.now() - begin,
+  };
+}
+
+export interface CmrrResult {
+  recommendedRetention: number;
+  minWorkloadIndex: number;
+  curve: Array<{ retention: number; workloadIndex: number }>;
+}
+
+const DEFAULT_FSRS6_WEIGHTS = [
+  0.212, 1.2931, 2.3065, 8.2956, 6.4133, 0.8334, 3.0194, 0.001, 1.8722, 0.1666, 0.796, 1.4835, 0.0614, 0.2629, 1.6483,
+  0.6014, 1.8729, 0.5425, 0.0912, 0.0658, 0.1542,
+];
+
+/**
+ * 计算推荐最低留存率（CMRR）：在 R ∈ [0.70, 0.97] 网格上模拟一年期复习负载与记忆存量比，
+ * 找出单位长期记忆所需复习次数最低的目标留存率。
+ */
+export function computeMinimumRecommendedRetention(
+  weights?: number[] | null,
+  options: { maximumInterval?: number; horizonDays?: number } = {},
+): CmrrResult {
+  const w = Array.isArray(weights) && weights.length >= 17 ? weights : DEFAULT_FSRS6_WEIGHTS;
+  const maxIvl = Math.max(30, Number(options.maximumInterval) || 36500);
+  const horizon = Math.max(90, Math.min(1825, Number(options.horizonDays) || 365));
+  const decay = -(w[20] ?? 0.1542);
+  const factor = Math.pow(0.9, 1 / decay) - 1;
+  const s0Good = Math.max(0.1, w[2] ?? 2.3);
+  const d0Good = Math.min(10, Math.max(1, (w[4] ?? 6.4) - Math.exp((w[5] ?? 0.8) * 2) + 1));
+
+  const nextInterval = (s: number, targetR: number): number => {
+    const ivl = (s / factor) * (Math.pow(targetR, 1 / decay) - 1);
+    return Math.min(maxIvl, Math.max(1, Math.round(ivl)));
+  };
+
+  const nextRecallStability = (s: number, d: number, r: number): number => {
+    const inc =
+      Math.exp(w[8] ?? 1.87) *
+      (11 - d) *
+      Math.pow(Math.max(0.1, s), -(w[9] ?? 0.16)) *
+      (Math.exp((w[10] ?? 0.79) * (1 - r)) - 1);
+    return Math.max(0.1, s * (inc + 1));
+  };
+
+  const nextForgetStability = (s: number, d: number, r: number): number =>
+    Math.max(
+      0.1,
+      (w[11] ?? 1.48) *
+        Math.pow(d, -(w[12] ?? 0.06)) *
+        (Math.pow(Math.max(0.1, s) + 1, w[13] ?? 0.26) - 1) *
+        Math.exp((w[14] ?? 1.65) * (1 - r)),
+    );
+
+  const curve: Array<{ retention: number; workloadIndex: number }> = [];
+  let bestR = 0.85;
+  let bestWorkload = Infinity;
+
+  for (let pct = 70; pct <= 97; pct++) {
+    const targetR = pct / 100;
+    let s = s0Good;
+    let d = d0Good;
+    let day = 0;
+    let reviews = 1;
+    let memorizedDays = 0;
+    while (day < horizon) {
+      const ivl = nextInterval(s, targetR);
+      const step = Math.min(ivl, horizon - day);
+      memorizedDays += step * ((1 + targetR) / 2);
+      day += step;
+      if (day >= horizon) break;
+      const lapseProb = 1 - targetR;
+      const sRecall = nextRecallStability(s, d, targetR);
+      const sForget = nextForgetStability(s, d, targetR);
+      s = targetR * sRecall + lapseProb * sForget;
+      d = Math.min(10, Math.max(1, d + lapseProb * (w[6] ?? 3.0) * 0.35));
+      reviews += 1 + lapseProb;
+    }
+    const avgMemorized = Math.max(0.01, memorizedDays / horizon);
+    const workloadIndex = Number((reviews / avgMemorized).toFixed(4));
+    curve.push({ retention: targetR, workloadIndex });
+    if (workloadIndex < bestWorkload) {
+      bestWorkload = workloadIndex;
+      bestR = targetR;
+    }
+  }
+
+  return {
+    recommendedRetention: bestR,
+    minWorkloadIndex: bestWorkload,
+    curve,
   };
 }

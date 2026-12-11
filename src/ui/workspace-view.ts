@@ -1,4 +1,5 @@
 import type { Anchor, Material, TreeNode } from '../core/model';
+import { parseInlineTitleMath, renderTitleWithMath } from './tree-controls';
 
 /** 当前卡片在工作区里的「外壳」：面包屑、锚点高亮、跳回来源位置。 */
 export type WorkspaceViewDeps = {
@@ -34,10 +35,11 @@ export async function renderBreadcrumbs(deps: WorkspaceViewDeps, note: Material)
   const nav = document.getElementById('breadcrumbs')!;
   breadcrumbObserver?.disconnect();
   const parts = path.map(node => {
+    const hasMath = parseInlineTitleMath(node.title) !== null;
     const name = Array.from(node.title);
-    const title = name.length > 30 ? name.slice(0, 29).join('') + '…' : node.title;
+    const title = !hasMath && name.length > 30 ? name.slice(0, 29).join('') + '…' : node.title;
     const element = document.createElement(node.id === note.id || deps.plain() ? 'span' : 'button');
-    element.textContent = title;
+    renderTitleWithMath(element, title);
     element.title = node.title;
     if (node.id === note.id) element.className = 'current';
     else if (!deps.plain()) {

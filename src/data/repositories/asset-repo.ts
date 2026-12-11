@@ -88,7 +88,9 @@ export function extractNodeAssetIds(
           if (typeof id === 'string' && id) ids.add(id);
         }
       }
-    } catch {}
+    } catch {
+      // 历史损坏对象数组跳过，不阻塞其余附件引用提取
+    }
   }
   for (const text of [content, answer]) {
     if (!text || !text.includes('[[asset:')) continue;

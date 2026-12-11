@@ -1,5 +1,5 @@
 /** 编辑器选区拖入记忆树行时建立高亮锚点与撤销记录。 */
-import type { Anchor, Material, MemoryBranch } from '../core/model';
+import type { Anchor, MemoryBranch } from '../core/model';
 import type { Draft } from './draft';
 import type { UndoEntry } from './undo-stack';
 
@@ -46,85 +46,46 @@ export function createSelectionDragHandler(deps: SelectionDragDeps): (event: Sel
       if (deps.currentDraft() !== draft) return;
       const sourceId = draft.note.id,
         revision = draft.note.revision;
-      const { targetId, branch, role } = hit;
-      if (branch === 'related' || branch === 'prerequisite') {
-        const isPrereq = branch === 'prerequisite';
-        const existing = (await deps.request<Array<{ id: string; anchor: Anchor }>>('anchors', { id: sourceId })).find(
-          item =>
-            item.id === targetId &&
-            (item.anchor.section ?? 'question') === event.section &&
-            item.anchor.highlight === (isPrereq ? 'prerequisite' : 'related'),
-        )?.anchor;
-        await deps.request('setDirectedHighlight', {
-          sourceId,
-          targetId,
-          from: event.from,
-          to: event.to,
-          section: event.section,
-          revision,
-          ...(isPrereq ? { prerequisite: role === 'parent' ? 'parent' : 'child' } : { relation: role }),
-        });
-        deps.recordUndo({
-          run: async applied => {
-            await deps.save();
-            if (existing) {
-              const start = existing.start ?? 0;
-              await deps.request('setDirectedHighlight', {
-                sourceId,
-                targetId,
-                from: start,
-                to: start + existing.quote.length,
-                section: existing.section ?? 'question',
-                revision: deps.currentDraft()?.note.id === sourceId ? deps.currentDraft()!.note.revision : revision,
-                ...(isPrereq ? { prerequisite: true } : {}),
-              });
-            } else {
-              await deps.request('removeHighlight', {
-                id: targetId,
-                sourceId,
-                ...(isPrereq ? { prerequisite: true } : {}),
-              });
-            }
-            applied();
-            await deps.refreshAfterLink('memory');
-          },
-        });
-        await deps.refreshAfterLink('memory');
-        return;
-      }
-      const target = await deps.request<Material | null>('get', { id: targetId });
-      const previousAnchor = target?.anchor ?? null;
-      const previousSourceId = target?.sourceId ?? null;
-      await deps.request('setAnchor', {
-        id: targetId,
+      const { targetId, role } = hit;
+      const existing = (await deps.request<Array<{ id: string; anchor: Anchor }>>('anchors', { id: sourceId })).find(
+        item =>
+          item.id === targetId &&
+          (item.anchor.section ?? 'question') === event.section &&
+          item.anchor.highlight === 'related',
+      )?.anchor;
+      await deps.request('setDirectedHighlight', {
+        sourceId,
+        targetId,
         from: event.from,
         to: event.to,
         section: event.section,
-        sourceId,
-        sourceRevision: revision,
+        revision,
+        relation: role,
       });
       deps.recordUndo({
         run: async applied => {
           await deps.save();
-          if (previousAnchor && previousSourceId) {
-            const start = previousAnchor.start ?? 0;
-            const prevSource = await deps.request<Material | null>('get', { id: previousSourceId });
-            await deps.request('setAnchor', {
-              id: targetId,
+          if (existing) {
+            const start = existing.start ?? 0;
+            await deps.request('setDirectedHighlight', {
+              sourceId,
+              targetId,
               from: start,
-              to: start + previousAnchor.quote.length,
-              section: previousAnchor.section ?? 'question',
-              sourceId: previousSourceId,
-              sourceRevision: prevSource?.revision ?? revision,
+              to: start + existing.quote.length,
+              section: existing.section ?? 'question',
+              revision: deps.currentDraft()?.note.id === sourceId ? deps.currentDraft()!.note.revision : revision,
             });
           } else {
-            await deps.request('removeHighlight', { id: targetId });
+            await deps.request('removeHighlight', {
+              id: targetId,
+              sourceId,
+            });
           }
           applied();
-          await deps.refreshAnchors();
+          await deps.refreshAfterLink('memory');
         },
       });
-      await deps.refreshAnchors();
+      await deps.refreshAfterLink('memory');
     });
     return true;
   };

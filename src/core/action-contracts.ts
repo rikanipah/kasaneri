@@ -159,6 +159,10 @@ export const ACTION_NAMES = [
   'importAnkiPackage',
   'importAnkiDirectory',
   'importMarkdownSystem',
+  'syncOpIndex',
+  'syncOpsStream',
+  'syncOpsStreamMax',
+  'syncOpCursor',
 ] as const;
 
 export type ActionName = (typeof ACTION_NAMES)[number];

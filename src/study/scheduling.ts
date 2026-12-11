@@ -88,21 +88,63 @@ export class Scheduling {
     if (this.settings().loadBalance !== true) return null;
     if (ideal > 90 || lower > 90) return null;
     if (upper <= lower) return null;
-    const { counts } = this.counts(now);
+    const { dayStart, counts } = this.counts(now);
+    const hour = this.settings().dayStartHour;
     const perDay = counts.get(this.presetKeyFor(reviewDeckId));
+    const easyDays = this.settings().easyDays;
+    const relatedOffsets = this.relatedDueOffsets(nodeId, dayStart, hour, lower - 5, upper + 5);
     const candidates: { offset: number; weight: number }[] = [];
     let total = 0;
     for (let offset = lower; offset <= upper; offset++) {
       const due = perDay?.get(offset) || 0;
-      const weight = due === 0 ? 1 : Math.pow(1 / due, 2.15) * Math.pow(1 / Math.max(1, offset), 3);
+      let weight = due === 0 ? 1 : Math.pow(1 / due, 2.15) * Math.pow(1 / Math.max(1, offset), 3);
+      if (Array.isArray(easyDays) && easyDays.length === 7) {
+        const weekday = (new Date(offsetStudyDayStart(now, hour, offset)).getDay() + 6) % 7;
+        const mult = Number(easyDays[weekday]);
+        if (Number.isFinite(mult) && mult > 0) weight *= mult;
+      }
+      if (relatedOffsets.length > 0) {
+        let minDiff = Infinity;
+        for (const relDay of relatedOffsets) {
+          const diff = Math.abs(offset - relDay);
+          if (diff < minDiff) minDiff = diff;
+        }
+        if (minDiff === 0) weight *= 0.15;
+        else if (minDiff <= 5) weight *= 0.45;
+      }
       candidates.push({ offset, weight });
       total += weight;
     }
+    if (total <= 0) return ideal;
     let pick = stableRandom(String(nodeId) + '|' + String(reps) + '|' + String(ideal)) * total;
     for (const candidate of candidates) {
       pick -= candidate.weight;
       if (pick <= 0) return candidate.offset;
     }
     return candidates[candidates.length - 1]!.offset;
+  }
+
+  private relatedDueOffsets(
+    nodeId: string,
+    dayStart: number,
+    hour: number,
+    minOffset: number,
+    maxOffset: number,
+  ): number[] {
+    const startMs = dayStart + Math.max(0, minOffset) * 86400000;
+    const endMs = dayStart + (maxOffset + 1) * 86400000;
+    const rows = this.repository
+      .query(
+        `SELECT r.due_at AS dueAt
+         FROM review_cards r
+         WHERE r.enabled=1 AND r.eligible=1 AND r.stage=2 AND r.due_at>=? AND r.due_at<?
+           AND r.node_id IN (
+             SELECT child_id FROM card_relations WHERE parent_id=?
+             UNION
+             SELECT parent_id FROM card_relations WHERE child_id=?
+           )`,
+      )
+      .all(startMs, endMs, nodeId, nodeId) as Array<{ dueAt: number }>;
+    return rows.map(row => studyDayInterval(dayStart, Number(row.dueAt), hour));
   }
 }

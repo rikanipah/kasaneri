@@ -48,6 +48,14 @@ export type AnchorActionsDeps = {
     to: number,
     role: 'parent' | 'sibling' | 'child',
   ) => void;
+  createDirectCard?: (
+    draft: Draft,
+    section: 'question' | 'answer',
+    from: number,
+    to: number,
+    role: 'parent' | 'child',
+    kind: 'topic' | 'cloze' | 'material',
+  ) => void;
   placeDirectCard: (id: string, targetId: string, role: 'parent' | 'sibling' | 'child') => Promise<boolean>;
   pickPrerequisite: (
     draft: Draft,
@@ -354,6 +362,9 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
     }
     menuStep('添加关联卡片', () => showRelatedMenu(draft, section, from, to, event), 'related');
     if (!systemOnly) {
+      if (deps.createDirectCard) {
+        menuStep('新建直属卡片', () => showCreateDirectMenu(draft, section, from, to, event));
+      }
       menuStep('定向直属卡片', () => showDirectTargetMenu(draft, section, from, to, event));
     }
     showMenu(menu, event);
@@ -381,6 +392,28 @@ export function createAnchorActions(deps: AnchorActionsDeps): AnchorActions {
         },
         'related',
       );
+    }
+    showMenu(menu, event);
+  }
+
+  function showCreateDirectMenu(
+    draft: Draft,
+    section: 'question' | 'answer',
+    from: number,
+    to: number,
+    event: MouseEvent,
+  ): void {
+    const menu = menuElement();
+    menu.replaceChildren();
+    for (const [label, role, kind] of [
+      ['新建直属父主题', 'parent', 'topic'],
+      ['新建直属父检测卡', 'parent', 'cloze'],
+      ['新建直属父提取卡', 'parent', 'material'],
+      ['新建直属子主题', 'child', 'topic'],
+      ['新建直属子检测卡', 'child', 'cloze'],
+      ['新建直属子提取卡', 'child', 'material'],
+    ] as const) {
+      menuItem(t(label), () => deps.createDirectCard?.(draft, section, from, to, role, kind), menu, false, label);
     }
     showMenu(menu, event);
   }

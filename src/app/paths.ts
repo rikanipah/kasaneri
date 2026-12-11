@@ -39,7 +39,19 @@ export function migrateLibraryFolder(dataDir: string, libraryDir: string): void 
   libraryDir = resolve(libraryDir);
   if (existsSync(join(libraryDir, 'library.sqlite'))) return;
   mkdirSync(libraryDir, { recursive: true });
-  for (const name of ['library.sqlite', 'library.sqlite-wal', 'library.sqlite-shm', 'assets', 'cache']) {
+  for (const name of [
+    'library.sqlite',
+    'library.sqlite-wal',
+    'library.sqlite-shm',
+    'history.sqlite',
+    'history.sqlite-wal',
+    'history.sqlite-shm',
+    'fts.sqlite',
+    'fts.sqlite-wal',
+    'fts.sqlite-shm',
+    'assets',
+    'cache',
+  ]) {
     const source = join(dataDir, name);
     if (existsSync(source)) {
       try {

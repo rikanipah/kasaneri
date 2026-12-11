@@ -458,6 +458,8 @@ test('schema-2 migration preserves content and previous FSRS state and assigns a
   const before=db.query('SELECT state FROM review_cards WHERE node_id=?').get(card.id).state;
   const rows=db.query("SELECT id,content,answer FROM nodes WHERE kind!='folder'").all();
   db.db.exec(`DROP TRIGGER node_requires_folder_insert;DROP TRIGGER node_requires_folder_update;
+   DROP TRIGGER IF EXISTS node_kind_totals_insert;DROP TRIGGER IF EXISTS node_kind_totals_update;DROP TRIGGER IF EXISTS node_kind_totals_delete;DROP TABLE IF EXISTS node_kind_totals;
+   DROP TRIGGER IF EXISTS node_kind_totals_insert;DROP TRIGGER IF EXISTS node_kind_totals_update;DROP TRIGGER IF EXISTS node_kind_totals_delete;DROP TABLE IF EXISTS node_kind_totals;
    DROP INDEX nodes_folder;DROP INDEX nodes_push_ready;DROP INDEX IF EXISTS idx_nodes_tree_light;DROP INDEX IF EXISTS idx_nodes_study_counts;DROP INDEX IF EXISTS idx_review_cards_queue;DROP INDEX IF EXISTS idx_reading_state_counts;DROP INDEX IF EXISTS idx_review_cards_due_cover;DROP INDEX IF EXISTS idx_review_cards_stage_stream;DROP INDEX IF EXISTS idx_reading_state_due_cover;DROP INDEX IF EXISTS idx_nodes_abs_priority;DROP TRIGGER IF EXISTS nodes_study_denorm_update;DROP TRIGGER IF EXISTS review_cards_denorm_insert;DROP TRIGGER IF EXISTS review_cards_denorm_enabled;DROP TRIGGER IF EXISTS review_cards_denorm_deck;DROP TRIGGER IF EXISTS review_cards_denorm_delete;DROP TRIGGER IF EXISTS reading_state_denorm_insert;DROP INDEX review_stage_due;DROP TABLE reading_state;DROP TABLE reading_log;DROP TABLE study_operations;
    DROP TRIGGER sync_content_insert;DROP TRIGGER sync_content_update;DROP TRIGGER sync_content_delete;DROP TRIGGER sync_content_attachment_update;
    DROP TRIGGER sync_content_before_delete;DROP TRIGGER sync_content_after_restore;DROP TRIGGER sync_content_after_purge;
@@ -467,7 +469,7 @@ test('schema-2 migration preserves content and previous FSRS state and assigns a
   db.query('UPDATE nodes SET parent_id=NULL WHERE id=?').run(root.id);db.setSetting('studySeededV3',false);
   const path=db.dataDir;db.close();const migrated=new Repository(path);
   try{
-   assert.equal(migrated.info().schemaVersion,42);assert.equal(migrated.getNode(root.id).folderId,'folder:unfiled');
+   assert.equal(migrated.info().schemaVersion,46);assert.equal(migrated.getNode(root.id).folderId,'folder:unfiled');
    assert.equal(migrated.getNode(card.id).folderId,'folder:unfiled');
    assert.deepEqual(migrated.query("SELECT id,content,answer FROM nodes WHERE kind!='folder'").all(),rows);
    assert.equal(migrated.query('SELECT state FROM review_cards WHERE node_id=?').get(card.id).state,before);
@@ -905,10 +907,10 @@ test('failed grading rolls back persistence and leaves the same token usable',as
   await study.hierarchyChanged();
   const id=ready(db,study,deck.id).id,snapshot=study.startDeck(deck.id,'cards');
   const before=db.query('SELECT * FROM review_cards WHERE node_id=?').get(id);
-  db.db.exec("CREATE TRIGGER reject_review BEFORE INSERT ON review_log BEGIN SELECT RAISE(ABORT,'test failure'); END");
+  db.db.exec("CREATE TRIGGER hist.reject_review BEFORE INSERT ON review_log BEGIN SELECT RAISE(ABORT,'test failure'); END");
   assert.throws(()=>grade(study,snapshot,3),/test failure/);
   assert.deepEqual(db.query('SELECT * FROM review_cards WHERE node_id=?').get(id),before);
-  db.db.exec('DROP TRIGGER reject_review');
+  db.db.exec('DROP TRIGGER hist.reject_review');
   grade(study,snapshot,3);
   assert.equal(Number(db.query('SELECT count(*) AS n FROM review_log WHERE node_id=?').get(id).n),1);
  }finally{db.close();}

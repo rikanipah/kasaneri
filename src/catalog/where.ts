@@ -19,7 +19,7 @@ export const stateExpr = `CASE WHEN n.study_ready=0 THEN 'empty'
 export const from = `FROM nodes n LEFT JOIN nodes f ON f.id=n.folder_id
  LEFT JOIN review_cards r ON r.node_id=n.id LEFT JOIN reading_state s ON s.node_id=n.id`;
 
-function containerIds(table: 'nodes' | 'review_decks' | 'system_folders', match: 'id' | 'path'): string {
+export function containerIds(table: 'nodes' | 'review_decks' | 'system_folders', match: 'id' | 'path'): string {
   const folder = table === 'nodes' ? " AND c.kind='folder'" : '';
   if (match === 'id')
     return `WITH RECURSIVE descendants(id) AS (

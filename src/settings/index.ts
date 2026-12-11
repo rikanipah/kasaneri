@@ -71,6 +71,10 @@ export interface StudySettings {
 
   loadBalance: boolean;
 
+  easyDays: [number, number, number, number, number, number, number];
+
+  ignoreRevlogsBefore: string;
+
   reviewFuzz: boolean;
 
   interdayLearningMix: 'mixed' | 'after' | 'before';
@@ -129,6 +133,8 @@ export const DEFAULT_SETTINGS: StudySettings = {
   learningStepFuzz: true,
   directoryDispersion: true,
   loadBalance: true,
+  easyDays: [1, 1, 1, 1, 1, 1, 1],
+  ignoreRevlogsBefore: '',
   reviewFuzz: true,
   interdayLearningMix: 'mixed',
   todayExtraNew: 0,
@@ -153,6 +159,8 @@ export const REVIEW_KEYS = [
   'fsrsWeights',
   'learningSteps',
   'relearningSteps',
+  'easyDays',
+  'ignoreRevlogsBefore',
   'leechThreshold',
   'leechAction',
   'buryNew',
@@ -428,6 +436,20 @@ export function normalizeSettings(input: unknown): StudySettings {
     )
       throw Error(t('学习步骤无效。'));
   if (!['mixed', 'reading', 'cards'].includes(value.studyMode)) throw Error(t('复习模式无效。'));
+  if (!Array.isArray(value.easyDays) || value.easyDays.length !== 7) {
+    value.easyDays = [...DEFAULT_SETTINGS.easyDays];
+  } else {
+    value.easyDays = value.easyDays.map(v => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(1, Math.max(0.0001, n)) : 1;
+    }) as [number, number, number, number, number, number, number];
+  }
+  if (typeof value.ignoreRevlogsBefore !== 'string') {
+    value.ignoreRevlogsBefore = '';
+  } else {
+    const trimmed = value.ignoreRevlogsBefore.trim();
+    value.ignoreRevlogsBefore = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : '';
+  }
   if (!['mixed', 'newFirst', 'reviewFirst'].includes(value.newReviewOrder)) throw Error(t('新卡与复习顺序无效。'));
   if (!['position', 'random'].includes(value.newOrder)) throw Error(t('新卡插入位置无效。'));
   if (

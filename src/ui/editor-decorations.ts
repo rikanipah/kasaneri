@@ -539,6 +539,19 @@ export function buildViewportDecorations(
       }
     }
 
+    if (!sourceMode && slice.includes('![')) {
+      const externalImagePattern =
+        /!\[([^\]]*)\]\((?:<((?:https?:\/\/|data:image\/)[^>\s]+)>|((?:https?:\/\/|data:image\/)(?:[^()\s]|\([^()\s]*\))+))\)/gi;
+      for (const match of slice.matchAll(externalImagePattern)) {
+        const raw = match[0];
+        const from = winFrom + match.index!;
+        const to = from + raw.length;
+        if (replaced.overlaps(from, to) || inCode(from)) continue;
+        if (inside(from, to, true) || touches(from, to)) continue;
+        addInlineRich(from, to, 'external-image', raw);
+      }
+    }
+
     if (!sourceMode && (slice.includes('$') || slice.includes('\\(') || slice.includes('\\['))) {
       for (const match of formulaMatches(slice)) {
         const raw = match[0];

@@ -1,9 +1,12 @@
 /** 创建并升级复习、阅读状态及操作日志。 */
 import type { Repository } from '../database';
+import { inHistory } from './schema-location';
 export function migrateStudy(repository: Repository): void {
   const db = repository.db,
     now = Date.now(),
-    iso = new Date(now).toISOString();
+    iso = new Date(now).toISOString(),
+    readingLog = inHistory(repository, 'reading_log'),
+    studyOperations = inHistory(repository, 'study_operations');
   db.exec(`
     ALTER TABLE nodes ADD COLUMN folder_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED;
     ALTER TABLE nodes ADD COLUMN priority INTEGER CHECK(priority IS NULL OR priority BETWEEN 0 AND 9);
@@ -17,10 +20,10 @@ export function migrateStudy(repository: Repository): void {
     CREATE INDEX reading_due ON reading_state(enabled,due_at,node_id);
     CREATE TABLE reading_log(event_id TEXT PRIMARY KEY,node_id TEXT NOT NULL REFERENCES nodes(id),
       reviewed_at INTEGER NOT NULL,action TEXT NOT NULL,before_state TEXT NOT NULL,after_state TEXT NOT NULL,undone_at INTEGER);
-    CREATE INDEX reading_log_node_time ON reading_log(node_id,reviewed_at);
+    ${readingLog ? '' : 'CREATE INDEX IF NOT EXISTS reading_log_node_time ON reading_log(node_id,reviewed_at);'}
     CREATE TABLE study_operations(event_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,node_id TEXT NOT NULL REFERENCES nodes(id),
       kind TEXT NOT NULL,reviewed_at INTEGER NOT NULL,before_state TEXT NOT NULL,after_state TEXT NOT NULL,undone_at INTEGER);
-    CREATE INDEX study_session_operations ON study_operations(session_id,reviewed_at);
+    ${studyOperations ? '' : 'CREATE INDEX IF NOT EXISTS study_session_operations ON study_operations(session_id,reviewed_at);'}
   `);
   const orphans = Number(
     db

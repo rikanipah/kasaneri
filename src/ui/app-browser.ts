@@ -5,7 +5,7 @@ import type { TrashRequest } from '../data/contracts';
 import type { StudyRequest } from '../study/contracts';
 import type { AskFn } from './ask-dialog';
 import { CardBrowser } from './browser';
-import { showContextMenu, type ContextMenuDeps } from './context-menu';
+import { positionMenu, showContextMenu, type ContextMenuDeps } from './context-menu';
 import { chooseMoveFolder, type MovePickerDeps } from './move-picker';
 import type { StudySession } from './session';
 import type { DirectoryTree } from './tree';
@@ -135,6 +135,114 @@ export function createAppBrowser(deps: AppBrowserDeps): CardBrowser {
       if (deps.browserZone === 'main') deps.moveAsParent(nodes, target);
     },
     move: moveBrowserCards,
+    exportCards: async (ids, anchor) => {
+      if (deps.browserZone !== 'main' || !ids.length) return;
+      const registry = await window.reading.librariesList();
+      const otherLibraries = registry.libraries.filter(entry => entry.id !== registry.activeId);
+      const menu = deps.el('context-menu');
+
+      const addMenuItem = (label: string, onClick: () => void, danger = false) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.setAttribute('role', 'menuitem');
+        item.textContent = label;
+        if (danger) item.classList.add('danger');
+        item.onmousedown = event => event.preventDefault();
+        item.onclick = () => {
+          menu.hidden = true;
+          onClick();
+        };
+        menu.append(item);
+      };
+
+      const runExport = async (
+        mode: 'keep' | 'move',
+        target: 'file' | 'library',
+        targetLib?: { id: string; name: string },
+      ) => {
+        if (mode === 'move') {
+          const prompt =
+            target === 'file'
+              ? t(
+                  '确定将选中的 {0} 项移除导出为文件？导出成功后将从当前资料库彻底移除，仅在目标文件中保留。',
+                  ids.length,
+                )
+              : t(
+                  '确定将选中的 {0} 项移除导出到资料库「{1}」？导出成功后将从当前资料库彻底移除。',
+                  ids.length,
+                  targetLib?.name || '',
+                );
+          const confirmed = await deps.ask(t('移除导出'), '', prompt);
+          if (confirmed === null) return;
+        }
+        try {
+          await deps.save();
+          const res = await window.reading.librariesExportCards({
+            ids,
+            mode,
+            target,
+            targetLibraryId: targetLib?.id,
+          });
+          if (!res.ok || res.cancelled) return;
+          if (mode === 'move') {
+            for (const id of ids) deps.workspaceEditor.forgetDraft(id);
+            await deps.refreshAnchors();
+            await deps.refreshCounts();
+            await deps.refreshRelations();
+            if (!deps.soloBrowser) await deps.tree.refresh([null]);
+            await browser.refresh();
+          }
+          if (mode === 'keep') {
+            deps.message(
+              target === 'file'
+                ? t('已保留导出 {0} 张卡片至：{1}', res.cards ?? 0, res.path ?? '')
+                : t('已保留导出 {0} 张卡片至资料库「{1}」。', res.cards ?? 0, res.targetName ?? ''),
+            );
+          } else {
+            deps.message(
+              target === 'file'
+                ? t('已移除导出 {0} 张卡片至：{1}（原库已移除）。', res.cards ?? 0, res.path ?? '')
+                : t('已移除导出 {0} 张卡片至资料库「{1}」（原库已移除）。', res.cards ?? 0, res.targetName ?? ''),
+            );
+          }
+        } catch (error) {
+          deps.message(error instanceof Error ? error.message : String(error));
+        }
+      };
+
+      const openLibraryPicker = (mode: 'keep' | 'move') => {
+        menu.replaceChildren();
+        const subTitle = document.createElement('div');
+        subTitle.className = 'context-menu-title';
+        subTitle.textContent = mode === 'move' ? t('选择移除导出的目标资料库') : t('选择保留导出的目标资料库');
+        menu.append(subTitle);
+        for (const entry of otherLibraries) {
+          addMenuItem(entry.name, () => void deps.enqueue(() => runExport(mode, 'library', entry)), mode === 'move');
+        }
+        const rect = anchor.getBoundingClientRect();
+        positionMenu(menu, new MouseEvent('click', { clientX: rect.left, clientY: rect.top - 4 }));
+      };
+
+      menu.replaceChildren();
+      menu.classList.remove('has-tones');
+      const heading = document.createElement('div');
+      heading.className = 'context-menu-title';
+      heading.textContent = t('导出已选 {0} 项', ids.length);
+      menu.append(heading);
+
+      addMenuItem(t('保留导出为文件（.kasaneri）…'), () => void deps.enqueue(() => runExport('keep', 'file')));
+      if (otherLibraries.length) {
+        addMenuItem(t('保留导出到其他资料库…'), () => openLibraryPicker('keep'));
+      }
+      menu.append(document.createElement('hr'));
+      addMenuItem(t('移除导出为文件（.kasaneri）…'), () => void deps.enqueue(() => runExport('move', 'file')), true);
+      if (otherLibraries.length) {
+        addMenuItem(t('移除导出到其他资料库…'), () => openLibraryPicker('move'), true);
+      }
+
+      const rect = anchor.getBoundingClientRect();
+      positionMenu(menu, new MouseEvent('click', { clientX: rect.left, clientY: rect.top - 4 }));
+    },
     remove: async ids => {
       if (!ids.length) return;
       await deps.save();

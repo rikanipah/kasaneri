@@ -65,7 +65,7 @@ test('整库保存与恢复：手动先修配置保留，跨链接的先修仍�
     db=new Repository(directory);
 
     const dependencies=new CardDependencies(db);
-    assert.equal(db.info().schemaVersion,42);
+    assert.equal(db.info().schemaVersion,46);
     assert.deepEqual(dependencies.list(parent.id),[],'父卡没有先修');
     assert.deepEqual(dependencies.list(legacyIgnore.id),[]);
     assert.equal(dependencies.list(bridge.id)[0].id,parent.id);

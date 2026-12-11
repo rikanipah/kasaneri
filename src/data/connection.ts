@@ -18,8 +18,12 @@ export class SqlCore {
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, 'library.sqlite'), { timeout: 10000 });
     this.db.exec(
-      'PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY;',
+      'PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-131072; PRAGMA mmap_size=1073741824; PRAGMA temp_store=MEMORY;',
     );
+    this.db.exec(`ATTACH DATABASE '${join(dataDir, 'history.sqlite').replaceAll("'", "''")}' AS hist`);
+    this.db.exec('PRAGMA hist.journal_mode=WAL; PRAGMA hist.synchronous=NORMAL; PRAGMA hist.cache_size=-32768;');
+    this.db.exec(`ATTACH DATABASE '${join(dataDir, 'fts.sqlite').replaceAll("'", "''")}' AS fts`);
+    this.db.exec('PRAGMA fts.journal_mode=WAL; PRAGMA fts.synchronous=NORMAL; PRAGMA fts.cache_size=-32768;');
   }
 
   query(sql: string): StatementSync {
@@ -49,7 +53,9 @@ export class SqlCore {
     } catch (error) {
       try {
         this.db.exec(nested ? `ROLLBACK TO ${sp}; RELEASE ${sp}` : 'ROLLBACK');
-      } catch {}
+      } catch {
+        // 事务可能已由 SQLite 自动回滚，保留原始异常向上抛出
+      }
       throw error;
     }
   }

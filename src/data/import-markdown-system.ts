@@ -4,9 +4,11 @@ import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync }
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
 import { t } from '../core/i18n';
+import { createTitleAllocator } from '../core/card';
 import { splitTags } from '../core/tags';
 import { recordMemoryEvent } from '../sync/memory-ops';
 import type { Repository } from './database';
+import { ftsIndexSync } from './fts-sync';
 import { importAsset } from './import-vault';
 
 export interface MarkdownSystemImportReport {
@@ -94,7 +96,9 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
     let decoded = cleaned;
     try {
       decoded = decodeURIComponent(cleaned);
-    } catch {}
+    } catch {
+      // 非法百分号编码保留原路径
+    }
     const candidates = [resolve(dirname(mdFilePath), decoded), resolve(root, decoded)];
     for (const candidate of candidates) {
       const rel = relative(root, candidate);
@@ -215,6 +219,13 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
         'INSERT OR IGNORE INTO external_links(node_id,system,external_id,details) VALUES(?,?,?,?)',
       );
       const insertTag = repository.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)');
+      const allocateTitle = createTitleAllocator(
+        (
+          repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'").all() as Array<{
+            title: string;
+          }>
+        ).map(row => row.title),
+      );
 
       for (const file of mdFiles) {
         const relFile = relative(root, file).split(sep).join('/');
@@ -232,7 +243,7 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
         insertNode.run(
           nodeId,
           defaultFolderId,
-          parsed.title,
+          allocateTitle(parsed.title),
           content,
           nodePos++,
           JSON.stringify({ markdownImport: { sourceKey, relativePath: relFile } }),
@@ -240,6 +251,7 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
           iso,
           defaultFolderId,
         );
+        ftsIndexSync(repository, nodeId, { deferBody: true });
         const cardPos = sysCardPos++;
         insertSysCard.run(nodeId, systemFolderId, cardPos, now);
         recordMemoryEvent(
@@ -272,10 +284,14 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
             if (registered.get(rel)) continue;
             try {
               rmSync(join(repository.dataDir, 'assets', rel), { force: true });
-            } catch {}
+            } catch {
+              // 导入失败回滚阶段清理临时复制的附件，忽略缺失错误
+            }
           }
         });
-      } catch {}
+      } catch {
+        // 附件回滚清理不掩盖原始导入异常
+      }
     }
     throw error;
   }

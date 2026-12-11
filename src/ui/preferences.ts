@@ -3,7 +3,6 @@ import { contextMenuPreferences } from './context-menu-settings';
 import { renderSync, SyncPanelState } from '../features/sync';
 import { createHint, createSection, preferenceHint } from './preference-kit';
 import { getLocale, parseLocale, t } from '../core/i18n';
-import { renderHelp } from '../features/help';
 import { renderBackup } from '../features/backup';
 import { openAttachmentManager, renderTrash } from '../features/trash';
 import { renderReviewSettings, type ReviewOptimizeState } from '../features/review-settings';
@@ -37,8 +36,7 @@ export type PreferenceTab =
   | 'backup'
   | 'trash'
   | 'shortcuts'
-  | 'contextMenu'
-  | 'help';
+  | 'contextMenu';
 export class PreferencesDialog {
   private dialog = document.createElement('dialog');
   private content = document.createElement('div');
@@ -156,7 +154,7 @@ export class PreferencesDialog {
       ? [[t('设置'), '', reviewDeck ? ['general', 'review'] : ['general', 'reading']]]
       : [
           [t('选项'), '', ['appearance', 'general', 'review', 'reading', 'files', 'sync', 'backup', 'trash']],
-          [t('其它'), '', ['shortcuts', 'contextMenu', 'help']],
+          [t('其它'), '', ['shortcuts', 'contextMenu']],
         ];
     const LABELS: { [key in PreferenceTab]: string } = {
       appearance: t('外观'),
@@ -169,7 +167,6 @@ export class PreferencesDialog {
       trash: t('垃圾桶'),
       shortcuts: t('快捷键'),
       contextMenu: t('右键菜单'),
-      help: t('帮助与说明'),
     };
     const title = document.createElement('h3');
     title.textContent = this.deck ? t('设置') + ' · ' + this.deck.title : t('设置');
@@ -751,8 +748,6 @@ export class PreferencesDialog {
         });
       } else if (this.tab === 'contextMenu') {
         body.append(contextMenuPreferences());
-      } else if (this.tab === 'help') {
-        body.append(renderHelp());
       }
     }
 

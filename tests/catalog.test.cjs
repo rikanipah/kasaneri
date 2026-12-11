@@ -147,3 +147,81 @@ test('Anki 搜索：rated / added / edited 与 prop:ivl / prop:lapses 走真实�
   assert.equal(ids({query:'prop:lapses>=5'}).length,0);
  }finally{db.close();}
 });
+
+test('catalog sorts stay consistent page by page and default browsing skips reading state',async()=>{
+ const db=repo();try{
+  const f1=db.create({kind:'folder',title:'甲组'}).node,f2=db.create({kind:'folder',title:'乙组'}).node;
+  const service=await StudyService.create(db);
+  const kinds=['topic','material','cloze','cloze','material','topic','cloze','material','cloze','topic','cloze','material'];
+  const cards=kinds.map((kind,i)=>create(db,service,i%3===0?f1.id:f2.id,kind,'标题'+String.fromCharCode(90-i),'内容'+i,'答案'));
+  const catalog=new CardCatalog(db);
+  assert.equal(catalog.list({limit:100}).total,cards.length);
+  for(const sort of ['created','updated','title','due','kind','folder','state','reps']){
+   for(const direction of ['asc','desc']){
+    const full=catalog.list({sort,direction,limit:100}).items.map(row=>row.id);
+    assert.equal(full.length,cards.length,`${sort} ${direction} 全量`);
+    const paged=[];let offset=0;
+    for(;;){
+     const page=catalog.list({sort,direction,limit:3,offset});
+     assert.equal(page.total,cards.length,`${sort} ${direction} total`);
+     paged.push(...page.items.map(row=>row.id));
+     if(page.items.length<3)break;
+     offset+=3;
+    }
+    assert.deepEqual(paged,full,`${sort} ${direction} 分页顺序一致`);
+   }
+  }
+  const beyond=catalog.list({offset:100});
+  assert.deepEqual(beyond.items,[]);assert.equal(beyond.total,cards.length,'越界翻页仍返回精确总数');
+  const sqls=[],original=db.query.bind(db);
+  db.query=sql=>{sqls.push(sql);return original(sql);};
+  try{catalog.list({sort:'created'});}finally{db.query=original;}
+  const pageSql=sqls.find(sql=>sql.includes('SELECT n.id AS id'));
+  assert.ok(pageSql,'首页先只取主键');
+  const plan=db.query('EXPLAIN QUERY PLAN '+pageSql).all(3,0).map(row=>String(row.detail));
+  assert.ok(!plan.some(detail=>detail.includes('reading_state')),'默认浏览首页不连接阅读状态表');
+  assert.ok(plan.some(detail=>detail.includes('nodes')),'首页直接走 nodes 索引');
+ }finally{db.close();}
+});
+
+test('catalog cursor paging matches offset paging for every index-friendly sort',async()=>{
+ const db=repo();try{
+  const folder=db.create({kind:'folder',title:'游标'}).node;
+  const service=await StudyService.create(db);
+  const kinds=['cloze','material','topic','cloze','cloze','material','cloze','topic','cloze','material'];
+  const cards=[];
+  for(let i=0;i<40;i++)cards.push(create(db,service,folder.id,kinds[i%kinds.length],'标题'+String.fromCharCode(90-(i%26))+i,'内容'+i,'答案'));
+  db.query('UPDATE review_cards SET due_at=NULL WHERE node_id IN (SELECT node_id FROM review_cards ORDER BY node_id LIMIT 3)').run();
+  db.query('UPDATE review_cards SET reps=? WHERE node_id=?').run(7,cards[3].id);
+  const catalog=new CardCatalog(db);
+  for(const sort of ['created','updated','due','reps']){
+   for(const direction of ['asc','desc']){
+    const full=catalog.list({sort,direction,limit:200}).items.map(row=>row.id);
+    assert.equal(full.length,cards.length,`${sort} ${direction} 全量`);
+    const paged=[];let cursor=null;
+    for(;;){
+     const page=catalog.list({sort,direction,limit:4,cursor});
+     paged.push(...page.items.map(row=>row.id));
+     assert.equal(page.total,cards.length,`${sort} ${direction} total`);
+     if(!page.nextCursor)break;
+     cursor=page.nextCursor;
+     assert.ok(paged.length<=cards.length+4,'游标不重复不越界');
+    }
+    assert.deepEqual(paged,full,`${sort} ${direction} 游标分页与整体顺序一致`);
+   }
+  }
+  const sqls=[],original=db.query.bind(db);
+  db.query=sql=>{sqls.push(sql);return original(sql);};
+  try{
+   const first=catalog.list({sort:'created',direction:'desc',limit:5});
+   catalog.list({sort:'created',direction:'desc',limit:5,cursor:first.nextCursor});
+  }finally{db.query=original;}
+  const seekSql=sqls.filter(sql=>sql.includes('AS sortValue')).at(-1);
+  assert.ok(seekSql,'游标页应带排序键');
+  assert.ok(!/OFFSET/.test(seekSql),'游标页不再使用 OFFSET');
+  assert.ok(seekSql.includes('n.position) <'),'倒序续读用严格小于定位');
+  const bad=catalog.list({sort:'created',direction:'desc',limit:5,cursor:{sortValue:null,id:5}});
+  assert.equal(bad.items.length,5,'非法游标形状回退为从头读取');
+  assert.deepEqual(bad.items.map(row=>row.id),catalog.list({sort:'created',direction:'desc',limit:5}).items.map(row=>row.id));
+ }finally{db.close();}
+});

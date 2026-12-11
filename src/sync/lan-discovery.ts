@@ -154,7 +154,9 @@ export function createLanDiscovery(options: {
     try {
       for (const [id, peer] of loadDiscoveryCache(readFileSync(options.cacheFile, 'utf8'), retention))
         peers.set(id, peer);
-    } catch {}
+    } catch {
+      // 局域网缓存不存在或损坏时从空表启动
+    }
   }
   const socket: Socket = createSocket({ type: 'udp4', reuseAddr: true });
   let closed = false;
@@ -175,7 +177,9 @@ export function createLanDiscovery(options: {
       const temp = options.cacheFile + '.tmp';
       writeFileSync(temp, serializeDiscoveryCache(peers), 'utf8');
       renameSync(temp, options.cacheFile);
-    } catch {}
+    } catch {
+      // 缓存写盘失败不影响实时 UDP 发现
+    }
   };
   const schedulePersist = () => {
     dirty = true;
@@ -202,7 +206,9 @@ export function createLanDiscovery(options: {
     for (const address of targets) {
       try {
         socket.send(payload, 0, payload.length, LAN_DISCOVERY_PORT, address);
-      } catch {}
+      } catch {
+        // 单网口广播失败忽略，继续尝试其他广播地址
+      }
     }
   };
 
@@ -222,7 +228,9 @@ export function createLanDiscovery(options: {
   socket.bind({ port: LAN_DISCOVERY_PORT, exclusive: false });
   try {
     socket.setBroadcast(true);
-  } catch {}
+  } catch {
+    // 部分虚拟网卡或受限环境不支持广播标志
+  }
 
   timer = setInterval(() => {
     prune();
@@ -238,7 +246,9 @@ export function createLanDiscovery(options: {
       persistNow();
       try {
         socket.close();
-      } catch {}
+      } catch {
+        // 套接字已关闭时忽略重复关闭
+      }
     },
     addressesFor: (deviceId: string) => {
       prune();

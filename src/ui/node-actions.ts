@@ -134,6 +134,8 @@ export function saveName(deps: NodeActionsDeps, node: TreeNode, title: string): 
       if (deps.browser.visible) void deps.browser.refresh();
     };
     await deps.request('rename', { id: node.id, title });
+    const updated = await deps.request<Material | null>('get', { id: node.id });
+    const resolved = updated?.title || title.trim();
     deps.recordUndo({
       run: async applied => {
         await deps.save();
@@ -142,7 +144,7 @@ export function saveName(deps: NodeActionsDeps, node: TreeNode, title: string): 
         await refreshTitle(previousTitle);
       },
     });
-    await refreshTitle(title);
+    await refreshTitle(resolved);
   });
 }
 

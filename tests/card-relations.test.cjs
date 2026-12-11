@@ -17,7 +17,7 @@ test('整库重开：记忆关系、目录与垃圾桶一起原样恢复',()=>{
     const existing=db.create({kind:'topic',parentId:otherFolder.id,title:'相关词汇'}).node;
     db.db.exec('DROP TABLE card_dependency_overrides; DROP TABLE card_relations; PRAGMA user_version=9;');
     db.close();db=new Repository(library);
-    assert.equal(db.info().schemaVersion,42);
+    assert.equal(db.info().schemaVersion,46);
     assert.equal(db.getNode(parent.id).parentId,material.id);
     const relations=new CardRelations(db);
     const {node:child}=relations.createChild(parent.id,'检测子卡');
@@ -151,7 +151,7 @@ test('schema 22：关联行加定向高亮两列，未命名主题按正文改�
     // 退回 21 版的样子：没有定向高亮两列
     db.db.exec('ALTER TABLE card_relations DROP COLUMN source_id;ALTER TABLE card_relations DROP COLUMN anchor;PRAGMA user_version=21;');
     db.close();db=new Repository(library);
-    assert.equal(db.info().schemaVersion,42);
+    assert.equal(db.info().schemaVersion,46);
     const columns=new Set(db.query('PRAGMA table_info(card_relations)').all().map(row=>row.name));
     assert.ok(columns.has('source_id')&&columns.has('anchor'));
     assert.equal(db.getNode(unnamed.id).title,'动词 活用');
@@ -248,7 +248,7 @@ test('schema 23→25：自动标题最终上限 40 字（正文改过也认、�
     db.query('UPDATE nodes SET title=? WHERE id=?').run(Array.from(long).slice(0,20).join(''),restored.id);
     db.db.exec('PRAGMA user_version=24;');
     db.close();db=new Repository(library);
-    assert.equal(db.info().schemaVersion,42);
+    assert.equal(db.info().schemaVersion,46);
     const forty=Array.from(long).slice(0,40).join('');
     assert.equal(db.getNode(auto.id).title,forty);
     assert.equal(db.getNode(manual.id).title,'我自己起的名字不动它');
@@ -483,7 +483,7 @@ test('schema 34 keeps historical undirected links and direct edges after migrati
     db.db.exec('ALTER TABLE card_relations DROP COLUMN related_role; PRAGMA user_version=34');
     db.close();
     db=new Repository(root);
-    assert.equal(db.info().schemaVersion,42);
+    assert.equal(db.info().schemaVersion,46);
     const migrated=new CardRelations(db);
     for(const [id,target,directRole] of [[a.id,b.id,'child'],[b.id,a.id,'parent']]){
       const related=migrated.tree(id,'related').rows.find(row=>row.id===target);

@@ -16,7 +16,7 @@ import {
 import { DeckProfiles, profileKey } from '../folders/decks';
 import { dayStartMs } from '../core/study-day';
 import { dailySlots, hasDailyQuota, type DailySlots, type QuotaContext } from './quota';
-import { buildQueue, type QueueContext } from './queue';
+import { buildQueue, inReviewDeck, type QueueContext } from './queue';
 import { applyFsrsGrade, type GradeContext } from './grade';
 import {
   computeCounts,
@@ -100,6 +100,8 @@ type Session = {
   postponed: number;
   dayStart: number;
 };
+
+import { appendSyncOp } from '../sync/op-stream';
 
 export class StudyService {
   private readonly sessions: Record<SessionMode, Session | null> = { cards: null, reading: null };
@@ -601,6 +603,58 @@ export class StudyService {
       throw Error(t('牌组不存在。'));
     return this.startSession(mode, folderId);
   }
+  /** 筛选牌组 / 考前突击：按标签、牌组或错题临时抽卡复习，不改动卡片原属牌组。 */
+  startFiltered(
+    filter: { tag?: string; deckId?: string | null; onlyDue?: boolean; onlyLapsed?: boolean; limit?: number } = {},
+  ): StudySnapshot {
+    const now = this.now();
+    const limit = Math.max(1, Math.min(500, Math.floor(Number(filter.limit) || 50)));
+    const conditions = ['n.deleted_at IS NULL', "n.kind='cloze'", 'r.enabled=1'];
+    const args: Array<string | number> = [];
+    if (filter.tag?.trim()) {
+      conditions.push('EXISTS (SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag=?)');
+      args.push(filter.tag.trim());
+    }
+    if (filter.deckId && isReviewDeckId(filter.deckId)) {
+      conditions.push(inReviewDeck);
+      args.push(filter.deckId);
+    }
+    if (filter.onlyDue) {
+      conditions.push('r.due_at<=?');
+      args.push(now);
+    }
+    if (filter.onlyLapsed) {
+      conditions.push('r.lapses>0');
+    }
+    const rows = this.repository
+      .query(
+        `SELECT n.id
+         FROM nodes n
+         JOIN review_cards r ON r.node_id=n.id
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY r.lapses DESC, r.due_at ASC, n.position ASC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Array<{ id: string }>;
+    const queue = rows.map(row => String(row.id));
+    const session: Session = {
+      id: randomUUID(),
+      mode: 'cards',
+      folderId: null,
+      queue: queue.slice(1),
+      current: queue[0] ?? null,
+      token: queue[0] ? randomUUID() : '',
+      completed: 0,
+      history: [],
+      submitted: new Set(),
+      shownAt: now,
+      postponed: 0,
+      dayStart: dayStartMs(now, this.settings.dayStartHour),
+    };
+    this.sessions.cards = session;
+    this.currentMode = 'cards';
+    return this.snapshotSession(session);
+  }
   private startSession(mode: SessionMode, folderId: string | null): StudySnapshot {
     const now = this.now();
     const session: Session = {
@@ -923,6 +977,7 @@ export class StudyService {
         'INSERT INTO study_operations(event_id,session_id,node_id,kind,reviewed_at,before_state,after_state) VALUES(?,?,?,?,?,?,?)',
       )
       .run(eventId, sessionId, id, kind, now, JSON.stringify(before), JSON.stringify(this.operationState(id, after)));
+    appendSyncOp(this.repository, 'study', eventId);
   }
   private buryRelated(node: Material, now: number) {
     return buryRelatedCards(this.enrollmentContext(), node, now);

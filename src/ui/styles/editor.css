@@ -7,7 +7,7 @@
 .cm-editor {--editor-selection-color:#403164;height:100%;font-size:var(--text-size);color:var(--text-normal);}
 .cm-editor.cm-focused {outline:none;}
 .cm-scroller {overflow:auto;scrollbar-gutter:stable;font-family:var(--font-text);line-height:1.5;padding:28px 32px 32px;overscroll-behavior:contain;}
-.cm-content {padding:0;}
+.cm-content {padding:0;min-width:0;max-width:100%;}
 
 .cm-editor .cm-cursor {border-left:0;}
 .cm-editor .cm-cursor::after {content:"";position:absolute;top:50%;left:0;height:var(--editor-caret-height,1em);transform:translateY(-50%);border-left:1px solid var(--text-normal);}
@@ -44,7 +44,7 @@
 .card-pane.is-answer-hidden:after {content:attr(data-answer-hint);position:absolute;inset:55px 20px 20px;display:grid;place-items:center;color:var(--text-faint);font-size:14px;pointer-events:none;}
 
 .card-label {padding:18px 32px 6px;flex:none;color:var(--text-muted);font-weight:600;font-size:13px;}
-.card-editor {flex:1;min-height:0;overflow:hidden;}
+.card-editor {flex:1;min-height:0;min-width:0;overflow:hidden;}
 .card-editor .cm-scroller {padding:28px 32px 32px;}
 
 .cm-editor .cm-scroller {cursor:default;}
@@ -118,7 +118,7 @@ body.study-cards-mode .card-editor .cm-editor.is-over-text .cm-content {cursor:t
 .reading-rich-math-block .katex-display>.katex>.katex-html {display:inline-block;position:static;}
 .reading-rich-quoted-math {border-inline-start:2px solid var(--border);padding-inline:10px;}
 .reading-rich-quoted-math .katex-display,.reading-rich-quoted-math .katex-display>.katex {text-align:center;}
-.md-syntax-marker {color:var(--text-faint);font-weight:normal;}
+.md-syntax-marker,.md-syntax-marker * {color:var(--text-faint);font-weight:normal;}
 .md-inline-code {background:var(--background-primary-alt);border-radius:3px;}
 .md-indent-guide {position:relative;}
 .md-indented-math {--md-wrap-width:calc(var(--md-indent-size) * var(--md-space-width,.28125em));}
@@ -128,7 +128,7 @@ body.study-cards-mode .card-editor .cm-editor.is-over-text .cm-content {cursor:t
   padding-inline-start:calc(var(--md-code-inset,0px) + var(--md-wrap-width));
   text-indent:calc(-1 * var(--md-wrap-width));
 }
-.cm-editor .cm-line.md-code-line.md-wrap-indent {--md-code-inset:12px;--md-space-width:.6em;}
+.cm-editor .cm-line.md-code-line.md-wrap-indent {--md-code-inset:0px;--md-space-width:.6em;}
 .md-highlight {background:color-mix(in srgb,#e9ba42 38%,transparent);}
 .md-list-bullet {position:relative;color:transparent;}
 
@@ -138,12 +138,12 @@ body.study-cards-mode .card-editor .cm-editor.is-over-text .cm-content {cursor:t
 .md-task-checkbox:enabled {cursor:pointer;}
 .md-task-checkbox:disabled {opacity:1;}
 .md-task-done {color:var(--text-muted);text-decoration:line-through;}
-.cm-editor .cm-content .cm-line.md-quote {position:relative;--md-quote-step:.85em;padding-inline-start:calc(var(--md-quote-depth) * var(--md-quote-step));}
-.cm-editor .cm-line.md-quote::after {content:'';position:absolute;inset-block:0;inset-inline-start:0;
+.cm-editor .cm-content .cm-line.md-quote {position:relative;--md-quote-step:.85em;margin-inline-start:calc(var(--md-quote-depth) * var(--md-quote-step));}
+.cm-editor .cm-line.md-quote::after {content:'';position:absolute;inset-block:0;inset-inline-start:calc(-1 * var(--md-quote-depth) * var(--md-quote-step));
   width:calc((var(--md-quote-depth) - 1) * var(--md-quote-step) + 2px);
   background:repeating-linear-gradient(to right,var(--border) 0 2px,transparent 2px var(--md-quote-step));pointer-events:none;}
-.cm-editor .cm-content .cm-line.md-quote-source {padding-inline-start:0;}
-.cm-editor .cm-line.md-quote-source::after {opacity:.45;}
+.cm-editor .cm-content .cm-line.md-quote-source {margin-inline-start:0;}
+.cm-editor .cm-line.md-quote-source::after {inset-inline-start:0;opacity:.45;}
 .md-quote-marker {display:inline-block;width:var(--md-quote-step);white-space:pre;}
 .md-callout-title {font-weight:600;}
 .md-callout-fold {margin-inline-end:.4em;color:var(--text-muted);padding:0;cursor:pointer;}
@@ -160,7 +160,7 @@ body.study-cards-mode .card-editor .cm-editor.is-over-text .cm-content {cursor:t
 #browser-filters .browser-deck>summary button {padding-left:3px;}
 
 #browser-filters .is-current {font-weight:600;}
-.reading-rich-markdown {display:block;overflow-x:auto;overflow-y:clip;}
+.reading-rich-markdown {display:block;max-width:100%;min-width:0;overflow-x:auto;overflow-y:clip;}
 .reading-rich-markdown[data-table-source] {cursor:default;user-select:none;}
 .reading-rich-markdown[data-table-source] :is(th,td) {user-select:text;}
 .reading-rich-markdown[data-table-source]:focus {outline:none;}
@@ -185,7 +185,7 @@ body.study-cards-mode .card-editor .cm-editor.is-over-text .cm-content {cursor:t
 
 .cm-editor .cm-line.md-code-line {
   position:relative;
-  padding-inline:12px;
+  border-inline:12px solid var(--background-primary-alt);
   background:var(--background-primary-alt);
   font-family:var(--font-monospace) !important;
   font-size:.875em;

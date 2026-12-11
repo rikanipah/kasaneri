@@ -1,10 +1,12 @@
 import { t } from '../core/i18n';
-import type { EditorState } from '@codemirror/state';
+import { Transaction, type EditorState } from '@codemirror/state';
 import { isolateHistory } from '@codemirror/commands';
 import { EditorView, WidgetType } from '@codemirror/view';
 import DOMPurify from 'dompurify';
 import { formatAssetEmbed, type AssetEmbed } from '../core/image-occlusion';
-import { projectedOffset, type AttachmentObject } from '../core/attachment-document';
+import { attachmentCharacter, projectedOffset, type AttachmentObject } from '../core/attachment-document';
+import type { Asset } from '../core/model';
+import { webImageUrl } from '../core/web-image';
 import { positionBox } from './image-occlusion';
 import { renderer, renderFormula } from './editor-markdown';
 import { destroyRenderedTable, editRenderedTable } from './editor-table';
@@ -13,6 +15,7 @@ import {
   attachmentField,
   discardedWidgets,
   editorMedia,
+  mapAttachments,
   setAttachmentObjects,
   startAutomaticPlayback,
 } from './editor-attachments';
@@ -159,6 +162,7 @@ export function paintMathSelection(
 }
 
 const pendingTables = new WeakMap<HTMLElement, { flush: () => void; cancel: () => void }>();
+const localizedExternalImages = new Map<string, Promise<Asset | null>>();
 
 export function flushPendingTableRows(wrapper: HTMLElement): void {
   pendingTables.get(wrapper)?.flush();
@@ -173,7 +177,7 @@ function decorateLinksIn(root: ParentNode): void {
 
 export class RichWidget extends WidgetType {
   constructor(
-    readonly type: 'math' | 'markdown' | 'media' | 'link',
+    readonly type: 'math' | 'markdown' | 'media' | 'link' | 'external-image',
     readonly value: string,
     readonly onNavigate: (id: string) => void,
     readonly autoplay = false,
@@ -393,6 +397,57 @@ export class RichWidget extends WidgetType {
         if (match) this.onNavigate(match[1]);
       };
       wrapper.append(link);
+    } else if (this.type === 'external-image') {
+      const match = /^!\[([^\]]*)\]\((?:<([^>]+)>|(.+))\)$/.exec(this.value);
+      const alt = match?.[1] ?? '';
+      const url = match?.[2] ?? match?.[3] ?? '';
+      if (!url) return wrapper;
+      wrapper.classList.add('reading-media', 'reading-image');
+      const frame = document.createElement('span');
+      frame.className = 'reading-image-frame';
+      const image = document.createElement('img');
+      image.loading = 'lazy';
+      image.decoding = 'async';
+      image.src = url;
+      image.alt = alt;
+      frame.append(image);
+      wrapper.append(frame);
+      if (!view.state.readOnly && this.editable && (webImageUrl(url) || /^data:image\//i.test(url))) {
+        let pending = localizedExternalImages.get(url);
+        if (!pending) {
+          pending = window.reading
+            .importWebImage(url)
+            .then(assets => assets[0] ?? null)
+            .catch(() => null);
+          localizedExternalImages.set(url, pending);
+        }
+        void pending.then(asset => {
+          if (!asset || discardedWidgets.has(wrapper) || !view.dom.isConnected || view.state.readOnly) return;
+          let at = -1;
+          try {
+            const approx = view.posAtDOM(wrapper);
+            const start = Math.max(0, approx - 8);
+            const end = Math.min(view.state.doc.length, approx + this.value.length + 8);
+            const idx = view.state.doc.sliceString(start, end).indexOf(this.value);
+            if (idx >= 0) at = start + idx;
+          } catch {}
+          if (at < 0) at = view.state.doc.toString().indexOf(this.value);
+          if (at < 0 || view.state.doc.sliceString(at, at + this.value.length) !== this.value) return;
+          const change = { from: at, to: at + this.value.length, insert: attachmentCharacter };
+          const changes = view.state.changes(change);
+          const mapped = mapAttachments(view.state.field(attachmentField), changes);
+          const nextObjects = [
+            ...mapped,
+            { at, embed: { assetId: asset.id, display: '', boxes: [], mask: null } },
+          ].sort((a, b) => a.at - b.at);
+          view.dispatch({
+            changes,
+            effects: setAttachmentObjects.of(nextObjects),
+            userEvent: 'input.attachment',
+            annotations: Transaction.addToHistory.of(false),
+          });
+        });
+      }
     } else {
       const object = this.attachment;
       const embed = object?.embed;
@@ -651,8 +706,8 @@ export class RichWidget extends WidgetType {
     const x = Math.max(viewport.left, Math.min(viewport.right - 1, first ? rect.left + 1 : rect.right - 1));
     return { left: x, right: x, top: rect.top, bottom: rect.bottom };
   }
-  ignoreEvent(event: Event): boolean {
-    return ['link', 'media'].includes(this.type) || this.tableFrom !== undefined;
+  ignoreEvent(_event: Event): boolean {
+    return ['link', 'media', 'external-image'].includes(this.type) || this.tableFrom !== undefined;
   }
   destroy(dom: HTMLElement): void {
     discardedWidgets.add(dom);

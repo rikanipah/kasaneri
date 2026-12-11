@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header id="topbar"><nav data-i18n-attrs="aria-label" id="breadcrumbs" aria-label="材料路径"></nav>
+<header id="topbar"><button type="button" id="library-switcher" data-i18n-attrs="title aria-label" title="切换资料库" aria-label="切换资料库" aria-haspopup="menu" aria-expanded="false" hidden></button><nav data-i18n-attrs="aria-label" id="breadcrumbs" aria-label="材料路径"></nav>
 <div id="window-buttons"><button id="toggle-outline" type="button" hidden aria-controls="editor-outline" aria-expanded="false" data-i18n-attrs="aria-label title" aria-label="大纲" title="大纲"></button><button data-i18n-attrs="aria-label" id="minimize" aria-label="最小化"></button><button data-i18n-attrs="aria-label" id="maximize" aria-label="最大化或还原"></button><button data-i18n-attrs="aria-label" id="close" aria-label="关闭"></button></div></header>
 <aside id="sidebar">
 <div id="directory-pane">
@@ -95,9 +95,9 @@
   <button data-i18n-attrs="title aria-label" data-highlight="prerequisite" title="先修高亮" aria-label="先修高亮" aria-pressed="true"></button>
   <button data-i18n-attrs="title aria-label" data-highlight="all" title="全部高亮开关" aria-label="全部高亮开关" aria-pressed="true"></button>
 </div>
-<button data-i18n id="study-edit" class="study-action" hidden>编辑</button></div>
+</div>
 <div class="study-center"><div id="study-counts"></div><div id="study-buttons"></div></div>
-<div class="study-side study-right"><button data-i18n data-i18n-attrs="title" id="card-tags" class="study-action" title="卡片标签（可检索）">卡片标签</button><button type="button" id="editor-mode" class="study-action" data-i18n data-i18n-attrs="title" title="切换 Markdown 显示模式">实时编辑</button><div id="card-tags-panel" hidden><div id="card-tags-list"></div><input data-i18n-attrs="placeholder aria-label" id="card-tags-input" placeholder="输入标签后回车" aria-label="新增卡片标签"></div><button data-i18n data-i18n-attrs="title" id="study-priority" class="study-action" title="设置当前材料的优先级（1 高 / 9 低 / 0 绝对优先）" hidden>优先级</button><button data-i18n id="study-more" class="study-action" aria-haspopup="menu" aria-expanded="false">更多⌄</button>
+<div class="study-side study-right"><button data-i18n id="study-edit" class="study-action" hidden>编辑</button><button data-i18n data-i18n-attrs="title" id="card-tags" class="study-action" title="卡片标签（可检索）">卡片标签</button><button type="button" id="editor-mode" class="study-action" data-i18n data-i18n-attrs="title" title="切换 Markdown 显示模式">实时编辑</button><div id="card-tags-panel" hidden><div id="card-tags-list"></div><input data-i18n-attrs="placeholder aria-label" id="card-tags-input" placeholder="输入标签后回车" aria-label="新增卡片标签"></div><button data-i18n data-i18n-attrs="title" id="study-priority" class="study-action" title="设置当前材料的优先级（1 高 / 9 低 / 0 绝对优先）" hidden>优先级</button><button data-i18n id="study-more" class="study-action" aria-haspopup="menu" aria-expanded="false">更多⌄</button>
 <div id="study-more-menu" role="menu" hidden><button data-i18n id="menu-editor-mode" role="menuitem" hidden>实时编辑</button><button data-i18n id="menu-priority" role="menuitem" hidden>优先级</button><button data-i18n data-i18n-attrs="title" id="study-bury" role="menuitem" title="搁置到下一个日切点，明天重新出现">搁置</button><button data-i18n data-i18n-attrs="title" id="study-pause-review" role="menuitem" hidden title="暂停复习，卡片进入待办继续读">待办暂停</button><button data-i18n data-i18n-attrs="title" id="study-pause" role="menuitem" hidden title="不确定要不要留在 IR 时先收进暂存点，可稍后在浏览卡片取消或删除">留存判定</button><button data-i18n id="study-undo" role="menuitem">撤销上次</button><button data-i18n id="study-browse" role="menuitem">浏览卡片</button></div></div>
 </div>
 </section>

@@ -9,7 +9,7 @@ test('P3 schema 39：review_cards 原生数值列由触发器实时同步、支�
   const dir = mkdtempSync(join(tmpdir(), 'kasaneri-p3-'));
   let repo = new Repository(dir);
   try {
-    assert.equal(repo.info().schemaVersion, 42);
+    assert.equal(repo.info().schemaVersion, 46);
     const study = await StudyService.create(repo);
     const folder = repo.create({ kind: 'folder', parentId: null, title: '物理' }).node;
     const card = repo.create({ kind: 'cloze', parentId: folder.id, title: '动量守恒', content: 'Q', answer: 'A' }).node;
@@ -46,7 +46,7 @@ test('P3 schema 39：review_cards 原生数值列由触发器实时同步、支�
     repo.close();
 
     repo = new Repository(dir);
-    assert.equal(repo.info().schemaVersion, 42);
+    assert.equal(repo.info().schemaVersion, 46);
     const migrated = repo.query('SELECT reps,lapses,scheduled_days,stability,difficulty,last_review_at FROM review_cards WHERE node_id=?').get(card.id);
     assert.equal(Number(migrated.reps), 7);
     assert.equal(Number(migrated.lapses), 2);

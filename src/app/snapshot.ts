@@ -9,7 +9,15 @@ import { SNAPSHOT_PREFIX } from '../core/snapshot-retention';
 import { readSnapshotSchemaVersion } from './snapshot-schema';
 
 const attachmentDirectories = ['assets', 'cache'];
-const snapshotEntries = ['library.sqlite', 'library.sqlite-wal', 'library.sqlite-shm', ...attachmentDirectories];
+const snapshotEntries = [
+  'library.sqlite',
+  'library.sqlite-wal',
+  'library.sqlite-shm',
+  'history.sqlite',
+  'history.sqlite-wal',
+  'history.sqlite-shm',
+  ...attachmentDirectories,
+];
 const stagingPrefix = '.ir-snapshot-';
 
 async function databaseHash(file: string): Promise<string> {
@@ -44,6 +52,8 @@ export async function writeSnapshot(libraryDir: string, destination: string): Pr
   try {
     await mkdir(library);
     await copyDatabase(join(libraryDir, 'library.sqlite'), database);
+    const history = join(library, 'history.sqlite');
+    if (existsSync(join(libraryDir, 'history.sqlite'))) await copyDatabase(join(libraryDir, 'history.sqlite'), history);
     for (const name of attachmentDirectories) {
       const from = join(libraryDir, name);
       if (existsSync(from)) await cp(from, join(library, name), { recursive: true });
@@ -54,6 +64,7 @@ export async function writeSnapshot(libraryDir: string, destination: string): Pr
       snapshotVersion: 1,
       schemaVersion: readSnapshotSchemaVersion(database, true),
       librarySha256: await databaseHash(database),
+      ...(existsSync(history) ? { historySha256: await databaseHash(history) } : {}),
       exportedAt: now,
     };
     await writeFile(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
@@ -79,7 +90,17 @@ export async function validateSnapshot(folder: string): Promise<string> {
   if (!existsSync(database)) throw Error(t('快照缺少资料库文件。'));
   if (manifest.librarySha256 && (await databaseHash(database)) !== manifest.librarySha256)
     throw Error(t('快照校验失败（sha256 不匹配）。'));
-  readSnapshotSchemaVersion(database, true);
+  const version = readSnapshotSchemaVersion(database, true);
+  const history = join(library, 'history.sqlite');
+  if (version >= 45) {
+    if (!existsSync(history)) throw Error(t('快照缺少历史日志库文件。'));
+    if (typeof manifest.historySha256 !== 'string' || !manifest.historySha256)
+      throw Error(t('快照缺少历史日志库校验信息。'));
+  }
+  if (manifest.historySha256) {
+    if (!existsSync(history)) throw Error(t('快照缺少历史日志库文件。'));
+    if ((await databaseHash(history)) !== manifest.historySha256) throw Error(t('快照校验失败（sha256 不匹配）。'));
+  }
   return library;
 }
 
@@ -108,10 +129,14 @@ export async function restoreSnapshot(
     const restored = new DatabaseSync(join(prepared, 'library.sqlite'));
     try {
       restored.exec('BEGIN IMMEDIATE');
-      restored
-        .prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-        .run('syncContentIndexId', JSON.stringify(randomUUID()));
+      const saveSetting = restored.prepare(
+        'INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      );
+      saveSetting.run('syncContentIndexId', JSON.stringify(randomUUID()));
+      saveSetting.run('syncOpIndexId', JSON.stringify(randomUUID()));
       restored.prepare("DELETE FROM settings WHERE key GLOB 'syncContentAck:*'").run();
+      if (restored.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_op_peer_cursor'").get())
+        restored.prepare('DELETE FROM sync_op_peer_cursor').run();
       restored.exec('COMMIT');
     } catch (error) {
       if (restored.isTransaction) restored.exec('ROLLBACK');

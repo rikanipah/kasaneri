@@ -9,6 +9,24 @@ export function titleFrom(text: string, limit = 40): string {
   return Array.from(text.replace(/\s+/gu, ' ').trim()).slice(0, limit).join('') || t('未命名');
 }
 
+/** 按 `名称` → `名称(2)` → `名称(3)` 顺延生成不重复的卡片标题。 */
+export function nextUniqueTitle(base: string, isTaken: (candidate: string) => boolean): string {
+  if (!isTaken(base)) return base;
+  let index = 2;
+  while (isTaken(`${base}(${index})`)) index += 1;
+  return `${base}(${index})`;
+}
+
+/** 在批量导入或合并时按 `名称` → `名称(2)` → `名称(3)` 分配不重复标题。 */
+export function createTitleAllocator(existing: Iterable<string>): (base: string) => string {
+  const used = new Set(existing);
+  return base => {
+    const resolved = nextUniqueTitle(base, candidate => used.has(candidate));
+    used.add(resolved);
+    return resolved;
+  };
+}
+
 export function cardParts(body: string): { content: string; answer: string } {
   const normalized = body.replace(/\r\n/g, '\n');
   if (normalized.startsWith(CARD_START)) {

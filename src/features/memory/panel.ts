@@ -2,6 +2,7 @@
 import { t } from '../../core/i18n';
 import {
   bindTreeFilters,
+  renderTitleWithMath,
   sortTreeRows,
   TreeSelection,
   updateTreeFilters,
@@ -568,7 +569,7 @@ export class CardRelationsPanel {
     if (relationship) label.title = item.title + ' · ' + relationship;
     const text = document.createElement('span');
     text.className = 'tree-name';
-    text.textContent = item.title;
+    renderTitleWithMath(text, item.title);
     label.append(badge);
     if (item.prerequisiteMastered !== undefined) {
       const status = document.createElement('span');

@@ -358,7 +358,7 @@ test('schema 3 upgrade adds deck settings without changing saved bodies, setting
   const names=['nodes','settings','assets','creation_undo','review_cards','review_log','reading_state','reading_log','study_operations'];
   const snapshot=Object.fromEntries(names.map(name=>[name,db.query('SELECT * FROM '+name+' ORDER BY rowid').all()]));
   db.db.exec('DROP TABLE card_dependency_overrides;DROP TABLE card_relations;DROP TABLE deck_settings;DROP TABLE IF EXISTS trash;DROP TRIGGER folder_parent_insert;DROP TRIGGER folder_parent_update;DROP INDEX folders_parent;ALTER TABLE reading_state DROP COLUMN reading_position;ALTER TABLE reading_state DROP COLUMN postponed_at;PRAGMA user_version=3');
-  const path=db.dataDir;db.close();reopened=new Repository(path);assert.equal(reopened.info().schemaVersion,42);
+  const path=db.dataDir;db.close();reopened=new Repository(path);assert.equal(reopened.info().schemaVersion,46);
   for(const name of names)assert.deepEqual(reopened.query('SELECT * FROM '+name+' ORDER BY rowid').all(),snapshot[name],name);
   assert.equal(reopened.query('PRAGMA integrity_check').get().integrity_check,'ok');assert.deepEqual(reopened.query('PRAGMA foreign_key_check').all(),[]);
  }finally{try{db.close();}catch{}reopened?.close();}
@@ -391,5 +391,48 @@ test('review and reading availability each use their own scoped override and exc
   }
   assert.equal(service.start(null,'cards').item,null);
   assert.equal(service.start(null,'reading').item,null);
+ }finally{db.close();}
+});
+
+test('folder-local projection matches full-tree filtering across folders, paging and truncation',()=>{
+ const db=repository();try{
+  const a=create(db,'folder',null,'A'),b=create(db,'folder',null,'B'),sub=create(db,'folder',a.id,'sub');
+  const tA=create(db,'topic',a.id,'tA'),mA=create(db,'material',tA.id,'mA'),cA=create(db,'cloze',mA.id,'cA'),soloA=create(db,'cloze',a.id,'soloA');
+  const mSub=create(db,'material',sub.id,'mSub'),cSub=create(db,'cloze',mSub.id,'cSub');
+  const tB=create(db,'topic',b.id,'tB'),cB=create(db,'cloze',tB.id,'cB');
+  const projection=new DirectoryProjection(db),ids=(parentId,types,extra={})=>projection.children({parentId,types,...extra}).items.map(node=>node.id);
+  assert.deepEqual(ids(null,['cloze']),[a.id,b.id]);
+  assert.deepEqual(ids(a.id,['cloze']),[sub.id,cA.id,soloA.id]);
+  assert.deepEqual(ids(sub.id,['cloze']),[cSub.id]);
+  assert.deepEqual(ids(cA.id,['cloze']),[]);
+  assert.deepEqual(ids(null,[]),[a.id,b.id]);
+  assert.deepEqual(ids(a.id,[]),[sub.id]);
+  assert.deepEqual(ids(a.id,['material']),[sub.id,mA.id]);
+  assert.deepEqual(ids(a.id,['topic','material']),[sub.id,tA.id]);
+  const folder=(parentId,types)=>projection.children({parentId,types}).items;
+  const clozeRows=folder(a.id,['cloze']);
+  assert.deepEqual(clozeRows.map(node=>node.hasChildren),[true,false,false]);
+  assert.equal(folder(a.id,[])[0].hasChildren,false,'空筛选只看子文件夹，不带出卡片子项');
+  assert.deepEqual(folder(a.id,['material']).map(node=>node.hasChildren),[true,false],'子文件夹按可见卡种探测 hasChildren');
+  assert.deepEqual(projection.path(cA.id,['cloze']).map(node=>node.id),[a.id,cA.id]);
+  assert.deepEqual(projection.path(cSub.id,['cloze']).map(node=>node.id),[a.id,sub.id,cSub.id]);
+  assert.deepEqual(projection.path(cB.id,['topic','material']).map(node=>node.id),[b.id]);
+  const paged=[];let cursor=null;
+  do{const page=projection.children({parentId:a.id,types:['cloze'],limit:1,cursor});assert.ok(page.items.length<=1);paged.push(...page.items.map(node=>node.id));cursor=page.cursor;}while(cursor);
+  assert.deepEqual(paged,[sub.id,cA.id,soloA.id],'游标分页与整页顺序一致');
+  const capped=new Map(projection.branches(['cloze'],5).map(branch=>[branch.parentId,branch.items]));
+  assert.equal([...capped.values()].flat().length,5,'分支总量被上限截断');
+  assert.deepEqual(capped.get(null).map(node=>node.id),[a.id,b.id]);
+  assert.deepEqual(capped.get(a.id).map(node=>node.id),[sub.id,cA.id,soloA.id]);
+  const late=create(db,'cloze',a.id,'late');
+  assert.deepEqual(ids(a.id,['cloze']),[sub.id,cA.id,soloA.id],'未失效前继续用缓存投影');
+  projection.invalidate();
+  assert.deepEqual(ids(a.id,['cloze']),[sub.id,cA.id,soloA.id,late.id],'失效后立刻反映新增卡片');
+  assert.deepEqual(projection.branches(['cloze']).find(branch=>branch.parentId===b.id).items.map(node=>node.id),[cB.id]);
+  assert.deepEqual(ids(b.id,['cloze']),[cB.id]);
+  assert.deepEqual(ids(tA.id,['cloze']),[]);
+  assert.deepEqual(ids(mA.id,['cloze']),[],'隐藏父级下的检测卡直接落到文件夹，不挂在隐藏节点下');
+  assert.deepEqual(ids(mA.id,['material','cloze']),[cA.id]);
+  assert.ok(mSub.id);
  }finally{db.close();}
 });

@@ -142,8 +142,13 @@ export function htmlToMarkdown(html: string, registerMedia: (name: string) => st
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/\[sound:([^\]]+)\]/gi, (_, name: string) => registerMedia(name.trim()))
     .replace(/<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>/gi, (_, a, b, c) => {
-      const src = (a || b || c || '').trim();
-      if (!src || /^(https?:|data:)/i.test(src)) return src ? `![](${src})` : '';
+      let src = (a || b || c || '').trim();
+      if (!src) return '';
+      if (src.startsWith('//')) src = 'https:' + src;
+      if (/^(https?:|data:)/i.test(src)) {
+        const safe = src.startsWith('data:') ? src : src.replace(/\(/g, '%28').replace(/\)/g, '%29');
+        return `![](${safe})`;
+      }
       return registerMedia(src);
     })
     .replace(/\\\(([\s\S]*?)\\\)/g, (_, inner: string) => `$${inner.trim()}$`)

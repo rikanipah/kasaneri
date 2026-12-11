@@ -3,6 +3,7 @@ import type { Material } from '../core/model';
 import { t } from '../core/i18n';
 import { readSchedule, recordTagChange } from '../sync/study-changes';
 import { pushSchedule, type PushContext } from './push';
+import { appendSyncOp } from '../sync/op-stream';
 
 type Row = Record<string, unknown>;
 export type ReadingAction = 'read' | 'later' | 'soon' | 'dismiss';
@@ -34,6 +35,7 @@ export function applyReadingAction(context: PushContext, input: ReadingActionInp
   repository
     .query('INSERT INTO reading_log(event_id,node_id,reviewed_at,action,before_state,after_state) VALUES(?,?,?,?,?,?)')
     .run(eventId, node.id, now, action, JSON.stringify(before), JSON.stringify(after));
+  appendSyncOp(repository, 'reading', eventId);
   const tagsBefore = readSchedule(repository, node.id)!;
   repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='buried'").run(node.id);
 

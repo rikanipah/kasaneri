@@ -71,15 +71,21 @@ export class ContentAssets {
   private writeMeta(id: string, meta: PartialMeta): void {
     try {
       writeFileSync(this.metaPath(id), JSON.stringify(meta), 'utf8');
-    } catch {}
+    } catch {
+      // 续传元信息写入失败时下次从头重传即可
+    }
   }
   private clearPartial(id: string): void {
     try {
       rmSync(this.partialPath(id), { force: true });
-    } catch {}
+    } catch {
+      // 临时分片文件可能已不存在
+    }
     try {
       rmSync(this.metaPath(id), { force: true });
-    } catch {}
+    } catch {
+      // 续传元信息文件可能已不存在
+    }
   }
 
   resume(id: string): { offset: number; size: number } | null {
@@ -229,7 +235,9 @@ export class ContentAssets {
     renameSync(path, join(this.directory, relativePath));
     try {
       rmSync(this.metaPath(id), { force: true });
-    } catch {}
+    } catch {
+      // 落盘后清理可选元信息文件，忽略不存在错误
+    }
     this.repository
       .query(`INSERT INTO assets(id,filename,mime,size,relative_path) VALUES(?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET mime=excluded.mime,size=excluded.size,relative_path=excluded.relative_path`)
