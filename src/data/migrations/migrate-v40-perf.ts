@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { inHistory } from './schema-location';
 import type { Repository } from '../database';
-import { extractNodeAssetIds } from '../repositories/asset-repo';
+import { extractNodeAssetIds } from '../repositories';
 
 const REVIEW_LOG_METRIC_ASSIGN = `
   before_stage=COALESCE(

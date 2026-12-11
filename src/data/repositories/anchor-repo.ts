@@ -1,3 +1,4 @@
+/** 读写正文高亮锚点、区间更新及定向高亮转换。 */
 import { t } from '../../core/i18n';
 import {
   anchorRanges,
@@ -24,7 +25,7 @@ import type {
   Material,
   SaveInput,
 } from '../../core/model';
-import { recordPrerequisiteRelation, recordRelatedRelation, saveRelatedHighlight } from '../../sync/memory-ops';
+import { recordPrerequisiteRelation, recordRelatedRelation, saveRelatedHighlight } from '../../sync/op-reducers';
 import type { SqlCore } from '../connection';
 
 /**

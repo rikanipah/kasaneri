@@ -1,7 +1,7 @@
 /** 协调同步冲突弹窗、裁决和历史读取。 */
 import { getLocale, t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
-import { preferenceHint } from '../../ui/preference-kit';
+import { preferenceHint } from '../../ui/preferences';
 import type { SyncConflictHistory, SyncConflictItem, SyncPendingItem, SyncStructureConflict } from '../../core/model';
 
 export type ConflictManagerDeps = {

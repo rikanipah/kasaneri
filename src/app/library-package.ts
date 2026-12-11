@@ -1,13 +1,12 @@
 /** 资料库单文件包（.kasaneri）打包、解包、导出与导入为独立新库。 */
-import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { t } from '../core/i18n';
 import type { LibraryEntry, LibraryRegistry } from '../core/model';
+import { rotatePackageSyncOpIndex } from '../data/snapshot-io';
 import { createLibraryEntry, resolveLibraryPaths } from './libraries';
 import { validateSnapshot, writeSnapshot } from './snapshot';
 
@@ -252,15 +251,7 @@ export async function importLibraryAsNew(
       await cp(assetsSrc, join(libraryDir, 'assets'), { recursive: true });
     }
     // 为导入的新库轮换同步操作流标识，避免与来源库共享同一序号空间
-    const db = new DatabaseSync(join(libraryDir, 'library.sqlite'));
-    try {
-      db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('syncOpIndexId',?)").run(
-        JSON.stringify(createHash('sha256').update(randomUUID()).digest('hex').slice(0, 16)),
-      );
-    } catch {
-    } finally {
-      db.close();
-    }
+    rotatePackageSyncOpIndex(join(libraryDir, 'library.sqlite'));
     return { registry, created };
   } finally {
     await extracted.cleanup();

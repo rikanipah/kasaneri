@@ -125,29 +125,31 @@ function assertAllDbInvariants(repo) {
 }
 
 test('BF-1: concurrent Worker + multi-Repository open never throws database is locked', async () => {
-  await withTempDirAsync('concurrent-open', async root => {
-    const libraryDir = join(root, 'library');
-    const trashDir = join(root, 'trash');
-    // Simultaneously spin up a Worker AND multiple Repository instances on a cold libraryDir
-    const worker = new Worker(resolve('dist/worker.cjs'), {
-      workerData: { libraryDir, trashDir, locale: 'zh-CN', contentSync: true },
+  // 冷启动建库是竞态窗口，单轮偶然性太大，连续三轮才能稳定暴露回归
+  for (let round = 0; round < 3; round++)
+    await withTempDirAsync('concurrent-open', async root => {
+      const libraryDir = join(root, 'library');
+      const trashDir = join(root, 'trash');
+      // Simultaneously spin up a Worker AND multiple Repository instances on a cold libraryDir
+      const worker = new Worker(resolve('dist/worker.cjs'), {
+        workerData: { libraryDir, trashDir, locale: 'zh-CN', contentSync: true },
+      });
+      const client = new DatabaseClient(worker, () => {});
+      const repos = [];
+      try {
+        for (let i = 0; i < 4; i++) repos.push(new Repository(libraryDir, trashDir));
+        await client.ready;
+        const results = await Promise.all([
+          client.request('info'),
+          client.request('folders'),
+          Promise.resolve(repos[0].info()),
+        ]);
+        assert.ok(results[0].schemaVersion >= 39);
+      } finally {
+        for (const r of repos) r.close();
+        await client.close();
+      }
     });
-    const client = new DatabaseClient(worker, () => {});
-    const repos = [];
-    try {
-      for (let i = 0; i < 4; i++) repos.push(new Repository(libraryDir, trashDir));
-      await client.ready;
-      const results = await Promise.all([
-        client.request('info'),
-        client.request('folders'),
-        Promise.resolve(repos[0].info()),
-      ]);
-      assert.ok(results[0].schemaVersion >= 39);
-    } finally {
-      for (const r of repos) r.close();
-      await client.close();
-    }
-  });
 });
 
 test('BF-2: catalog added:N / edited:N date filters and adversarial FTS5/SQL search inputs', async () => {

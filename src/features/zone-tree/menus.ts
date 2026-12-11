@@ -1,3 +1,4 @@
+/** 渲染复习区与体系区树节点的右键菜单。 */
 import { t } from '../../core/i18n';
 
 export type ZoneMenuItem = [string, () => void, boolean?] | [string, Array<[string, () => void, boolean?]>];

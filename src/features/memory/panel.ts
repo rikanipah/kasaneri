@@ -8,7 +8,7 @@ import {
   updateTreeFilters,
   updateTreeToggle,
   type TreeType,
-} from '../../ui/tree-controls';
+} from '../../ui/trees';
 import type { MemoryBranch, MemoryTreeRowItem, MemoryTreeSnapshot, RelationRole } from '../../core/model';
 
 interface Actions {

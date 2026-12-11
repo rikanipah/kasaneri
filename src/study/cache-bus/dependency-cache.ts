@@ -1,0 +1,72 @@
+/** 先修依赖与阻塞集合缓存，订阅总线事件自动失效。 */
+import type { PrerequisiteChange, PrerequisiteState } from '../../core/model';
+import type { Repository } from '../../data/database';
+import { CardDependencies } from '../prerequisites';
+import type { DeckSchedulerPool } from '../deck-scheduler';
+import type { StudyStore } from '../store';
+import type { StudyInvalidationBus } from './invalidation-bus';
+
+export class DependencyCache {
+  private readonly dependencies: CardDependencies;
+  private cache: { ids: Set<string>; json: string } | null = null;
+
+  constructor(
+    repository: Repository,
+    store: StudyStore,
+    pool: DeckSchedulerPool,
+    private readonly bus: StudyInvalidationBus,
+  ) {
+    this.dependencies = new CardDependencies(repository, (id, location) => {
+      const row = location ?? store.queryCardLocation(id);
+      const settings = pool.getSettings();
+      const review = pool.resolveDeck(row?.reviewDeckId ? String(row.reviewDeckId) : null);
+      const reading = pool.resolveDeck(row?.folderId ? String(row.folderId) : null);
+      return {
+        reviewDays: review.prerequisiteReviewDays,
+        readingDays: reading.prerequisiteReadingDays,
+        dayStartHour: settings.dayStartHour,
+      };
+    });
+    this.bus.subscribe(['dependencies', 'schedule', 'hierarchy', 'settings'], () => {
+      this.cache = null;
+    });
+  }
+
+  invalidate(): void {
+    this.cache = null;
+  }
+
+  blocked(): { ids: Set<string>; json: string } {
+    if (!this.cache) {
+      const ids = this.dependencies.blocked();
+      this.cache = { ids, json: JSON.stringify([...ids]) };
+    }
+    return this.cache;
+  }
+
+  blockedIds(): Set<string> {
+    return this.blocked().ids;
+  }
+
+  blockedJson(): string {
+    return this.blocked().json;
+  }
+
+  rawPrerequisites(id: string) {
+    return this.dependencies.prerequisites(id);
+  }
+
+  prerequisites(id: string): PrerequisiteState {
+    const blocked = this.blockedIds();
+    return {
+      blocked: blocked.has(id),
+      cards: this.dependencies.list(id).map(card => ({ ...card, blocked: blocked.has(card.id) })),
+    };
+  }
+
+  setPrerequisite(change: PrerequisiteChange): PrerequisiteState {
+    this.dependencies.setOverride(change.id, change.prerequisiteId, change.mode, change.expected);
+    this.bus.emit('dependencies');
+    return this.prerequisites(change.id);
+  }
+}

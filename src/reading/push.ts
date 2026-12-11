@@ -1,14 +1,27 @@
 /** 解析继承优先级，计算阅读增长间隔及下次到期。 */
-import type { Repository } from '../data/database';
+import type { DomainRepository } from '../data/database';
 import type { StudySettings } from '../core/settings';
 import { offsetStudyDayStart } from '../core/study-day';
 import { resolveInheritedPushQueuePriority } from '../vendor/foliole/unifiedPushQueueRules';
+import type { readSchedule } from '../sync/op-reducers';
 
 type Row = Record<string, unknown>;
 
+export interface PushSyncPort {
+  appendReadingOp: (eventId: string) => void;
+  readSchedule: (id: string) => ReturnType<typeof readSchedule>;
+  recordTagChange: (
+    id: string,
+    at: number,
+    before: NonNullable<ReturnType<typeof readSchedule>>,
+    after: NonNullable<ReturnType<typeof readSchedule>>,
+  ) => void;
+}
+
 export interface PushContext {
-  repository: Repository;
+  repository: DomainRepository;
   settings: StudySettings;
+  sync?: PushSyncPort;
 }
 
 export const GROWTH_MIN = 1.1;

@@ -4,8 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { backup, DatabaseSync } from 'node:sqlite';
 import { SNAPSHOT_PREFIX } from '../core/snapshot-retention';
+import { copySnapshotDatabase, resetRestoredSyncCursors } from '../data/snapshot-io';
 import { readSnapshotSchemaVersion } from './snapshot-schema';
 
 const attachmentDirectories = ['assets', 'cache'];
@@ -26,23 +26,6 @@ async function databaseHash(file: string): Promise<string> {
   return hash.digest('hex');
 }
 
-async function copyDatabase(source: string, target: string): Promise<void> {
-  const live = new DatabaseSync(source, { readOnly: true, timeout: 5000 });
-  try {
-    live.exec('BEGIN');
-    live.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
-    await backup(live, target);
-  } finally {
-    live.close();
-  }
-  const copy = new DatabaseSync(target);
-  try {
-    copy.exec('PRAGMA journal_mode=DELETE');
-  } finally {
-    copy.close();
-  }
-}
-
 export async function writeSnapshot(libraryDir: string, destination: string): Promise<string> {
   const parent = resolve(destination);
   await mkdir(parent, { recursive: true });
@@ -51,9 +34,10 @@ export async function writeSnapshot(libraryDir: string, destination: string): Pr
     database = join(library, 'library.sqlite');
   try {
     await mkdir(library);
-    await copyDatabase(join(libraryDir, 'library.sqlite'), database);
+    await copySnapshotDatabase(join(libraryDir, 'library.sqlite'), database);
     const history = join(library, 'history.sqlite');
-    if (existsSync(join(libraryDir, 'history.sqlite'))) await copyDatabase(join(libraryDir, 'history.sqlite'), history);
+    if (existsSync(join(libraryDir, 'history.sqlite')))
+      await copySnapshotDatabase(join(libraryDir, 'history.sqlite'), history);
     for (const name of attachmentDirectories) {
       const from = join(libraryDir, name);
       if (existsSync(from)) await cp(from, join(library, name), { recursive: true });
@@ -125,25 +109,7 @@ export async function restoreSnapshot(
       if (existsSync(from)) await cp(from, join(prepared, entry), { recursive: true });
     }
     await validateSnapshot(stage);
-
-    const restored = new DatabaseSync(join(prepared, 'library.sqlite'));
-    try {
-      restored.exec('BEGIN IMMEDIATE');
-      const saveSetting = restored.prepare(
-        'INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-      );
-      saveSetting.run('syncContentIndexId', JSON.stringify(randomUUID()));
-      saveSetting.run('syncOpIndexId', JSON.stringify(randomUUID()));
-      restored.prepare("DELETE FROM settings WHERE key GLOB 'syncContentAck:*'").run();
-      if (restored.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_op_peer_cursor'").get())
-        restored.prepare('DELETE FROM sync_op_peer_cursor').run();
-      restored.exec('COMMIT');
-    } catch (error) {
-      if (restored.isTransaction) restored.exec('ROLLBACK');
-      throw error;
-    } finally {
-      restored.close();
-    }
+    resetRestoredSyncCursors(join(prepared, 'library.sqlite'));
     await closeLibrary();
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const previous = join(parent, `import-backup-${stamp}-${randomUUID().slice(0, 8)}`);

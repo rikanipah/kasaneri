@@ -1,0 +1,9 @@
+/** 同步鉴权、局域网发现、节点管理与 HTTP 传输子包。 */
+export * from './request-auth';
+export * from './lan-discovery';
+export * from './peers';
+export * from './server';
+export * from './address-race';
+export * from './error-message';
+export * from './failure-kind';
+export * from './content-transport';

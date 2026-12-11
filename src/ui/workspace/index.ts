@@ -1,0 +1,25 @@
+/** 主工作区、复习会话、编辑器挂载、节点操作与窗口事件统一出口。 */
+export * from './app-browser';
+export * from './anchor-actions';
+export * from './app-boot';
+export * from './app-editor-mount';
+export * from './app-panels';
+export * from './app-relations';
+export * from './app-shortcuts';
+export * from './app-undo';
+export * from './card-creation';
+export * from './card-menus';
+export * from './card-tags';
+export * from './card-window';
+export * from './localize-markup';
+export * from './navigation';
+export * from './node-actions';
+export * from './node-operations';
+export * from './scrollbar-sizing';
+export * from './session';
+export * from './terminal';
+export * from './window-events';
+export * from './workspace-chrome';
+export * from './workspace-editor';
+export * from './workspace-view';
+export { bootRendererApp } from './boot';

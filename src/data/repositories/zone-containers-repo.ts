@@ -13,7 +13,7 @@ import {
   type ZoneKind,
 } from '../../core/model';
 import type { SqlCore } from '../connection';
-import { recordMemoryEvent } from '../../sync/memory-ops';
+import { recordMemoryEvent } from '../../sync/op-reducers';
 
 const review = {
   containers: 'review_decks',

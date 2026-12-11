@@ -1,6 +1,6 @@
 /** 高风险复习动作的请求与返回契约，直接关联服务签名。 */
 import type { ReviewSettings, Shortcuts, StudySettings } from '../core/settings';
-import type { optimizeParameters } from './optimizer';
+import type { optimizeParameters } from './analytics';
 import type { StudyService } from './study';
 
 type EnableArgs = Parameters<StudyService['setEnabled']>;

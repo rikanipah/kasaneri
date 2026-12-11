@@ -9,6 +9,23 @@ import { join } from 'node:path';
  */
 const MAX_CACHED_STATEMENTS = 128;
 
+/** SQLite 主错误码：数据库被占用、表被锁定、连接被降级为只读。 */
+const TRANSIENT_ERROR_CODES = new Set([5, 6, 8]);
+
+/**
+ * 冷启动时多个连接同时初始化同一资料库，WAL 的 -shm/-wal 会被反复重建，
+ * 后到的连接会被判定为只读。这类失败对同一连接不可恢复，必须重开连接再试。
+ */
+export function isTransientOpenError(error: unknown): boolean {
+  const code = (error as { errcode?: unknown } | null)?.errcode;
+  return typeof code === 'number' && TRANSIENT_ERROR_CODES.has(code);
+}
+
+/** 建库重试之间的同步等待，装配期没有异步上下文可用。 */
+export function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 export class SqlCore {
   readonly db: DatabaseSync;
   private statements = new Map<string, StatementSync>();

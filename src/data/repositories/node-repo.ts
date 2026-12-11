@@ -1,6 +1,8 @@
+/** 读写目录树节点与卡片内容、指纹投影及父子结构变更。 */
 import { t } from '../../core/i18n';
 import { createHash, randomBytes } from 'node:crypto';
 import { nextUniqueTitle, titleFrom } from '../../core/card';
+import { parseCardSearch, prefixClauses } from '../../core/search-filter';
 
 import { studyReady } from '../../core/image-occlusion';
 import { highlightOfKind, makeAnchor } from '../../content/anchors';
@@ -8,8 +10,8 @@ import type { AttachmentDocument, CardDocuments } from '../../core/attachment-do
 import { projectStoredDocuments, readDocuments, storeDocuments, type StoredDocuments } from '../../content/document';
 import { AnchorRepository } from './anchor-repo';
 import { syncNodeAssets } from './asset-repo';
-import { ftsIndexSync } from '../fts-sync';
-import { latestZoneMembership } from '../../sync/memory-ops';
+import { flushFtsDirty, ftsIndexSync } from '../fts-sync';
+import { latestZoneMembership, recordMemoryEvent } from '../../sync/op-reducers';
 import type {
   Anchor,
   ChildrenPage,
@@ -596,5 +598,159 @@ export class NodeRepository {
       .query(`WITH RECURSIVE branch(id) AS(SELECT ? UNION ALL SELECT n.id FROM nodes n JOIN branch b ON n.parent_id=b.id)
       UPDATE nodes SET folder_id=? WHERE id IN(SELECT id FROM branch)`)
       .run(id, folderId);
+  }
+
+  undoCreation(id: string): { parentId: string | null; removedFromId: string | null; anchor: Anchor | null } {
+    return this.sql.transaction(() => {
+      const node = this.getNode(id);
+      const operation = this.sql.query('SELECT * FROM creation_undo WHERE node_id=? AND undone_at IS NULL').get(id);
+      if (!node || !operation) throw Error(t('这张卡片的创建操作已撤销。'));
+      if (
+        this.sql.query('SELECT 1 FROM review_log WHERE node_id=? AND undone_at IS NULL LIMIT 1').get(id) ||
+        this.sql.query('SELECT 1 FROM reading_log WHERE node_id=? AND undone_at IS NULL LIMIT 1').get(id)
+      )
+        throw Error(t('卡片已有复习记录，请使用删除卡片。'));
+      if (fingerprint(node.content, node.answer) !== operation.fingerprint) throw Error(t('请先撤销正文编辑。'));
+      if (node.hasChildren) throw Error(t('卡片已有下级，请先处理下级卡片。'));
+      const now = new Date().toISOString();
+      for (const rel of this.sql
+        .query('SELECT parent_id,child_id,kind FROM card_relations WHERE parent_id=? OR child_id=?')
+        .all(id, id) as Array<{ parent_id: string; child_id: string; kind: string }>) {
+        this.sql
+          .query('DELETE FROM card_relations WHERE parent_id=? AND child_id=? AND kind=?')
+          .run(rel.parent_id, rel.child_id, rel.kind);
+        recordMemoryEvent(this.sql, {
+          scope: 'relation',
+          a: rel.parent_id,
+          b: rel.child_id,
+          state: 'off',
+          payload: { kind: rel.kind },
+        });
+      }
+      for (const dep of this.sql
+        .query(
+          'SELECT prerequisite_id,dependent_id FROM card_dependency_overrides WHERE prerequisite_id=? OR dependent_id=?',
+        )
+        .all(id, id) as Array<{ prerequisite_id: string; dependent_id: string }>) {
+        this.sql
+          .query('DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=?')
+          .run(dep.prerequisite_id, dep.dependent_id);
+        recordMemoryEvent(this.sql, {
+          scope: 'prerequisite',
+          a: dep.dependent_id,
+          b: dep.prerequisite_id,
+          state: 'off',
+          payload: {},
+        });
+      }
+      this.sql.query('DELETE FROM system_cards WHERE node_id=?').run(id);
+      this.sql.query('UPDATE nodes SET deleted_at=? WHERE id=?').run(now, id);
+      this.sql.query('UPDATE creation_undo SET undone_at=? WHERE node_id=?').run(now, id);
+      this.sql.query('UPDATE review_cards SET enabled=0 WHERE node_id=?').run(id);
+      this.sql.query('UPDATE reading_state SET enabled=0 WHERE node_id=?').run(id);
+      return {
+        parentId: operation.parent_id === null ? null : String(operation.parent_id),
+        removedFromId: node.parentId,
+        anchor: operation.anchor ? JSON.parse(String(operation.anchor)) : null,
+      };
+    });
+  }
+
+  search(query: string, kind?: 'cloze' | 'material'): TreeNode[] {
+    const parsed = parseCardSearch(query.replaceAll('\0', ''));
+    if (kind) parsed.kinds = [kind];
+    const keyword = parsed.text.toLowerCase();
+    const limit = 40;
+    const { clauses, args: filterArgs } = prefixClauses(parsed, 'n');
+    if (!keyword && !clauses.length) return [];
+    const toNodes = (rows: Array<{ [key: string]: unknown }>) =>
+      rows.map(row => ({ ...row, hasChildren: Boolean(row.hasChildren) })) as unknown as TreeNode[];
+    const filter = clauses.map(clause => ' AND ' + clause).join('');
+
+    if (!keyword)
+      return toNodes(
+        this.sql
+          .query(`SELECT ${treeMetadataColumns} FROM nodes n
+      WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
+      ORDER BY n.position,n.id LIMIT ?`)
+          .all(...filterArgs, limit) as Array<{ [key: string]: unknown }>,
+      );
+    flushFtsDirty(this.sql);
+    const terms = keyword.split(/\s+/u).filter(Boolean);
+    const termsJson = JSON.stringify(terms);
+    const rows = this.sql
+      .query(`SELECT ${treeMetadataColumns} FROM nodes n
+      WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
+        AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(n.title),value)=0)
+      ORDER BY (lower(n.title)=?) DESC,(instr(lower(n.title),?)=1) DESC,n.position,n.id LIMIT ?`)
+      .all(...filterArgs, termsJson, keyword, keyword, limit) as Array<{ [key: string]: unknown }>;
+    if (terms.length && rows.length < limit) {
+      const longTerms: string[] = [];
+      const shortTerms: string[] = [];
+      for (const term of terms) {
+        if (Array.from(term).length >= 3) longTerms.push(term);
+        else shortTerms.push(term);
+      }
+      const seenJson = JSON.stringify(rows.map(row => row.id));
+      const shortExact = shortTerms.length
+        ? `AND NOT EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(n.title),value)=0 AND instr(lower(n.content),value)=0 AND instr(lower(n.answer),value)=0)`
+        : '';
+      if (longTerms.length) {
+        const expression =
+          '{title content answer} : (' +
+          longTerms.map(term => '"' + term.replaceAll('"', '""') + '"').join(' AND ') +
+          ')';
+        const args: Array<string | number | null> = [expression, ...filterArgs];
+        if (shortTerms.length) args.push(JSON.stringify(shortTerms));
+        args.push(seenJson, limit - rows.length);
+        rows.push(
+          ...(this.sql
+            .query(`SELECT ${treeMetadataColumns} FROM nodes_substrings f JOIN nodes n ON n.rowid=f.rowid
+          WHERE nodes_substrings MATCH ? AND n.deleted_at IS NULL AND n.kind<>'folder'${filter}
+            ${shortExact}
+            AND n.id NOT IN(SELECT value FROM json_each(?)) ORDER BY n.position,n.id LIMIT ?`)
+            .all(...args) as Array<{ [key: string]: unknown }>),
+        );
+      } else {
+        rows.push(
+          ...(this.sql
+            .query(`SELECT ${treeMetadataColumns} FROM nodes n
+          WHERE n.deleted_at IS NULL AND n.kind<>'folder'${filter}
+            ${shortExact}
+            AND n.id NOT IN(SELECT value FROM json_each(?)) ORDER BY n.position,n.id LIMIT ?`)
+            .all(...filterArgs, JSON.stringify(shortTerms), seenJson, limit - rows.length) as Array<{
+            [key: string]: unknown;
+          }>),
+        );
+      }
+    }
+    return toNodes(rows);
+  }
+
+  folders(): Array<{ id: string; title: string; parentId: string | null }> {
+    return this.sql
+      .query(
+        "SELECT id,title,parent_id AS parentId FROM nodes WHERE kind='folder' AND deleted_at IS NULL ORDER BY position,id",
+      )
+      .all() as Array<{ id: string; title: string; parentId: string | null }>;
+  }
+
+  info(): { count: number; import: unknown; schemaVersion: number } {
+    return {
+      count: Number(this.sql.query('SELECT count(*) AS n FROM nodes WHERE deleted_at IS NULL').get()!.n),
+      import: this.sql.getSetting('importComplete'),
+      schemaVersion: Number(this.sql.query('PRAGMA user_version').get()!.user_version),
+    };
+  }
+
+  hasUnindexedFts(): boolean {
+    return Boolean(this.sql.query('SELECT 1 FROM fts_unindexed LIMIT 1').get());
+  }
+
+  cardTags(nodeId: string): string[] {
+    return this.sql
+      .query('SELECT tag FROM node_tags WHERE node_id=? ORDER BY tag')
+      .all(nodeId)
+      .map(row => String(row.tag));
   }
 }

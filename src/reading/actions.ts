@@ -1,9 +1,7 @@
 /** 提交阅读动作的状态、阅读日志和标签变化。 */
 import type { Material } from '../core/model';
 import { t } from '../core/i18n';
-import { readSchedule, recordTagChange } from '../sync/study-changes';
 import { pushSchedule, type PushContext } from './push';
-import { appendSyncOp } from '../sync/op-stream';
 
 type Row = Record<string, unknown>;
 export type ReadingAction = 'read' | 'later' | 'soon' | 'dismiss';
@@ -26,30 +24,31 @@ export function applyReadingAction(context: PushContext, input: ReadingActionInp
     action === 'dismiss'
       ? { dueAt: Number(before.due_at), interval: Number(before.interval_ms), reps: Number(before.reps) }
       : pushSchedule(context, node.id, before, action, now);
-  repository
-    .query(
-      'UPDATE reading_state SET due_at=?,interval_ms=?,reps=?,last_read_at=?,enabled=?,revision=revision+1 WHERE node_id=?',
-    )
-    .run(schedule.dueAt, schedule.interval, schedule.reps, now, action === 'dismiss' ? 0 : 1, node.id);
-  const after = repository.query('SELECT * FROM reading_state WHERE node_id=?').get(node.id) as Row | undefined;
-  repository
-    .query('INSERT INTO reading_log(event_id,node_id,reviewed_at,action,before_state,after_state) VALUES(?,?,?,?,?,?)')
-    .run(eventId, node.id, now, action, JSON.stringify(before), JSON.stringify(after));
-  appendSyncOp(repository, 'reading', eventId);
-  const tagsBefore = readSchedule(repository, node.id)!;
-  repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='buried'").run(node.id);
-
-  repository.query('UPDATE review_cards SET buried_until=0 WHERE node_id=?').run(node.id);
-  repository.query('UPDATE reading_state SET buried_until=0 WHERE node_id=?').run(node.id);
-  recordTagChange(repository, node.id, now, tagsBefore, readSchedule(repository, node.id)!);
+  const after = repository.reading.applyReadingProgress({
+    nodeId: node.id,
+    dueAt: schedule.dueAt,
+    interval: schedule.interval,
+    reps: schedule.reps,
+    now,
+    enabled: action === 'dismiss' ? 0 : 1,
+  });
+  repository.reading.insertReadingLog({
+    eventId,
+    nodeId: node.id,
+    now,
+    action,
+    beforeJson: JSON.stringify(before),
+    afterJson: JSON.stringify(after),
+  });
+  context.sync?.appendReadingOp(eventId);
+  const tagsBefore = context.sync?.readSchedule(node.id) ?? null;
+  repository.reading.clearBuriedState(node.id);
+  const tagsAfter = context.sync?.readSchedule(node.id) ?? null;
+  if (tagsBefore && tagsAfter) context.sync?.recordTagChange(node.id, now, tagsBefore, tagsAfter);
 }
 
 export function setReadingPosition(repository: PushContext['repository'], id: string, position: number): void {
   if (!Number.isFinite(position) || position < 0) throw Error(t('阅读位置无效。'));
-  if (
-    !repository
-      .query('UPDATE reading_state SET reading_position=?,revision=revision+1 WHERE node_id=?')
-      .run(Math.min(100000000, Math.floor(position)), id).changes
-  )
+  if (!repository.reading.updateReadingPosition(id, Math.min(100000000, Math.floor(position))))
     throw Error(t('卡片不存在。'));
 }

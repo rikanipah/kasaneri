@@ -8,22 +8,22 @@ import {
   type StudySettings,
 } from '../core/settings';
 import type { DeckConfiguration, FolderInfo } from '../core/model';
-import type { Repository } from '../data/database';
+import type { DomainRepository } from '../data/database';
 export class DeckProfiles {
   readonly folders: Map<string, FolderInfo>;
   readonly global: ReviewSettings;
   private overrides = new Map<string, Partial<ReviewSettings>>();
   private effective = new Map<string, ReviewSettings>();
   constructor(
-    repository: Repository,
+    repository: DomainRepository,
     settings: StudySettings,
     proposed?: { folderId: string; overrides: Partial<ReviewSettings> | null },
   ) {
     this.global = reviewSettings(settings);
     this.folders = new Map([...repository.folders(), ...repository.reviewDecks()].map(folder => [folder.id, folder]));
-    for (const row of repository.query('SELECT folder_id,overrides FROM deck_settings').all()) {
-      if (this.folders.has(String(row.folder_id)))
-        this.overrides.set(String(row.folder_id), normalizeReviewOverrides(JSON.parse(String(row.overrides))) || {});
+    for (const row of repository.directory.listDeckOverrides()) {
+      if (this.folders.has(row.folderId))
+        this.overrides.set(row.folderId, normalizeReviewOverrides(JSON.parse(row.rawOverrides)) || {});
     }
     if (proposed) {
       if (proposed.overrides) this.overrides.set(proposed.folderId, proposed.overrides);
