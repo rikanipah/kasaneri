@@ -6,7 +6,7 @@ export {
   pushRecentTarget,
   mountZoneTriage,
 } from '../src/features/zone-tree';
-export { importVault, importAsset } from '../src/data/import-vault';
+export { importAsset, importVault } from '../src/data/transfer';
 export { cardParts } from '../src/core/card';
 export {
   makeAnchor,
@@ -23,7 +23,7 @@ export { assetEmbeds, formatAssetEmbed, parseAssetEmbed } from '../src/core/imag
 export { saveImageOcclusion, undoImageOcclusion } from '../src/data/image-occlusion';
 export { seedDefaultLibrary } from '../src/data/seed-library';
 export { StudyService } from '../src/study/study';
-export { CardDependencies } from '../src/study/card-dependencies';
+export { CardDependencies } from '../src/study/prerequisites';
 export { CardCatalog } from '../src/catalog';
 export { boundedCount, materializedCount } from '../src/catalog/query';
 export {
@@ -34,27 +34,25 @@ export {
   syncOpWindow,
   touchSyncOp,
   writeSyncOpCursor,
-} from '../src/sync/op-stream';
-export { CardRelations } from '../src/data/card-relations';
+} from '../src/sync/op-reducers';
+export { CardRelations } from '../src/data/relations';
 export { DirectoryProjection } from '../src/folders/directory';
 export { DeckProfiles } from '../src/folders/decks';
-export { importAnkiExport } from '../src/data/import-anki';
-export { importAnkiSource } from '../src/data/import-anki-package';
-export { importMarkdownToSystem } from '../src/data/import-markdown-system';
+export { importAnkiExport, importAnkiSource, importMarkdownToSystem } from '../src/data/transfer';
 export {
   computeMinimumRecommendedRetention,
   listOptimizationDecks,
   optimizeParameters,
   retentionReport,
-} from '../src/study/optimizer';
+} from '../src/study/analytics';
 export {
   applySyncOps,
   collectSyncIds,
   createEventIndexReader,
   collectSyncOps,
   replayPendingSyncOps,
-} from '../src/sync/engine';
-export { collectMemoryGarbage, recordMemoryEvent } from '../src/sync/memory-ops';
+} from '../src/sync/op-reducers';
+export { collectMemoryGarbage, recordMemoryEvent } from '../src/sync/op-reducers';
 export {
   resolveSyncConflict,
   applySyncDecisions,
@@ -62,7 +60,7 @@ export {
   syncDecisionFor,
   isObsoleteConflict,
   syncDecisionDispute,
-} from '../src/sync/resolve-conflict';
+} from '../src/sync/conflicts';
 export {
   normalizeSettings,
   normalizeShortcuts,
@@ -89,36 +87,35 @@ export {
   setLibrarySyncEnabled,
 } from '../src/app/libraries';
 export { exportLibraryPackage, extractLibraryPackage, importLibraryAsNew } from '../src/app/library-package';
-export { mergeLibraryIntoRepository } from '../src/data/merge-library';
-export { exportSelectedCardsToDirectory, removeExportedNodes } from '../src/data/export-cards';
-export { createSyncRequestVerifier, signedSyncHeaders, syncToken } from '../src/sync/request-auth';
+export { exportSelectedCardsToDirectory, mergeLibraryIntoRepository, removeExportedNodes } from '../src/data/transfer';
+export { createSyncRequestVerifier, signedSyncHeaders, syncToken } from '../src/sync/auth-transport';
 export {
   chooseContentVersion,
   inspectContentVersions,
   makeContentVersion,
   mergeContentVersions,
   validateContentVersion,
-} from '../src/sync/content-versions';
-export { ContentAssets, localContentAsset } from '../src/sync/content-assets';
-export { ContentJournal } from '../src/sync/content-journal';
-export { createSyncHttpServer } from '../src/sync/server';
+} from '../src/sync/content-sync';
+export { ContentAssets, localContentAsset } from '../src/sync/content-sync';
+export { ContentJournal } from '../src/sync/content-sync';
+export { createSyncHttpServer } from '../src/sync/auth-transport';
 export {
   createChangePush,
   isLocalChangeAction,
   LOCAL_CHANGE_ACTIONS,
   LOCAL_CHANGE_DELAY_MS,
-} from '../src/sync/local-changes';
+} from '../src/sync/op-reducers';
 export {
   firstReachable,
   ADDRESS_PROBE_STAGGER_MS,
   ADDRESS_PROBE_TIMEOUT_MS,
   ADDRESS_PROBE_BUDGET_MS,
-} from '../src/sync/address-race';
-export { failureKind, SYNC_FAILURE_KINDS } from '../src/sync/failure-kind';
-export { syncPeerPost } from '../src/sync/peers';
-export { syncErrorMessage, fetchCauseDetail } from '../src/sync/error-message';
-export { pullContentVersions, pullAsset, ASSET_PARALLEL_CHUNKS } from '../src/sync/content-transport';
-export { CONTENT_ASSET_CHUNK } from '../src/sync/content-assets';
+} from '../src/sync/auth-transport';
+export { failureKind, SYNC_FAILURE_KINDS } from '../src/sync/auth-transport';
+export { syncPeerPost } from '../src/sync/auth-transport';
+export { syncErrorMessage, fetchCauseDetail } from '../src/sync/auth-transport';
+export { pullContentVersions, pullAsset, ASSET_PARALLEL_CHUNKS } from '../src/sync/auth-transport';
+export { CONTENT_ASSET_CHUNK } from '../src/sync/content-sync';
 export { projectStoredDocuments, readDocuments, storeDocuments } from '../src/content/document';
 export {
   broadcastAddresses,
@@ -127,11 +124,22 @@ export {
   isVirtualInterface,
   loadDiscoveryCache,
   serializeDiscoveryCache,
-} from '../src/sync/lan-discovery';
+} from '../src/sync/auth-transport';
 export { parseSearch } from '../src/catalog/search-syntax';
 export { parseCardSearch, prefixClauses } from '../src/core/search-filter';
-export { syncIndicatorState } from '../src/ui/sync-indicator';
-export { renderer as markdownRenderer, renderFormula, latexMarkdownExtension } from '../src/ui/editor-markdown';
+export { syncIndicatorState } from '../src/ui/preferences';
+export {
+  renderer as markdownRenderer,
+  renderFormula,
+  latexMarkdownExtension,
+  getDocScanCache,
+  shouldUseFastSyntaxMode,
+  mergeIntervals,
+  unhydratedGaps,
+  IntervalSet,
+  getPlacedMaxSpan,
+  buildMathHighlight,
+} from '../src/ui/editor';
 export {
   SYNC_SETTING_KEYS,
   isSyncSettingKey,
@@ -143,11 +151,10 @@ export {
 } from '../src/settings/sync';
 
 export { parseBuildIdentity, hasPeerBuildMismatch } from '../src/core/build-identity';
-export { readWindowFlags } from '../src/ui/card-window';
+export { readWindowFlags } from '../src/ui/workspace';
 
-export { storedScheduleConflicts, rememberScheduleConflict, archiveScheduleConflict } from '../src/sync/conflict-store';
-export { createSyncService, backoffDelay } from '../src/sync/runtime';
-export { runSyncWithPeer } from '../src/sync/runtime-peer';
+export { storedScheduleConflicts, rememberScheduleConflict, archiveScheduleConflict } from '../src/sync/conflicts';
+export { createSyncService, backoffDelay, runSyncWithPeer } from '../src/sync/runtime';
 export {
   EventIdSet,
   eventBucketDigests,
@@ -156,12 +163,10 @@ export {
   eventIdsDigest,
   eventIndexReply,
   eventIndexDifference,
-} from '../src/sync/event-index';
+} from '../src/sync/op-reducers';
 export { ACTION_NAMES } from '../src/core/action-contracts';
-export { getDocScanCache, shouldUseFastSyntaxMode, mergeIntervals, unhydratedGaps } from '../src/ui/editor-decorations';
-export { IntervalSet } from '../src/ui/editor-fast-scan';
-export { getPlacedMaxSpan, buildMathHighlight } from '../src/ui/editor-anchor-decorations';
-export { clampTreeSplit } from '../src/ui/tree-splitter';
-export { parseInlineTitleMath } from '../src/ui/tree-controls';
+
+export { clampTreeSplit } from '../src/ui/trees';
+export { parseInlineTitleMath } from '../src/ui/trees';
 export { writeDirectoryMove } from '../src/data/directory-moves';
 export { WorkerTaskQueue, isLowPriorityAction, LOW_PRIORITY_ACTIONS } from '../src/worker/worker-queue';

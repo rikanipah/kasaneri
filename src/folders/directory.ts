@@ -1,7 +1,7 @@
 /** 建立可筛选的目录投影，查询树分支及可见路径。 */
 import { t } from '../core/i18n';
 import type { ChildrenPage, DirectoryBranch, TreeNode } from '../core/model';
-import { Repository, treeColumns, treeMetadataColumns } from '../data/database';
+import type { DomainRepository } from '../data/database';
 export type DirectoryType = 'topic' | 'material' | 'cloze';
 
 const DIRECTORY_TYPES = ['topic', 'material', 'cloze'];
@@ -57,7 +57,7 @@ export class DirectoryProjection {
   private skeletons = new Map<string, FolderSkeleton>();
   private folders = new Map<string, FolderCards>();
   private rows = new Map<string, NodeRow | null>();
-  constructor(private repository: Repository) {}
+  constructor(private repository: DomainRepository) {}
 
   invalidate() {
     this.skeletons.clear();
@@ -80,19 +80,8 @@ export class DirectoryProjection {
     if (!missing.length) return;
     if (this.rows.size + missing.length > MAX_CACHED_ROWS) this.rows.clear();
     for (const id of missing) this.rows.set(id, null);
-    for (const row of this.repository
-      .query(
-        'SELECT id,parent_id AS parentId,folder_id AS folderId,kind,position FROM nodes WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL',
-      )
-      .all(JSON.stringify(missing)) as unknown as NodeRow[]) {
-      const id = String(row.id);
-      this.rows.set(id, {
-        id,
-        parentId: row.parentId === null ? null : String(row.parentId),
-        folderId: row.folderId === null ? null : String(row.folderId),
-        kind: String(row.kind),
-        position: Number(row.position),
-      });
+    for (const row of this.repository.directory.loadNodeRows(missing)) {
+      this.rows.set(row.id, row);
     }
   }
 
@@ -108,9 +97,7 @@ export class DirectoryProjection {
     const visible = new Set<string>(['folder', ...types]);
     const folders = new Map<string, ProjectedEntry>();
     const order: string[] = [];
-    for (const row of this.repository
-      .query("SELECT id,parent_id AS parentId,position FROM nodes WHERE deleted_at IS NULL AND kind='folder'")
-      .iterate() as Iterable<{ id: string; parentId: string | null; position: number }>) {
+    for (const row of this.repository.directory.listFolderSkeletonRows()) {
       const id = String(row.id);
       order.push(id);
       folders.set(id, {
@@ -166,11 +153,7 @@ export class DirectoryProjection {
     const rows = new Map<string, NodeRow>();
     const rowBudget = maxVisible !== undefined ? Math.max(maxVisible * 2, maxVisible + 64) : Infinity;
     let visibleSeen = 0;
-    for (const row of this.repository
-      .query(
-        'SELECT id,parent_id AS parentId,folder_id AS folderId,kind,position FROM nodes WHERE deleted_at IS NULL AND folder_id = ? ORDER BY position, id',
-      )
-      .iterate(folderId) as Iterable<NodeRow>) {
+    for (const row of this.repository.directory.iterateFolderCards(folderId)) {
       const id = String(row.id);
       const kind = String(row.kind);
       rows.set(id, {
@@ -240,13 +223,7 @@ export class DirectoryProjection {
 
   /** 单次覆盖索引探测该文件夹是否存在可见卡片，不展开内部卡片。 */
   private folderHasCards(folderId: string, types: DirectoryType[]): boolean {
-    if (!types.length) return false;
-    const placeholders = types.map(() => '?').join(',');
-    return Boolean(
-      this.repository
-        .query(`SELECT 1 FROM nodes WHERE folder_id = ? AND deleted_at IS NULL AND kind IN (${placeholders}) LIMIT 1`)
-        .get(folderId, ...types),
-    );
+    return this.repository.directory.folderHasCardKinds(folderId, types);
   }
 
   children(
@@ -283,11 +260,7 @@ export class DirectoryProjection {
     const slice = list.slice(start, start + limit);
     const hasMore = start + limit < list.length;
     if (!slice.length) return { items: [], cursor: null };
-    const idsJson = JSON.stringify(slice.map(entry => entry.id));
-    const rows = this.repository
-      .query(`SELECT ${treeColumns} FROM nodes n
-      WHERE n.id IN(SELECT value FROM json_each(?)) AND n.deleted_at IS NULL`)
-      .all(idsJson) as unknown as TreeNode[];
+    const rows = this.repository.directory.listTreeNodesByIds(slice.map(entry => entry.id));
     const byId = new Map(rows.map(row => [String(row.id), row]));
     const items: TreeNode[] = [];
     for (const entry of slice) {
@@ -310,10 +283,7 @@ export class DirectoryProjection {
     if (!filter) {
       const groups = new Map<string | null, TreeNode[]>();
       let count = 0;
-      for (const row of this.repository
-        .query(`SELECT ${treeColumns} FROM nodes n
-        WHERE n.deleted_at IS NULL ORDER BY n.parent_id,n.position,n.id`)
-        .iterate() as Iterable<TreeNode>) {
+      for (const row of this.repository.directory.iterateAllTreeNodes()) {
         if (++count > cap) break;
         const parentId = typeof row.parentId === 'string' ? row.parentId : null;
         let items = groups.get(parentId);
@@ -349,12 +319,7 @@ export class DirectoryProjection {
       }
       if (ids.size >= cap) break;
     }
-    const rows = ids.size
-      ? (this.repository
-          .query(`SELECT ${treeColumns} FROM nodes n
-        WHERE n.id IN(SELECT value FROM json_each(?)) AND n.deleted_at IS NULL`)
-          .all(JSON.stringify([...ids])) as unknown as TreeNode[])
-      : [];
+    const rows = ids.size ? this.repository.directory.listTreeNodesByIds([...ids]) : [];
     const byId = new Map(rows.map(row => [String(row.id), row]));
     const result: DirectoryBranch[] = [];
     let count = 0;
@@ -377,20 +342,7 @@ export class DirectoryProjection {
   }
 
   removalRoots(ids: string[]): { selected: number; roots: TreeNode[] } {
-    const rows = this.repository
-      .query(`WITH RECURSIVE selected(id,parent_id) AS (
-      SELECT id,parent_id FROM nodes WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL
-    ), ancestors(origin,id) AS (
-      SELECT id,parent_id FROM selected WHERE parent_id IS NOT NULL
-      UNION
-      SELECT a.origin,n.parent_id FROM ancestors a JOIN nodes n ON n.id=a.id
-      WHERE n.parent_id IS NOT NULL AND a.id NOT IN (SELECT id FROM selected)
-    ), covered(origin) AS (
-      SELECT DISTINCT a.origin FROM ancestors a JOIN selected s ON s.id=a.id WHERE a.origin<>a.id
-    )
-    SELECT ${treeMetadataColumns},c.origin IS NULL AS isRoot FROM selected s JOIN nodes n ON n.id=s.id
-    LEFT JOIN covered c ON c.origin=s.id ORDER BY n.position,n.id`)
-      .all(JSON.stringify(ids)) as unknown as Array<TreeNode & { isRoot: number }>;
+    const rows = this.repository.directory.removalRoots(ids);
     return { selected: rows.length, roots: rows.flatMap(({ isRoot, ...node }) => (isRoot ? [node] : [])) };
   }
 
@@ -414,9 +366,7 @@ export class DirectoryProjection {
     while (cursor) {
       if (seen.has(cursor)) throw Error(t('目录包含循环。'));
       seen.add(cursor);
-      const row = this.repository
-        .query(`SELECT ${treeColumns} FROM nodes n WHERE n.id=? AND n.deleted_at IS NULL`)
-        .get(cursor) as unknown as TreeNode | undefined;
+      const row = this.repository.directory.getTreeNode(cursor);
       if (!row) break;
       const folder = skeleton.ids.has(cursor);
       const folderId = String(row.folderId || '') || null;

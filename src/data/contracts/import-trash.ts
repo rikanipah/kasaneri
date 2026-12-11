@@ -1,0 +1,121 @@
+/** 回收站、附件回收站及 Anki/Markdown 导入导出契约校验。 */
+import type { Asset } from '../../core/model';
+import { TRASH_RETENTION_RANGE } from '../../core/settings';
+import type { Repository } from '../database';
+import type { AnkiImportReport } from '../transfer';
+import { id, invalid, record } from './primitives';
+
+export interface TrashActions {
+  remove: {
+    input: { id: string; mode?: Parameters<Repository['remove']>[1] };
+    output: ReturnType<Repository['remove']>;
+  };
+  undoCreation: { input: { id: string }; output: ReturnType<Repository['undoCreation']> };
+  trashRestore: { input: { id: string }; output: ReturnType<Repository['trashRestore']> };
+  trashPurge: { input: { id: string }; output: true };
+  trashCleanup: { input: { retentionDays?: number } | undefined; output: ReturnType<Repository['trashCleanup']> };
+}
+
+export type TrashRequest = <K extends keyof TrashActions>(
+  action: K,
+  ...args: undefined extends TrashActions[K]['input']
+    ? [payload?: TrashActions[K]['input']]
+    : [payload: TrashActions[K]['input']]
+) => Promise<TrashActions[K]['output']>;
+
+export function readTrashId(input: unknown): string {
+  return id(record(input).id);
+}
+
+export function readRemoval(input: unknown): TrashActions['remove']['input'] {
+  const value = record(input),
+    { mode } = value;
+  if (
+    Object.keys(value).some(k => k !== 'id' && k !== 'mode') ||
+    (mode !== undefined && mode !== 'single' && mode !== 'branch')
+  )
+    invalid();
+  return { id: id(value.id), mode };
+}
+
+export function readRetentionDays(input: unknown): number | undefined {
+  if (input === undefined) return undefined;
+  const value = record(input);
+  if (Object.keys(value).some(k => k !== 'retentionDays')) invalid();
+  const { retentionDays } = value;
+  const [min, max] = TRASH_RETENTION_RANGE;
+  if (
+    retentionDays !== undefined &&
+    (typeof retentionDays !== 'number' ||
+      !Number.isInteger(retentionDays) ||
+      retentionDays < min ||
+      retentionDays > max)
+  )
+    invalid();
+  return retentionDays;
+}
+
+interface AssetTrashActions {
+  assetUsage: { input: { limit?: number } | undefined; output: ReturnType<Repository['assetUsage']> & { dir: string } };
+  assetTrashList: { input: undefined; output: ReturnType<Repository['trashedAssets']> };
+  assetTrashUnused: { input: undefined; output: ReturnType<Repository['trashUnusedAssets']> };
+  assetRestore: { input: { id: string }; output: boolean };
+  assetPurge: { input: { id: string }; output: boolean };
+}
+
+export type AssetTrashRequest = <K extends keyof AssetTrashActions>(
+  action: K,
+  ...args: undefined extends AssetTrashActions[K]['input']
+    ? [payload?: AssetTrashActions[K]['input']]
+    : [payload: AssetTrashActions[K]['input']]
+) => Promise<AssetTrashActions[K]['output']>;
+
+export function validateAssetTrashEmpty(value: unknown): void {
+  if (value !== undefined) invalid();
+}
+
+export function readAssetTrashLimit(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  const { limit } = record(value);
+  if (limit === undefined) return undefined;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000) invalid();
+  return limit;
+}
+
+export function readAssetTrashId(value: unknown): string {
+  return id(record(value).id);
+}
+
+export interface ImportAssetInput {
+  path: string;
+}
+
+export interface ImportAnkiExportInput {
+  bundle: string;
+  media: string;
+}
+
+export interface ImportActions {
+  importAsset: { input: ImportAssetInput; output: Asset };
+  importAnkiExport: { input: ImportAnkiExportInput; output: AnkiImportReport };
+}
+
+function filePath(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > 4096 || value.includes('\0')) invalid();
+  return value;
+}
+
+export function readImportAsset(input: unknown): ImportAssetInput {
+  return { path: filePath(record(input).path) };
+}
+
+export function readImportAnkiExport(input: unknown): ImportAnkiExportInput {
+  const value = record(input);
+  return { bundle: filePath(value.bundle), media: filePath(value.media) };
+}
+
+export function readImportSourcePath(input: unknown): { sourcePath: string } {
+  const value = record(input);
+  if (typeof value.sourcePath !== 'string' || !value.sourcePath.trim()) invalid();
+  return { sourcePath: value.sourcePath.trim() };
+}

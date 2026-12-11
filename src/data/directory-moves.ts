@@ -3,7 +3,7 @@ import { t } from '../core/i18n';
 import type { Repository } from './database';
 import { readAnchorSet, type AnchorSetRequest } from './contracts';
 import type { Anchor, RelationRole } from '../core/model';
-import { recordMemoryEvent, recordRelatedRelation, saveRelatedHighlight } from '../sync/memory-ops';
+import { recordMemoryEvent, recordRelatedRelation, saveRelatedHighlight } from '../sync/op-reducers';
 
 type ParentId = string | null;
 type Move = { id: string; parentId: ParentId };

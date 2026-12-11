@@ -14,29 +14,44 @@ import { importAttachments, readWebImage, type IncomingAttachment } from './asse
 import { restoreSnapshot } from './snapshot';
 
 export interface MainRequestDeps {
-  dataDir: () => string;
-  libraryDir: () => string;
-  allowed: Set<string>;
-  studyViewActions: Set<string>;
-  relationViewActions: Set<string>;
-  zoneViewActions: Set<string>;
-  isOurWindow: (sender: WebContents) => boolean;
-  windowOf: (sender: WebContents) => BrowserWindow | null;
-  isWorkspaceWindow: (win: BrowserWindow) => boolean;
-  allWindows: () => BrowserWindow[];
+  paths: {
+    dataDir: () => string;
+    libraryDir: () => string;
+  };
+  actions: {
+    allowed: Set<string>;
+    studyViewActions: Set<string>;
+    relationViewActions: Set<string>;
+    zoneViewActions: Set<string>;
+  };
+  windows: {
+    isOurWindow: (sender: WebContents) => boolean;
+    windowOf: (sender: WebContents) => BrowserWindow | null;
+    isWorkspaceWindow: (win: BrowserWindow) => boolean;
+    allWindows: () => BrowserWindow[];
+    openCardWindow: (id: string) => void;
+    openPickerWindow: (key: string) => BrowserWindow | undefined;
+  };
+  worker: {
+    call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
+    waitForDatabase: () => Promise<void>;
+    notifyLocalChange: (action: string) => void;
+    broadcastMain: (channel: string, ...args: unknown[]) => void;
+    broadcastOthers: (sender: WebContents, channel: string, ...args: unknown[]) => void;
+  };
   pickDirectory: (title: string, createDirectory?: boolean) => Promise<string | undefined>;
-  call: <T = any>(action: string, payload?: unknown) => Promise<T>;
-  waitForDatabase: () => Promise<void>;
-  notifyLocalChange: (action: string) => void;
-  broadcastMain: (channel: string, ...args: unknown[]) => void;
-  broadcastOthers: (sender: WebContents, channel: string, ...args: unknown[]) => void;
-  openCardWindow: (id: string) => void;
-  openPickerWindow: (key: string) => BrowserWindow | undefined;
 }
 
 type CardSelection = string | string[] | null;
 
-export function registerMainRequests(deps: MainRequestDeps): void {
+export function registerMainRequests(groupedDeps: MainRequestDeps): void {
+  const deps = {
+    ...groupedDeps.paths,
+    ...groupedDeps.actions,
+    ...groupedDeps.windows,
+    ...groupedDeps.worker,
+    pickDirectory: groupedDeps.pickDirectory,
+  };
   ipcMain.handle('reading:request', async (event, action, payload) => {
     if (action === 'importAnkiBundle' && deps.windowOf(event.sender)) {
       const bundle = await deps.pickDirectory(t('选择 Anki 导出包文件夹'));
@@ -344,20 +359,32 @@ export function registerMainRequests(deps: MainRequestDeps): void {
 
 export interface SnapshotIpcDeps {
   libraryDir: () => string;
-  windowOf: (sender: WebContents) => BrowserWindow | null;
-  isWorkspaceWindow: (win: BrowserWindow) => boolean;
-  withSnapshot: <T>(run: () => Promise<T>) => Promise<T>;
-  exportSnapshot: (destination: string) => Promise<string>;
-  isShuttingDown: () => boolean;
-  isLibrarySwitching: () => boolean;
-  setLibrarySwitching: (value: boolean) => void;
-  closeDatabase: () => Promise<void>;
-  bootDatabase: () => Promise<void>;
-  writeLog: (context: string, error: unknown) => void;
-  relaunch: () => void;
+  windows: {
+    windowOf: (sender: WebContents) => BrowserWindow | null;
+    isWorkspaceWindow: (win: BrowserWindow) => boolean;
+  };
+  snapshot: {
+    withSnapshot: <T>(run: () => Promise<T>) => Promise<T>;
+    exportSnapshot: (destination: string) => Promise<string>;
+    isShuttingDown: () => boolean;
+    isLibrarySwitching: () => boolean;
+    setLibrarySwitching: (value: boolean) => void;
+  };
+  host: {
+    closeDatabase: () => Promise<void>;
+    bootDatabase: () => Promise<void>;
+    writeLog: (context: string, error: unknown) => void;
+    relaunch: () => void;
+  };
 }
 
-export function registerSnapshotIpc(deps: SnapshotIpcDeps): void {
+export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps): void {
+  const deps = {
+    libraryDir: groupedDeps.libraryDir,
+    ...groupedDeps.windows,
+    ...groupedDeps.snapshot,
+    ...groupedDeps.host,
+  };
   ipcMain.handle('reading:snapshot:export', async (event, payload: unknown) => {
     const owner = deps.windowOf(event.sender);
     if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));

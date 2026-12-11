@@ -165,29 +165,37 @@ async function createChaosPeer(name, existingDir) {
   let lastLogSignature = '';
   const ctx = {
     contentSync: true,
-    syncDeviceId: 'dev-' + name,
-    syncDeviceName: 'Peer ' + name,
-    syncPassphrase: SECRET,
-    port,
-    syncStatus,
-    nudgeAddresses: new Set(),
-    reportedPeerVersions: new Map(),
-    contentWaitByDevice: new Map(),
-    getVersion: () => '1.305.239',
-    call,
-    writeLog() {},
-    async writeConflicts() {},
-    async promoteLegacyDecisions() {},
-    recordFailure(_k, _p, _a, msg) {
-      throw Error(msg);
+    identity: {
+      deviceId: 'dev-' + name,
+      deviceName: 'Peer ' + name,
+      passphrase: SECRET,
+      port,
+      getVersion: () => '1.305.239',
     },
-    saveLastOk() {},
-    async refreshPendingCounts() {},
-    getLastLogSignature: () => lastLogSignature,
-    setLastLogSignature(sig) {
-      lastLogSignature = sig;
+    status: syncStatus,
+    state: {
+      call,
+      nudgeAddresses: new Set(),
+      reportedPeerVersions: new Map(),
+      contentWaitByDevice: new Map(),
     },
-    pushSyncLog() {},
+    log: {
+      writeLog() {},
+      pushSyncLog() {},
+      getLastLogSignature: () => lastLogSignature,
+      setLastLogSignature(sig) {
+        lastLogSignature = sig;
+      },
+      recordFailure(_k, _p, _a, msg) {
+        throw Error(msg);
+      },
+    },
+    sync: {
+      async writeConflicts() {},
+      async promoteLegacyDecisions() {},
+      saveLastOk() {},
+      async refreshPendingCounts() {},
+    },
   };
   return {
     name,

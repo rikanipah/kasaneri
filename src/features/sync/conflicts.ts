@@ -1,6 +1,6 @@
 /** 渲染设置冲突列表并提交逐项选择。 */
 import { getLocale, t } from '../../core/i18n';
-import { preferenceHint } from '../../ui/preference-kit';
+import { preferenceHint } from '../../ui/preferences';
 import type { SettingsConflict } from '../../settings/sync';
 import { formatSyncedSettingValue, SYNC_SETTING_LABELS } from './labels';
 import type { SyncPanelState } from './panel-state';

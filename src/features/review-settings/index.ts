@@ -2,7 +2,7 @@
 import { t } from '../../core/i18n';
 import type { DailyLimitKey, ReviewSettings, StudySettings } from '../../core/settings';
 import type { DeckConfiguration, OptimizeResult } from '../../core/model';
-import { preferenceHint } from '../../ui/preference-kit';
+import { preferenceHint } from '../../ui/preferences';
 
 export const manifest = {
   id: 'review-settings',

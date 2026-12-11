@@ -3,7 +3,7 @@ import { hasPeerBuildMismatch } from '../../core/build-identity';
 import { errorText } from '../../core/errors';
 import { getLocale, t } from '../../core/i18n';
 import type { LibraryRegistry } from '../../core/model';
-import { preferenceHint } from '../../ui/preference-kit';
+import { preferenceHint } from '../../ui/preferences';
 import { createConflictManager } from './conflict-manager';
 import { createConflictList } from './conflicts';
 import type { SyncDraft, SyncPanelState, SyncStatus } from './panel-state';

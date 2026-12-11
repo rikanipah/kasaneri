@@ -1,7 +1,7 @@
 import { t } from '../core/i18n';
 import { isReviewDeckId, isSystemFolderId } from '../core/model';
 import type { CatalogCursor, CatalogPage, CatalogQuery, CatalogStatus, NodeKind } from '../core/model';
-import type { Repository } from '../data/database';
+import type { DomainRepository } from '../data/database';
 import { boundedCount, listRows, materializedCount, type CatalogSort, type CountPlan } from './query';
 import { buildWhere, from, SORT_KEYS, STATUS_VALUES } from './where';
 
@@ -11,7 +11,7 @@ import { buildWhere, from, SORT_KEYS, STATUS_VALUES } from './where';
  */
 export class CardCatalog {
   constructor(
-    private repository: Repository,
+    private repository: DomainRepository,
     private now: () => number = Date.now,
   ) {}
 
@@ -162,22 +162,10 @@ export class CardCatalog {
     const kindFilter = conflictIds?.length
       ? " AND (n.kind!='folder' OR n.id IN (SELECT value FROM json_each(?)))"
       : " AND n.kind!='folder'";
-    const rows = this.repository
-      .query(`WITH RECURSIVE hits(id) AS (
-      SELECT n.id ${from} ${where}${kindFilter}
-    ), lineage(id) AS (
-      SELECT id FROM hits
-      UNION SELECT n.parent_id FROM nodes n JOIN lineage l ON l.id=n.id WHERE n.parent_id IS NOT NULL
-    )
-    SELECT n.id,n.parent_id AS parentId,n.folder_id AS folderId,n.priority,n.source_id AS sourceId,n.kind,n.title,n.position,
-      n.deleted_at AS deletedAt,n.study_ready AS reviewReady,COALESCE(rc.enabled,0) AS reviewEnabled,
-      COALESCE(rs.enabled,0) AS pushEnabled,EXISTS(SELECT 1 FROM hits WHERE hits.id=n.id) AS matched
-    FROM lineage l JOIN nodes n ON n.id=l.id
-      LEFT JOIN review_cards rc ON rc.node_id=n.id LEFT JOIN reading_state rs ON rs.node_id=n.id
-    ORDER BY n.position,n.id`)
-      .all(...args, ...(conflictIds?.length ? [JSON.stringify(conflictIds)] : [])) as unknown as Array<
-      import('../core/model').CatalogTreeNode & { matched: number }
-    >;
+    const rows = this.repository.catalog.treeRows(from, where, kindFilter, [
+      ...args,
+      ...(conflictIds?.length ? [JSON.stringify(conflictIds)] : []),
+    ]);
     const all = new Map(rows.map(row => [row.id, row])),
       groups = new Map<string | null, import('../core/model').CatalogTreeNode[]>();
     const matched = new Set(rows.filter(row => row.matched).map(row => row.id));
