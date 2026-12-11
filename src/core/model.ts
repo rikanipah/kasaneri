@@ -350,6 +350,19 @@ export interface CardSavedBroadcast {
 
 export type ZoneActivation = { deckId?: string; folderId?: string; cardId?: string };
 
+export interface LibraryEntry {
+  id: string;
+  name: string;
+  path?: string;
+  syncEnabled?: boolean;
+  createdAt: string;
+}
+
+export interface LibraryRegistry {
+  activeId: string;
+  libraries: LibraryEntry[];
+}
+
 export interface ReadingBridge {
   request: BridgeRequest;
 
@@ -410,6 +423,49 @@ export interface ReadingBridge {
 
   exportSnapshot(target?: string): Promise<{ ok: boolean; cancelled?: boolean; path?: string }>;
   importSnapshot(source?: string): Promise<{ ok: boolean; cancelled?: boolean }>;
+  librariesList(): Promise<LibraryRegistry>;
+  librariesCreate(
+    name: string,
+    customPath?: string,
+  ): Promise<{ registry: LibraryRegistry; created: LibraryEntry; cancelled?: boolean }>;
+  librariesOpenFolder(
+    folderPath?: string,
+  ): Promise<{ ok: boolean; cancelled?: boolean; registry?: LibraryRegistry; entry?: LibraryEntry }>;
+  librariesRename(id: string, name: string): Promise<{ registry: LibraryRegistry; entry: LibraryEntry }>;
+  librariesSetSync(id: string, enabled: boolean): Promise<{ registry: LibraryRegistry; entry: LibraryEntry }>;
+  librariesRemove(id: string): Promise<LibraryRegistry>;
+  librariesSwitch(id: string): Promise<LibraryRegistry>;
+  librariesExport(target?: string): Promise<{ ok: boolean; cancelled?: boolean; path?: string }>;
+  librariesExportToLibrary(targetLibraryId: string): Promise<{
+    ok: boolean;
+    targetName: string;
+    report: { folderId: string; folderTitle: string; cards: number; folders: number; assets: number; reviews: number };
+  }>;
+  librariesExportCards(options: {
+    ids: string[];
+    mode: 'keep' | 'move';
+    target: 'file' | 'library';
+    targetLibraryId?: string;
+    targetPath?: string;
+  }): Promise<{
+    ok: boolean;
+    cancelled?: boolean;
+    path?: string;
+    targetName?: string;
+    cards?: number;
+    folders?: number;
+    assets?: number;
+    reviews?: number;
+    removed?: number;
+  }>;
+  librariesImportNew(
+    source?: string,
+  ): Promise<{ ok: boolean; cancelled?: boolean; registry?: LibraryRegistry; created?: LibraryEntry }>;
+  librariesImportMerge(source?: string): Promise<{
+    ok: boolean;
+    cancelled?: boolean;
+    report?: { folderId: string; folderTitle: string; cards: number; folders: number; assets: number; reviews: number };
+  }>;
 
   syncConfigure(config: Partial<SyncState['config']> & { passphrase?: string; name?: string }): Promise<SyncState>;
   syncNow(): Promise<SyncState>;
@@ -571,6 +627,7 @@ export interface SyncState {
   };
   config: { enabled: boolean; startEnabled: boolean; port: number; peers: Array<{ name: string; address: string }> };
   deviceId: string;
+  librarySyncEnabled?: boolean;
   settingsConflicts?: number;
 }
 
@@ -632,8 +689,14 @@ export interface CatalogQuery {
   direction?: 'asc' | 'desc';
   offset?: number;
   limit?: number;
+  /** 深翻页定位游标：携带上一页返回的 `nextCursor` 时按索引直接续读，无需 `OFFSET`。 */
+  cursor?: CatalogCursor | null;
 
   countTotal?: boolean;
+}
+export interface CatalogCursor {
+  sortValue: string | number | null;
+  id: string;
 }
 export interface CatalogRow {
   id: string;
@@ -666,6 +729,10 @@ export interface CatalogPage {
   total: number;
   offset: number;
   limit: number;
+  /** 复杂筛选条件命中数超过计数上限时，`total` 只是封顶值。 */
+  totalCapped?: boolean;
+  /** 顺序续读下一段的定位游标；排序键不支持索引定位时为 `null`。 */
+  nextCursor?: CatalogCursor | null;
 }
 
 declare global {

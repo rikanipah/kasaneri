@@ -4,7 +4,8 @@ import { parseBuildIdentity } from '../core/build-identity';
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell, type WebContents } from 'electron';
 import { Worker } from 'node:worker_threads';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { EditorSlot } from '../core/model';
 import { assetHandler } from './assets';
@@ -12,6 +13,18 @@ import { createBackupService, defaultBackupConfig } from './backup';
 import { DatabaseClient } from './database-client';
 import { installApplicationLogging } from './logging';
 import { defaultDataDirectory, migrateLibraryFolder, migrateStateFiles } from './paths';
+import {
+  createLibraryEntry,
+  isLibrarySyncEnabled,
+  readLibraryRegistry,
+  registerLibraryAtPath,
+  removeLibraryEntry,
+  renameLibraryEntry,
+  resolveLibraryPaths,
+  setActiveLibrary,
+  setLibrarySyncEnabled,
+} from './libraries';
+import { exportLibraryPackage, extractLibraryPackage, importLibraryAsNew } from './library-package';
 import { registerTerminalHost } from './terminal-host';
 import { writeSnapshot } from './snapshot';
 import { createSyncService } from '../sync/runtime';
@@ -44,6 +57,7 @@ const dataDirectoryOverride =
 let dataDir = dataDirectoryOverride || defaultDataDir;
 
 let libraryDir = join(dataDir, 'library');
+let trashDir = join(dataDir, 'trash');
 
 const stateDir = join(dirname(dataDir), 'state');
 const startupFile = join(stateDir, 'startup.json');
@@ -292,7 +306,7 @@ async function bootDatabase(): Promise<void> {
   const worker = new Worker(join(__dirname, 'worker.cjs'), {
     workerData: {
       libraryDir,
-      trashDir: join(dataDir, 'trash'),
+      trashDir,
       contentSync: true,
       locale: getLocale(),
       sourceVault: process.env.READING_SOURCE_VAULT,
@@ -698,7 +712,338 @@ const closeTerminals = registerTerminalHost(
 );
 
 let backupService: ReturnType<typeof createBackupService> | undefined;
+let syncService: ReturnType<typeof createSyncService> | undefined;
 let snapshotQueue = Promise.resolve();
+
+ipcMain.handle('reading:libraries-list', event => {
+  if (!isOurWindow(event.sender)) throw Error(t('无效请求。'));
+  return readLibraryRegistry(stateDir);
+});
+ipcMain.handle('reading:libraries-create', async (event, name: unknown, customPath: unknown) => {
+  const owner = windowOf(event.sender);
+  if (!owner || typeof name !== 'string') throw Error(t('无效请求。'));
+  let targetPath: string | undefined;
+  if (customPath === '__pick__') {
+    const picked = await dialog.showOpenDialog(owner, {
+      title: t('选择新资料库的存储文件夹'),
+      defaultPath: dataDir,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (picked.canceled || !picked.filePaths[0]) {
+      return { registry: readLibraryRegistry(stateDir), created: undefined, cancelled: true };
+    }
+    targetPath = picked.filePaths[0];
+  } else if (typeof customPath === 'string' && customPath.trim()) {
+    targetPath = customPath.trim();
+  }
+  return createLibraryEntry(stateDir, dataDir, name, targetPath);
+});
+ipcMain.handle('reading:libraries-open-folder', async (event, folderPath: unknown) => {
+  const owner = windowOf(event.sender);
+  if (!owner || !workspaceWindows.has(owner)) throw Error(t('无效请求。'));
+  const selected =
+    typeof folderPath === 'string' && folderPath.trim()
+      ? folderPath.trim()
+      : (
+          await dialog.showOpenDialog(owner, {
+            title: t('选择已有的 Kasaneri 资料库文件夹'),
+            properties: ['openDirectory'],
+          })
+        ).filePaths[0];
+  if (!selected) return { ok: false, cancelled: true };
+  const result = registerLibraryAtPath(stateDir, dataDir, selected, undefined, true);
+  return { ok: true, ...result };
+});
+ipcMain.handle('reading:libraries-rename', (event, id: unknown, name: unknown) => {
+  if (!isOurWindow(event.sender) || typeof id !== 'string' || typeof name !== 'string') throw Error(t('无效请求。'));
+  return renameLibraryEntry(stateDir, id, name);
+});
+ipcMain.handle('reading:libraries-set-sync', async (event, id: unknown, enabled: unknown) => {
+  if (!isOurWindow(event.sender) || typeof id !== 'string' || typeof enabled !== 'boolean') {
+    throw Error(t('无效请求。'));
+  }
+  const result = setLibrarySyncEnabled(stateDir, id, enabled);
+  if (result.registry.activeId === id) {
+    await syncService?.refreshLibrarySyncState();
+  }
+  return result;
+});
+ipcMain.handle('reading:libraries-remove', (event, id: unknown) => {
+  if (!isOurWindow(event.sender) || typeof id !== 'string') throw Error(t('无效请求。'));
+  return removeLibraryEntry(stateDir, dataDir, id);
+});
+ipcMain.handle('reading:libraries-switch', async (event, id: unknown) => {
+  if (!isOurWindow(event.sender) || typeof id !== 'string') throw Error(t('无效请求。'));
+  const current = readLibraryRegistry(stateDir);
+  if (current.activeId === id) return current;
+  const targetEntry = current.libraries.find(entry => entry.id === id);
+  if (!targetEntry) throw Error(t('资料库不存在。'));
+  if (shuttingDown || librarySwitching) throw Error(t('资料库正在切换。'));
+
+  const previousId = current.activeId;
+  const previousLibraryDir = libraryDir;
+  const previousTrashDir = trashDir;
+  librarySwitching = true;
+  try {
+    for (const cardWin of [...cardWindows]) {
+      if (!cardWin.isDestroyed()) {
+        approvedCardClosures.add(cardWin);
+        cardWin.close();
+      }
+    }
+    for (const extraWin of [...workspaceWindows]) {
+      if (extraWin !== window && !extraWin.isDestroyed()) extraWin.close();
+    }
+    await snapshotQueue;
+    await backupService?.stop();
+    await closeDatabase();
+    const nextPaths = resolveLibraryPaths(dataDir, targetEntry);
+    libraryDir = nextPaths.libraryDir;
+    trashDir = nextPaths.trashDir;
+    const next = setActiveLibrary(stateDir, id);
+    await bootDatabase();
+    librarySwitching = false;
+    await syncService?.loadSettings();
+    await backupService?.loadSettings();
+    backupService?.start();
+    setTimeout(() => {
+      if (window && !window.isDestroyed()) window.webContents.reloadIgnoringCache();
+    }, 30);
+    return next;
+  } catch (error) {
+    libraryDir = previousLibraryDir;
+    trashDir = previousTrashDir;
+    try {
+      setActiveLibrary(stateDir, previousId);
+      await bootDatabase();
+      librarySwitching = false;
+      await syncService?.loadSettings();
+      await backupService?.loadSettings();
+      backupService?.start();
+    } catch {
+      librarySwitching = false;
+    }
+    throw error;
+  }
+});
+ipcMain.handle('reading:libraries-export', async (event, target: unknown) => {
+  const owner = windowOf(event.sender);
+  if (!owner || !workspaceWindows.has(owner)) throw Error(t('无效请求。'));
+  const registry = readLibraryRegistry(stateDir);
+  const active = registry.libraries.find(entry => entry.id === registry.activeId) ?? registry.libraries[0];
+  const libraryName = active?.name || t('默认库');
+  const safeBase = libraryName.replace(/[\\/:*?"<>|]/g, '_') + '.kasaneri';
+  const destination =
+    typeof target === 'string' && target.trim()
+      ? target.trim()
+      : (
+          await dialog.showSaveDialog(owner, {
+            title: t('导出资料库'),
+            defaultPath: safeBase,
+            filters: [{ name: 'Kasaneri Library', extensions: ['kasaneri'] }],
+          })
+        ).filePath;
+  if (!destination) return { ok: false, cancelled: true };
+  const path = await withSnapshot(() => exportLibraryPackage(libraryDir, libraryName, destination));
+  return { ok: true, path };
+});
+ipcMain.handle('reading:libraries-export-to-library', async (event, targetLibraryId: unknown) => {
+  const owner = windowOf(event.sender);
+  if (!owner || !workspaceWindows.has(owner) || typeof targetLibraryId !== 'string' || !targetLibraryId.trim()) {
+    throw Error(t('无效请求。'));
+  }
+  const registry = readLibraryRegistry(stateDir);
+  const active = registry.libraries.find(entry => entry.id === registry.activeId) ?? registry.libraries[0];
+  const target = registry.libraries.find(entry => entry.id === targetLibraryId);
+  if (!target) throw Error(t('找不到指定的资料库。'));
+  if (target.id === registry.activeId) throw Error(t('不能导出到当前正在打开的资料库。'));
+  const sourceName = active?.name || t('默认库');
+  const targetPaths = resolveLibraryPaths(dataDir, target);
+  const stage = await mkdtemp(join(tmpdir(), 'kn-lib-direct-'));
+  try {
+    const snapDir = await withSnapshot(() => writeSnapshot(libraryDir, stage));
+    const report = await call<{
+      folderId: string;
+      folderTitle: string;
+      cards: number;
+      folders: number;
+      assets: number;
+      reviews: number;
+    }>('mergeIntoTargetLibrary', {
+      sourceLibraryDir: join(snapDir, 'library'),
+      targetLibraryDir: targetPaths.libraryDir,
+      libraryName: sourceName,
+    });
+    return { ok: true, targetName: target.name, report };
+  } finally {
+    await rm(stage, { recursive: true, force: true }).catch(() => {});
+  }
+});
+ipcMain.handle('reading:libraries-export-cards', async (event, rawOptions: unknown) => {
+  const owner = windowOf(event.sender);
+  if (!owner || !rawOptions || typeof rawOptions !== 'object') throw Error(t('无效请求。'));
+  const opts = rawOptions as {
+    ids?: unknown;
+    mode?: unknown;
+    target?: unknown;
+    targetLibraryId?: unknown;
+    targetPath?: unknown;
+  };
+  const ids = Array.isArray(opts.ids)
+    ? opts.ids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  const mode = opts.mode === 'move' ? 'move' : opts.mode === 'keep' ? 'keep' : null;
+  const target = opts.target === 'library' ? 'library' : opts.target === 'file' ? 'file' : null;
+  if (!ids.length || !mode || !target) throw Error(t('无效请求。'));
+
+  const registry = readLibraryRegistry(stateDir);
+  const active = registry.libraries.find(entry => entry.id === registry.activeId) ?? registry.libraries[0];
+  const sourceName = active?.name || t('默认库');
+
+  let destinationFile = '';
+  let targetEntry: (typeof registry.libraries)[number] | undefined;
+
+  if (target === 'file') {
+    if (typeof opts.targetPath === 'string' && opts.targetPath.trim()) {
+      destinationFile = opts.targetPath.trim();
+    } else {
+      const safeBase = sourceName.replace(/[\\/:*?"<>|]/g, '_') + '-cards.kasaneri';
+      const picked = await dialog.showSaveDialog(owner, {
+        title: mode === 'move' ? t('移除导出为资料库文件') : t('保留导出为资料库文件'),
+        defaultPath: safeBase,
+        filters: [{ name: 'Kasaneri Library', extensions: ['kasaneri'] }],
+      });
+      if (picked.canceled || !picked.filePath) return { ok: false, cancelled: true };
+      destinationFile = picked.filePath;
+    }
+  } else {
+    const targetId = typeof opts.targetLibraryId === 'string' ? opts.targetLibraryId.trim() : '';
+    targetEntry = registry.libraries.find(entry => entry.id === targetId);
+    if (!targetEntry) throw Error(t('找不到指定的资料库。'));
+    if (targetEntry.id === registry.activeId) throw Error(t('不能导出到当前正在打开的资料库。'));
+  }
+
+  const stage = await mkdtemp(join(tmpdir(), 'kn-cards-export-'));
+  const stagedLibDir = join(stage, 'library');
+  try {
+    const staged = await call<{
+      cards: number;
+      folders: number;
+      assets: number;
+      reviews: number;
+      exportedCardIds: string[];
+      removableFolderIds: string[];
+    }>('exportCardsStage', { ids, targetLibraryDir: stagedLibDir });
+
+    let outPath: string | undefined;
+    let outTargetName: string | undefined;
+    let outCards = staged.cards;
+    let outFolders = staged.folders;
+    let outAssets = staged.assets;
+    let outReviews = staged.reviews;
+
+    if (target === 'file') {
+      outPath = await exportLibraryPackage(stagedLibDir, sourceName, destinationFile);
+    } else {
+      const targetPaths = resolveLibraryPaths(dataDir, targetEntry!);
+      const merged = await call<{
+        folderId: string;
+        folderTitle: string;
+        cards: number;
+        folders: number;
+        assets: number;
+        reviews: number;
+      }>('mergeIntoTargetLibrary', {
+        sourceLibraryDir: stagedLibDir,
+        targetLibraryDir: targetPaths.libraryDir,
+        libraryName: sourceName,
+      });
+      outTargetName = targetEntry!.name;
+      outCards = merged.cards;
+      outFolders = merged.folders;
+      outAssets = merged.assets;
+      outReviews = merged.reviews;
+    }
+
+    let removedCount = 0;
+    if (mode === 'move') {
+      const removed = await call<{ removed: number }>('removeExportedCards', {
+        cardIds: staged.exportedCardIds,
+        folderIds: staged.removableFolderIds,
+      });
+      removedCount = removed.removed;
+      notifyLocalChange('removeExportedCards');
+      broadcastMain('reading:node-removed', null, null);
+      broadcastMain('reading:study-changed', false, true, true);
+    }
+
+    return {
+      ok: true,
+      path: outPath,
+      targetName: outTargetName,
+      cards: outCards,
+      folders: outFolders,
+      assets: outAssets,
+      reviews: outReviews,
+      removed: removedCount,
+    };
+  } finally {
+    await rm(stage, { recursive: true, force: true }).catch(() => {});
+  }
+});
+ipcMain.handle('reading:libraries-import-new', async (event, source: unknown) => {
+  const owner = windowOf(event.sender);
+  if (!owner || !workspaceWindows.has(owner)) throw Error(t('无效请求。'));
+  const filePath =
+    typeof source === 'string' && source.trim()
+      ? source.trim()
+      : (
+          await dialog.showOpenDialog(owner, {
+            title: t('选择要导入的资料库文件（.kasaneri）'),
+            properties: ['openFile'],
+            filters: [{ name: 'Kasaneri Library', extensions: ['kasaneri'] }],
+          })
+        ).filePaths[0];
+  if (!filePath) return { ok: false, cancelled: true };
+  const imported = await importLibraryAsNew(stateDir, dataDir, filePath);
+  return { ok: true, ...imported };
+});
+ipcMain.handle('reading:libraries-import-merge', async (event, source: unknown) => {
+  const owner = windowOf(event.sender);
+  if (!owner || !workspaceWindows.has(owner)) throw Error(t('无效请求。'));
+  const filePath =
+    typeof source === 'string' && source.trim()
+      ? source.trim()
+      : (
+          await dialog.showOpenDialog(owner, {
+            title: t('选择要合并到当前库的资料库文件（.kasaneri）'),
+            properties: ['openFile'],
+            filters: [{ name: 'Kasaneri Library', extensions: ['kasaneri'] }],
+          })
+        ).filePaths[0];
+  if (!filePath) return { ok: false, cancelled: true };
+  const extracted = await extractLibraryPackage(filePath);
+  try {
+    const report = await call<{
+      folderId: string;
+      folderTitle: string;
+      cards: number;
+      folders: number;
+      assets: number;
+      reviews: number;
+    }>('mergeLibrary', {
+      sourceLibraryDir: extracted.libraryDir,
+      libraryName: extracted.libraryName,
+    });
+    notifyLocalChange('mergeLibrary');
+    setTimeout(() => {
+      if (window && !window.isDestroyed()) window.webContents.reloadIgnoringCache();
+    }, 30);
+    return { ok: true, report };
+  } finally {
+    await extracted.cleanup();
+  }
+});
 
 function withSnapshot<T>(run: () => Promise<T>): Promise<T> {
   const work = snapshotQueue.then(async () => {
@@ -749,22 +1094,37 @@ else {
     .then(async () => {
       const managedStartup = process.platform === 'win32' && !dataDirectoryOverride;
       let startup = managedStartup ? readStartupConfiguration(startupFile) : null;
-      if (managedStartup && !startup && !existingLibrary(dataDir)) {
+      if (startup) {
+        dataDir = startup.dataDir;
+        libraryDir = join(dataDir, 'library');
+        trashDir = join(dataDir, 'trash');
+        migrateStateFiles(dataDir, stateDir);
+      }
+      migrateLibraryFolder(dataDir, join(dataDir, 'library'));
+      let initialRegistry = readLibraryRegistry(stateDir);
+      let activeEntry =
+        initialRegistry.libraries.find(item => item.id === initialRegistry.activeId) ?? initialRegistry.libraries[0];
+      let activePaths = resolveLibraryPaths(dataDir, activeEntry ?? 'default');
+      const activeHasDb = existsSync(join(activePaths.libraryDir, 'library.sqlite'));
+      if (managedStartup && !activeHasDb && !startup?.initialOptions) {
         startup = await showOnboarding(defaultDataDir);
         if (!startup) {
           app.quit();
           return;
         }
         saveStartupConfiguration(startupFile, startup);
+        if (!existingLibrary(dataDir)) {
+          dataDir = startup.dataDir;
+          migrateStateFiles(dataDir, stateDir);
+          migrateLibraryFolder(dataDir, join(dataDir, 'library'));
+        }
+        const registered = registerLibraryAtPath(stateDir, dataDir, startup.dataDir);
+        initialRegistry = setActiveLibrary(stateDir, registered.entry.id);
+        activeEntry = registered.entry;
+        activePaths = resolveLibraryPaths(dataDir, activeEntry);
       }
-      if (startup) {
-        dataDir = startup.dataDir;
-        libraryDir = join(dataDir, 'library');
-        if (!startup.initialOptions && !existingLibrary(dataDir))
-          throw Error(t('找不到上次使用的资料库：{0}', dataDir));
-        migrateStateFiles(dataDir, stateDir);
-      }
-      migrateLibraryFolder(dataDir, libraryDir);
+      libraryDir = activePaths.libraryDir;
+      trashDir = activePaths.trashDir;
       await bootDatabase();
       if (startup?.initialOptions) {
         const { backup, sync } = startup.initialOptions;
@@ -785,7 +1145,7 @@ else {
           return null;
         }
       })();
-      const syncService = createSyncService({
+      const createdSyncService = createSyncService({
         contentSync: true,
         call,
         waitForDatabase,
@@ -795,6 +1155,7 @@ else {
         getVersion: () => app.getVersion(),
         getBuild: () => buildIdentity,
         isDatabaseRunning: () => Boolean(database?.available) && !librarySwitching,
+        isLibrarySyncEnabled: () => isLibrarySyncEnabled(readLibraryRegistry(stateDir)),
         isMainWindow: sender => {
           const owner = windowOf(sender);
           return !!owner && workspaceWindows.has(owner);
@@ -802,9 +1163,10 @@ else {
         isOurWindow,
         isEditingElsewhere: (sender, nodeId) => protectedCards(sender.id).has(nodeId),
       });
-      syncService.registerIpc(ipcMain);
-      notifyLocalChange = action => syncService.notifyLocalChange(action);
-      await syncService.loadSettings();
+      syncService = createdSyncService;
+      createdSyncService.registerIpc(ipcMain);
+      notifyLocalChange = action => createdSyncService.notifyLocalChange(action);
+      await createdSyncService.loadSettings();
       backupService = createBackupService({
         dataDir,
         call,
@@ -825,7 +1187,10 @@ else {
       };
       runTrashCleanup();
       setInterval(runTrashCleanup, 6 * 3600 * 1000);
-      protocol.handle('reading-asset', assetHandler(libraryDir, call));
+      protocol.handle(
+        'reading-asset',
+        assetHandler(() => libraryDir, call),
+      );
       window = createWorkspaceWindow(false);
       await loadWorkspace(window);
     })

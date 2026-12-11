@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import type { Material } from '../core/model';
 import { projectStoredDocuments, type StoredDocuments } from '../content/document';
 import type { Repository } from './database';
+import { ftsIndexDelete } from './fts-sync';
 
 type TrashRepository = Pick<
   Repository,
@@ -150,7 +151,9 @@ export class TrashStore {
         body,
         'utf8',
       );
-    } catch {}
+    } catch (error) {
+      console.error('[trash-snapshot-write]', error);
+    }
   }
   private removeTrashFiles(ids: string[]): void {
     if (!ids.length) return;
@@ -169,7 +172,9 @@ export class TrashStore {
       try {
         rmSync(join(directory, names[index]), { force: true });
         names.splice(index, 1);
-      } catch {}
+      } catch {
+        // 备份文件可能已被外部移除
+      }
     }
   }
   private pruneTrashFiles(cutoff: number): number {
@@ -183,9 +188,13 @@ export class TrashStore {
             rmSync(file, { force: true });
             removed++;
           }
-        } catch {}
+        } catch {
+          // 单个过期备份文件已被移除或占用时继续清理其余文件
+        }
       }
-    } catch {}
+    } catch {
+      // 垃圾桶备份目录尚未创建时返回 0
+    }
     return removed;
   }
 
@@ -315,6 +324,7 @@ export class TrashStore {
 
       for (const table of [
         'review_log',
+        'review_log_node_rollup',
         'reading_log',
         'study_operations',
         'review_cards',
@@ -339,6 +349,7 @@ export class TrashStore {
       }
       for (const target of targets) {
         this.repository.query('DELETE FROM settings WHERE key=?').run(promotionKey(target));
+        ftsIndexDelete(this.repository, target);
         this.repository.query('DELETE FROM nodes WHERE id=?').run(target);
       }
       this.purgeOrphanAssets(hashes);
@@ -366,12 +377,16 @@ export class TrashStore {
           try {
             const file = join(dir, row.path);
             if (existsSync(file)) rmSync(file, { force: true });
-          } catch {}
+          } catch {
+            // 物理附件可能已不存在
+          }
         }
       }
       try {
         this.repository.query('DELETE FROM assets WHERE id=?').run(hash);
-      } catch {}
+      } catch (error) {
+        console.error('[trash-orphan-asset-delete]', hash, error);
+      }
     }
   }
   cleanup(now = Date.now(), retentionDays = 30): { purged: number } {
@@ -386,7 +401,9 @@ export class TrashStore {
       try {
         this.purge(item.nodeId);
         purged++;
-      } catch {}
+      } catch (error) {
+        console.error('[trash-cleanup-purge]', item.nodeId, error);
+      }
     }
 
     this.pruneTrashFiles(cutoff);

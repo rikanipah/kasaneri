@@ -71,8 +71,8 @@ export class Repository {
   transaction<T>(fn: () => T): T {
     return this.sql.transaction(fn);
   }
-  flushFtsDirty(): number {
-    return flushFtsDirty(this.sql);
+  flushFtsDirty(limit?: number): number {
+    return flushFtsDirty(this.sql, limit);
   }
 
   getSetting(key: string): unknown {
@@ -181,6 +181,10 @@ export class Repository {
   createImageOcclusionCard(source: Material, title: string, content: string, anchor: Anchor): Material {
     return this.nodes.createImageOcclusionCard(source, title, content, anchor);
   }
+  uniqueCardTitle(base: string, excludeId?: string): string {
+    return this.nodes.uniqueCardTitle(base, excludeId);
+  }
+
   rename(id: string, title: string): void {
     this.nodes.rename(id, title);
   }

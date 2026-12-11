@@ -150,12 +150,35 @@ function localCalendarDateKey(ms: number): string {
 }
 
 const MATURE_INTERVAL_DAYS = 21;
+/** 中位数样本上限：超出后改用定长水塘抽样，堆内存不再随卡片数增长。 */
+const MEDIAN_SAMPLE_LIMIT = 200_000;
 
-function medianOf(values: number[]): number {
-  if (!values.length) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
+class MedianSink {
+  private slots = new Float64Array(MEDIAN_SAMPLE_LIMIT);
+  private filled = 0;
+  private seen = 0;
+
+  add(value: number): void {
+    this.seen++;
+    if (this.filled < MEDIAN_SAMPLE_LIMIT) {
+      this.slots[this.filled++] = value;
+      return;
+    }
+    const at = Math.floor(Math.random() * this.seen);
+    if (at < MEDIAN_SAMPLE_LIMIT) this.slots[at] = value;
+  }
+
+  get total(): number {
+    return this.seen;
+  }
+
+  median(): number {
+    if (!this.filled) return 0;
+    const values = this.slots.subarray(0, this.filled);
+    values.sort();
+    const mid = Math.floor(values.length / 2);
+    return values.length % 2 === 0 ? (values[mid - 1]! + values[mid]!) / 2 : values[mid]!;
+  }
 }
 
 function percentToBin(pct: number, binSize = 1): number {
@@ -229,12 +252,13 @@ export function computeAnkiStats(
     .query(`SELECT n.id,n.created_at AS createdAt,n.study_ready AS studyReady,
       r.enabled,r.stage,r.due_at AS dueAt,r.buried_until AS buriedUntil,r.day_learning AS dayLearning,
       r.scheduled_days AS scheduledDays,r.stability,r.difficulty,r.last_review_at AS lastReviewAt,
-      r.review_deck_id AS reviewDeckId,r.algorithm_version,r.state
+      r.review_deck_id AS reviewDeckId,r.algorithm_version,
+      CASE WHEN r.stage>0 AND r.scheduled_days=0 AND r.state LIKE '%finalIntervalDays%' THEN json_extract(r.state,'$.finalIntervalDays') END AS finalIntervalDays,
+      CASE WHEN r.stage>0 AND r.due_at IS NULL AND r.state LIKE '%dueAt%' THEN json_extract(r.state,'$.dueAt') END AS stateDueAt
     FROM nodes n
     LEFT JOIN review_cards r ON r.node_id=n.id
-    LEFT JOIN reading_state s ON s.node_id=n.id
     WHERE ${scope} AND n.kind='cloze'`)
-    .all(...args) as Array<Record<string, unknown>>;
+    .iterate(...args) as Iterable<Record<string, unknown>>;
 
   const excludingInactive = emptyCardCountSet();
   const includingInactive = emptyCardCountSet();
@@ -243,11 +267,11 @@ export function computeAnkiStats(
   let dailyLoad = 0;
 
   const intervalBins: Record<string, number> = {};
-  const intervalValues: number[] = [];
+  const intervalValues = new MedianSink();
   const stabilityBins: Record<string, number> = {};
-  const stabilityValues: number[] = [];
+  const stabilityValues = new MedianSink();
   const difficultyBins: Record<string, number> = {};
-  const difficultyValues: number[] = [];
+  const difficultyValues = new MedianSink();
   const retrievabilityBins: Record<string, number> = {};
   let retrievabilitySum = 0;
   let retrievabilityCount = 0;
@@ -278,20 +302,9 @@ export function computeAnkiStats(
     const buriedUntil = Number(row.buriedUntil || 0);
     const isBuried = enabled && buriedUntil > now;
     const dueAt = row.dueAt === null || row.dueAt === undefined ? now : Number(row.dueAt);
-    let parsedFinalDays: number | undefined;
-    let parsedStateDueAt: string | undefined;
-    if (
-      typeof row.state === 'string' &&
-      row.state.length > 2 &&
-      (row.state.includes('finalIntervalDays') || row.state.includes('"dueAt"'))
-    ) {
-      try {
-        const parsed = JSON.parse(row.state);
-        if (parsed?.finalIntervalDays !== null && parsed?.finalIntervalDays !== undefined)
-          parsedFinalDays = Number(parsed.finalIntervalDays);
-        if (typeof parsed?.dueAt === 'string') parsedStateDueAt = parsed.dueAt;
-      } catch {}
-    }
+    const parsedFinalDays =
+      row.finalIntervalDays === null || row.finalIntervalDays === undefined ? undefined : Number(row.finalIntervalDays);
+    const parsedStateDueAt = typeof row.stateDueAt === 'string' ? row.stateDueAt : undefined;
     const intervalDays = scheduledIntervalDays(
       {
         finalIntervalDays: parsedFinalDays,
@@ -338,7 +351,7 @@ export function computeAnkiStats(
       const rounded = Math.max(0, Math.round(safeInterval));
       const key = String(rounded);
       intervalBins[key] = (intervalBins[key] || 0) + 1;
-      intervalValues.push(safeInterval);
+      intervalValues.add(safeInterval);
     }
 
     const stability = row.stability === null || row.stability === undefined ? NaN : Number(row.stability);
@@ -346,7 +359,7 @@ export function computeAnkiStats(
       const rounded = Math.max(0, Math.round(stability));
       const key = String(rounded);
       stabilityBins[key] = (stabilityBins[key] || 0) + 1;
-      stabilityValues.push(stability);
+      stabilityValues.add(stability);
     }
 
     const difficulty = row.difficulty === null || row.difficulty === undefined ? NaN : Number(row.difficulty);
@@ -354,23 +367,17 @@ export function computeAnkiStats(
       const pct = Math.max(0, Math.min(100, ((difficulty - 1) / 9) * 100));
       const key = String(percentToBin(pct, 1));
       difficultyBins[key] = (difficultyBins[key] || 0) + 1;
-      difficultyValues.push(pct);
+      difficultyValues.add(pct);
     }
 
-    if (
-      row.state &&
-      row.lastReviewAt !== null &&
-      row.lastReviewAt !== undefined &&
-      Number.isFinite(stability) &&
-      stability > 0
-    ) {
+    if (row.lastReviewAt !== null && row.lastReviewAt !== undefined && Number.isFinite(stability) && stability > 0) {
       try {
         const deckId = row.reviewDeckId ? String(row.reviewDeckId) : DEFAULT_REVIEW_DECK_ID;
         const scheduler = context.schedulerForDeck(deckId);
-        const card = context.card(row);
-        if (card.lastReviewAt) {
-          const elapsed = Math.max(0, scheduler.chrono.difference(card.lastReviewAt, nowDate));
-          const r = Math.max(0, Math.min(1, scheduler.model.forgettingCurve(card, elapsed)));
+        const lastReviewAt = new Date(Number(row.lastReviewAt));
+        if (Number.isFinite(lastReviewAt.getTime())) {
+          const elapsed = Math.max(0, scheduler.chrono.difference(lastReviewAt, nowDate));
+          const r = Math.max(0, Math.min(1, scheduler.model.forgettingCurve({ stability }, elapsed)));
           const key = String(percentToBin(r * 100, 1));
           retrievabilityBins[key] = (retrievabilityBins[key] || 0) + 1;
           retrievabilitySum += r;
@@ -593,9 +600,9 @@ export function computeAnkiStats(
     calendar,
     reviews: { count: reviewCounts, time: reviewTimes },
     cardCounts: { excludingInactive, includingInactive },
-    intervals: { bins: intervalBins, median: medianOf(intervalValues), total: intervalValues.length },
-    stability: { bins: stabilityBins, median: medianOf(stabilityValues), total: stabilityValues.length },
-    difficulty: { bins: difficultyBins, median: medianOf(difficultyValues), total: difficultyValues.length },
+    intervals: { bins: intervalBins, median: intervalValues.median(), total: intervalValues.total },
+    stability: { bins: stabilityBins, median: stabilityValues.median(), total: stabilityValues.total },
+    difficulty: { bins: difficultyBins, median: difficultyValues.median(), total: difficultyValues.total },
     retrievability: {
       bins: retrievabilityBins,
       average: retrievabilityCount ? (retrievabilitySum * 100) / retrievabilityCount : 0,
@@ -605,7 +612,7 @@ export function computeAnkiStats(
     trueRetention,
     hourlyBreakdown,
     answerButtons,
-    addedDays: { days: addedDayBins, total: cardRows.length },
+    addedDays: { days: addedDayBins, total: excludingInactive.total },
     decks,
     extra: {
       daily,

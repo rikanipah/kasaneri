@@ -19,7 +19,7 @@ test('snapshot schema inspection accepts v8 without migrating it and rejects a f
   assert.equal(db.info().schemaVersion,8);
   db.close();
   reopened=new Repository(db.dataDir);
-  assert.equal(readSnapshotSchemaVersion(file),42);
+  assert.equal(readSnapshotSchemaVersion(file),46);
   const {postponed_at,...after}=reopened.query('SELECT * FROM reading_state WHERE node_id=?').get(card.id);
   assert.equal(postponed_at,0);
   assert.deepEqual(after,{...before});
@@ -55,7 +55,7 @@ test('online snapshot captures committed WAL data and attachments as a standalon
    assert.equal(await validateSnapshot(snapshot),library);
   }
   fs.writeFileSync(manifestPath,JSON.stringify(manifest));
-  assert.deepEqual(fs.readdirSync(library).sort(),['assets','library.sqlite']);
+  assert.deepEqual(fs.readdirSync(library).sort(),['assets','history.sqlite','library.sqlite']);
   assert.equal(fs.readFileSync(path.join(library,'assets','example.bin'),'utf8'),'附件字节');
   const database=path.join(library,'library.sqlite');
   copied=new DatabaseSync(database,{readOnly:true});
@@ -83,7 +83,7 @@ test('snapshot rejects a structurally invalid library before publishing or repla
   const descriptor=fs.openSync(invalidDatabase,'r+');
   try{fs.writeSync(descriptor,Buffer.from([0]),0,1,(rootpage-1)*page_size);}
   finally{fs.closeSync(descriptor);}
-  assert.equal(readSnapshotSchemaVersion(invalidDatabase),42);
+  assert.equal(readSnapshotSchemaVersion(invalidDatabase),46);
   await assert.rejects(writeSnapshot(db.dataDir,destination),/完整性校验失败/);
   assert.deepEqual(fs.readdirSync(destination),[]);
   const folder=clean.create({kind:'folder',title:'当前资料库'}).node;
@@ -222,7 +222,7 @@ test('schema 5 upgrade keeps the short-step setting and enrolls paused tests in 
   const f=db.create({kind:'folder',title:'牌组'}).node,s=await StudyService.create(db),c=create(db,s,f.id);s.setEnabled(c.id,true);grade(s,s.start(),4);s.setEnabled(c.id,false);
   const before=db.query('SELECT * FROM review_cards').all(),logs=db.query('SELECT * FROM review_log').all();const cfg=s.config();await s.saveConfig({settings:{...cfg.settings,enableShortTerm:true},shortcuts:cfg.shortcuts});
   db.db.exec('DROP TABLE card_dependency_overrides;DROP TABLE card_relations;DROP INDEX nodes_push_ready;DROP INDEX IF EXISTS idx_nodes_study_counts;DROP TRIGGER IF EXISTS nodes_study_denorm_update;DROP TRIGGER IF EXISTS review_cards_denorm_insert;DROP TRIGGER IF EXISTS review_cards_denorm_enabled;DROP TRIGGER IF EXISTS review_cards_denorm_delete;DROP TRIGGER IF EXISTS reading_state_denorm_insert;ALTER TABLE nodes DROP COLUMN push_ready;DROP TABLE node_tags;DROP TABLE IF EXISTS trash;ALTER TABLE reading_state DROP COLUMN reading_position;ALTER TABLE reading_state DROP COLUMN postponed_at;PRAGMA user_version=5');const dir=db.dataDir;db.close();reopened=new Repository(dir);
-  assert.equal(reopened.info().schemaVersion,42);assert.deepEqual(reopened.query('SELECT * FROM review_cards').all(),before);assert.deepEqual(reopened.query('SELECT * FROM review_log').all(),logs);
+  assert.equal(reopened.info().schemaVersion,46);assert.deepEqual(reopened.query('SELECT * FROM review_cards').all(),before);assert.deepEqual(reopened.query('SELECT * FROM review_log').all(),logs);
   // 1.133：迁移不再强制关闭学习步骤；旧值被清掉后回到默认（启用）
   assert.equal(reopened.getSetting('studySettings').enableShortTerm,undefined);
   const upgraded=await StudyService.create(reopened);assert.equal(upgraded.config().settings.enableShortTerm,true);

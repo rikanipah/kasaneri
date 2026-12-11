@@ -108,6 +108,20 @@ function assertAllDbInvariants(repo) {
       for (const c of adj.get(next) || []) stack.push(c);
     }
   }
+  // Invariant 4: node_kind_totals must equal live non-folder node counts per folder+kind
+  const actualTotals = repo
+    .query(
+      "SELECT COALESCE(folder_id,'') AS folder_id,kind,COUNT(*) AS n FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' GROUP BY 1,2",
+    )
+    .all();
+  const storedTotals = repo.query('SELECT folder_id,kind,total FROM node_kind_totals').all();
+  const totalsKey = row => `${row.folder_id}|${row.kind}`;
+  const actualMap = new Map(actualTotals.map(row => [totalsKey(row), Number(row.n)]));
+  const storedMap = new Map(storedTotals.map(row => [totalsKey(row), Number(row.total)]));
+  for (const [key, value] of actualMap)
+    assert.equal(storedMap.get(key) ?? 0, value, `node_kind_totals 少计 ${key}`);
+  for (const [key, value] of storedMap)
+    if (!actualMap.has(key)) assert.equal(value, 0, `node_kind_totals 残留 ${key}`);
 }
 
 test('BF-1: concurrent Worker + multi-Repository open never throws database is locked', async () => {

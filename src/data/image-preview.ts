@@ -37,7 +37,9 @@ export function imagePreview(
     try {
       await stat(target);
       return { relativePath, mime: 'image/webp' };
-    } catch {}
+    } catch {
+      // 缩略图缓存未命中，继续按原图生成
+    }
     const input = join(repository.dataDir, original.relativePath);
     const sharp = await imageEngine();
     const metadata = await sharp(input).metadata();
@@ -62,6 +64,7 @@ export function imagePreview(
     () => {},
   );
   jobs.set(key, job);
-  void job.finally(() => jobs.delete(key)).catch(() => {});
+  // 失败由返回给调用方的 job 自行处理，此处仅避免派生链产生未捕获拒绝
+  void job.finally(() => jobs.delete(key)).catch(() => undefined);
   return job;
 }

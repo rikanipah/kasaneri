@@ -622,7 +622,7 @@ test('schema 12 迁移补上同步版本的 created_at',()=>{
     db.close();
     const migrated=new Repository(folder);
     try{
-      assert.equal(migrated.info().schemaVersion,42);
+      assert.equal(migrated.info().schemaVersion,46);
       const columns=migrated.query('PRAGMA table_info(sync_content_versions)').all().map(row=>String(row.name));
       assert.ok(columns.includes('created_at'));
       const journal=new ContentJournal(migrated);

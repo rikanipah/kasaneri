@@ -1,7 +1,8 @@
 import { t } from '../core/i18n';
-import type { CatalogPage, CatalogQuery, CatalogStatus, NodeKind } from '../core/model';
+import { isReviewDeckId, isSystemFolderId } from '../core/model';
+import type { CatalogCursor, CatalogPage, CatalogQuery, CatalogStatus, NodeKind } from '../core/model';
 import type { Repository } from '../data/database';
-import { countRows, listRows, type CatalogSort } from './query';
+import { boundedCount, listRows, materializedCount, type CatalogSort, type CountPlan } from './query';
 import { buildWhere, from, SORT_KEYS, STATUS_VALUES } from './where';
 
 /**
@@ -100,24 +101,57 @@ export class CardCatalog {
         } else where += ' AND n.parent_id IS NULL';
       }
     }
-    return { where, args, sort, direction, limit, offset };
+    return {
+      where,
+      args,
+      sort,
+      direction,
+      limit,
+      offset,
+      cursor: this.cursor(input.cursor),
+      countPlan: this.countPlan(input, query, statuses, kinds),
+    };
+  }
+
+  /** 只有「全部卡片 / 按文件夹子树 / 按卡种」三种朴素过滤能直接读物化汇总表。 */
+  private countPlan(
+    input: CatalogQuery,
+    query: string,
+    statuses: CatalogStatus[],
+    kinds: NodeKind[],
+  ): CountPlan | null {
+    if (query || statuses.length || input.nodeIds !== undefined || input.pick) return null;
+    const folderId = input.folderId ? String(input.folderId) : null;
+    if (folderId && (isReviewDeckId(folderId) || isSystemFolderId(folderId))) return null;
+    return { kinds, folderId };
+  }
+  /** 只接受上一页原样返回的游标，形状不符一律当作从头读取。 */
+  private cursor(input: CatalogQuery['cursor']): CatalogCursor | null {
+    if (!input || typeof input !== 'object' || typeof input.id !== 'string') return null;
+    const value = input.sortValue;
+    if (value !== null && typeof value !== 'string' && typeof value !== 'number') return null;
+    return { sortValue: value, id: input.id };
   }
   list(input: CatalogQuery = {}): CatalogPage {
     if (input.query && String(input.query).trim()) this.repository.flushFtsDirty();
-    const { where, args, sort, direction, limit, offset } = this.selection(input);
+    const { where, args, sort, direction, limit, offset, cursor, countPlan } = this.selection(input);
     const wantTotal = input.countTotal !== false;
-    const { items, total: windowTotal } = listRows(this.repository, {
+    const { items, nextCursor } = listRows(this.repository, {
       where,
       args,
       sort,
       direction: direction as 'asc' | 'desc',
       limit,
       offset,
+      cursor,
       now: this.now(),
-      withTotal: wantTotal,
     });
-    const total = !wantTotal ? -1 : windowTotal !== null ? windowTotal : countRows(this.repository, { where, args });
-    return { items, total, offset, limit };
+    const page = { items, offset, limit, ...(nextCursor ? { nextCursor } : {}) };
+    if (!wantTotal) return { ...page, total: -1 };
+    if (!cursor && offset === 0 && items.length < limit) return { ...page, total: items.length };
+    if (countPlan) return { ...page, total: materializedCount(this.repository, countPlan) };
+    const counted = boundedCount(this.repository, { where, args });
+    return { ...page, total: counted.total, ...(counted.capped ? { totalCapped: true } : {}) };
   }
 
   tree(input: CatalogQuery = {}): import('../core/model').CatalogTreeBranch[] {

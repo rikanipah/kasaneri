@@ -1,5 +1,6 @@
 /** 导入 Anki 卡片、牌组参数、媒体和复习历史。 */
 import { t } from '../core/i18n';
+import { createTitleAllocator } from '../core/card';
 import { readFileSync, existsSync, realpathSync, rmSync } from 'node:fs';
 import { resolve, join, relative, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -8,6 +9,8 @@ import { importAsset } from './import-vault';
 import { normalizeReviewOverrides } from '../core/settings';
 import { DEFAULT_REVIEW_DECK_ID } from '../core/model';
 import { recordMemoryEvent } from '../sync/memory-ops';
+import { appendSyncOp } from '../sync/op-stream';
+import { ftsIndexSync } from './fts-sync';
 type Row = Record<string, unknown>;
 export interface AnkiImportReport {
   sourceKey: string;
@@ -54,7 +57,9 @@ export function importAnkiExport(
     let decoded = name;
     try {
       decoded = decodeURIComponent(name);
-    } catch {}
+    } catch {
+      // 非法百分号编码保留原文件名
+    }
     const candidate = resolve(root, decoded),
       rel = relative(root, candidate);
     if (isAbsolute(rel) || rel === '..' || rel.startsWith('..\\') || rel.startsWith('../'))
@@ -118,6 +123,13 @@ export function importAnkiExport(
     copiedFiles = new Set<string>();
   const reviewDeckIds = new Map<string, string>();
   const reviewDeckId = (folderId: string) => 'review-deck:anki:' + folderId;
+  const allocateTitle = createTitleAllocator(
+    (
+      repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'").all() as Array<{
+        title: string;
+      }>
+    ).map(row => row.title),
+  );
   try {
     repository.transaction(() => {
       for (const [name, path] of mediaPaths) media.set(name, importAsset(repository, path, copiedFiles).id);
@@ -156,6 +168,7 @@ export function importAnkiExport(
             null,
             0,
           );
+          ftsIndexSync(repository, id);
           link.run(id, sourceKey, 'deck:' + deck.id, JSON.stringify({ deckId: String(deck.id) }));
         }
         const reviewId = reviewDeckId(id);
@@ -239,7 +252,7 @@ export function importAnkiExport(
           id,
           folderId,
           'cloze',
-          item.title,
+          allocateTitle(item.title),
           content,
           answer,
           position++,
@@ -260,6 +273,7 @@ export function importAnkiExport(
           folderId,
           content.trim() && answer.trim() ? 1 : 0,
         );
+        ftsIndexSync(repository, id, { deferBody: true });
         const reviewId = reviewDeckIds.get(folderId) ?? DEFAULT_REVIEW_DECK_ID;
         const preset =
           repository.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(reviewId) ??
@@ -275,7 +289,9 @@ export function importAnkiExport(
         let data: Row = {};
         try {
           data = JSON.parse(c.data || '{}');
-        } catch {}
+        } catch {
+          // Anki 卡片自定义 JSON 损坏时回退为空对象
+        }
         const last =
           stage === 0
             ? null
@@ -335,20 +351,26 @@ export function importAnkiExport(
         rawLog.run(sourceKey, String(row.id), String(row.cid), nodeId, Number(row.id), line);
         if (nodeId) {
           report.linkedHistory++;
-          if (row.ease >= 1 && row.ease <= 4)
-            log.run(
+          if (row.ease >= 1 && row.ease <= 4) {
+            const eventId =
               'anki:' +
-                createHash('sha256')
-                  .update(sourceKey + ':' + row.id)
-                  .digest('hex'),
-              nodeId,
-              Number(row.id),
-              row.ease,
-              'anki:historical',
-              'null',
-              'null',
-              JSON.stringify({ sourceKey, anki: row }),
-            );
+              createHash('sha256')
+                .update(sourceKey + ':' + row.id)
+                .digest('hex');
+            if (
+              log.run(
+                eventId,
+                nodeId,
+                Number(row.id),
+                row.ease,
+                'anki:historical',
+                'null',
+                'null',
+                JSON.stringify({ sourceKey, anki: row }),
+              ).changes
+            )
+              appendSyncOp(repository, 'review', eventId);
+          }
         } else report.unlinkedHistory++;
       }
       repository

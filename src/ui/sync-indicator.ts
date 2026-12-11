@@ -35,6 +35,7 @@ export type SyncStatusSnapshot = {
     lastCycle?: { failed?: number };
   };
   config: { enabled: boolean; peers: Array<{ name: string; address: string }> };
+  librarySyncEnabled?: boolean;
   settingsConflicts?: number;
 };
 
@@ -68,6 +69,7 @@ export function syncIndicatorState(snapshot: SyncStatusSnapshot, now = Date.now(
   const failedPeers = Number(status?.failedPeers || 0);
   const recentCheck = Number(status?.lastCheck || 0) > 0 && now - Number(status?.lastCheck) < STALE_MS;
 
+  if (snapshot.librarySyncEnabled === false) return { state: 'off', title: t('当前资料库未启用同步') };
   if (!config?.enabled || !peers) return { state: 'off', title: t('同步已停用') };
   if (status?.running) return { state: 'running', title: t('正在同步…') };
   if (status?.pendingPush) return { state: 'running', title: t('有本地改动待同步…') };

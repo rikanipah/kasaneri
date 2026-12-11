@@ -66,13 +66,30 @@ export async function readWebImage(source: unknown): Promise<IncomingAttachment>
       const url = webImageUrl(source);
       if (!url) throw Error();
 
-      const response = await fetchWebImage(url, {
-        redirect: 'error',
-        credentials: 'omit',
-        headers: { 'User-Agent': 'Kasaneri (desktop image attachment)' },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!response.body) throw Error();
+      let currentUrl = url;
+      let response: Response | null = null;
+      for (let hop = 0; hop < 5; hop++) {
+        response = await fetchWebImage(currentUrl, {
+          redirect: 'manual',
+          credentials: 'omit',
+          headers: {
+            'User-Agent': 'Kasaneri (desktop image attachment)',
+            Accept: 'image/*,*/*;q=0.8',
+          },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          await response.body?.cancel();
+          if (!location) throw Error();
+          const nextUrl = webImageUrl(new URL(location, currentUrl).toString());
+          if (!nextUrl) throw Error();
+          currentUrl = nextUrl;
+          continue;
+        }
+        break;
+      }
+      if (!response || !response.body) throw Error();
       if (
         !response.ok ||
         !/^image\//i.test(response.headers.get('content-type') || '') ||
@@ -107,9 +124,11 @@ export async function readWebImage(source: unknown): Promise<IncomingAttachment>
   }
 }
 
-export function assetHandler(libraryDir: string, call: RequestDatabase) {
+export function assetHandler(getLibraryDir: string | (() => string), call: RequestDatabase) {
+  const resolveDir = typeof getLibraryDir === 'function' ? getLibraryDir : () => getLibraryDir;
   return async (request: Request): Promise<Response> => {
     try {
+      const libraryDir = resolveDir();
       const url = new URL(request.url),
         id = url.pathname.slice(1);
       if (!/^[a-f0-9]{64}$/.test(id)) return new Response('Invalid attachment', { status: 404 });

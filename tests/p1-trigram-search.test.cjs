@@ -10,7 +10,7 @@ test('P1 FTS5 trigram：中日文句中词（3+字/2字/1字）与答案区检�
   const repo = new Repository(dir);
   try {
     assert.equal(
-      repo.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get() ? 1 : 0,
+      repo.query("SELECT 1 FROM fts.sqlite_master WHERE type='table' AND name='nodes_substrings'").get() ? 1 : 0,
       1,
       '开库即应存在 nodes_substrings trigram 表',
     );

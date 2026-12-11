@@ -2,7 +2,7 @@
 import { t } from '../core/i18n';
 import type { ActionName, ChildrenPage, DirectoryBranch, TreeNode, FolderCounts } from '../core/model';
 import { setIcon } from './icons';
-import { sortTreeRows, TreeSelection, updateTreeToggle, type TreeType } from './tree-controls';
+import { renderTitleWithMath, sortTreeRows, TreeSelection, updateTreeToggle, type TreeType } from './tree-controls';
 
 interface Branch {
   items: TreeNode[];
@@ -561,7 +561,7 @@ export class DirectoryTree {
       badge.setAttribute('aria-hidden', 'true');
       const text = document.createElement('span');
       text.className = 'tree-name';
-      text.textContent = node.title;
+      renderTitleWithMath(text, node.title);
       label.append(badge, text);
       if (node.kind === 'folder' && this.countsMode !== 'none') {
         const counts = this.counts[node.id] ?? { new: 0, learning: 0, review: 0, readingDue: 0 };

@@ -37,14 +37,18 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
         await writeFile(file, JSON.stringify({ at: item.opAt, peer, ...item }, null, 2), 'utf8');
       }
       onConflictCount(countConflicts());
-    } catch {}
+    } catch (error) {
+      writeLog('sync:conflict-write', error);
+    }
   }
 
   async function appendContentHistory(entry: Record<string, unknown>) {
     try {
       await mkdir(conflictsDir, { recursive: true });
       await appendFile(contentHistoryFile, JSON.stringify(entry) + '\n', 'utf8');
-    } catch {}
+    } catch (error) {
+      writeLog('sync:conflict-history', error);
+    }
   }
 
   function readContentHistory(
@@ -90,7 +94,9 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
       await rename(from, join(to, name));
       await call('syncArchiveConflict', { file: name, reason });
       writeLog(t('冲突记录已归档'), { file: name, reason });
-    } catch {}
+    } catch (error) {
+      writeLog('sync:conflict-archive', { file: name, reason, error: String(error) });
+    }
   }
 
   async function readScheduleConflict(file: string) {
@@ -126,12 +132,16 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
           .filter(name => name.endsWith('.json'))
           .sort()
           .reverse();
-      } catch {}
+      } catch {
+        // 冲突目录尚未创建时视为空列表
+      }
       const rawFiles = names.map(name => {
         let info: any = {};
         try {
           info = JSON.parse(readFileSync(join(conflictsDir, name), 'utf8'));
-        } catch {}
+        } catch {
+          // 历史损坏冲突文件降级为空对象，不阻塞其余列表加载
+        }
         return {
           kind: 'schedule' as const,
           file: name,

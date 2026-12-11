@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Repository } from '../data/database';
 import { nextDayStartMs } from '../core/study-day';
 import type { SyncOp } from './engine';
+import { appendSyncOp, touchSyncOp } from './op-stream';
 
 export const studyChangeSession = 'sync-schedule-v1';
 export const studyChangePrefix = 'schedule:';
@@ -93,7 +94,9 @@ export function writeSchedule(db: Repository, id: string, value: Schedule): void
     let parsed: any = null;
     try {
       parsed = JSON.parse(c.state);
-    } catch {}
+    } catch {
+      // 历史脏状态 JSON 降级为 learningStep=0
+    }
     const learningStep = Math.max(0, Math.floor(Number(parsed?.learningStep ?? 0))) || 0;
     let known: unknown = c.day_learning;
     if (
@@ -168,7 +171,7 @@ export function recordTagChange(db: Repository, id: string, at: number, before: 
 }
 
 function store(db: Repository, op: SyncOp): boolean {
-  return !!db
+  const inserted = !!db
     .query(`INSERT OR IGNORE INTO study_operations
     (event_id,session_id,node_id,kind,reviewed_at,before_state,after_state) VALUES(?,?,?,?,?,?,?)`)
     .run(
@@ -180,6 +183,8 @@ function store(db: Repository, op: SyncOp): boolean {
       op.beforeState,
       JSON.stringify({ schedule: op.afterState, details: op.details }),
     ).changes;
+  if (inserted) appendSyncOp(db, 'study', op.id);
+  return inserted;
 }
 
 function makeChange(
@@ -261,7 +266,10 @@ function change(op: SyncOp): Change {
 function setUndo(db: Repository, op: SyncOp, target: UndoTarget, undone: boolean) {
   const table = target.kind === 'fsrs' ? 'review_log' : 'reading_log';
   const value = undone ? target.at : null;
-  db.query(`UPDATE ${table} SET undone_at=? WHERE event_id=? AND node_id=?`).run(value, target.id, op.nodeId);
+  const updated = db
+    .query(`UPDATE ${table} SET undone_at=? WHERE event_id=? AND node_id=?`)
+    .run(value, target.id, op.nodeId).changes;
+  if (updated) touchSyncOp(db, target.kind === 'fsrs' ? 'review' : 'reading', target.id);
   db.query('UPDATE study_operations SET undone_at=? WHERE event_id=? AND node_id=?').run(value, target.id, op.nodeId);
 }
 

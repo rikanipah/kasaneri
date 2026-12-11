@@ -1,6 +1,6 @@
 import { t } from '../../core/i18n';
 import { createHash, randomBytes } from 'node:crypto';
-import { titleFrom } from '../../core/card';
+import { nextUniqueTitle, titleFrom } from '../../core/card';
 
 import { studyReady } from '../../core/image-occlusion';
 import { highlightOfKind, makeAnchor } from '../../content/anchors';
@@ -8,6 +8,7 @@ import type { AttachmentDocument, CardDocuments } from '../../core/attachment-do
 import { projectStoredDocuments, readDocuments, storeDocuments, type StoredDocuments } from '../../content/document';
 import { AnchorRepository } from './anchor-repo';
 import { syncNodeAssets } from './asset-repo';
+import { ftsIndexSync } from '../fts-sync';
 import { latestZoneMembership } from '../../sync/memory-ops';
 import type {
   Anchor,
@@ -134,6 +135,7 @@ export class NodeRepository {
         studyReady(node.kind, node.content, node.answer),
         isPushReady(node.content, node.answer),
       );
+    ftsIndexSync(this.sql, node.id);
     syncNodeAssets(this.sql, node.id, body);
     if (node.kind === 'material') this.ensureSystemCard(node.id);
   }
@@ -151,6 +153,7 @@ export class NodeRepository {
       ON CONFLICT(id) DO UPDATE SET deleted_at=NULL,parent_id=NULL,position=excluded.position,
         title=CASE WHEN trim(nodes.title)='' OR nodes.title='未归类' THEN excluded.title ELSE nodes.title END`)
       .run(id, title, position, new Date().toISOString(), new Date().toISOString());
+    ftsIndexSync(this.sql, id);
     return id;
   }
 
@@ -159,6 +162,7 @@ export class NodeRepository {
     this.sql
       .query("UPDATE nodes SET title=?,updated_at=? WHERE id='folder:unfiled'")
       .run(title, new Date().toISOString());
+    ftsIndexSync(this.sql, 'folder:unfiled');
   }
 
   importData(nodes: NodeInput[], origin: string): number {
@@ -287,6 +291,7 @@ export class NodeRepository {
         this.sql
           .query('UPDATE nodes SET content=?,answer=?,content_objects=?,answer_objects=? WHERE id=?')
           .run(stored.content, stored.answer, stored.content_objects, stored.answer_objects, id);
+        ftsIndexSync(this.sql, id);
         syncNodeAssets(this.sql, id, stored);
       }
     }
@@ -333,6 +338,7 @@ export class NodeRepository {
           input.revision,
         );
       if (!result.changes) throw Error(t('这篇卡片已在其他位置修改。当前编辑仍在窗口里，请复制内容后重新打开。'));
+      ftsIndexSync(this.sql, input.id);
       syncNodeAssets(this.sql, input.id, body);
 
       const applied =
@@ -378,6 +384,7 @@ export class NodeRepository {
         current.revision,
       );
     if (!changed.changes) throw Error(t('卡片已变更，请重新检查同步版本。'));
+    ftsIndexSync(this.sql, node.id);
     syncNodeAssets(this.sql, node.id, body);
     const folderId = node.folderId ?? null;
     if (current.kind !== 'folder' && current.folderId !== folderId) this.updateBranchFolder(node.id, folderId);
@@ -508,6 +515,15 @@ export class NodeRepository {
     return this.getNode(id)!;
   }
 
+  uniqueCardTitle(base: string, excludeId?: string): string {
+    const exists = excludeId
+      ? this.sql.query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND id<>? AND title=? LIMIT 1")
+      : this.sql.query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND title=? LIMIT 1");
+    return nextUniqueTitle(base, candidate =>
+      Boolean(excludeId ? exists.get(excludeId, candidate) : exists.get(candidate)),
+    );
+  }
+
   rename(id: string, title: string): void {
     const next = title?.trim();
     if (!next) throw Error(t('名称不能为空。'));
@@ -515,17 +531,11 @@ export class NodeRepository {
       | { kind: string }
       | undefined;
     if (!row) throw Error(t('项目已删除。'));
-    if (
-      row.kind !== 'folder' &&
-      this.sql
-        .query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND id<>? AND title=? LIMIT 1")
-        .get(id, next)
-    ) {
-      throw Error(t('已经存在相同命名的卡片。'));
-    }
+    const resolved = row.kind === 'folder' ? next : this.uniqueCardTitle(next, id);
     this.sql
       .query('UPDATE nodes SET title=?,updated_at=? WHERE id=? AND deleted_at IS NULL')
-      .run(next, new Date().toISOString(), id);
+      .run(resolved, new Date().toISOString(), id);
+    ftsIndexSync(this.sql, id);
   }
 
   move(

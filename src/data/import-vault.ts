@@ -293,7 +293,9 @@ export function importVault(repository: Repository, vaultPath: string): { count:
       const appearance = JSON.parse(readFileSync(appearanceFile, 'utf8'));
       repository.setSetting('theme', appearance.theme === 'moonstone' ? 'light' : 'dark');
       if (Number.isFinite(appearance.baseFontSize)) repository.setSetting('fontSize', appearance.baseFontSize);
-    } catch {}
+    } catch {
+      // 可选外观配置文件损坏时跳过
+    }
   }
   const workspaceFile = join(root, '.obsidian/workspace.json');
   if (existsSync(workspaceFile)) {
@@ -310,7 +312,9 @@ export function importVault(repository: Repository, vaultPath: string): { count:
       const last = byPath.get(active || '') || byPath.get('开始阅读.md');
       if (last) repository.setSetting('lastNode', last.id);
       if (workspace.left?.width) repository.setSetting('sidebarWidth', workspace.left.width);
-    } catch {}
+    } catch {
+      // 可选工作区配置文件损坏时跳过
+    }
   }
   return { count, warnings };
 }

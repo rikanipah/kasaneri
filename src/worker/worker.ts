@@ -24,7 +24,10 @@ import { listOptimizationDecks, optimizeParameters, retentionReport } from '../s
 import { importAnkiExport } from '../data/import-anki';
 import { importAnkiSource } from '../data/import-anki-package';
 import { importMarkdownToSystem } from '../data/import-markdown-system';
+import { exportSelectedCardsToDirectory, removeExportedNodes } from '../data/export-cards';
+import { mergeLibraryIntoRepository } from '../data/merge-library';
 import { applySyncOps, createEventIndexReader, collectSyncOps, replayPendingSyncOps } from '../sync/engine';
+import { maxSyncOpSeq, readSyncOpCursor, syncOpIndexId, syncOpWindow, writeSyncOpCursor } from '../sync/op-stream';
 import { ContentJournal } from '../sync/content-journal';
 import { ContentAssets } from '../sync/content-assets';
 import { collectMemoryGarbage } from '../sync/memory-ops';
@@ -126,7 +129,8 @@ let repository: Repository,
   catalog: CardCatalog,
   directory: DirectoryProjection,
   relations: CardRelations;
-let eventIndex: ReturnType<typeof createEventIndexReader>;
+let eventIndex: ReturnType<typeof createEventIndexReader> | null = null;
+const getEventIndex = () => (eventIndex ??= createEventIndexReader(repository));
 let journal: ContentJournal | undefined;
 let assets: ContentAssets | undefined;
 const relationDeps = () => ({ repository, relations, study });
@@ -149,10 +153,11 @@ const ready = (async () => {
   study = await StudyService.create(repository);
   catalog = new CardCatalog(repository);
   directory = new DirectoryProjection(repository);
-  eventIndex = createEventIndexReader(repository);
+  eventIndex = null;
 
   seedDefaultLibrary(repository, id => study.register(id));
   relations = new CardRelations(repository);
+  if (repository.query('SELECT 1 FROM fts_unindexed LIMIT 1').get()) scheduleFtsFlush(200);
   port.postMessage({ ready: true, info: repository.info() });
 })();
 void ready.catch(error => port.postMessage({ fatal: error instanceof Error ? error.message : String(error) }));
@@ -173,18 +178,22 @@ const requiredRequestPayload = new Set([
   'preview',
 ]);
 let closed = false;
+const FTS_IDLE_BATCH = 2000;
 let ftsFlushTimer: ReturnType<typeof setTimeout> | null = null;
-function scheduleFtsFlush(): void {
+function scheduleFtsFlush(delayMs = 2500): void {
   if (closed) return;
   if (ftsFlushTimer) clearTimeout(ftsFlushTimer);
   ftsFlushTimer = setTimeout(() => {
     ftsFlushTimer = null;
     if (!closed && repository) {
       try {
-        repository.flushFtsDirty();
-      } catch {}
+        const flushed = repository.flushFtsDirty(FTS_IDLE_BATCH);
+        if (flushed >= FTS_IDLE_BATCH) scheduleFtsFlush(50);
+      } catch (error) {
+        console.error('[fts-flush]', error);
+      }
     }
-  }, 2500);
+  }, delayMs);
   ftsFlushTimer.unref?.();
 }
 function postReply(reply: WorkerReplyMessage): void {
@@ -386,15 +395,13 @@ async function handleMessage(message: unknown) {
       case 'createMemoryChild': {
         const createInput = action === 'create' ? readCreateRequest(payload) : undefined;
         const memoryInput = action === 'createMemoryChild' ? readCreateMemoryChild(payload) : undefined;
-        const explicitTitle = createInput?.kind !== 'folder' ? createInput?.title?.trim() : undefined;
-        if (
-          explicitTitle &&
-          repository
-            .query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND title=? LIMIT 1")
-            .get(explicitTitle)
-        ) {
-          throw Error(t('已经存在相同命名的卡片。'));
-        }
+        const explicitCreateTitle =
+          createInput?.kind !== 'folder' && createInput?.title?.trim()
+            ? repository.uniqueCardTitle(createInput.title.trim())
+            : undefined;
+        const explicitMemoryTitle = memoryInput?.title?.trim()
+          ? repository.uniqueCardTitle(memoryInput.title.trim())
+          : undefined;
         const prerequisite = createInput?.prerequisite;
         const wrapId = createInput?.wrapId;
         const created = repository.transaction(() => {
@@ -416,8 +423,8 @@ async function handleMessage(message: unknown) {
               throw Error(t('选区无效。'));
           }
           const created = createInput
-            ? repository.create(createInput)
-            : relations.createChild(memoryInput!.id, memoryInput!.title, memoryInput!.kind);
+            ? repository.create(explicitCreateTitle ? { ...createInput, title: explicitCreateTitle } : createInput)
+            : relations.createChild(memoryInput!.id, explicitMemoryTitle ?? memoryInput!.title, memoryInput!.kind);
           if (wrapId !== undefined) {
             const wrapped = typeof wrapId === 'string' ? repository.getNode(wrapId) : null;
             if (
@@ -894,6 +901,7 @@ async function handleMessage(message: unknown) {
         result = importAnkiExport(repository, input.bundle, input.media, true);
         directory.invalidate();
         await study.hierarchyChanged();
+        scheduleFtsFlush(200);
         break;
       }
       case 'importAnkiSource': {
@@ -901,6 +909,70 @@ async function handleMessage(message: unknown) {
         result = importAnkiSource(repository, input.sourcePath);
         directory.invalidate();
         await study.hierarchyChanged();
+        scheduleFtsFlush(200);
+        break;
+      }
+      case 'mergeLibrary': {
+        const input = payload as { sourceLibraryDir?: unknown; libraryName?: unknown } | null;
+        if (!input || typeof input.sourceLibraryDir !== 'string' || !input.sourceLibraryDir.trim()) {
+          throw Error(t('缺少资料库来源路径。'));
+        }
+        const name = typeof input.libraryName === 'string' ? input.libraryName : '';
+        result = mergeLibraryIntoRepository(repository, input.sourceLibraryDir, name);
+        directory.invalidate();
+        await study.hierarchyChanged();
+        scheduleFtsFlush(200);
+        break;
+      }
+      case 'mergeIntoTargetLibrary': {
+        const input = payload as {
+          sourceLibraryDir?: unknown;
+          targetLibraryDir?: unknown;
+          libraryName?: unknown;
+        } | null;
+        if (
+          !input ||
+          typeof input.sourceLibraryDir !== 'string' ||
+          !input.sourceLibraryDir.trim() ||
+          typeof input.targetLibraryDir !== 'string' ||
+          !input.targetLibraryDir.trim()
+        ) {
+          throw Error(t('缺少资料库来源路径。'));
+        }
+        const name = typeof input.libraryName === 'string' ? input.libraryName : '';
+        const targetRepo = new Repository(input.targetLibraryDir);
+        try {
+          result = mergeLibraryIntoRepository(targetRepo, input.sourceLibraryDir, name);
+        } finally {
+          targetRepo.close();
+        }
+        break;
+      }
+      case 'exportCardsStage': {
+        const input = payload as { ids?: unknown; targetLibraryDir?: unknown } | null;
+        if (
+          !input ||
+          !Array.isArray(input.ids) ||
+          typeof input.targetLibraryDir !== 'string' ||
+          !input.targetLibraryDir.trim()
+        ) {
+          throw Error(t('无效请求。'));
+        }
+        const ids = input.ids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+        result = exportSelectedCardsToDirectory(repository, ids, input.targetLibraryDir);
+        break;
+      }
+      case 'removeExportedCards': {
+        const input = payload as { cardIds?: unknown; folderIds?: unknown } | null;
+        if (!input || !Array.isArray(input.cardIds) || !Array.isArray(input.folderIds)) {
+          throw Error(t('无效请求。'));
+        }
+        const cardIds = input.cardIds.filter((item): item is string => typeof item === 'string');
+        const folderIds = input.folderIds.filter((item): item is string => typeof item === 'string');
+        result = removeExportedNodes(repository, cardIds, folderIds);
+        directory.invalidate();
+        await study.hierarchyChanged();
+        scheduleFtsFlush(200);
         break;
       }
       case 'importMarkdownToSystem': {
@@ -908,20 +980,59 @@ async function handleMessage(message: unknown) {
         result = importMarkdownToSystem(repository, input.sourcePath);
         directory.invalidate();
         await study.hierarchyChanged();
+        scheduleFtsFlush(200);
         break;
       }
 
       case 'syncIdsAll': {
+        const index = getEventIndex();
         const studyChanges = body.studyChanges === 1;
         const eventReceipts = body.eventReceipts === 1;
         const discardReceipts = eventReceipts && body.discardReceipts === 1;
-        if (body.digestOnly === true) result = eventIndex.digest(studyChanges, eventReceipts, discardReceipts);
-        else result = eventReceipts ? eventIndex.listing(studyChanges, discardReceipts) : eventIndex.ids(studyChanges);
+        if (body.digestOnly === true) result = index.digest(studyChanges, eventReceipts, discardReceipts);
+        else result = eventReceipts ? index.listing(studyChanges, discardReceipts) : index.ids(studyChanges);
         break;
       }
       case 'syncOps':
         result = collectSyncOps(repository, Array.isArray(body.ids) ? (body.ids as string[]) : []);
         break;
+      case 'syncOpIndex':
+        result = syncOpIndexId(repository);
+        break;
+      case 'syncOpsStreamMax':
+        result = maxSyncOpSeq(repository);
+        break;
+      case 'syncOpsStream': {
+        const sinceSeq = Number(body.sinceSeq);
+        const limit = Number(body.limit);
+        const indexId = String(body.indexId ?? '');
+        if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || !Number.isSafeInteger(limit) || limit < 1)
+          throw Error(t('同步游标无效。'));
+        const streamIndex = syncOpIndexId(repository);
+        if (indexId && indexId !== streamIndex)
+          result = { indexId: streamIndex, ops: [], nextSeq: 0, reset: true, more: false };
+        else {
+          const window = syncOpWindow(repository, sinceSeq, Math.min(limit, 5000), body.studyChanges === 1);
+          result = {
+            indexId: streamIndex,
+            ops: collectSyncOps(repository, window.ids),
+            nextSeq: window.nextSeq,
+            more: window.more,
+          };
+        }
+        break;
+      }
+      case 'syncOpCursor': {
+        const deviceId = String(body.deviceId ?? '');
+        const indexId = String(body.indexId ?? '');
+        if (!deviceId || !indexId) throw Error(t('同步游标无效。'));
+        if (body.seq === undefined) result = readSyncOpCursor(repository, deviceId, indexId);
+        else {
+          writeSyncOpCursor(repository, deviceId, indexId, Number(body.seq));
+          result = Number(body.seq);
+        }
+        break;
+      }
       case 'syncApplyOps': {
         const applied = applySyncOps(
           repository,
@@ -1186,6 +1297,7 @@ async function handleMessage(message: unknown) {
             clearTimeout(ftsFlushTimer);
             ftsFlushTimer = null;
           }
+          eventIndex = null;
           assets?.close();
           repository.close();
         }

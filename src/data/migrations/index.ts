@@ -8,17 +8,32 @@ import { migrateAnki } from './migrate-anki';
 import { migrateWorkflow } from './migrate-workflow';
 import { migrateV7ToV39 } from './migrate-v7-v39';
 import { migratePerformanceLayer } from './migrate-v40-perf';
+import { migrateHistorySplit, restoreHistoryToMain } from './migrate-history-split';
+import { migrateFtsSplit } from './migrate-fts-split';
 
 export function migrateLibrary(repository: Repository): void {
   const initialVersion = Number(repository.query('PRAGMA user_version').get()!.user_version);
   if (initialVersion > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
-  const hasSubstrings = Boolean(
+  const hasFtsTable = Boolean(
+    repository.query("SELECT 1 FROM fts.sqlite_master WHERE type='table' AND name='nodes_substrings'").get(),
+  );
+  const hasMainSubstrings = Boolean(
     repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get(),
   );
   const hasLegacyFts = Boolean(
     repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").get(),
   );
-  if (initialVersion === LIBRARY_SCHEMA_VERSION && hasSubstrings && !hasLegacyFts) return;
+  const hasFtsTriggers = Boolean(
+    repository.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name LIKE 'nodes_substrings_%'").get(),
+  );
+  if (
+    initialVersion === LIBRARY_SCHEMA_VERSION &&
+    hasFtsTable &&
+    !hasMainSubstrings &&
+    !hasLegacyFts &&
+    !hasFtsTriggers
+  )
+    return;
 
   repository.transaction(() => {
     const version = Number(repository.query('PRAGMA user_version').get()!.user_version);
@@ -79,7 +94,7 @@ export function migrateLibrary(repository: Repository): void {
           algorithm_version TEXT NOT NULL, before_state TEXT NOT NULL, after_state TEXT NOT NULL,
           details TEXT NOT NULL DEFAULT '{}', undone_at INTEGER
         );
-        CREATE INDEX review_log_card_time ON review_log(node_id,reviewed_at);
+        CREATE INDEX IF NOT EXISTS review_log_card_time ON review_log(node_id,reviewed_at);
         CREATE TABLE external_links(
           node_id TEXT NOT NULL REFERENCES nodes(id), system TEXT NOT NULL, external_id TEXT NOT NULL,
           details TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(node_id,system), UNIQUE(system,external_id)
@@ -92,7 +107,11 @@ export function migrateLibrary(repository: Repository): void {
     if (version < 5) repository.transaction(() => migrateAnki(repository));
     if (version < 6) repository.transaction(() => migrateWorkflow(repository));
 
+    if (version < 44) restoreHistoryToMain(repository);
+    if (version < 44) restoreHistoryToMain(repository);
     migrateV7ToV39(repository, version);
     migratePerformanceLayer(repository, version);
+    migrateHistorySplit(repository, version);
+    migrateFtsSplit(repository, version);
   });
 }

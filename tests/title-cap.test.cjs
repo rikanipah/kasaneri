@@ -29,7 +29,7 @@ test('schema 26：标题一律硬截 40 字，文件夹名与垃圾桶里的不�
   assert.equal(title(folder.id),folderTitle,'文件夹名不动');
   assert.equal(title(short.id),'短标题','短标题不动');
   assert.equal(chars(title(trashed.id)),80,'垃圾桶里的不动');
-  assert.equal(reopened.info().schemaVersion,42);
+  assert.equal(reopened.info().schemaVersion,46);
  }finally{db?.close();reopened?.close();}
 });
 
@@ -59,4 +59,18 @@ test('新建检测卡不再加「检测 · 」前缀，和主题/提取一样按
   const empty=db.create({kind:'cloze',parentId:folder.id}).node;
   assert.equal(db.getNode(empty.id).title,'未命名检测卡');
  }finally{db.close();}
+});
+
+test('标题行内 LaTeX 解析：纯文本零开销返回 null，支持 $...$ 与 \\(...\\) 并忽略转义与孤立美元符',()=>{
+ const {parseInlineTitleMath}=require('../dist/storage-test.cjs');
+ assert.equal(parseInlineTitleMath('普通纯文本标题'),null);
+ assert.equal(parseInlineTitleMath('价格 $100 元'),null);
+ assert.equal(parseInlineTitleMath('转义 \\$x\\$ 不触发'),null);
+ assert.deepEqual(parseInlineTitleMath('能量 $E=mc^2$ 与 \\(\\alpha+\\beta\\) 定理'),[
+  {type:'text',value:'能量 '},
+  {type:'math',formula:'E=mc^2'},
+  {type:'text',value:' 与 '},
+  {type:'math',formula:'\\alpha+\\beta'},
+  {type:'text',value:' 定理'},
+ ]);
 });

@@ -25,6 +25,7 @@ import { createNavigationHistory } from './navigation';
 import { readWindowFlags } from './card-window';
 import { createAnchorActions } from './anchor-actions';
 import { mountSyncIndicator } from './sync-indicator';
+import { mountLibrarySwitcher } from './library-switcher';
 import { createAskDialog } from './ask-dialog';
 import { createLinkPicker } from './link-picker';
 import { bindAppShortcuts } from './app-shortcuts';
@@ -558,6 +559,30 @@ const anchorActions = createAnchorActions({
   },
   pickRelatedCard: (draft, section, from, to, relation) => pickDirectedRelatedCard(draft, section, from, to, relation),
   pickDirectCard: (draft, section, from, to, role) => pickDirectCard(draft.note.id, role, { draft, section, from, to }),
+  createDirectCard: (draft, section, from, to, role, kind) => {
+    const editor = workspaceEditor.editors?.[section] ?? null;
+    if (role === 'parent') {
+      void createParentAbove(kind, draft, section, from, to, true);
+      return;
+    }
+    if (kind === 'topic') {
+      const anchor =
+        section === 'answer' || draft.note.kind !== 'cloze'
+          ? { from, to, section, revision: draft.note.revision }
+          : undefined;
+      void newNode('topic', draft.note.id, editor?.selectedDocument(), anchor);
+      return;
+    }
+    void createExcerpt(
+      draft,
+      section,
+      kind === 'cloze' ? 'cloze' : 'extract',
+      from,
+      to,
+      editor?.selectedDocument(),
+      true,
+    );
+  },
   placeDirectCard: (id, targetId, zone) => applyDirectPlacement({ ids: [id], targetId, zone }),
   pickPrerequisite: (draft, section, from, to, role) => pickHighlightedPrerequisite(draft, section, from, to, role),
   focusInMemoryTree: id => relationsPanel.focusCard(id),
@@ -1054,6 +1079,14 @@ mountSyncIndicator({
   read: () => window.reading.syncStatus(true),
   openSettings: () => void openPreferences('sync'),
   notify: message,
+});
+mountLibrarySwitcher({
+  button: $<HTMLButtonElement>('library-switcher'),
+  menu: $('context-menu'),
+  ask,
+  save,
+  message,
+  enabled: windowFlags.mode === 'main',
 });
 installScrollbarSizing();
 bindAppChromeAndBoot({

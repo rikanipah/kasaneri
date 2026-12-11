@@ -11,6 +11,7 @@ export const LOW_PRIORITY_ACTIONS: ReadonlySet<string> = new Set([
   'assetUsage',
   'syncIdsAll',
   'syncOps',
+  'syncOpsStream',
   'syncContentList',
   'syncContentRead',
   'syncContentMissing',

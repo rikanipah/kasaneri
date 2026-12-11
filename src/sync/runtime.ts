@@ -24,6 +24,7 @@ type SyncDependencies = {
   call: <T = any>(action: string, payload?: unknown) => Promise<T>;
   waitForDatabase: () => Promise<void>;
   isDatabaseRunning: () => boolean;
+  isLibrarySyncEnabled?: () => boolean;
   isMainWindow: (sender: WebContents) => boolean;
 
   isOurWindow?: (sender: WebContents) => boolean;
@@ -47,6 +48,7 @@ export function createSyncService({
   call,
   waitForDatabase,
   isDatabaseRunning,
+  isLibrarySyncEnabled,
   isMainWindow,
   isOurWindow,
   isEditingElsewhere,
@@ -57,6 +59,7 @@ export function createSyncService({
   writeLog,
 }: SyncDependencies) {
   const canHandleConflicts = (sender: WebContents) => isMainWindow(sender) || Boolean(isOurWindow?.(sender));
+  const librarySyncAllowed = () => (isLibrarySyncEnabled ? isLibrarySyncEnabled() : true);
   let syncDeviceName = hostname();
   let syncConfig = { ...syncDefault };
   let syncPassphrase = '';
@@ -74,7 +77,9 @@ export function createSyncService({
   const saveLastOk = (at: number) => {
     try {
       writeFileSync(lastOkFile, JSON.stringify({ at }), 'utf8');
-    } catch {}
+    } catch (error) {
+      writeLog('sync:last-ok-write', error);
+    }
   };
 
   let syncStatus: any = {
@@ -118,11 +123,15 @@ export function createSyncService({
     const file = join(stateDir, 'sync-device-id');
     try {
       if (existsSync(file)) return readFileSync(file, 'utf8').trim();
-    } catch {}
+    } catch {
+      // 设备标识文件不可读时重新生成
+    }
     const id = randomUUID();
     try {
       writeFileSync(file, id, 'utf8');
-    } catch {}
+    } catch (error) {
+      writeLog('sync:device-id-write', error);
+    }
     return id;
   })();
 
@@ -146,7 +155,7 @@ export function createSyncService({
           previous.closeAllConnections();
         });
     }
-    if (!syncConfig.enabled) return;
+    if (!syncConfig.enabled || !librarySyncAllowed()) return;
     const server = createSyncHttpServer({
       contentSync,
       passphrase: () => syncPassphrase,
@@ -205,7 +214,9 @@ export function createSyncService({
     if (!isDatabaseRunning()) return;
     try {
       syncStatus.settingsConflicts = (await call<SettingsConflict[]>('syncSettingsConflicts')).length;
-    } catch {}
+    } catch (error) {
+      writeLog('sync:settings-conflicts', error);
+    }
   }
 
   async function refreshPendingCounts() {
@@ -215,7 +226,9 @@ export function createSyncService({
       syncStatus.dirtyContent = Number(counts?.dirty) || 0;
       syncStatus.stagedOps = Number(counts?.staged) || 0;
       syncStatus.contentPending = Number(counts?.pending) || 0;
-    } catch {}
+    } catch (error) {
+      writeLog('sync:pending-counts', error);
+    }
   }
 
   const contentWaitByDevice = new Map<string, { signature: string; reported: boolean }>();
@@ -293,7 +306,9 @@ export function createSyncService({
           { deviceId: syncDeviceId, name: syncDeviceName, port: syncConfig.port },
           AbortSignal.timeout(5000),
         );
-      } catch {}
+      } catch {
+        // 唤醒通知为尽力而为，对端不可达时由定时同步兜底
+      }
     }
   }
 
@@ -309,13 +324,13 @@ export function createSyncService({
   });
 
   function notifyLocalChange(action?: string) {
-    if (!syncConfig.enabled || !syncConfig.peers.length || !syncPassphrase) return;
+    if (!syncConfig.enabled || !librarySyncAllowed() || !syncConfig.peers.length || !syncPassphrase) return;
     if (action && !isLocalChangeAction(action)) return;
     changePush.notify();
   }
   function runSyncCycle(): Promise<void> {
     if (activeSyncCycle) return activeSyncCycle;
-    if (!syncConfig.enabled || !syncConfig.peers.length) return Promise.resolve();
+    if (!syncConfig.enabled || !librarySyncAllowed() || !syncConfig.peers.length) return Promise.resolve();
     cycleController = new AbortController();
     activeSyncCycle = performSyncCycle([...syncConfig.peers], cycleController.signal).finally(() => {
       activeSyncCycle = undefined;
@@ -604,6 +619,7 @@ export function createSyncService({
       call,
       waitForDatabase,
       isDatabaseRunning,
+      isLibrarySyncEnabled: librarySyncAllowed,
       isMainWindow,
       canHandleConflicts,
       isEditingElsewhere,
@@ -642,7 +658,8 @@ export function createSyncService({
   }
 
   function syncDiscoveryLifecycle() {
-    const shouldRun = syncConfig.enabled && Boolean(syncPassphrase) && syncConfig.peers.length > 0;
+    const shouldRun =
+      syncConfig.enabled && librarySyncAllowed() && Boolean(syncPassphrase) && syncConfig.peers.length > 0;
     if (!shouldRun) {
       lanDiscovery?.close();
       lanDiscovery = undefined;
@@ -684,7 +701,9 @@ export function createSyncService({
         const match = syncConfig.peers.find(item => peer.addresses.includes(item.address.split(':')[0]));
         if (match && !deviceIdByName.has(match.name)) deviceIdByName.set(match.name, peer.deviceId);
       }
-    } catch {}
+    } catch {
+      // 局域网发现缓存尚未生成时忽略
+    }
   }
 
   async function loadSettings() {
@@ -702,16 +721,20 @@ export function createSyncService({
     try {
       const savedName = await call<string | null>('settingGet', { key: 'syncDeviceName' });
       if (savedName) syncDeviceName = String(savedName);
-    } catch {}
+    } catch (error) {
+      writeLog('sync:load-device-name', error);
+    }
 
     try {
       const secret = await call<{ pass?: string } | null>('settingGet', { key: 'syncSecret' });
       if (secret?.pass) syncPassphrase = Buffer.from(secret.pass, 'base64').toString('utf8');
-    } catch {}
+    } catch (error) {
+      writeLog('sync:load-secret', error);
+    }
     await startSyncServer();
     syncDiscoveryLifecycle();
 
-    await listScheduleConflicts().catch(() => {});
+    await listScheduleConflicts().catch(error => writeLog('sync:list-conflicts', error));
 
     await refreshSettingsConflicts();
     await refreshPendingCounts();
@@ -726,15 +749,26 @@ export function createSyncService({
         .then(result => {
           if (result?.versions || result?.memory) writeLog(t('版本回收'), JSON.stringify(result));
         })
-        .catch(() => {});
+        .catch(error => writeLog('sync:content-gc', error));
     };
     collectGarbage();
     setInterval(collectGarbage, 24 * 60 * 60 * 1000).unref();
   }
 
+  async function refreshLibrarySyncState() {
+    cycleController?.abort();
+    await activeSyncCycle;
+    syncStatus.connected = false;
+    syncStatus.error = '';
+    await startSyncServer();
+    syncDiscoveryLifecycle();
+    if (syncConfig.enabled && librarySyncAllowed()) scheduleSync();
+  }
+
   return {
     registerIpc,
     loadSettings,
+    refreshLibrarySyncState,
     notifyLocalChange,
     stopDiscovery: () => {
       changePush.stop();

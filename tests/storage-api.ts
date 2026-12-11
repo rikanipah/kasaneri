@@ -25,13 +25,28 @@ export { seedDefaultLibrary } from '../src/data/seed-library';
 export { StudyService } from '../src/study/study';
 export { CardDependencies } from '../src/study/card-dependencies';
 export { CardCatalog } from '../src/catalog';
+export { boundedCount, materializedCount } from '../src/catalog/query';
+export {
+  appendSyncOp,
+  maxSyncOpSeq,
+  readSyncOpCursor,
+  syncOpIndexId,
+  syncOpWindow,
+  touchSyncOp,
+  writeSyncOpCursor,
+} from '../src/sync/op-stream';
 export { CardRelations } from '../src/data/card-relations';
 export { DirectoryProjection } from '../src/folders/directory';
 export { DeckProfiles } from '../src/folders/decks';
 export { importAnkiExport } from '../src/data/import-anki';
 export { importAnkiSource } from '../src/data/import-anki-package';
 export { importMarkdownToSystem } from '../src/data/import-markdown-system';
-export { listOptimizationDecks, optimizeParameters, retentionReport } from '../src/study/optimizer';
+export {
+  computeMinimumRecommendedRetention,
+  listOptimizationDecks,
+  optimizeParameters,
+  retentionReport,
+} from '../src/study/optimizer';
 export {
   applySyncOps,
   collectSyncIds,
@@ -61,6 +76,21 @@ export { readSnapshotSchemaVersion } from '../src/app/snapshot-schema';
 export { writeSnapshot, validateSnapshot, restoreSnapshot } from '../src/app/snapshot';
 export { DatabaseClient } from '../src/app/database-client';
 export { LocalUiState } from '../src/app/local-state';
+export {
+  DEFAULT_LIBRARY_ID,
+  createLibraryEntry,
+  isLibrarySyncEnabled,
+  readLibraryRegistry,
+  registerLibraryAtPath,
+  removeLibraryEntry,
+  renameLibraryEntry,
+  resolveLibraryPaths,
+  setActiveLibrary,
+  setLibrarySyncEnabled,
+} from '../src/app/libraries';
+export { exportLibraryPackage, extractLibraryPackage, importLibraryAsNew } from '../src/app/library-package';
+export { mergeLibraryIntoRepository } from '../src/data/merge-library';
+export { exportSelectedCardsToDirectory, removeExportedNodes } from '../src/data/export-cards';
 export { createSyncRequestVerifier, signedSyncHeaders, syncToken } from '../src/sync/request-auth';
 export {
   chooseContentVersion,
@@ -117,6 +147,7 @@ export { readWindowFlags } from '../src/ui/card-window';
 
 export { storedScheduleConflicts, rememberScheduleConflict, archiveScheduleConflict } from '../src/sync/conflict-store';
 export { createSyncService, backoffDelay } from '../src/sync/runtime';
+export { runSyncWithPeer } from '../src/sync/runtime-peer';
 export {
   EventIdSet,
   eventBucketDigests,
@@ -131,5 +162,6 @@ export { getDocScanCache, shouldUseFastSyntaxMode, mergeIntervals, unhydratedGap
 export { IntervalSet } from '../src/ui/editor-fast-scan';
 export { getPlacedMaxSpan, buildMathHighlight } from '../src/ui/editor-anchor-decorations';
 export { clampTreeSplit } from '../src/ui/tree-splitter';
+export { parseInlineTitleMath } from '../src/ui/tree-controls';
 export { writeDirectoryMove } from '../src/data/directory-moves';
 export { WorkerTaskQueue, isLowPriorityAction, LOW_PRIORITY_ACTIONS } from '../src/worker/worker-queue';

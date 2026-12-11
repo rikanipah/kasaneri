@@ -72,9 +72,12 @@ test('体系区提取卡图谱：只返回提取卡、支持体系目录子树�
   const local2 = await call('graphData', { scope: 'local', centerId: m1, depth: 2 });
   assert.deepEqual(new Set(local2.nodes.map((n) => n.id)), new Set([m1, m2, m3]));
 
-  // 4. 不允许卡片重名（新建与重命名均拦截）
-  await assert.rejects(() => call('create', { parentId: topic, kind: 'material', title: '提取A' }), /已经存在相同命名的卡片/);
-  await assert.rejects(() => call('rename', { id: m2, title: '提取A' }), /已经存在相同命名的卡片/);
-  // 重命名为自身原名允许
+  // 4. 卡片不重名：新建与重命名遇重名自动顺延 (2)(3)……
+  const dupCreate = await call('create', { parentId: topic, kind: 'material', title: '提取A' });
+  assert.equal(dupCreate.node.title, '提取A(2)');
+  await call('rename', { id: m2, title: '提取A' });
+  assert.equal((await call('get', { id: m2 })).title, '提取A(3)');
+  // 重命名为自身原名保持不变
   await call('rename', { id: m1, title: '提取A' });
+  assert.equal((await call('get', { id: m1 })).title, '提取A');
 });

@@ -1,7 +1,53 @@
 /** 提供待办树和记忆树共享的筛选、排序及选择控件。 */
 import { t } from '../core/i18n';
 import type { NodeKind, TreeNode } from '../core/model';
+import { renderFormula } from './editor-markdown';
 import { setIcon } from './icons';
+
+export type InlineTitleSegment = { type: 'text'; value: string } | { type: 'math'; formula: string };
+
+const INLINE_TITLE_MATH = /\\\(([^\n]+?)\\\)|(?<!\\)\$(?!\$)((?:\\[^\n]|[^\\\n$])+?)\$/g;
+
+/** 拆出标题中的行内公式（`$...$` / `\(...\)`）；不含公式标记时零正则直出。 */
+export function parseInlineTitleMath(text: string): InlineTitleSegment[] | null {
+  if (!text.includes('$') && !text.includes('\\(')) return null;
+  INLINE_TITLE_MATH.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let cursor = 0;
+  let parts: InlineTitleSegment[] | null = null;
+  while ((match = INLINE_TITLE_MATH.exec(text)) !== null) {
+    const formula = (match[1] ?? match[2] ?? '').trim();
+    if (!formula) continue;
+    parts ??= [];
+    if (match.index > cursor) parts.push({ type: 'text', value: text.slice(cursor, match.index) });
+    parts.push({ type: 'math', formula });
+    cursor = match.index + match[0].length;
+  }
+  if (!parts) return null;
+  if (cursor < text.length) parts.push({ type: 'text', value: text.slice(cursor) });
+  return parts;
+}
+
+/** 轻量渲染树节点或面包屑标题：纯文本直接走 textContent，含行内公式时复用 KaTeX 缓存。 */
+export function renderTitleWithMath(element: HTMLElement, text: string): void {
+  const parts = parseInlineTitleMath(text);
+  if (!parts) {
+    element.textContent = text;
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  for (const part of parts) {
+    if (part.type === 'text') {
+      fragment.append(document.createTextNode(part.value));
+    } else {
+      const span = document.createElement('span');
+      span.className = 'title-math';
+      span.innerHTML = renderFormula(part.formula, false);
+      fragment.append(span);
+    }
+  }
+  element.replaceChildren(fragment);
+}
 
 export type TreeType = 'topic' | 'material' | 'cloze';
 export type TreeFilterType = TreeType | 'all';

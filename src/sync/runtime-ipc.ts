@@ -27,6 +27,7 @@ export interface SyncIpcContext {
   call: <T = any>(action: string, payload?: unknown) => Promise<T>;
   waitForDatabase: () => Promise<void>;
   isDatabaseRunning: () => boolean;
+  isLibrarySyncEnabled?: () => boolean;
   isMainWindow: (sender: WebContents) => boolean;
   canHandleConflicts: (sender: WebContents) => boolean;
   isEditingElsewhere: (sender: WebContents, nodeId: string) => boolean;
@@ -64,7 +65,9 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
         settingsConflicts = (await ctx.call<SettingsConflict[]>('syncSettingsConflicts')).length;
         ctx.syncStatus.settingsConflicts = settingsConflicts;
       }
-    } catch {}
+    } catch {
+      // 数据库尚未就绪或已关闭时保留上次计数
+    }
     const cfg = ctx.getConfig();
     return {
       status: {
@@ -79,6 +82,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       deviceId: ctx.syncDeviceId,
       deviceName: ctx.getDeviceName(),
       hasPassphrase: Boolean(ctx.getPassphrase()),
+      librarySyncEnabled: ctx.isLibrarySyncEnabled ? ctx.isLibrarySyncEnabled() : true,
       addresses: localAddresses(),
       port: cfg.port,
       settingsConflicts,
@@ -198,7 +202,9 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
         let info: any = {};
         try {
           info = JSON.parse(readFileSync(join(dir, name), 'utf8'));
-        } catch {}
+        } catch {
+          // 历史损坏归档文件降级为空对象
+        }
         schedule.push({
           file: name,
           at: Number(info.at) || 0,
@@ -206,7 +212,9 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
           nodeId: String(info.nodeId || ''),
         });
       }
-    } catch {}
+    } catch {
+      // 归档目录尚未创建时视为空列表
+    }
     const stored = await ctx.call<StoredScheduleConflict[]>('syncConflictRecords', { includeArchived: true });
     for (const record of stored)
       if (record.archived && !schedule.some(item => item.file === record.file))
@@ -245,7 +253,9 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       ctx.syncStatus.contentConflicts = (await ctx.call<SyncConflictItem[]>('syncContentConflicts')).filter(
         item => item.kind === 'content',
       ).length;
-    } catch {}
+    } catch {
+      // 刷新计数失败不阻断已完成的冲突裁决
+    }
     await ctx.appendContentHistory({
       at: Date.now(),
       nodeId,
@@ -279,11 +289,15 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       ctx.syncStatus.contentConflicts = (await ctx.call<SyncConflictItem[]>('syncContentConflicts')).filter(
         item => item.kind === 'content',
       ).length;
-    } catch {}
+    } catch {
+      // 刷新计数失败不阻断已完成的冲突裁决
+    }
     let title = '';
     try {
       title = String((await ctx.call<{ title?: string } | null>('get', { id: nodeId }))?.title || '');
-    } catch {}
+    } catch {
+      // 节点可能已被删除，历史记录留空标题即可
+    }
     await ctx.appendContentHistory({ at: Date.now(), nodeId, choice: 'version', versionId: selected, title });
     const cfg = ctx.getConfig();
     if (cfg.enabled && cfg.peers.length) ctx.scheduleSync(true);
@@ -303,11 +317,15 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       ctx.syncStatus.contentConflicts = (await ctx.call<SyncConflictItem[]>('syncContentConflicts')).filter(
         item => item.kind === 'content',
       ).length;
-    } catch {}
+    } catch {
+      // 刷新计数失败不阻断已完成的冲突裁决
+    }
     let title = '';
     try {
       title = String((await ctx.call<{ title?: string } | null>('get', { id: nodeId }))?.title || '');
-    } catch {}
+    } catch {
+      // 节点可能已被删除，历史记录留空标题即可
+    }
     await ctx.appendContentHistory({ at: Date.now(), nodeId, choice: 'discard', versionId: '', title });
     const cfg = ctx.getConfig();
     if (cfg.enabled && cfg.peers.length) ctx.scheduleSync(true);
@@ -373,7 +391,9 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     });
     try {
       ctx.syncStatus.settingsConflicts = (await ctx.call<SettingsConflict[]>('syncSettingsConflicts')).length;
-    } catch {}
+    } catch {
+      // 刷新计数失败不阻断已完成的设置裁决
+    }
     const cfg = ctx.getConfig();
     if (cfg.enabled && cfg.peers.length) ctx.scheduleSync(true);
     return resolved;

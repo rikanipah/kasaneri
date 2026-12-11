@@ -16,7 +16,7 @@
 
 ![Kasaneri](assets/workspace.jpg)
 
-Kasaneri is a desktop learning tool based on theories such as the [FSRS memory algorithm](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler) and [incremental reading](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/), borrowing ideas from [SuperMemo](https://supermemo.com), [Anki](https://apps.ankiweb.net), and [Syncthing](https://syncthing.net).
+Kasaneri is a desktop learning tool based on theories such as the [FSRS memory algorithm](https://github.com/open-spaced-repetition/free-spaced-repetition-scheduler) and [incremental reading](https://www.masterhowtolearn.com/2018-10-28-why-i-switched-to-supermemo/), borrowing ideas from [SuperMemo](https://supermemo.guru/wiki/SuperMemo_Guru), [Anki](https://apps.ankiweb.net), and [Syncthing](https://syncthing.net).
 
 Kasaneri separates the learning workflow into **three independent window zones (To-do / Review / System)**. See Core Features below for details on zones, cards, and relationships:
 
@@ -24,7 +24,7 @@ Kasaneri separates the learning workflow into **three independent window zones (
 - **Review Zone**: Built around the FSRS spaced-repetition algorithm, pushing prepared test cards for **both understanding and review**. Whenever a logical chain breaks down—or a test card still needs editing and fleshing out—you can return to the To-do zone to keep working through it until the logic clicks.
 - **System Zone**: An **intuitive space for organizing and querying knowledge**. It connects extract cards and related cards through the System tree and Relation tree into a browsable tree/graph structure for quick reference and overview.
 
-See [CODE.md](CODE.md) for the code structure. This project uses the MIT license; the full text is in [LICENSE](LICENSE) at the repository root.
+See [CODE.md](https://github.com/rikanipah/kasaneri/blob/main/CODE.md) for the code structure and [PERFORMANCE.md](https://github.com/rikanipah/kasaneri/blob/main/PERFORMANCE.md) for performance benchmarks and tests. This project uses the MIT license; the full text is in [LICENSE](https://github.com/rikanipah/kasaneri/blob/main/LICENSE) at the repository root.
 
 ## Why I made this
 

@@ -20,6 +20,7 @@ import {
   retiredMemoryEventIds,
 } from './memory-ops';
 import { EventIdSet, eventIdsDigest, readEventIds } from './event-index';
+import { appendSyncOp, touchSyncOp } from './op-stream';
 
 export interface SyncOp {
   id: string;
@@ -166,7 +167,7 @@ export function createEventIndexReader(repository: Repository) {
       const condition = action === 'UPDATE' ? `WHEN ${changed}` : '';
       repository.db.exec(`
         CREATE TEMP TRIGGER IF NOT EXISTS index_revision_${table}_${action}
-        AFTER ${action} ON main.${table} ${condition} BEGIN
+        AFTER ${action} ON ${table} ${condition} BEGIN
           UPDATE sync_event_index_revision SET ${source}=${source}+1;
         END;
       `);
@@ -185,7 +186,7 @@ export function createEventIndexReader(repository: Repository) {
 
       repository.db.exec(`
         CREATE TEMP TRIGGER IF NOT EXISTS index_delta_${serial}_${table}_${action}
-        AFTER ${action} ON main.${table} ${deltaCondition} BEGIN
+        AFTER ${action} ON ${table} ${deltaCondition} BEGIN
           INSERT INTO ${delta}(source,old_id,new_id,old_session,new_session)
           VALUES('${deltaSource}',${values});
         END;
@@ -474,7 +475,7 @@ export function applySyncOps(
       const table = op.kind === 'fsrs' ? 'review_cards' : 'reading_state';
       const ready = repository
         .query(`SELECT 1 FROM nodes n JOIN ${table} s ON s.node_id=n.id
-        WHERE n.id=? AND n.deleted_at IS NULL`)
+        WHERE n.id=?`)
         .get(op.nodeId);
       if (!ready) {
         const purged = repository
@@ -507,8 +508,18 @@ export function applySyncOps(
             op.details,
             op.undoneAt,
           ).changes;
-        if (changes) fresh.push(op);
-        else skipped++;
+        if (changes) {
+          appendSyncOp(repository, 'review', op.id);
+          fresh.push(op);
+        } else if (op.undoneAt != null) {
+          const updated = repository
+            .query('UPDATE review_log SET undone_at=? WHERE event_id=? AND undone_at IS NULL')
+            .run(op.undoneAt, op.id).changes;
+          if (updated) {
+            touchSyncOp(repository, 'review', op.id);
+            applied++;
+          } else skipped++;
+        } else skipped++;
       } else if (op.kind === 'reading') {
         const changes = repository
           .query(`INSERT OR IGNORE INTO reading_log(event_id,node_id,reviewed_at,action,before_state,after_state,undone_at)
@@ -522,8 +533,18 @@ export function applySyncOps(
             op.afterState,
             op.undoneAt,
           ).changes;
-        if (changes) fresh.push(op);
-        else skipped++;
+        if (changes) {
+          appendSyncOp(repository, 'reading', op.id);
+          fresh.push(op);
+        } else if (op.undoneAt != null) {
+          const updated = repository
+            .query('UPDATE reading_log SET undone_at=? WHERE event_id=? AND undone_at IS NULL')
+            .run(op.undoneAt, op.id).changes;
+          if (updated) {
+            touchSyncOp(repository, 'reading', op.id);
+            applied++;
+          } else skipped++;
+        } else skipped++;
       } else fresh.push(op);
       repository.query('DELETE FROM settings WHERE key=?').run(key);
     }
@@ -585,7 +606,9 @@ export function applySyncOps(
         let after: any;
         try {
           after = JSON.parse(op.afterState);
-        } catch {}
+        } catch {
+          // 畸形 JSON 交由下方类型检查跳过
+        }
         if (!after || typeof after !== 'object' || Array.isArray(after)) {
           skipped++;
           continue;
@@ -669,7 +692,7 @@ export function replayPendingSyncOps(repository: Repository, options?: { clockTo
   });
   const rows = repository
     .query(`SELECT pending.value FROM settings pending
-    JOIN nodes n ON n.id=json_extract(pending.value,'$.nodeId') AND n.deleted_at IS NULL
+    JOIN nodes n ON n.id=json_extract(pending.value,'$.nodeId')
     WHERE pending.key GLOB 'syncPendingOp:*' AND CASE json_extract(pending.value,'$.kind')
       WHEN 'fsrs' THEN EXISTS(SELECT 1 FROM review_cards WHERE node_id=n.id)
       ELSE EXISTS(SELECT 1 FROM reading_state WHERE node_id=n.id) END

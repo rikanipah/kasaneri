@@ -49,6 +49,76 @@ export interface PeerSyncContext {
   pushSyncLog: (entry: any) => void;
 }
 
+/** 游标增量收发：日常同步只搬运本次新增的事件，与历史总量无关。 */
+async function streamSync(
+  ctx: PeerSyncContext,
+  post: (path: string, body: unknown) => Promise<any>,
+  base: string,
+  signal: AbortSignal,
+  options: {
+    peerDevice: string;
+    peerIndex: string;
+    peerSeq: number;
+    peerCursor: number;
+    ownIndex: string;
+    ownMaxSeq: number;
+    studyChanges: boolean;
+  },
+): Promise<{ pulled: number; pushed: number }> {
+  let pulled = 0,
+    pushed = 0;
+  const page = { limit: 2000, ...(options.studyChanges ? { studyChanges: 1 } : {}) };
+
+  let cursor = await ctx.call<number>('syncOpCursor', { deviceId: options.peerDevice, indexId: options.peerIndex });
+  if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > options.peerSeq) cursor = 0;
+  for (;;) {
+    const reply = await post('/sync/ops/stream', { ...page, sinceSeq: cursor, indexId: options.peerIndex });
+    signal.throwIfAborted();
+    const ops = Array.isArray(reply?.ops) ? reply.ops : [];
+    if (ops.length) {
+      const result = await ctx.call('syncApplyOps', { ops });
+      ctx.syncStatus.pulled += result.applied;
+      pulled += result.applied;
+      if (Array.isArray(result.conflicts) && result.conflicts.length) await ctx.writeConflicts(result.conflicts, base);
+    }
+    const next = Number(reply?.nextSeq ?? cursor);
+    if (!Number.isSafeInteger(next) || next < cursor) throw Error(t('同步游标异常。'));
+    if (next === cursor) break;
+    cursor = next;
+    await ctx.call('syncOpCursor', { deviceId: options.peerDevice, indexId: options.peerIndex, seq: cursor });
+    if (reply?.more !== true) break;
+  }
+
+  let send = options.peerCursor;
+  if (!Number.isSafeInteger(send) || send < 0 || send > options.ownMaxSeq) send = 0;
+  for (;;) {
+    const window = await ctx.call<{ ops: unknown[]; nextSeq: number; more: boolean }>('syncOpsStream', {
+      ...page,
+      sinceSeq: send,
+      indexId: options.ownIndex,
+    });
+    const ops = Array.isArray(window?.ops) ? window.ops : [];
+    const next = Number(window?.nextSeq ?? send);
+    if (!Number.isSafeInteger(next) || next < send) break;
+    if (ops.length || next > send) {
+      const answer = await post('/sync/push', {
+        ops,
+        deviceId: ctx.syncDeviceId,
+        opIndex: options.ownIndex,
+        opSeq: next,
+      });
+      if (answer && answer.ok === false && answer.error === 'clock-skew')
+        throw Error(String(answer.detail || t('对端时钟与推送数据不一致。')));
+      ctx.syncStatus.pushed += ops.length;
+      pushed += ops.length;
+    }
+    if (next <= send) break;
+    send = next;
+    if (window?.more !== true) break;
+  }
+  return { pulled, pushed };
+}
+
 export async function runSyncWithPeer(
   ctx: PeerSyncContext,
   base: string,
@@ -65,7 +135,13 @@ export async function runSyncWithPeer(
   const post = (path: string, body: unknown, deadline = AbortSignal.timeout(path === '/sync/ping' ? 10000 : 45000)) =>
     send(path, body, AbortSignal.any([signal, deadline]));
 
-  const ping = await post('/sync/ping', { deviceId: ctx.syncDeviceId, name: ctx.syncDeviceName, port: ctx.port });
+  const opIndex = await ctx.call<string>('syncOpIndex');
+  const ping = await post('/sync/ping', {
+    deviceId: ctx.syncDeviceId,
+    name: ctx.syncDeviceName,
+    port: ctx.port,
+    opIndex,
+  });
   signal.throwIfAborted();
   onConnect();
   const peerVersion = String(ping.version || '');
@@ -228,37 +304,53 @@ export async function runSyncWithPeer(
     eventReceipts: ping.eventReceipts === 1 ? 1 : undefined,
     discardReceipts: discardReceipts ? 1 : undefined,
   };
-  const digest = await ctx.call<string>('syncIdsAll', { ...indexRequest, digestOnly: true });
-  const requestBuckets = ping.eventBuckets === 1 ? 1 : undefined;
-  const peerIndex = await post('/sync/ids', { ...indexRequest, knownDigest: digest, requestBuckets });
-  let difference = { toFetch: [] as string[], toSend: [] as string[] };
-  if (peerIndex.unchanged !== true || peerIndex.digest !== digest) {
-    const own: EventIndexListing = indexRequest.eventReceipts
-      ? await ctx.call<EventIndexListing>('syncIdsAll', indexRequest)
-      : { ids: await ctx.call<string[]>('syncIdsAll', indexRequest) };
-    if (requestBuckets && peerIndex.bucketRetry === true) {
-      const reply = await post('/sync/ids', { ...indexRequest, knownBuckets: eventBucketDigests(own.ids) });
-      difference = eventBucketDifference(own.ids, reply, own.retiredIds, discardReceipts);
-    } else difference = eventIndexDifference(own.ids, digest, peerIndex, own.retiredIds, discardReceipts);
-  }
-  const { toFetch, toSend } = difference;
-  for (let start = 0; start < toFetch.length; start += 2000) {
-    const batch = toFetch.slice(start, start + 2000);
-    const { ops } = await post('/sync/fetch', { ids: batch });
-    signal.throwIfAborted();
-    const result = await ctx.call('syncApplyOps', { ops });
-    ctx.syncStatus.pulled += result.applied;
-    pulled += result.applied;
-    if (Array.isArray(result.conflicts) && result.conflicts.length) await ctx.writeConflicts(result.conflicts, base);
-  }
-  for (let start = 0; start < toSend.length; start += 2000) {
-    const batch = toSend.slice(start, start + 2000);
-    const ops = await ctx.call('syncOps', { ids: batch });
-    const answer = await post('/sync/push', { ops });
-    if (answer && answer.ok === false && answer.error === 'clock-skew')
-      throw Error(String(answer.detail || t('对端时钟与推送数据不一致。')));
-    ctx.syncStatus.pushed += ops.length;
-    pushed += ops.length;
+  const streaming = ping.opStream === 1 && typeof ping.opIndex === 'string' && ping.opIndex.length > 0;
+  let peerIndex: any = { scheduleChoices: 2 };
+  if (streaming) {
+    const outcome = await streamSync(ctx, post, base, signal, {
+      peerDevice: String(ping.deviceId ?? base),
+      peerIndex: String(ping.opIndex),
+      peerSeq: Number(ping.opSeq ?? 0),
+      peerCursor: Number(ping.opCursor ?? 0),
+      ownIndex: opIndex,
+      ownMaxSeq: await ctx.call<number>('syncOpsStreamMax'),
+      studyChanges: Boolean(studyChanges),
+    });
+    pulled += outcome.pulled;
+    pushed += outcome.pushed;
+  } else {
+    const digest = await ctx.call<string>('syncIdsAll', { ...indexRequest, digestOnly: true });
+    const requestBuckets = ping.eventBuckets === 1 ? 1 : undefined;
+    peerIndex = await post('/sync/ids', { ...indexRequest, knownDigest: digest, requestBuckets });
+    let difference = { toFetch: [] as string[], toSend: [] as string[] };
+    if (peerIndex.unchanged !== true || peerIndex.digest !== digest) {
+      const own: EventIndexListing = indexRequest.eventReceipts
+        ? await ctx.call<EventIndexListing>('syncIdsAll', indexRequest)
+        : { ids: await ctx.call<string[]>('syncIdsAll', indexRequest) };
+      if (requestBuckets && peerIndex.bucketRetry === true) {
+        const reply = await post('/sync/ids', { ...indexRequest, knownBuckets: eventBucketDigests(own.ids) });
+        difference = eventBucketDifference(own.ids, reply, own.retiredIds, discardReceipts);
+      } else difference = eventIndexDifference(own.ids, digest, peerIndex, own.retiredIds, discardReceipts);
+    }
+    const { toFetch, toSend } = difference;
+    for (let start = 0; start < toFetch.length; start += 2000) {
+      const batch = toFetch.slice(start, start + 2000);
+      const { ops } = await post('/sync/fetch', { ids: batch });
+      signal.throwIfAborted();
+      const result = await ctx.call('syncApplyOps', { ops });
+      ctx.syncStatus.pulled += result.applied;
+      pulled += result.applied;
+      if (Array.isArray(result.conflicts) && result.conflicts.length) await ctx.writeConflicts(result.conflicts, base);
+    }
+    for (let start = 0; start < toSend.length; start += 2000) {
+      const batch = toSend.slice(start, start + 2000);
+      const ops = await ctx.call('syncOps', { ids: batch });
+      const answer = await post('/sync/push', { ops });
+      if (answer && answer.ok === false && answer.error === 'clock-skew')
+        throw Error(String(answer.detail || t('对端时钟与推送数据不一致。')));
+      ctx.syncStatus.pushed += ops.length;
+      pushed += ops.length;
+    }
   }
   if (peerIndex.scheduleChoices === 1 || peerIndex.scheduleChoices === 2) {
     await ctx.promoteLegacyDecisions();

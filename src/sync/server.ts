@@ -45,6 +45,29 @@ function syncJson(req: IncomingMessage, res: ServerResponse, payload: unknown) {
   res.end(sent);
 }
 
+/** 能力探测失败时按旧索引协议应答，保证与未升级的对端和测试替身都能互通。 */
+async function opStreamCapability(
+  call: (action: string, payload?: unknown) => Promise<any>,
+  peerDeviceId: string,
+  peerOpIndex: string,
+) {
+  try {
+    const indexId = await call('syncOpIndex');
+    if (typeof indexId !== 'string' || !indexId) return null;
+    return {
+      opStream: 1,
+      opIndex: indexId,
+      opSeq: Number(await call('syncOpsStreamMax')) || 0,
+      opCursor:
+        peerDeviceId && peerOpIndex
+          ? Number(await call('syncOpCursor', { deviceId: peerDeviceId, indexId: peerOpIndex })) || 0
+          : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function createSyncHttpServer({
   contentSync,
   passphrase,
@@ -162,7 +185,9 @@ export function createSyncHttpServer({
           typeof payload?.deviceId === 'string' && payload.deviceId.trim() ? payload.deviceId.trim() : undefined;
         const peerName = typeof payload?.name === 'string' && payload.name.trim() ? payload.name.trim() : undefined;
         const peerPort = Number.isSafeInteger(payload?.port) && payload.port > 0 ? Number(payload.port) : undefined;
+        const peerOpIndex = typeof payload?.opIndex === 'string' ? payload.opIndex.trim() : '';
         peerSeen?.({ remoteIp, deviceId: peerDeviceId, name: peerName, port: peerPort, nudge: false });
+        const capability = await opStreamCapability(call, peerDeviceId ?? '', peerOpIndex);
         syncJson(req, res, {
           app: 'leafloop',
           version: getVersion(),
@@ -175,6 +200,7 @@ export function createSyncHttpServer({
           eventBuckets: 1,
           eventReceipts: 1,
           discardReceipts: 1,
+          ...(capability ?? {}),
           ...(allowContent
             ? { contentVersions: 1, contentAssets: 1, contentAnchorRanges: 1, contentSeq: 1, contentAck: 1 }
             : {}),
@@ -234,6 +260,27 @@ export function createSyncHttpServer({
             ),
           });
         } else syncJson(req, res, await call('syncApplyDecisions', { decisions: payload.decisions }));
+      } else if (req.url === '/sync/ops/stream') {
+        const { sinceSeq, indexId, limit, studyChanges } = payload;
+        if (
+          !Number.isSafeInteger(sinceSeq) ||
+          sinceSeq < 0 ||
+          typeof indexId !== 'string' ||
+          (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 5000))
+        ) {
+          res.writeHead(400).end();
+          return;
+        }
+        syncJson(
+          req,
+          res,
+          await call('syncOpsStream', {
+            sinceSeq,
+            indexId,
+            limit: limit ?? 2000,
+            studyChanges: studyChanges === 1 ? 1 : undefined,
+          }),
+        );
       } else if (req.url === '/sync/fetch') syncJson(req, res, { ops: await call('syncOps', { ids: payload.ids }) });
       else if (req.url === '/sync/push') {
         const ops = Array.isArray(payload.ops) ? payload.ops : [];
@@ -251,6 +298,15 @@ export function createSyncHttpServer({
         }
         const result = await call('syncApplyOps', { ops });
         if (result.conflicts?.length) await writeConflicts(result.conflicts, req.socket.remoteAddress || t('未知对端'));
+        const sender = typeof payload.deviceId === 'string' ? payload.deviceId.trim() : '';
+        const senderIndex = typeof payload.opIndex === 'string' ? payload.opIndex.trim() : '';
+        const senderSeq = Number(payload.opSeq);
+        if (sender && senderIndex && Number.isSafeInteger(senderSeq) && senderSeq > 0)
+          await call('syncOpCursor', {
+            deviceId: sender,
+            indexId: senderIndex,
+            seq: senderSeq,
+          });
         syncJson(req, res, result);
         stateChanged?.();
       } else {

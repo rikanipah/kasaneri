@@ -698,3 +698,35 @@ test('已彻底清除卡片的 syncPendingOp 在重放和新到达时自动清�
     assert.equal(applySyncOps(b,ops,{clockToleranceMs:365*86400000}).applied,1);
   }finally{a.close();b.close();}
 });
+
+test('回收站里的卡片直接落地对端复习操作，不滞留 syncPendingOp 且恢复后状态一致',async()=>{
+  const a=repo(),b=repo();let now=Date.now()+60000;
+  try{
+    const sa=await StudyService.create(a,()=>now),fa=a.create({kind:'folder',title:'牌组'}).node,ca=create(a,sa,fa.id);
+    b.importData([
+      {id:fa.id,parentId:null,sourceId:null,kind:'folder',title:'牌组',content:'',answer:'',anchor:null,position:0},
+      {id:ca.id,parentId:fa.id,sourceId:null,kind:'cloze',title:'题目',content:'问题',answer:'答案',anchor:null,position:1},
+    ],'sync-trashed-op');
+    const sb=await StudyService.create(b,()=>now);
+    sb.register(ca.id);
+    b.remove(ca.id,'branch');
+
+    const p=sa.start();
+    sa.grade({sessionId:p.sessionId,token:p.item.token,revision:p.item.revision,rating:4});
+    const ops=collectSyncOps(a,collectSyncIds(a));
+    const applied=applySyncOps(b,ops,{clockToleranceMs:365*86400000});
+    assert.equal(applied.applied,1,'回收站卡片应直接落地复习操作');
+    assert.equal(applied.deferred,0,'不应滞留为暂存操作');
+    assert.equal(b.query("SELECT count(*) n FROM settings WHERE key GLOB 'syncPendingOp:*'").get().n,0);
+    assert.equal(b.query('SELECT count(*) n FROM review_log WHERE node_id=?').get(ca.id).n,1);
+    assert.equal(b.query('SELECT eligible FROM review_cards WHERE node_id=?').get(ca.id).eligible,0,'仍在回收站时不可出卡');
+
+    b.trashRestore(ca.id);
+    assert.equal(b.query('SELECT eligible FROM review_cards WHERE node_id=?').get(ca.id).eligible,1,'恢复后可正常出卡');
+    assert.equal(
+      b.query('SELECT state FROM review_cards WHERE node_id=?').get(ca.id).state,
+      a.query('SELECT state FROM review_cards WHERE node_id=?').get(ca.id).state,
+      '恢复后两端记忆状态完全一致',
+    );
+  }finally{a.close();b.close();}
+});

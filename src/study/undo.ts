@@ -2,6 +2,7 @@
 import { t } from '../core/i18n';
 import type { Repository } from '../data/database';
 import { readSchedule, recordStudyChange } from '../sync/study-changes';
+import { touchSyncOp } from '../sync/op-stream';
 
 type Row = Record<string, unknown>;
 
@@ -108,9 +109,10 @@ export function restoreOperation(repository: Repository, event: Row, now: number
         });
     }
   repository.query('UPDATE study_operations SET undone_at=? WHERE event_id=?').run(now, String(event.event_id));
-  repository
+  const undoneLog = repository
     .query(`UPDATE ${fsrs ? 'review_log' : 'reading_log'} SET undone_at=? WHERE event_id=?`)
-    .run(now, String(event.event_id));
+    .run(now, String(event.event_id)).changes;
+  if (undoneLog) touchSyncOp(repository, fsrs ? 'review' : 'reading', String(event.event_id));
   recordStudyChange(repository, node.id, now, previousSchedule, readSchedule(repository, node.id)!, {
     id: String(event.event_id),
     kind: fsrs ? 'fsrs' : 'reading',

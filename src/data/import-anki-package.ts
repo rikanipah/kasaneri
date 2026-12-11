@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { t } from '../core/i18n';
+import { createTitleAllocator } from '../core/card';
 import { DEFAULT_REVIEW_DECK_ID } from '../core/model';
 import { normalizeReviewOverrides } from '../core/settings';
 import { splitTags } from '../core/tags';
 import { recordMemoryEvent } from '../sync/memory-ops';
+import { appendSyncOp } from '../sync/op-stream';
+import { ftsIndexSync } from './fts-sync';
 import type { Repository } from './database';
 import { importAsset } from './import-vault';
 import {
@@ -81,7 +84,9 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
         let decoded = name;
         try {
           decoded = decodeURIComponent(name);
-        } catch {}
+        } catch {
+          // 非法百分号编码保留原文件名
+        }
         const candidate = resolve(realMediaDir, decoded);
         const rel = relative(realMediaDir, candidate);
         if (isAbsolute(rel) || rel === '..' || rel.startsWith('..\\') || rel.startsWith('../')) return null;
@@ -267,6 +272,13 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
           'INSERT OR IGNORE INTO external_links(node_id,system,external_id,details) VALUES(?,?,?,?)',
         );
         const insertTag = repository.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)');
+        const allocateTitle = createTitleAllocator(
+          (
+            repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'").all() as Array<{
+              title: string;
+            }>
+          ).map(row => row.title),
+        );
         const cardIdMap = new Map<string, string>();
 
         for (const c of cardsRows) {
@@ -330,7 +342,7 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
 
           const nodeId = `821${sourceTag}${cid}`;
           cardIdMap.set(cid, nodeId);
-          const title = titleFromText(content || answer, t('未命名检测卡'));
+          const title = allocateTitle(titleFromText(content || answer, t('未命名检测卡')));
           const createdIso = new Date(Number(c.id) > 1e11 ? Number(c.id) : now).toISOString();
           const updatedIso = new Date(Number(c.mod) > 1e8 ? Number(c.mod) * 1000 : now).toISOString();
           const studyReady = content.trim() && answer.trim() ? 1 : 0;
@@ -349,6 +361,7 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
             defaultFolderId,
             studyReady,
           );
+          ftsIndexSync(repository, nodeId, { deferBody: true });
 
           const deckKey = String(c.odid || c.did);
           const reviewDeckId = ankiDeckToReviewDeck.get(deckKey) ?? DEFAULT_REVIEW_DECK_ID;
@@ -364,7 +377,9 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
           let cdata: Row = {};
           try {
             cdata = JSON.parse(String(c.data || '{}'));
-          } catch {}
+          } catch {
+            // Anki 卡片自定义 JSON 损坏时回退为空对象
+          }
           const ivl = Math.max(0, Number(c.ivl || 0));
           const factor = Number(c.factor || 2500);
           const stability = Number(cdata.s) > 0 ? Number(cdata.s) : stage === 0 ? 0 : Math.max(1, ivl || 1);
@@ -451,6 +466,7 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
                 JSON.stringify({ sourceKey, anki: r }),
               ).changes
             ) {
+              appendSyncOp(repository, 'review', eventId);
               report.history += 1;
             }
           }
@@ -477,10 +493,14 @@ export function importAnkiSource(repository: Repository, sourcePath: string): An
             if (registered.get(rel)) continue;
             try {
               rmSync(join(repository.dataDir, 'assets', rel), { force: true });
-            } catch {}
+            } catch {
+              // 导入失败回滚阶段清理临时复制的附件，忽略缺失错误
+            }
           }
         });
-      } catch {}
+      } catch {
+        // 附件回滚清理不掩盖原始导入异常
+      }
     }
     throw error;
   } finally {

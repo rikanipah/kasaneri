@@ -1,4 +1,6 @@
 /** 执行现行性能物化表、覆盖索引、触发器与全文检索索引迁移。 */
+import { randomUUID } from 'node:crypto';
+import { inHistory } from './schema-location';
 import type { Repository } from '../database';
 import { extractNodeAssetIds } from '../repositories/asset-repo';
 
@@ -21,6 +23,9 @@ const REVIEW_LOG_METRIC_ASSIGN = `
     ELSE 0 END`;
 
 export function migratePerformanceLayer(repository: Repository, version: number): void {
+  const reviewLog = inHistory(repository, 'review_log'),
+    readingLog = inHistory(repository, 'reading_log'),
+    studyOperations = inHistory(repository, 'study_operations');
   if (version < 40)
     repository.transaction(() => {
       repository.db.exec(`
@@ -54,12 +59,8 @@ export function migratePerformanceLayer(repository: Repository, version: number)
       CREATE TRIGGER review_log_metrics_insert AFTER INSERT ON review_log BEGIN
         UPDATE review_log SET ${REVIEW_LOG_METRIC_ASSIGN} WHERE event_id=NEW.event_id;
       END;
-      CREATE INDEX IF NOT EXISTS idx_review_log_stats
-        ON review_log(reviewed_at,node_id,rating,before_stage,last_interval,duration_ms)
-        WHERE undone_at IS NULL;
-      CREATE INDEX IF NOT EXISTS idx_reading_log_stats
-        ON reading_log(reviewed_at,node_id,action)
-        WHERE undone_at IS NULL;
+      ${reviewLog ? '' : 'CREATE INDEX IF NOT EXISTS idx_review_log_stats ON review_log(reviewed_at,node_id,rating,before_stage,last_interval,duration_ms) WHERE undone_at IS NULL;'}
+      ${readingLog ? '' : 'CREATE INDEX IF NOT EXISTS idx_reading_log_stats ON reading_log(reviewed_at,node_id,action) WHERE undone_at IS NULL;'}
       CREATE TABLE IF NOT EXISTS node_assets(
         node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
         asset_id TEXT NOT NULL,
@@ -477,6 +478,119 @@ export function migratePerformanceLayer(repository: Repository, version: number)
     `);
     });
 
+  if (version < 43)
+    repository.transaction(() => {
+      repository.db.exec(`
+      CREATE TABLE IF NOT EXISTS node_kind_totals(
+        folder_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        total INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(folder_id,kind)
+      ) WITHOUT ROWID;
+
+      DELETE FROM node_kind_totals;
+      INSERT INTO node_kind_totals(folder_id,kind,total)
+        SELECT COALESCE(folder_id,''),kind,COUNT(*) FROM nodes
+        WHERE deleted_at IS NULL AND kind<>'folder'
+        GROUP BY COALESCE(folder_id,''),kind;
+
+      DROP TRIGGER IF EXISTS node_kind_totals_insert;
+      DROP TRIGGER IF EXISTS node_kind_totals_delete;
+      DROP TRIGGER IF EXISTS node_kind_totals_update;
+
+      CREATE TRIGGER node_kind_totals_insert AFTER INSERT ON nodes
+      WHEN NEW.deleted_at IS NULL AND NEW.kind<>'folder' BEGIN
+        INSERT INTO node_kind_totals(folder_id,kind,total) VALUES(COALESCE(NEW.folder_id,''),NEW.kind,1)
+        ON CONFLICT(folder_id,kind) DO UPDATE SET total=total+1;
+      END;
+
+      CREATE TRIGGER node_kind_totals_delete AFTER DELETE ON nodes
+      WHEN OLD.deleted_at IS NULL AND OLD.kind<>'folder' BEGIN
+        UPDATE node_kind_totals SET total=total-1
+        WHERE folder_id=COALESCE(OLD.folder_id,'') AND kind=OLD.kind;
+      END;
+
+      CREATE TRIGGER node_kind_totals_update AFTER UPDATE OF folder_id,kind,deleted_at ON nodes
+      WHEN OLD.deleted_at IS NOT NEW.deleted_at OR OLD.folder_id IS NOT NEW.folder_id OR OLD.kind IS NOT NEW.kind BEGIN
+        UPDATE node_kind_totals SET total=total-1
+        WHERE OLD.deleted_at IS NULL AND OLD.kind<>'folder'
+          AND folder_id=COALESCE(OLD.folder_id,'') AND kind=OLD.kind;
+        INSERT INTO node_kind_totals(folder_id,kind,total)
+          SELECT COALESCE(NEW.folder_id,''),NEW.kind,1
+          WHERE NEW.deleted_at IS NULL AND NEW.kind<>'folder'
+          ON CONFLICT(folder_id,kind) DO UPDATE SET total=total+1;
+      END;
+
+      PRAGMA user_version=43;
+    `);
+    });
+
+  if (version < 44)
+    repository.transaction(() => {
+      repository.db.exec(`
+      CREATE TABLE IF NOT EXISTS sync_op_stream(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        event_id TEXT NOT NULL UNIQUE
+      );
+      CREATE TABLE IF NOT EXISTS sync_op_peer_cursor(
+        device_id TEXT NOT NULL,
+        index_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(device_id,index_id)
+      ) WITHOUT ROWID;
+
+      DROP TRIGGER IF EXISTS sync_op_stream_review;
+      DROP TRIGGER IF EXISTS sync_op_stream_reading;
+      DROP TRIGGER IF EXISTS sync_op_stream_study;
+      DROP TRIGGER IF EXISTS sync_op_stream_memory;
+      DROP TRIGGER IF EXISTS sync_op_stream_retired;
+      DROP TRIGGER IF EXISTS sync_op_stream_discarded;
+    `);
+      // 日志表一旦迁入历史库，事件流由仓储写入函数在同一事务内登记，不再建跨库触发器。
+      if (!reviewLog)
+        repository.db.exec(`CREATE TRIGGER sync_op_stream_review AFTER INSERT ON review_log BEGIN
+        INSERT OR IGNORE INTO sync_op_stream(kind,event_id) VALUES('review',NEW.event_id);
+      END;`);
+      if (!readingLog)
+        repository.db.exec(`CREATE TRIGGER sync_op_stream_reading AFTER INSERT ON reading_log BEGIN
+        INSERT OR IGNORE INTO sync_op_stream(kind,event_id) VALUES('reading',NEW.event_id);
+      END;`);
+      if (!studyOperations)
+        repository.db.exec(`CREATE TRIGGER sync_op_stream_study AFTER INSERT ON study_operations BEGIN
+        INSERT OR IGNORE INTO sync_op_stream(kind,event_id) VALUES('study',NEW.event_id);
+      END;`);
+      repository.db.exec(`
+      CREATE TRIGGER sync_op_stream_memory AFTER INSERT ON memory_events BEGIN
+        INSERT OR IGNORE INTO sync_op_stream(kind,event_id) VALUES('memory',NEW.event_id);
+      END;
+      CREATE TRIGGER sync_op_stream_retired AFTER INSERT ON retired_memory_events BEGIN
+        INSERT OR IGNORE INTO sync_op_stream(kind,event_id) VALUES('retired',NEW.event_id);
+      END;
+      CREATE TRIGGER sync_op_stream_discarded AFTER INSERT ON sync_discarded_events BEGIN
+        INSERT OR IGNORE INTO sync_op_stream(kind,event_id) VALUES('retired',NEW.event_id);
+      END;
+    `);
+      repository.db.exec(`
+      INSERT OR IGNORE INTO sync_op_stream(kind,event_id)
+        SELECT 'review',event_id FROM review_log ORDER BY reviewed_at;
+      INSERT OR IGNORE INTO sync_op_stream(kind,event_id)
+        SELECT 'reading',event_id FROM reading_log ORDER BY reviewed_at;
+      INSERT OR IGNORE INTO sync_op_stream(kind,event_id)
+        SELECT 'study',event_id FROM study_operations;
+      INSERT OR IGNORE INTO sync_op_stream(kind,event_id)
+        SELECT 'memory',event_id FROM memory_events;
+      INSERT OR IGNORE INTO sync_op_stream(kind,event_id)
+        SELECT 'retired',event_id FROM retired_memory_events;
+      INSERT OR IGNORE INTO sync_op_stream(kind,event_id)
+        SELECT 'retired',event_id FROM sync_discarded_events;
+      PRAGMA user_version=44;
+    `);
+      if (typeof repository.getSetting('syncOpIndexId') !== 'string')
+        repository.setSetting('syncOpIndexId', randomUUID());
+    });
+
   const metaColumns = new Set(
     repository
       .query('PRAGMA table_info(settings_meta)')
@@ -485,41 +599,6 @@ export function migratePerformanceLayer(repository: Repository, version: number)
   );
   if (metaColumns.size > 0 && !metaColumns.has('ancestors'))
     repository.db.exec("ALTER TABLE settings_meta ADD COLUMN ancestors TEXT NOT NULL DEFAULT '[]'");
-
-  if (!repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_substrings'").get())
-    repository.transaction(() => {
-      repository.db.exec(`
-      CREATE TABLE IF NOT EXISTS fts_unindexed(node_id TEXT PRIMARY KEY) WITHOUT ROWID;
-      CREATE VIRTUAL TABLE nodes_substrings USING fts5(title,content,answer,id,content='nodes',content_rowid='rowid',tokenize='trigram');
-      CREATE TRIGGER nodes_substrings_insert_fast AFTER INSERT ON nodes
-      WHEN length(COALESCE(new.content,''))+length(COALESCE(new.answer,''))<=1000000 BEGIN
-        INSERT INTO nodes_substrings(rowid,title,content,answer,id) VALUES(new.rowid,new.title,new.content,new.answer,new.id);END;
-      CREATE TRIGGER nodes_substrings_insert_defer AFTER INSERT ON nodes
-      WHEN length(COALESCE(new.content,''))+length(COALESCE(new.answer,''))>1000000 BEGIN
-        INSERT OR IGNORE INTO fts_unindexed(node_id) VALUES(new.id);END;
-      CREATE TRIGGER nodes_substrings_update AFTER UPDATE OF title,content,answer ON nodes
-      WHEN old.title IS NOT new.title OR old.content IS NOT new.content OR old.answer IS NOT new.answer BEGIN
-        INSERT INTO nodes_substrings(nodes_substrings,rowid,title,content,answer,id)
-          SELECT 'delete',old.rowid,old.title,old.content,old.answer,old.id
-          WHERE NOT EXISTS(SELECT 1 FROM fts_unindexed WHERE node_id=old.id);
-        DELETE FROM fts_unindexed
-          WHERE node_id=new.id AND length(COALESCE(new.content,''))+length(COALESCE(new.answer,''))<=1000000;
-        INSERT INTO nodes_substrings(rowid,title,content,answer,id)
-          SELECT new.rowid,new.title,new.content,new.answer,new.id
-          WHERE length(COALESCE(new.content,''))+length(COALESCE(new.answer,''))<=1000000;
-        INSERT OR IGNORE INTO fts_unindexed(node_id)
-          SELECT new.id WHERE length(COALESCE(new.content,''))+length(COALESCE(new.answer,''))>1000000;END;
-      CREATE TRIGGER nodes_substrings_delete AFTER DELETE ON nodes BEGIN
-        INSERT INTO nodes_substrings(nodes_substrings,rowid,title,content,answer,id)
-          SELECT 'delete',old.rowid,old.title,old.content,old.answer,old.id
-          WHERE NOT EXISTS(SELECT 1 FROM fts_unindexed WHERE node_id=old.id);
-        DELETE FROM fts_unindexed WHERE node_id=old.id;END;
-      INSERT INTO nodes_substrings(rowid,title,content,answer,id)
-        SELECT rowid,title,content,answer,id FROM nodes
-        WHERE length(COALESCE(content,''))+length(COALESCE(answer,''))<=1000000;
-      INSERT OR IGNORE INTO fts_unindexed(node_id)
-        SELECT id FROM nodes WHERE length(COALESCE(content,''))+length(COALESCE(answer,''))>1000000;`);
-    });
 
   if (repository.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts'").get())
     repository.transaction(() => {

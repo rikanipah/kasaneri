@@ -17,7 +17,7 @@ test('schema 42 覆盖索引从 41 升级创建并命中锚点与标签查询计
 
     const db = new Repository(dir);
     try {
-      assert.equal(Number(db.query('PRAGMA user_version').get().user_version), 42);
+      assert.equal(Number(db.query('PRAGMA user_version').get().user_version), 46);
       const indexes = db.query("SELECT name FROM sqlite_master WHERE type='index'").all().map(row => String(row.name));
       assert.ok(indexes.includes('idx_nodes_source_anchor_cover'), '缺 idx_nodes_source_anchor_cover');
       assert.ok(indexes.includes('idx_node_tags_tag_node'), '缺 idx_node_tags_tag_node');

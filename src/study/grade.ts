@@ -9,6 +9,7 @@ import { readSchedule } from '../sync/study-changes';
 import { minimumReviewFuzzInterval } from './fuzz';
 import { nextDayStartMs, offsetStudyDayStart, studyDayInterval } from '../core/study-day';
 import { scheduledIntervalDays } from './quota';
+import { appendSyncOp } from '../sync/op-stream';
 
 type Row = Record<string, unknown>;
 type Scheduler = Awaited<ReturnType<typeof DefaultScheduler>>;
@@ -276,4 +277,5 @@ export function applyFsrsGrade(context: GradeContext, input: FsrsGradeInput): vo
       state,
       JSON.stringify({ revlog: result.revlog, settings: profile, deckId: reviewDeckId, ...details, leechEffect }),
     );
+  appendSyncOp(repository, 'review', eventId);
 }
