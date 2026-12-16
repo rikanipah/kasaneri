@@ -38,4 +38,4 @@ The renderer calls the main process through the preload bridge. The main process
 
 New libraries open with a short onboarding set. Its text is kept in `src/data/onboarding/` as Markdown, one file per topic for each language, and is bundled into the application at build time.
 
-Read the [README](README.md) for product usage and the [MIT license](LICENSE) for redistribution terms.
+Read the [README](../README.md) for product usage and the [MIT license](../LICENSE) for redistribution terms.
