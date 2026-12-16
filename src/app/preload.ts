@@ -1,6 +1,7 @@
 /** 向渲染进程暴露编辑、窗口、同步和备份的受限桥接接口。 */
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { ActionName, ReadingBridge } from '../core/model';
+import type { ActionName, Asset, ReadingBridge } from '../core/model';
+import type { WebImageError } from './assets';
 
 const bridge: ReadingBridge = {
   request: ((action: ActionName, payload?: unknown) =>
@@ -20,7 +21,16 @@ const bridge: ReadingBridge = {
     return ipcRenderer.invoke('reading:import-files', entries);
   },
   saveTable: (format, text) => ipcRenderer.invoke('reading:save-table', format, text),
-  importWebImage: source => ipcRenderer.invoke('reading:import-web-image', source),
+  importWebImage: async source => {
+    const result: Asset[] | Pick<WebImageError, 'code' | 'message' | 'status'> = await ipcRenderer.invoke(
+      'reading:import-web-image',
+      source,
+    );
+    if (Array.isArray(result)) return result;
+    // 跨隔离上下文时 Error 自定义属性可能丢失。保留错误码和现有编辑器的 String(error) 提示。
+    const { code, message, status } = result;
+    throw { code, message, status, toString: () => message };
+  },
   mediaUrl: id => 'reading-asset://local/' + id,
   windowAction: action => ipcRenderer.send('reading:window', action),
 

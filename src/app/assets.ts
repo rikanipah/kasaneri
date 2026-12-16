@@ -41,6 +41,32 @@ export async function importAttachments(
 const maxWebImageBytes = 20 * 1024 * 1024;
 let webImageProxy: unknown;
 
+type WebImageErrorCode =
+  | 'WEB_IMAGE_SOURCE'
+  | 'WEB_IMAGE_DATA_URI'
+  | 'WEB_IMAGE_REDIRECT'
+  | 'WEB_IMAGE_REDIRECT_LIMIT'
+  | 'WEB_IMAGE_NETWORK'
+  | 'WEB_IMAGE_TIMEOUT'
+  | 'WEB_IMAGE_HTTP'
+  | 'WEB_IMAGE_CONTENT_TYPE'
+  | 'WEB_IMAGE_EMPTY'
+  | 'WEB_IMAGE_TOO_LARGE'
+  | 'WEB_IMAGE_STREAM'
+  | 'WEB_IMAGE_DECODE'
+  | 'WEB_IMAGE_FORMAT'
+  | 'WEB_IMAGE_CONVERT';
+
+// 诊断只保留固定分类和 HTTP 状态。地址、代理凭据、响应内容及解码器原始异常不得随错误传出。
+export class WebImageError extends Error {
+  constructor(
+    readonly code: WebImageErrorCode,
+    readonly status?: number,
+  ) {
+    super(t('无法读取网页图片，请下载后拖入或复制图片后粘贴。'));
+  }
+}
+
 function fetchWebImage(url: URL, options: RequestInit) {
   const proxy = process.env.KASANERI_WEB_IMAGE_PROXY;
   if (!proxy) return fetch(url, options);
@@ -53,22 +79,24 @@ function fetchWebImage(url: URL, options: RequestInit) {
 }
 
 export async function readWebImage(source: unknown): Promise<IncomingAttachment> {
+  let stage: WebImageErrorCode = 'WEB_IMAGE_SOURCE';
   try {
-    if (typeof source !== 'string') throw Error();
+    if (typeof source !== 'string') throw new WebImageError('WEB_IMAGE_SOURCE');
     let bytes: Buffer;
     if (source.startsWith('data:')) {
-      if (source.length > Math.ceil(maxWebImageBytes / 3) * 4 + 64) throw Error();
+      if (source.length > Math.ceil(maxWebImageBytes / 3) * 4 + 64) throw new WebImageError('WEB_IMAGE_TOO_LARGE');
       const match = /^data:image\/(?:png|jpeg|webp|gif|avif);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(source);
-      if (!match) throw Error();
+      if (!match) throw new WebImageError('WEB_IMAGE_DATA_URI');
       bytes = Buffer.from(match[1], 'base64');
     } else {
-      if (source.length > 16384) throw Error();
+      if (source.length > 16384) throw new WebImageError('WEB_IMAGE_SOURCE');
       const url = webImageUrl(source);
-      if (!url) throw Error();
+      if (!url) throw new WebImageError('WEB_IMAGE_SOURCE');
 
       let currentUrl = url;
       let response: Response | null = null;
       for (let hop = 0; hop < 5; hop++) {
+        stage = 'WEB_IMAGE_NETWORK';
         response = await fetchWebImage(currentUrl, {
           redirect: 'manual',
           credentials: 'omit',
@@ -79,48 +107,62 @@ export async function readWebImage(source: unknown): Promise<IncomingAttachment>
           signal: AbortSignal.timeout(15000),
         });
         if (response.status >= 300 && response.status < 400) {
+          stage = 'WEB_IMAGE_REDIRECT';
           const location = response.headers.get('location');
           await response.body?.cancel();
-          if (!location) throw Error();
+          if (!location) throw new WebImageError('WEB_IMAGE_REDIRECT');
           const nextUrl = webImageUrl(new URL(location, currentUrl).toString());
-          if (!nextUrl) throw Error();
+          if (!nextUrl) throw new WebImageError('WEB_IMAGE_REDIRECT');
           currentUrl = nextUrl;
+          response = null;
           continue;
         }
         break;
       }
-      if (!response || !response.body) throw Error();
-      if (
-        !response.ok ||
-        !/^image\//i.test(response.headers.get('content-type') || '') ||
-        Number(response.headers.get('content-length')) > maxWebImageBytes
-      ) {
-        await response.body.cancel();
-        throw Error();
+      if (!response) throw new WebImageError('WEB_IMAGE_REDIRECT_LIMIT');
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new WebImageError('WEB_IMAGE_HTTP', response.status);
       }
+      if (!response.body) throw new WebImageError('WEB_IMAGE_EMPTY');
+      if (!/^image\//i.test(response.headers.get('content-type') || '')) {
+        await response.body.cancel();
+        throw new WebImageError('WEB_IMAGE_CONTENT_TYPE');
+      }
+      if (Number(response.headers.get('content-length')) > maxWebImageBytes) {
+        await response.body.cancel();
+        throw new WebImageError('WEB_IMAGE_TOO_LARGE');
+      }
+      stage = 'WEB_IMAGE_STREAM';
       const chunks: Uint8Array[] = [];
       let size = 0;
       for await (const chunk of Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0])) {
         size += chunk.length;
-        if (size > maxWebImageBytes) throw Error();
+        if (size > maxWebImageBytes) throw new WebImageError('WEB_IMAGE_TOO_LARGE');
         chunks.push(chunk);
       }
       bytes = Buffer.concat(chunks, size);
     }
-    if (!bytes.length || bytes.length > maxWebImageBytes) throw Error();
+    if (!bytes.length) throw new WebImageError('WEB_IMAGE_EMPTY');
+    if (bytes.length > maxWebImageBytes) throw new WebImageError('WEB_IMAGE_TOO_LARGE');
+    stage = 'WEB_IMAGE_DECODE';
     const image = sharp(bytes, { limitInputPixels: 40_000_000 });
     const { format } = await image.metadata();
 
     if (format === 'svg' && typeof source === 'string' && webImageUrl(source)?.hostname.endsWith('.wikimedia.org')) {
+      stage = 'WEB_IMAGE_CONVERT';
       const png = await image.resize(2048, 2048, { fit: 'inside', withoutEnlargement: true }).png().toBuffer();
-      if (png.length > maxWebImageBytes) throw Error();
+      if (png.length > maxWebImageBytes) throw new WebImageError('WEB_IMAGE_TOO_LARGE');
       return { name: 'web-image.png', bytes: png };
     }
     const extension = format === 'heif' ? 'avif' : format;
-    if (!extension || !['png', 'jpeg', 'webp', 'gif', 'avif'].includes(extension)) throw Error();
+    if (!extension || !['png', 'jpeg', 'webp', 'gif', 'avif'].includes(extension))
+      throw new WebImageError('WEB_IMAGE_FORMAT');
     return { name: 'web-image.' + extension, bytes };
-  } catch {
-    throw Error(t('无法读取网页图片，请下载后拖入或复制图片后粘贴。'));
+  } catch (error) {
+    if (error instanceof WebImageError) throw error;
+    if (error instanceof Error && error.name === 'TimeoutError') throw new WebImageError('WEB_IMAGE_TIMEOUT');
+    throw new WebImageError(stage);
   }
 }
 

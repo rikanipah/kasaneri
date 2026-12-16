@@ -3,6 +3,24 @@
   "files": {
     "includes": ["src/**/*.ts", "scripts/**/*.mjs", "tests/storage-api.ts", "!src/vendor/**"]
   },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "none",
+      "correctness": {
+        "noUnreachable": "error",
+        "noUnsafeFinally": "error"
+      },
+      "nursery": {
+        "noFloatingPromises": "error"
+      },
+      "suspicious": {
+        "noAsyncPromiseExecutor": "error",
+        "noDuplicateCase": "error",
+        "noFallthroughSwitchClause": "error"
+      }
+    }
+  },
   "formatter": {
     "enabled": true,
     "indentStyle": "space",

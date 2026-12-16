@@ -1,17 +1,6 @@
 /** 增量同步操作的零 IO 纯决策状态机：去重、缺卡挂起、冲突判定与声明式副作用。 */
-export interface SyncOp {
-  id: string;
-  kind: 'fsrs' | 'reading' | 'schedule' | 'memory';
-  nodeId: string;
-  reviewedAt: number;
-  rating: number | null;
-  action: string | null;
-  algorithmVersion: string | null;
-  beforeState: string;
-  afterState: string;
-  details: string;
-  undoneAt: number | null;
-}
+import type { SyncOp } from '../../core/action-contracts';
+export type { SyncOp } from '../../core/action-contracts';
 
 export interface SyncConflict {
   nodeId: string;

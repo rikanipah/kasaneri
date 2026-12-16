@@ -5,6 +5,7 @@ import type { DependencyOverride } from '../../core/model';
 import { recordMemoryEvent, recordPrerequisiteRelation } from '../../sync/op-reducers';
 import { scheduledIntervalDays } from '../../core/study-day';
 import {
+  type DependencyMasteryRow as MasteryRow,
   countActiveEndpoints,
   deleteDependencyOverride,
   getDependencyOverrideMode,
@@ -16,31 +17,6 @@ import {
   queryRequiredPrerequisites,
   upsertDependencyOverride,
 } from '../store';
-
-interface Rule {
-  prerequisiteId: string;
-  dependentId: string;
-  mode: DependencyOverride;
-}
-
-interface MasteryRow {
-  kind: string;
-  folderId: string | null;
-  reviewDeckId: string | null;
-  readingEnabled: number | null;
-  readingInterval: number | null;
-  readingReps: number | null;
-  reviewEnabled: number | null;
-  hasState: number | null;
-  finalIntervalDays: number | null;
-  stateDueAt: string | null;
-  scheduledDays: number | null;
-  lastReviewAt: number | null;
-  dueAt: number | null;
-  stage: number | null;
-  buriedUntil: number | null;
-  holdTag: number | null;
-}
 
 function isMasteredRow(
   row: MasteryRow | undefined,
@@ -91,7 +67,10 @@ export class CardDependencies {
     this.thresholds =
       thresholds ??
       (() => {
-        const settings = repository.getSetting('studySettings') as any;
+        const settings = repository.getSetting('studySettings') as {
+          prerequisiteReviewDays?: number;
+          dayStartHour?: number;
+        } | null;
         return {
           reviewDays: settings?.prerequisiteReviewDays ?? 4,
           dayStartHour: settings?.dayStartHour ?? 4,
@@ -104,11 +83,7 @@ export class CardDependencies {
   }
 
   list(id: string) {
-    const rows = queryPrerequisiteRows(
-      this.repository,
-      id,
-      `${liveClozeCard('p')} AND ${liveClozeCard('d')}`,
-    ) as unknown as Array<Rule & { title: string }>;
+    const rows = queryPrerequisiteRows(this.repository, id, `${liveClozeCard('p')} AND ${liveClozeCard('d')}`);
     if (!rows.length) return [];
     const ids = rows.map(row => row.prerequisiteId);
     const mastery = this.masteryRows(ids);
@@ -119,7 +94,7 @@ export class CardDependencies {
       return {
         id: prerequisiteId,
         title,
-        mode,
+        mode: mode as 'require',
         mastered: isMasteredRow(row, this.thresholds(prerequisiteId, row), now),
         rating: ratings.get(prerequisiteId) ?? null,
       };
@@ -166,10 +141,7 @@ export class CardDependencies {
   }
 
   blocked(): Set<string> {
-    const edges = queryAllRequiredDependencyEdges(
-      this.repository,
-      `${liveClozeCard('p')} AND ${liveClozeCard('d')}`,
-    ) as unknown as Array<Pick<Rule, 'prerequisiteId' | 'dependentId'>>;
+    const edges = queryAllRequiredDependencyEdges(this.repository, `${liveClozeCard('p')} AND ${liveClozeCard('d')}`);
     const downstream = new Map<string, string[]>();
     for (const edge of edges) {
       const children = downstream.get(edge.prerequisiteId) ?? [];
@@ -198,7 +170,7 @@ export class CardDependencies {
     const rows = new Map<string, MasteryRow>();
     const unique = [...new Set(ids)];
     if (!unique.length) return rows;
-    const found = queryDependencyMasteryRows(this.repository, unique) as unknown as Array<MasteryRow & { id: string }>;
+    const found = queryDependencyMasteryRows(this.repository, unique);
     for (const row of found) rows.set(String(row.id), row);
     return rows;
   }

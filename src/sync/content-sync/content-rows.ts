@@ -1,3 +1,4 @@
+/** 将本地内容日志行解码为同步版本，并校验每页读取的版本集合。 */
 import { t } from '../../core/i18n';
 import { CONTENT_BATCH_SIZE, isVersionId, type ContentVersion } from './content-versions';
 

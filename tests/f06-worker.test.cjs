@@ -102,14 +102,13 @@ test('F06 Worker deck preview reads only and cannot be confirmed globally',()=>f
   await assert.rejects(call('deckConfigConfirm',{token}),/预览已失效/);
 }));
 
-test('F06 IPC forwards actual Worker results and publishes only successful confirmations like saves',()=>fixture(async({call,draft,folderId})=>{
+function setupIpc(call,allowed){
   const code=require('esbuild').buildSync({
     entryPoints:[resolve('src/app/main-requests.ts')],bundle:true,platform:'node',format:'cjs',packages:'external',write:false
   }).outputFiles[0].text;
   const compiled={exports:{}},handlers=new Map(),events=[];
   new Function('module','exports','require',code)(compiled,compiled.exports,name=>
     name==='electron'?{ipcMain:{handle:(key,fn)=>handlers.set(key,fn)}}:name==='sharp'?{}:require(name));
-  const allowed=new Set(['configPreview','deckConfigPreview','configConfirm','deckConfigConfirm','configPreviewCancel']);
   const sender={};
   compiled.exports.registerMainRequests({
     actions:{allowed,studyViewActions:new Set(['configSave','deckConfigSave']),relationViewActions:new Set(),zoneViewActions:new Set()},
@@ -119,6 +118,34 @@ test('F06 IPC forwards actual Worker results and publishes only successful confi
     }}
   });
   const invoke=(name,payload)=>handlers.get('reading:request')({sender},name,payload);
+  return {invoke,events};
+}
+
+test('日记只在实际创建时触发一次快速同步与跨窗刷新，复用和请求失败不通知',()=>fixture(async({call})=>{
+  const {isLocalChangeAction}=require('../dist/storage-test.cjs');
+  const {invoke,events}=setupIpc(call,new Set(['openDiary']));
+  await assert.rejects(invoke('openDiary',{title:'forged'}));
+  assert.deepEqual(events,[]);
+  const first=await invoke('openDiary');
+  assert.equal(first.created,true);
+  assert.deepEqual(events,[
+    'create',
+    ['reading:synced-content',true],
+    ['reading:study-changed',false,true,false],
+  ]);
+  assert.equal(isLocalChangeAction(events[0]),true);
+  events.length=0;
+  const repeated=await Promise.all([invoke('openDiary'),invoke('openDiary')]);
+  for(const result of repeated){
+    assert.equal(result.created,false);
+    assert.equal(result.node.id,first.node.id);
+  }
+  assert.deepEqual(events,[]);
+}));
+
+test('F06 IPC forwards actual Worker results and publishes only successful confirmations like saves',()=>fixture(async({call,draft,folderId})=>{
+  const allowed=new Set(['configPreview','deckConfigPreview','configConfirm','deckConfigConfirm','configPreviewCancel']);
+  const {invoke,events}=setupIpc(call,allowed);
   for(const deck of [false,true]){
     const preview=deck?'deckConfigPreview':'configPreview',confirm=deck?'deckConfigConfirm':'configConfirm';
     const candidate=deck?{folderId,overrides:{desiredRetention:.97}}:draft;

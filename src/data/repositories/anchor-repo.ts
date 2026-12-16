@@ -199,12 +199,13 @@ export class AnchorRepository {
       WHERE (o.dependent_id=? OR o.prerequisite_id=?) AND o.mode='require' AND target.deleted_at IS NULL
         AND target.kind<>'folder' AND (? IS NULL OR target.id=?)
     `)
-      .all(sourceId, sourceId, sourceId, sourceId, targetId ?? null, targetId ?? null) as unknown as {
-      id: string;
-      dependentId: string;
-      prerequisiteId: string;
-      anchor: string | null;
-    }[];
+      .all(sourceId, sourceId, sourceId, sourceId, targetId ?? null, targetId ?? null)
+      .map(row => ({
+        id: String(row.id),
+        dependentId: String(row.dependentId),
+        prerequisiteId: String(row.prerequisiteId),
+        anchor: row.anchor === null ? null : String(row.anchor),
+      }));
   }
 
   private writePrerequisiteAnchor(sourceId: string, targetId: string, anchor: Anchor | null, publish = true): boolean {

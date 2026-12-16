@@ -8,6 +8,16 @@ import { flushFtsDirty, ftsIndexSync } from '../fts-sync';
 import { recordMemoryEvent } from '../../sync/op-reducers';
 import { syncNodeAssets } from './asset-repo';
 
+// 日记仅匹配指定目录的直属主题，忽略回收站、子目录及其他卡片类型。
+export function diaryChildId(sql: SqlCore, parentId: string | null, title: string): string | null {
+  const kind = parentId === null ? 'folder' : 'topic';
+  const row = sql
+    .query(`SELECT id FROM nodes WHERE parent_id IS ? AND kind=? AND title=? AND deleted_at IS NULL
+    ORDER BY position,id LIMIT 1`)
+    .get(parentId, kind, title);
+  return typeof row?.id === 'string' ? row.id : null;
+}
+
 export const treeColumns = `n.id, n.parent_id AS parentId, n.folder_id AS folderId,n.priority,n.source_id AS sourceId, n.kind, n.title, n.position`;
 export const treeMetadataColumns = `${treeColumns},
  EXISTS(SELECT 1 FROM nodes c WHERE c.parent_id=n.id AND c.deleted_at IS NULL) AS hasChildren`;

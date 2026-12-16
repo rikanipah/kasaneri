@@ -12,7 +12,7 @@ import { t } from '../core/i18n';
 import type { Asset, CardPickOptions, CatalogPage, Material } from '../core/model';
 import type { HighlightMovePublication, ImageOcclusionPublication, TrashActions } from '../data/contracts';
 import { DIRECTORY_MOVE_ACTIONS, type DirectoryMoveActions } from '../data/directory-moves';
-import { importAttachments, readWebImage, type IncomingAttachment } from './assets';
+import { importAttachments, readWebImage, WebImageError, type IncomingAttachment } from './assets';
 import { restoreSnapshot } from './snapshot';
 import { selectAnkiImport } from './import-parameters';
 import type { WindowHost } from './window-host';
@@ -193,6 +193,14 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       }
       return result;
     }
+    if (action === 'openDiary') {
+      if ((result as { created: boolean }).created) {
+        deps.notifyLocalChange('create');
+        deps.broadcastOthers(event.sender, 'reading:synced-content', true);
+        deps.broadcastOthers(event.sender, 'reading:study-changed', false, true, false);
+      }
+      return result;
+    }
     if (action === 'configPreview' || action === 'deckConfigPreview' || action === 'configPreviewCancel') return result;
     if (action === 'optimizeBatchDraft' || action === 'optimizeBatch') {
       const saved = (result as import('../core/optimization-batch').OptimizationBatchState).saved;
@@ -268,7 +276,15 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
   ipcMain.handle('reading:import-web-image', async (event, source: unknown) => {
     if (!deps.isOurWindow(event.sender)) throw Error(t('无效附件。'));
     await deps.waitForDatabase();
-    return importAttachments(deps.dataDir(), [await readWebImage(source)], deps.call);
+    const dataDir = deps.dataDir();
+    let image: IncomingAttachment;
+    try {
+      image = await readWebImage(source);
+    } catch (error) {
+      if (!(error instanceof WebImageError)) throw error;
+      return { code: error.code, message: error.message, status: error.status };
+    }
+    return importAttachments(dataDir, [image], deps.call);
   });
 
   const cardPickRequests = new Map<number, { options: CardPickOptions; finish: (selection: CardSelection) => void }>();

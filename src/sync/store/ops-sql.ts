@@ -144,7 +144,7 @@ export function readDeltaRows(db: SqlQuery, delta: string, oldest: number): Delt
   return db
     .query(`SELECT seq,source,old_id,new_id,old_session,new_session
       FROM temp.${delta} WHERE seq>? ORDER BY seq`)
-    .all(oldest) as unknown as DeltaRow[];
+    .all(oldest) as DeltaRow[];
 }
 
 export function deleteDeltaRows(db: SqlQuery, delta: string, seq: number): void {

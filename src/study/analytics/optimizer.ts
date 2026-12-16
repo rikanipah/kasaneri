@@ -7,10 +7,10 @@ import {
   type OptimizeAssessment,
   type OptimizeResult,
   type OptimizationHealthStatus,
-  type Repository,
 } from '../../core/model';
 import { buildOptimizeAssessment, FSRS6_DEFAULT_BASELINE_WEIGHTS } from './optimizer-health';
 import type { ReviewSettings } from '../../core/settings';
+import type { OptimizationCountReader, OptimizationDeckReader, RetentionReader, TrainingReader } from '../store';
 import { inReviewDeck, validRecall, reviewHistoryFrom, activeReviewHistory, trainingHistory } from '../store';
 import { queryOptimizationDecks, queryOptimizationGlobalCount, queryOptimizationRows, queryRetentionReportRows } from '../store';
 import { compareTrainingSamples } from './optimizer-comparison';
@@ -22,7 +22,7 @@ export type { OptimizeResult } from '../../core/model';
 export { validRecall };
 
 export function listOptimizationDecks(
-  repository: Repository,
+  repository: OptimizationDeckReader & { reviewDecks(): ReadonlyArray<{ readonly id: string }> },
   cutoffFor?: (id: string) => number,
 ): Array<{ folderId: string; title: string; count: number }> {
   const cutoffs = cutoffFor
@@ -32,7 +32,7 @@ export function listOptimizationDecks(
 }
 
 export function optimizationGlobalSummary(
-  repository: Repository,
+  repository: OptimizationCountReader,
   cutoff = 0,
 ): { folderId: null; title: string; count: number } {
   return {
@@ -104,7 +104,7 @@ async function assessOptimization(
 }
 
 /** 训练与断点复核共享筛选、排序、临时编号和输入值归一化，复核无需加载训练组件。 */
-function trainingInput(repository: Repository, input: Parameters<typeof optimizeParameters>[1]) {
+function trainingInput(repository: TrainingReader, input: Parameters<typeof optimizeParameters>[1]) {
   const tz = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     startAt = input.nextDayStartsAt ?? 4;
 
@@ -174,7 +174,7 @@ function trainingInput(repository: Repository, input: Parameters<typeof optimize
 
 /** 仅比较训练数据和采用判定依据。少于训练门槛时仍可复核，例如撤销后跌破门槛。 */
 export function optimizationFingerprint(
-  repository: Repository,
+  repository: TrainingReader,
   options: Parameters<typeof optimizeParameters>[1],
 ): string {
   const { lines, startAt, tz, cutoffMs } = trainingInput(repository, options);
@@ -197,7 +197,7 @@ export function optimizationFingerprint(
 }
 
 export async function optimizeParameters(
-  repository: Repository,
+  repository: TrainingReader,
   input: {
     folderId: string | null;
     includeDescendants?: boolean;
@@ -290,7 +290,7 @@ export interface RetentionReport {
   durationMs: number;
 }
 export function retentionReport(
-  repository: Repository,
+  repository: RetentionReader,
   input: { folderId?: string | null; now?: number } = {},
 ): RetentionReport {
   const begin = Date.now(),

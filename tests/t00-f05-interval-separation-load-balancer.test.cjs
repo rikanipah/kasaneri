@@ -169,6 +169,11 @@ test('T00-1 三层间隔纯函数：总纲例算法10天/轻松日实际12天在
 
   const atDay = days =>
     offsetStudyDayStart(base, HOUR, days) + 8 * 3600000;
+  const { actualDueAt } = interval.actual;
+  const { algorithmDueAt, algorithmDays } = interval.algorithm;
+  assert.equal(isVisibleByActualDue(atDay(11), { actual: { actualDueAt } }), false);
+  assert.equal(algorithmOverdueDays(atDay(11), { algorithm: { algorithmDueAt } }, HOUR), 1);
+  assert.equal(relativeOverdueRate(atDay(12), { algorithm: { algorithmDueAt, algorithmDays } }, HOUR), 0.2);
   assert.equal(isVisibleByActualDue(atDay(9), interval), false);
   assert.equal(isVisibleByActualDue(atDay(11), interval), false, '实际到期日前一天仍不可见');
   assert.equal(algorithmOverdueDays(atDay(9), interval, HOUR), 0);

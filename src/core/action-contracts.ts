@@ -87,6 +87,7 @@ export const ACTION_NAMES = [
   'undoHighlightPaste',
   'save',
   'create',
+  'openDiary',
   'rename',
   'move',
   'restoreMove',
@@ -264,6 +265,7 @@ export interface NodeActionContracts {
   removalRoots: { input: { ids: string[] }; output: { selected: number; roots: TreeNode[] } };
   path: { input: { id: string }; output: TreeNode[] };
   save: { input: SaveInput; output: { revision: number } };
+  openDiary: { input: undefined; output: { node: Material; created: boolean; folderCreated: boolean } };
   create: { input: CreateInput; output: { node: Material; undoable: boolean } };
   rename: { input: { id: string; title: string }; output: unknown };
   move: { input: { id: string; parentId: string | null; position?: number }; output: unknown };
@@ -354,11 +356,42 @@ export interface RelationActionContracts {
   };
 }
 
+export interface SyncOp {
+  id: string;
+  kind: 'fsrs' | 'reading' | 'schedule' | 'memory';
+  nodeId: string;
+  reviewedAt: number;
+  rating: number | null;
+  action: string | null;
+  algorithmVersion: string | null;
+  beforeState: string;
+  afterState: string;
+  details: string;
+  undoneAt: number | null;
+}
+
 export interface SyncActionContracts {
-  syncOpIndex: { input: unknown; output: unknown };
-  syncOpsStream: { input: unknown; output: unknown };
+  syncOpIndex: { input: { readOnly?: boolean } | undefined; output: string | null };
+  syncOpsStream: {
+    input: { sinceSeq: number; limit: number; indexId?: string; studyChanges?: 1 };
+    output:
+      | { indexId: string; ops: SyncOp[]; nextSeq: number; more: boolean; reset?: never }
+      | { indexId: string; ops: []; nextSeq: 0; more: false; reset: true };
+  };
   syncOpsStreamMax: { input: undefined; output: number };
-  syncOpCursor: { input: unknown; output: unknown };
+  syncOpCursor: { input: { deviceId: string; indexId: string; seq?: number }; output: number };
+}
+
+export type SyncOpAction = keyof SyncActionContracts;
+
+export interface SyncOpRequest {
+  (action: 'syncOpIndex', payload?: { readOnly?: false }): Promise<string>;
+  <K extends keyof SyncActionContracts>(
+    action: K,
+    ...args: undefined extends SyncActionContracts[K]['input']
+      ? [payload?: SyncActionContracts[K]['input']]
+      : [payload: SyncActionContracts[K]['input']]
+  ): Promise<SyncActionContracts[K]['output']>;
 }
 
 export interface HostActionContracts {
@@ -430,11 +463,12 @@ const _assertAllActionsTyped: MissingContract extends never ? true : never = tru
 void _assertAllActionsTyped;
 
 export interface BridgeRequest {
+  (action: 'syncOpIndex', payload?: { readOnly?: false }): Promise<string>;
   <K extends keyof CoreActionContracts>(
     action: K,
     ...args: undefined extends CoreActionContracts[K]['input']
       ? [payload?: CoreActionContracts[K]['input']]
       : [payload: CoreActionContracts[K]['input']]
   ): Promise<CoreActionContracts[K]['output']>;
-  <T = unknown>(action: ActionName, payload?: unknown): Promise<T>;
+  <T = unknown>(action: Exclude<ActionName, SyncOpAction>, payload?: unknown): Promise<T>;
 }

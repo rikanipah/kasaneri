@@ -1,5 +1,7 @@
 /*! Lucide icons, ISC; Feather-derived icons, MIT. See src/vendor/lucide/LICENSE. */
 const icons = {
+  'calendar-days':
+    '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18M7 14h.1m4.9 0h.1m4.9 0h.1M7 17.5h.1m4.9 0h.1"/></svg>',
   outline: '<svg viewBox="0 0 24 24"><path d="M8 6h12M12 12h8M8 18h12M4 6h.01M8 12h.01M4 18h.01"/></svg>',
   'list-ordered':
     '<svg viewBox="0 0 24 24"><path d="M10 6h10m-10 6h10m-10 6h10M4 10h3M5 10V4L4 5m0 10a1.5 1.5 0 1 1 3 0c0 1.5-3 2.5-3 4h3"/></svg>',

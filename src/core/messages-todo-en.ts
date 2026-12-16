@@ -1,5 +1,11 @@
 /** 待办优先度和连续评价排程的英文词条。 */
 export const todoEnglish = {
+  '日记': 'Diary',
+  '点击功能栏的「日记」，在所选文件夹打开或新建以本地日期命名的主题卡。更换文件夹不会移动已有日记。':
+    'Click Diary on the toolbar to open or create today’s topic card in the selected folder. Changing folders leaves existing entries in place.',
+  '日记文件夹': 'Diary folder',
+  '默认（根目录下的「日记」）': 'Default (Diary at the root)',
+  '日记 · 打开或新建今天的主题卡': 'Diary · Open or create today’s topic card',
   '先修与关联高亮位于不同来源，无法无损合并。请先调整高亮。':
     'The prerequisite and related highlights have different sources. Adjust the highlights before merging.',
   '阅读点超过保存限制，未覆盖上次保存的记录。请缩短名称或减少阅读点后再试。':

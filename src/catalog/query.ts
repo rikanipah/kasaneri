@@ -116,7 +116,7 @@ export function listRows(
   if (!ids.length) return { items: [], nextCursor: null };
   const pageIds = ids.map(row => String(row.id));
   const rows = repository.catalog.listRowsByIds(query.blocked, now, pageIds, from, stateExpr, due);
-  const byId = new Map(rows.map(row => [String(row.id), row as unknown as CatalogRow]));
+  const byId = new Map(rows.map(row => [String(row.id), row as CatalogRow]));
   const items: CatalogRow[] = [];
   for (const id of pageIds) {
     const row = byId.get(id);

@@ -23,6 +23,7 @@ export type ZoneShellDeps = {
     focusedCard: () => string | null;
   };
   actions: {
+    openDiary: () => Promise<void>;
     toggleDirectory: () => void;
     toggleReviewSession: () => Promise<void>;
     toggleReadingSession: () => Promise<void>;
@@ -56,6 +57,9 @@ export function applyDirectoryButton(zone: ZoneKind | null, collapsed: boolean):
 export function mountZoneShell(deps: ZoneShellDeps): void {
   const { mode, zone } = deps.flags;
   const { services, state, actions } = deps;
+  const diary = element('open-diary');
+  diary.hidden = mode !== 'main';
+  if (mode === 'main') diary.onclick = () => void actions.openDiary();
   const returnTodo = element('return-todo');
   const reviewToggle = element('toggle-review');
   const readingToggle = element('toggle-reading');

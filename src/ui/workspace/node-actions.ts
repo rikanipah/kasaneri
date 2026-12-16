@@ -1,3 +1,4 @@
+import type { CoreActionContracts } from '../../core/action-contracts';
 import { t } from '../../core/i18n';
 import { projectDocument, type AttachmentDocument } from '../../core/attachment-document';
 import type { Anchor, Material, StudySnapshot, TreeNode } from '../../core/model';
@@ -125,6 +126,23 @@ export async function newNode(
     }
     await deps.refresh.counts();
     deps.views.session.applyPresentation();
+  });
+}
+
+export async function openDiary(deps: NodeActionsDeps): Promise<void> {
+  if (deps.views.browser.visible) await deps.views.browser.close();
+  await deps.services.enqueue(async () => {
+    await deps.services.save();
+    const { node, created, folderCreated } =
+      await deps.services.request<CoreActionContracts['openDiary']['output']>('openDiary');
+    if (created) {
+      recordCreation(deps, node);
+      await deps.views.tree.refresh(folderCreated ? [null, node.parentId] : [node.parentId]);
+      await deps.refresh.counts();
+    }
+    await deps.services.open(node.id);
+    deps.views.session.applyPresentation();
+    deps.editor.focusEditor();
   });
 }
 

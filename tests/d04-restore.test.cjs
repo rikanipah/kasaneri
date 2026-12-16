@@ -15,6 +15,33 @@ const { outputFiles } = require('esbuild').buildSync({
 });
 require('node:vm').runInNewContext(outputFiles[0].text, { module: target, require });
 
+test('留存证据逐项映射互斥队列，无效或未知状态均不得恢复', () => {
+  const store = { exports: {} };
+  const { outputFiles } = require('esbuild').buildSync({
+    entryPoints: [join(__dirname, '../src/study/store/lifecycle-sql.ts')],
+    bundle: true, platform: 'node', format: 'cjs', write: false, packages: 'external',
+  });
+  new Function('module', 'exports', 'require', outputFiles[0].text)(store, store.exports, require);
+  const { currentHoldEntry, queryPreHoldRestoreState } = store.exports;
+  const expected = [
+    ['review', true, false], ['todo', false, true], ['stop', false, true],
+    ['disabled', false, false], ['completed', false, false],
+  ];
+  for (const [status, reviewEnabled, pushEnabled] of expected) {
+    const db = { reading: { holdEvidence: () => ({ status, event: 'origin' }) } };
+    assert.deepEqual(currentHoldEntry(db, 'card'), { event_id: 'origin' });
+    assert.deepEqual(queryPreHoldRestoreState(db, 'card'), { reviewEnabled, pushEnabled }, status);
+  }
+  for (const status of ['missing', 'invalid', 'conflict', 'unknown', 'constructor']) {
+    const db = { reading: { holdEvidence: () => ({ status, event: 'ignored' }) } };
+    assert.equal(currentHoldEntry(db, 'card'), undefined);
+    assert.throws(() => queryPreHoldRestoreState(db, 'card'), /留存前的状态缺失或冲突/);
+  }
+  const legacy = { reading: { holdEvidence: () => ({ status: 'completed' }) } };
+  assert.equal(currentHoldEntry(legacy, 'card'), undefined);
+  assert.deepEqual(queryPreHoldRestoreState(legacy, 'card'), { reviewEnabled: false, pushEnabled: false });
+});
+
 async function holdWithUndo(study, id) {
   let task, undo;
   const noop = () => {};

@@ -1,3 +1,4 @@
+/** 从当前复习状态倒查重置后的有效评价，重置前的记录仍保留在普通统计中。 */
 import { knownReviewAlgorithm, memoryTime, validLearnedMemory } from '../../core/memory-gap';
 import type { Repository } from '../../core/model';
 

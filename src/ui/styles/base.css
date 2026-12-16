@@ -56,7 +56,7 @@ button:focus-visible,input:focus-visible {outline:2px solid var(--accent);outlin
 #tree-viewport {flex:1;}
 #tree-viewport {--tree-scrollbar-width:12px;position:relative;overflow:hidden;isolation:isolate;}
 #tree::-webkit-scrollbar {width:var(--tree-scrollbar-width);}
-#action-rail {grid-column:2;display:flex;flex-direction:column;align-items:center;gap:5px;padding:8px 3px 10px;border-left:1px solid var(--border);background:var(--rail-background,var(--background-secondary));}
+#action-rail {grid-column:2;min-height:0;overflow-y:auto;scrollbar-width:none;display:flex;flex-direction:column;align-items:center;gap:5px;padding:8px 3px 10px;border-left:1px solid var(--border);background:var(--rail-background,var(--background-secondary));}
 #action-rail button {display:flex;align-items:center;justify-content:center;width:36px;height:36px;flex:none;padding:7px;color:var(--text-muted);}
 svg.lucide {width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;}
 #action-rail button.is-active {color:var(--text-accent);background:var(--background-active);}

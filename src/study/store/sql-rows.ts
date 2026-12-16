@@ -199,7 +199,7 @@ export type DependencyMasteryRow = {
   reviewEnabled: number | null;
   hasState: number;
   finalIntervalDays: number | null;
-  stateDueAt: number | null;
+  stateDueAt: string | null;
   scheduledDays: number | null;
   lastReviewAt: number | null;
   dueAt: number | null;

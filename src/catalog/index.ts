@@ -200,9 +200,8 @@ export class CardCatalog {
         parent = all.get(parent)?.parentId ?? null;
       }
       if (parent === row.id) throw Error(t('目录包含循环关系。'));
-      const { matched: _, ...node } = row;
-      node.hold = Boolean(row.hold);
-      node.hasChildren = false;
+      const { matched: _, ...fields } = row;
+      const node = { ...fields, hold: Boolean(row.hold), hasChildren: false };
       let branch = groups.get(parent);
       if (!branch) groups.set(parent, (branch = []));
       branch.push(node);

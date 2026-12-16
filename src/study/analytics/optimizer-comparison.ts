@@ -1,9 +1,11 @@
 /** 对同一批已转换训练样本用同一种原生评分方法作只读对比。 */
-import type { FSRSItemsWithCardIds } from '@open-spaced-repetition/binding' with { 'resolution-mode': 'import' };
 import type { OptimizeRequest, TrainingSampleComparison } from '../../core/model';
 import type { ReviewSettings } from '../../core/settings';
 import { DeckSchedulerPool } from '../deck-scheduler';
 
+type FSRSItemsWithCardIds = import('@open-spaced-repetition/binding', { with: {
+  'resolution-mode': 'import',
+}}).FSRSItemsWithCardIds;
 type Binding = Pick<
   typeof import('@open-spaced-repetition/binding', { with: { 'resolution-mode': 'import' }}),
   'FSRSBinding'

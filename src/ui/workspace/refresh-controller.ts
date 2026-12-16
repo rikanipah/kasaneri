@@ -6,6 +6,7 @@ import type { ContextMenuDeps } from '../primitives';
 import { showBrowserTrashContext, showContextMenu } from '../primitives';
 import { StatisticsDialog } from '../statistics';
 import { mountZoneShell } from '../trees';
+import { openDiary } from './node-actions';
 import { createAppBrowser } from './app-browser';
 import { createAppPanels } from './app-panels';
 import type { CardEditorLayer } from './card-controller';
@@ -328,6 +329,7 @@ export function mountRefreshController(k: WorkspaceCore, card: CardEditorLayer, 
         null,
     },
     actions: {
+      openDiary: () => openDiary(card.nodeActionsDeps),
       toggleDirectory: panels.toggleDirectory,
       toggleReviewSession: async () => {
         if (!session.study) zoneTriage?.stop();

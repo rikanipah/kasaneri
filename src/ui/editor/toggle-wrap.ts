@@ -87,7 +87,7 @@ function insertWrap(view: EditorView, open: string, close: string, from: number,
   view.focus();
 }
 
-/** 跨块快捷键只切换独立的纯文本段落，避开表格、代码和带行内结构的段落。 */
+/** 跨块格式仅处理正文、列表与引用中的纯文本段落，保留块标记和复杂行内结构。 */
 function toggleParagraphs(view: EditorView, marker: string) {
   const { state } = view;
   const { from, to } = state.selection.main;
@@ -97,7 +97,7 @@ function toggleParagraphs(view: EditorView, marker: string) {
     from,
     to,
     enter(ref) {
-      if (ref.name === 'Document') return;
+      if (['Document', 'Blockquote', 'OrderedList', 'BulletList', 'ListItem'].includes(ref.name)) return;
       if (ref.name !== 'Paragraph' || ref.to <= from || ref.from >= to) return false;
       const paragraph = ref.node;
       const child = paragraph.getChild(marker === '**' ? 'StrongEmphasis' : 'Emphasis');

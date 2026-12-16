@@ -33,7 +33,7 @@ export function memoryEdgesAmong(repository: Repository, ids: Set<string>): Memo
       WHERE kind IN ('memory','sibling') AND (parent_id IN (${marks}) OR child_id IN (${marks}))
       ORDER BY parent_id,child_id,kind`,
     )
-    .all(...list, ...list) as unknown as Array<CardRelationKey>;
+    .all(...list, ...list) as Array<{ parentId: string; childId: string; kind: 'memory' | 'sibling' }>;
   return edges.map(({ parentId, childId, kind }) =>
     kind === 'sibling' ? { parentId, childId, kind } : { parentId, childId },
   );

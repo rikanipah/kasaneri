@@ -47,6 +47,7 @@ export function initShellChrome(mode: string, $: <T extends HTMLElement = HTMLEl
     'return-todo': 'corner-up-left',
     'toggle-review': mode === 'main' ? 'graduation-cap' : 'play',
     'toggle-reading': 'book-open',
+    'open-diary': 'calendar-days',
     'open-system': 'layers',
     'open-browser': 'panels-top-left',
     'new-window': 'copy',

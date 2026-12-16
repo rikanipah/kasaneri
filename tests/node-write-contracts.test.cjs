@@ -107,3 +107,48 @@ test('worker validates rename requests and rejects empty or non-string names', {
   assert.equal((await request('get',{id:folder.id})).title,'After');
  }finally{await connection.close();rmSync(root,{recursive:true,force:true});}
 });
+
+test('diary uses a local date, serializes repeated clicks, and falls back when a selected folder is removed', async () => {
+ const root=mkdtempSync(join(tmpdir(),'worker-diary-'));
+ const connection=await startClient(root,'library');
+ try {
+  const request=(action,payload)=>connection.request(action,payload);
+  const localDay=()=>new Intl.DateTimeFormat('sv-SE',{year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  const create=async(kind,title,parentId=null)=>(await request('create',{kind,title,parentId})).node;
+  await assert.rejects(request('openDiary',{title:'forged'}),/Invalid request/);
+  assert.equal((await request('folders')).filter(f=>f.title==='日记').length,0);
+  const other=await create('folder','custom');
+  const nested=await create('folder','日记',other.id);
+  await create('topic',localDay(),nested.id);
+  const entries=await Promise.all(Array.from({length:6},()=>request('openDiary')));
+  const first=entries[0];
+  assert.equal(first.folderCreated,true);
+  assert.equal(first.node.title,localDay());
+  assert.equal(first.node.kind,'topic');
+  assert.equal(first.node.content,'');
+  assert.equal(entries.filter(r=>r.created).length,1);
+  assert.equal(new Set(entries.map(r=>r.node.id)).size,1);
+  const folder=await request('get',{id:first.node.parentId});
+  assert.equal(folder.title,'日记');
+  assert.equal(folder.parentId,null);
+  await request('settingSet',{key:'diaryFolder',value:{folderId:other.id}});
+  const custom=await request('openDiary');
+  assert.equal(custom.node.parentId,other.id);
+  assert.equal(custom.node.title,first.node.title);
+  assert.equal(custom.folderCreated,false);
+  await request('rename',{id:other.id,title:'renamed'});
+  assert.equal((await request('openDiary')).node.id,custom.node.id);
+  await request('remove',{id:other.id,mode:'branch'});
+  assert.equal((await request('openDiary')).node.id,first.node.id);
+  await request('remove',{id:first.node.id,mode:'branch'});
+  const replacement=await request('openDiary');
+  assert.equal(replacement.created,true);
+  assert.notEqual(replacement.node.id,first.node.id);
+  assert.equal(replacement.node.parentId,folder.id);
+  await request('undoCreation',{id:replacement.node.id});
+  assert.equal((await request('openDiary')).created,true);
+ } finally {
+  await connection.close();
+  rmSync(root,{recursive:true,force:true});
+ }
+});

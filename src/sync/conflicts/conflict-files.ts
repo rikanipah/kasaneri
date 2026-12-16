@@ -55,7 +55,10 @@ export function verifyScheduleSource(dir: string, record: StoredScheduleConflict
     const disk = JSON.parse(readFileSync(join(dir, record.file), 'utf8'));
     if (disk && sameConflict(record.detail, disk)) return;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return;
+    // Linux 将父路径被普通文件占用报告为 ENOTDIR。仅确认该目录本身是文件时才使用库中原件。
+    if (code === 'ENOTDIR' && lstatSync(dir, { throwIfNoEntry: false })?.isFile()) return;
   }
   throw Error(t('排程文件与数据库记录不一致，已停用此处的选择和删除。'));
 }

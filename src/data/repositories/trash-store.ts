@@ -1,3 +1,4 @@
+/** 按同一次删除操作保存、恢复和彻底清除节点子树。 */
 
 import { readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -30,9 +31,29 @@ type PromotedChildren = {
   reviewEnabled: number | null;
   readingEnabled: number | null;
 
-  destinations?: Record<string, string | null>;
+  destinations?: ReadonlyMap<string, string | null>;
 };
 const promotionKey = (id: string) => 'trashPromotedChildren:' + id;
+
+// 旧版提升记录按子卡编号存普通对象，早期记录只有公共父级。
+function readPromotion(value: unknown): PromotedChildren | null {
+  if (!value) return null;
+  const row = value as Omit<PromotedChildren, 'destinations'> & { destinations?: unknown };
+  const destinations = new Map<string, string | null>();
+  if (row.destinations && typeof row.destinations === 'object') {
+    for (const [id, target] of Object.entries(row.destinations)) {
+      if (target === null || typeof target === 'string') destinations.set(id, target);
+    }
+  }
+  return { ...row, destinations };
+}
+
+type TrashSnapshot = Pick<StoredDocuments, 'content' | 'answer' | 'content_objects' | 'answer_objects'> & {
+  id: string;
+  parent_id: string | null;
+  title: string;
+  kind: Material['kind'];
+};
 
 export class TrashStore {
   readonly orphanAssets: AssetCleanup;
@@ -81,7 +102,9 @@ export class TrashStore {
       this.repository.query('UPDATE reading_state SET enabled=1,revision=revision+1 WHERE node_id=?').run(id);
   }
   private recordTrash(id: string, parentId: string | null, stamp: number): void {
-    const row = this.repository.query('SELECT * FROM nodes WHERE id=?').get(id);
+    const row = this.repository
+      .query('SELECT id,parent_id,kind,title,content,answer,content_objects,answer_objects FROM nodes WHERE id=?')
+      .get(id) as TrashSnapshot | undefined;
     if (!row) return;
     this.repository
       .query(`INSERT INTO trash(node_id,deleted_at,parent_id,kind,title,restored_at,purged_at)
@@ -118,11 +141,11 @@ export class TrashStore {
           node.parentId === null && rows.some(row => row.kind !== 'folder')
             ? this.repository.ensureDefaultFolder()
             : null;
-        const destinations: Record<string, string | null> = {};
+        const destinations = new Map<string, string | null>();
         for (const row of rows) {
           const childId = String(row.id);
           const target = row.kind === 'folder' ? node.parentId : (node.parentId ?? fallback);
-          destinations[childId] = target;
+          destinations.set(childId, target);
           this.repository.move(childId, target, { expectedParentId: id });
         }
         const enabled = (table: 'review_cards' | 'reading_state') => {
@@ -136,7 +159,7 @@ export class TrashStore {
           readingEnabled: enabled('reading_state'),
           destinations,
         };
-        this.repository.setSetting(promotionKey(id), promotion);
+        this.repository.setSetting(promotionKey(id), { ...promotion, destinations: Object.fromEntries(destinations) });
         this.softDelete(id);
         this.recordTrash(id, node.parentId, stamp);
         return { parentId: node.parentId, destinationId: fallback ?? node.parentId, children };
@@ -161,9 +184,10 @@ export class TrashStore {
     });
   }
 
-  private writeTrashFile(row: Record<string, unknown>, deletedAt: number): void {
+  private writeTrashFile(row: TrashSnapshot, deletedAt: number): void {
     try {
       const stamp = new Date(deletedAt).toISOString().replace(/[:.]/g, '-');
+      const { content, answer } = projectStoredDocuments(row);
       const body = [
         '<!-- kasaneri trash -->',
         '# ' + String(row.title),
@@ -175,11 +199,11 @@ export class TrashStore {
         '',
         t('## 正文'),
         '',
-        projectStoredDocuments(row as unknown as StoredDocuments).content,
+        content,
         '',
         t('## 答案'),
         '',
-        projectStoredDocuments(row as unknown as StoredDocuments).answer,
+        answer,
         '',
       ].join('\n');
       writeFileSync(
@@ -257,7 +281,17 @@ export class TrashStore {
       FROM trash t JOIN nodes n ON n.id=t.node_id LEFT JOIN nodes p ON p.id=t.parent_id
       WHERE t.restored_at IS NULL AND t.purged_at IS NULL AND n.deleted_at IS NOT NULL
       ORDER BY t.deleted_at DESC LIMIT ?`)
-      .all(t('未归类'), limit) as Array<Record<string, unknown>>;
+      .all(t('未归类'), limit) as Array<{
+      nodeId: string;
+      deletedAt: number;
+      parentId: string | null;
+      kind: Material['kind'];
+      title: string;
+      content: string;
+      answer: string;
+      parentTitle: string;
+      childCount: number;
+    }>;
   }
 
   private restoreBatch(rootId: string, now: string, at: number): string[] {
@@ -301,7 +335,7 @@ export class TrashStore {
       }
       if (!row || !row.deleted_at || !entry) throw Error(t('垃圾桶里没有这张卡片。'));
 
-      const promotion = this.repository.getSetting(promotionKey(id)) as PromotedChildren | null;
+      const promotion = readPromotion(this.repository.getSetting(promotionKey(id)));
       const queues = promotion ?? this.deletedQueues(id);
       const snapshots = promotion ? [] : this.restoreBatch(id, now, at);
 
@@ -321,7 +355,7 @@ export class TrashStore {
       this.syncRestoredSubtreeFolders(id);
       if (promotion) {
         for (const childId of promotion.ids) {
-          const from = promotion.destinations?.[childId] ?? promotion.parentId;
+          const from = promotion.destinations?.get(childId) ?? promotion.parentId;
           if (this.repository.getNode(childId)?.parentId === from)
             this.repository.move(childId, id, { expectedParentId: from });
         }

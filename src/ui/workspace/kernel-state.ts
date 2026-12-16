@@ -1,7 +1,6 @@
 /** 主工作区编译期核心容器：托管即时初始化基础核、事件总线与共享状态（零运行时字符串槽位）。 */
 import { t } from '../../core/i18n';
 import type {
-  ActionName,
   Anchor,
   BridgeRequest,
   DirectoryMoveRequest,
@@ -66,7 +65,7 @@ export interface WorkspaceCore {
 export function createWorkspaceCore(): WorkspaceCore {
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
   const bus = new WorkspaceEventBus();
-  const request: BridgeRequest = (action: ActionName, payload?: unknown) => window.reading.request(action, payload);
+  const request: BridgeRequest = window.reading.request.bind(window.reading);
   const windowFlags = readWindowFlags(location.search);
   const zone = windowFlags.mode === 'review' || windowFlags.mode === 'system' ? windowFlags.mode : null;
   const cardFlags = new Map<string, CardFlags>();
