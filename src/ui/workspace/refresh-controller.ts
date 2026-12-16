@@ -1,163 +1,208 @@
 /** 主工作区刷新与面板控制器：装配统计、垃圾桶、右键菜单、配置面板与卡片浏览器。 */
 import { t } from '../../core/i18n';
 import type { NodeKind, TreeNode } from '../../core/model';
-import { showBrowserTrashContext, showContextMenu } from '../primitives';
 import { mountLibrarySwitcher, mountSyncIndicator, TrashDialog } from '../preferences';
+import type { ContextMenuDeps } from '../primitives';
+import { showBrowserTrashContext, showContextMenu } from '../primitives';
 import { StatisticsDialog } from '../statistics';
 import { mountZoneShell } from '../trees';
 import { createAppBrowser } from './app-browser';
 import { createAppPanels } from './app-panels';
-import type { AppKernel } from './kernel-state';
+import type { CardEditorLayer } from './card-controller';
+import type { WorkspaceCore } from './kernel-state';
 import { installScrollbarSizing } from './scrollbar-sizing';
+import type { TreesLayer } from './trees-controller';
+
+export interface ShellLayer {
+  readonly statistics: StatisticsDialog;
+  readonly trash: TrashDialog;
+  readonly openCardInfo: (id: string) => Promise<void>;
+  readonly openStatistics: (folderId?: string) => Promise<void>;
+  readonly refreshRelations: () => Promise<void>;
+  readonly refreshZoneTree: () => Promise<void>;
+  readonly panels: ReturnType<typeof createAppPanels>;
+  readonly contextMenuDeps: ContextMenuDeps;
+  readonly contextMenu: (
+    node: TreeNode | null,
+    event: MouseEvent,
+    inBrowser?: boolean,
+    extra?: Array<[string, () => void]>,
+  ) => void;
+  readonly browserTrashContext: (
+    row: { id: string; kind: NodeKind; deletedAt: string | null },
+    event: MouseEvent,
+  ) => void;
+  readonly browser: ReturnType<typeof createAppBrowser>;
+}
 
 /** 装配统计/回收站弹窗、上下文菜单、配置面板与卡片浏览器。 */
-export function mountRefreshController(k: AppKernel): void {
+export function mountRefreshController(k: WorkspaceCore, card: CardEditorLayer, trees: TreesLayer): ShellLayer {
   const { $, request, studyRequest, trashRequest, enqueue, message } = k;
-  const workspaceEditor = k.slot('workspaceEditor');
-  const session = k.slot('session');
-  const editorMount = k.slot('editorMount');
-  const undo = k.slot('undo');
-  const outline = k.slot('outline');
-  const relationsPanel = k.slot('relationsPanel');
-  const cardTags = k.slot('cardTags');
-  const relations = k.slot('relations');
-  const tree = k.slot('tree');
-  const nodeOps = k.slot('nodeOps');
-  const movePickerDeps = k.slot('movePickerDeps');
-  const refreshAnchors = k.slot('refreshAnchors');
-  const renderBreadcrumbs = k.slot('renderBreadcrumbs');
+  const {
+    workspaceEditor,
+    session,
+    editorMount,
+    undo,
+    outline,
+    relationsPanel,
+    cardTags,
+    relations,
+    nodeOps,
+    movePickerDeps,
+    refreshAnchors,
+    renderBreadcrumbs,
+    showSelectionMenu,
+    showMovePicker,
+    newNode,
+  } = card;
+  const { tree, zoneTree, zoneTriage } = trees;
   const save = () => workspaceEditor.save();
 
-  const statistics = k.bind(
-    'statistics',
-    new StatisticsDialog(request, change => {
-      undo.recordUndo({
-        run: async applied => {
-          await save();
-          await studyRequest('setPrerequisite', { ...change, mode: change.expected, expected: change.mode });
-          applied();
-          await k.slot('panels').refreshPrerequisiteQueues();
-        },
-      });
-      void enqueue(() => k.slot('panels').refreshPrerequisiteQueues());
-    }),
+  const statistics = new StatisticsDialog(request, change => {
+    undo.recordUndo({
+      run: async applied => {
+        await save();
+        await studyRequest('setPrerequisite', { ...change, mode: change.expected, expected: change.mode });
+        applied();
+        await k.bus.emit({ type: 'prerequisites:changed' });
+      },
+    });
+    void enqueue(() => k.bus.emit({ type: 'prerequisites:changed' }));
+  });
+
+  const trash = new TrashDialog(
+    trashRequest,
+    request,
+    (id, parentId) =>
+      void enqueue(() => k.bus.emit({ type: 'nodes:changed', ids: [null, parentId, id], refreshAnchors: true })),
   );
 
-  const trash = k.bind(
-    'trash',
-    new TrashDialog(
-      trashRequest,
-      request,
-      (id, parentId) =>
-        void enqueue(async () => {
-          await refreshAnchors();
-          await tree.refresh([null, parentId, id]);
-          if (session.study) {
-            await session.refreshSnapshot();
-            await session.present();
-          }
-          await k.slot('refreshRelations')();
-          await k.slot('panels').refreshCounts();
-          const browser = k.slot('browser');
-          if (browser.visible) void browser.refresh();
-        }),
-    ),
-  );
-
-  const openCardInfo = k.bind('openCardInfo', async (id: string) => {
+  const openCardInfo = async (id: string) => {
     try {
       await enqueue(save);
       await statistics.openCard(id);
     } catch (error) {
       message((error as Error).message);
     }
-  });
+  };
 
-  const openStatistics = k.bind('openStatistics', async (folderId?: string) => {
+  const openStatistics = async (folderId?: string) => {
     try {
       await enqueue(save);
       await window.reading.openStatisticsWindow(folderId ?? null, k.windowFlags.mode === 'main' ? 'reading' : 'review');
     } catch (error) {
       message((error as Error).message);
     }
-  });
+  };
 
-  const refreshRelations = k.bind('refreshRelations', () => {
-    const browser = k.slot('browser');
+  const refreshRelations = () => {
     const id = browser.visible
       ? browser.reviewMemoryCardId()
       : !k.soloCard && workspaceEditor.current !== null && workspaceEditor.current.note.kind !== 'folder'
         ? workspaceEditor.current.note.id
         : null;
     return relationsPanel.show(id);
-  });
+  };
 
-  const refreshZoneTree = k.bind('refreshZoneTree', async () => {
+  const refreshZoneTree = async () => {
     await tree.refreshOpenBranches();
-    if (k.activeReviewDeckId && k.zoneTree) {
-      const path = await k.zoneTree.request<TreeNode[]>('directoryPath', { id: k.activeReviewDeckId });
+    if (k.activeReviewDeckId && zoneTree) {
+      const path = await zoneTree.request<TreeNode[]>('directoryPath', { id: k.activeReviewDeckId });
       if (!path.length) k.activeReviewDeckId = undefined;
     }
-    await k.zoneTriage?.refreshContainers();
+    await zoneTriage?.refreshContainers();
     const current = workspaceEditor.current;
     if (current) await renderBreadcrumbs(current.note);
+  };
+
+  const panels = createAppPanels({
+    flags: {
+      zone: k.zone,
+      soloBrowser: k.soloBrowser,
+      soloCard: k.soloCard,
+      soloWindow: k.soloWindow,
+      hasZoneTree: !!zoneTree,
+      zoneCounts: zoneTree?.counts,
+    },
+    services: { el: $, request, studyRequest, enqueue, save, message, recordUndo: undo.recordUndo },
+    views: {
+      workspaceEditor,
+      session,
+      tree,
+      browser: () => browser,
+      outline,
+      relationsPanel,
+      statistics,
+      cardTags,
+    },
+    state: {
+      getConfiguration: () => k.configuration,
+      setConfiguration: next => {
+        k.configuration = next;
+      },
+      getDirectoryCollapsed: () => k.directoryCollapsed,
+      setDirectoryCollapsed: next => {
+        k.directoryCollapsed = next;
+      },
+      getDirectoryTypes: () => k.directoryTypes,
+      applyEditorFontSize: editorMount.applyEditorFontSize,
+      patchCardFlags: k.patchCardFlags,
+      applyCardBadge: k.applyCardBadge,
+    },
+    actions: {
+      open: editorMount.open,
+      setReturnCard: editorMount.setReturnCard,
+      openCardInfo,
+      pickDirectCard: relations.pickDirectCard,
+      refreshAfterLink: relations.refreshAfterLink,
+      refreshOcclusionViews: relations.refreshOcclusionViews,
+      refreshZoneTree,
+      refreshRelations,
+    },
   });
 
-  const panels = k.bind(
-    'panels',
-    createAppPanels({
-      flags: {
-        zone: k.zone,
-        soloBrowser: k.soloBrowser,
-        soloCard: k.soloCard,
-        soloWindow: k.soloWindow,
-        hasZoneTree: !!k.zoneTree,
-        zoneCounts: k.zoneTree?.counts,
+  const contextMenuDeps = {
+    services: {
+      ask: k.ask,
+      async confirmTodoReset(batch: boolean, description: string) {
+        const key = batch ? 'confirmBatchTodoReset' : 'confirmTodoReset';
+        let remember = false;
+        if (k.configuration.settings[key] !== false) {
+          const accepted = await k.ask(t('重置待办数据'), '', description, {
+            acceptLabel: t('重置'),
+            onDontAsk: async () => {
+              remember = true;
+            },
+          });
+          if (!accepted) return null;
+        }
+        // 重置成功且已登记撤销后才记住偏好，取消或保存失败不会关闭下次提示。
+        return async () => {
+          if (!remember) return;
+          const latest = await studyRequest('configGet');
+          k.configuration = await studyRequest('configSave', {
+            settings: { ...latest.settings, [key]: false },
+            shortcuts: latest.shortcuts,
+          });
+          panels.applyConfiguration();
+        };
       },
-      services: { el: $, request, studyRequest, enqueue, save, message, recordUndo: undo.recordUndo },
-      views: {
-        workspaceEditor,
-        session,
-        tree,
-        browser: () => k.slot('browser'),
-        outline,
-        relationsPanel,
-        statistics,
-        cardTags,
-      },
-      state: {
-        getConfiguration: () => k.configuration,
-        setConfiguration: next => {
-          k.configuration = next;
-        },
-        getDirectoryCollapsed: () => k.directoryCollapsed,
-        setDirectoryCollapsed: next => {
-          k.directoryCollapsed = next;
-        },
-        getDirectoryTypes: () => k.directoryTypes,
-        applyEditorFontSize: editorMount.applyEditorFontSize,
-        patchCardFlags: k.patchCardFlags,
-        applyCardBadge: k.applyCardBadge,
-      },
-      actions: {
-        open: editorMount.open,
-        setReturnCard: editorMount.setReturnCard,
-        openCardInfo,
-        pickDirectCard: relations.pickDirectCard,
-        refreshAfterLink: relations.refreshAfterLink,
-        refreshOcclusionViews: relations.refreshOcclusionViews,
-        refreshZoneTree,
-        refreshRelations,
-      },
-    }),
-  );
-
-  const contextMenuDeps = k.bind('contextMenuDeps', {
-    services: { ask: k.ask, request, studyRequest, enqueue, save, message, recordUndo: undo.recordUndo },
+      request,
+      studyRequest,
+      enqueue,
+      save,
+      message,
+      recordUndo: undo.recordUndo,
+      dropCardUndo: (cardId: string) => undo.dropCardUndo(cardId),
+    },
     views: {
       currentCardId: () => workspaceEditor.current?.note.id ?? null,
+      gradeTreeReading:
+        k.windowFlags.mode === 'main' && !k.soloWindow
+          ? (id: string, action: 'read' | 'later' | 'dismiss') => session.gradeTree(id, action)
+          : undefined,
       session,
-      tree: { selectedForMove: node => tree.selectedForMove(node) },
+      tree: { selectedForMove: (node: TreeNode) => tree.selectedForMove(node) },
       focusInTree: k.soloCard
         ? null
         : {
@@ -167,44 +212,49 @@ export function mountRefreshController(k: AppKernel): void {
                 : k.windowFlags.mode === 'system'
                   ? t('在体系树中聚焦')
                   : t('在待办树中聚焦'),
-            run: async id => {
+            run: async (id: string) => {
               await tree.reveal(id);
               await editorMount.open(id);
             },
           },
-      treeRefresh: parentId => tree.refresh([parentId]),
+      treeRefresh: (parentId: string | null) => tree.refresh([parentId]),
       browser: {
         get visible() {
-          return k.slot('browser').visible;
+          return browser.visible;
         },
-        refresh: () => k.slot('browser').refresh(),
-        hasConflict: id => k.slot('browser').hasConflict(id),
-        openConflict: id => k.slot('browser').openConflict(id),
+        refresh: () => browser.refresh(),
+        hasConflict: (id: string) => browser.hasConflict(id),
+        openConflict: (id: string) => browser.openConflict(id),
       },
     },
     nodes: {
-      showSelectionMenu: k.slot('showSelectionMenu'),
-      showMovePicker: k.slot('showMovePicker'),
-      setActiveFolder: id => {
+      showSelectionMenu,
+      showMovePicker,
+      setActiveFolder: (id: string | null) => {
         k.activeFolderId = id;
       },
-      newNode: (kind, parentId, content, anchor, options) =>
-        k.slot('newNode')(kind, parentId, content, anchor, options),
-      rename: node => editorMount.rename(node),
+      newNode: (
+        kind: 'folder' | 'topic' | 'material' | 'cloze',
+        parentId: string | null,
+        content?: Parameters<typeof newNode>[2],
+        anchor?: Parameters<typeof newNode>[3],
+        options?: Parameters<typeof newNode>[4],
+      ) => newNode(kind, parentId, content, anchor, options),
+      rename: (node: TreeNode) => editorMount.rename(node),
       remove: nodeOps.remove,
       open: editorMount.open,
     },
     actions: {
       openStatistics,
-      openDeckSettings: folderId => panels.openDeckSettings(folderId),
       openCardInfo,
-      prerequisiteItems: id => panels.cardMenus.prerequisiteItems(id),
-      createRelated: (id, relation) => panels.cardMenus.createRelated(id, relation),
-      convertToRelated: id => panels.cardMenus.convertToRelated(id),
+      prerequisiteItems: (id: string) => panels.cardMenus.prerequisiteItems(id),
+      createRelated: (id: string, relation: 'parent' | 'child' | 'sibling') =>
+        panels.cardMenus.createRelated(id, relation),
+      convertToRelated: (id: string) => panels.cardMenus.convertToRelated(id),
       launchCurrent: nodeOps.launchCurrent,
       setLaunch: nodeOps.setLaunch,
       loadLaunch: nodeOps.loadLaunch,
-      openTerminal: cwd => k.terminal.open(cwd),
+      openTerminal: (cwd?: string) => k.terminal.open(cwd),
     },
     refresh: {
       counts: () => panels.refreshCounts(),
@@ -213,62 +263,57 @@ export function mountRefreshController(k: AppKernel): void {
       patchCardFlags: k.patchCardFlags,
       applyCardBadge: k.applyCardBadge,
     },
+  };
+
+  const contextMenu = (
+    node: TreeNode | null,
+    event: MouseEvent,
+    inBrowser = false,
+    extra: Array<[string, () => void]> = [],
+  ) => showContextMenu(contextMenuDeps, node, event, inBrowser, extra);
+
+  const browserTrashContext = (row: { id: string; kind: NodeKind; deletedAt: string | null }, event: MouseEvent) =>
+    showBrowserTrashContext(contextMenuDeps, row, event);
+
+  const browser = createAppBrowser({
+    flags: { browserZone: k.windowFlags.browseZone, soloBrowser: k.soloBrowser },
+    services: {
+      el: $,
+      request,
+      studyRequest,
+      trashRequest,
+      enqueue,
+      save,
+      ask: k.ask,
+      message,
+      recordUndo: undo.recordUndo,
+    },
+    views: {
+      workspaceEditor,
+      session,
+      tree,
+      memoryTreeHost: card.memoryTreeHost,
+      memoryTreeHome: k.memoryTreeHome,
+      showRelations: id => relationsPanel.show(id),
+    },
+    menus: {
+      movePickerDeps,
+      contextMenuDeps,
+      browserTrashContext,
+    },
+    actions: {
+      moveGroup: nodeOps.moveGroup,
+      moveAsParent: nodeOps.moveAsParent,
+      open: editorMount.open,
+      emptyWorkspace: editorMount.emptyWorkspace,
+    },
+    refresh: {
+      anchors: refreshAnchors,
+      counts: panels.refreshCounts,
+      relations: refreshRelations,
+      applyDirectory: panels.applyDirectory,
+    },
   });
-
-  k.bind(
-    'contextMenu',
-    (node: TreeNode | null, event: MouseEvent, inBrowser = false, extra: Array<[string, () => void]> = []) =>
-      showContextMenu(contextMenuDeps, node, event, inBrowser, extra),
-  );
-
-  const browserTrashContext = k.bind(
-    'browserTrashContext',
-    (row: { id: string; kind: NodeKind; deletedAt: string | null }, event: MouseEvent) =>
-      showBrowserTrashContext(contextMenuDeps, row, event),
-  );
-
-  k.bind(
-    'browser',
-    createAppBrowser({
-      flags: { browserZone: k.windowFlags.browseZone, soloBrowser: k.soloBrowser },
-      services: {
-        el: $,
-        request,
-        studyRequest,
-        trashRequest,
-        enqueue,
-        save,
-        ask: k.ask,
-        message,
-        recordUndo: undo.recordUndo,
-      },
-      views: {
-        workspaceEditor,
-        session,
-        tree,
-        memoryTreeHost: k.slot('memoryTreeHost'),
-        memoryTreeHome: k.memoryTreeHome,
-        showRelations: id => relationsPanel.show(id),
-      },
-      menus: {
-        movePickerDeps,
-        contextMenuDeps,
-        browserTrashContext,
-      },
-      actions: {
-        moveGroup: nodeOps.moveGroup,
-        moveAsParent: nodeOps.moveAsParent,
-        open: editorMount.open,
-        emptyWorkspace: editorMount.emptyWorkspace,
-      },
-      refresh: {
-        anchors: refreshAnchors,
-        counts: panels.refreshCounts,
-        relations: refreshRelations,
-        applyDirectory: panels.applyDirectory,
-      },
-    }),
-  );
 
   mountZoneShell({
     flags: { mode: k.windowFlags.mode, zone: k.zone },
@@ -285,7 +330,7 @@ export function mountRefreshController(k: AppKernel): void {
     actions: {
       toggleDirectory: panels.toggleDirectory,
       toggleReviewSession: async () => {
-        if (!session.study) k.zoneTriage?.stop();
+        if (!session.study) zoneTriage?.stop();
         await session.toggle('cards', k.activeReviewDeckId);
       },
       toggleReadingSession: () => session.toggle('reading', k.activeFolderId || undefined),
@@ -295,9 +340,13 @@ export function mountRefreshController(k: AppKernel): void {
     },
   });
 
+  window.reading.onSyncSettings(target => {
+    if (target === 'libraries') $<HTMLButtonElement>('library-switcher').click();
+    else void panels.openPreferences('sync');
+  });
   mountSyncIndicator({
     read: () => window.reading.syncStatus(true),
-    openSettings: () => void panels.openPreferences('sync'),
+    openManager: () => void window.reading.openSyncWindow().catch(error => message(String(error))),
     notify: message,
   });
   mountLibrarySwitcher({
@@ -308,5 +357,40 @@ export function mountRefreshController(k: AppKernel): void {
     message,
     enabled: k.windowFlags.mode === 'main',
   });
+
+  k.bus.on('card:saved', () => panels.refreshCounts());
+  k.bus.on('counts:invalidated', () => panels.refreshCounts());
+  k.bus.on('prerequisites:changed', () => panels.refreshPrerequisiteQueues());
+  k.bus.on('relations:changed', async event => {
+    if (event.refreshAnchors) await refreshAnchors();
+    await refreshRelations();
+    await panels.refreshCounts();
+  });
+  k.bus.on('nodes:changed', async event => {
+    if (event.refreshAnchors) await refreshAnchors();
+    await tree.refresh([...event.ids]);
+    if (session.study) {
+      await session.refreshSnapshot();
+      await session.present();
+    }
+    await refreshRelations();
+    await panels.refreshCounts();
+    if (browser.visible) void browser.refresh();
+  });
+
   installScrollbarSizing();
+
+  return {
+    statistics,
+    trash,
+    openCardInfo,
+    openStatistics,
+    refreshRelations,
+    refreshZoneTree,
+    panels,
+    contextMenuDeps,
+    contextMenu,
+    browserTrashContext,
+    browser,
+  };
 }

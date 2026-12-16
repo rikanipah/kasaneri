@@ -6,8 +6,8 @@ import {
   BLOCK_HYDRATE_INITIAL,
   BLOCK_HYDRATE_THRESHOLD,
   hydrateBlocksEffect,
-  collectBlockRanges,
-} from './index';
+} from './decoration-input';
+import { collectBlockRanges } from './block-decorations';
 import { alignBlockWindowEnd, expandToBlockBoundary, mergeIntervals, unhydratedGaps } from './fast-scan';
 
 export interface BlockDecorationState {
@@ -128,7 +128,13 @@ export function updateBlockDecorations(
       });
       if (hit) return true;
       const seg = state.doc.sliceString(lStart, lEnd);
-      return seg.includes('$$') || seg.includes('\\[') || seg.includes('[!');
+      return (
+        seg.includes('<table data-kn-table=') ||
+        seg.includes('$$') ||
+        seg.includes('\\[') ||
+        seg.includes('[!') ||
+        /^[ \t]*\|/m.test(seg)
+      );
     };
     if (!touchesBlock(prevSel.from, prevSel.to) && !touchesBlock(nextSel.from, nextSel.to)) {
       return old;

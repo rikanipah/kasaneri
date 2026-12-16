@@ -1,28 +1,17 @@
 /** 计算内容版本标识，检查父链、合并与冲突候选。 */
+import { canonicalAdjustment, validAdjustment } from './content-adjustment';
+import { bindTodoStart, bindTransition, validTodoStart, validTransition } from '../op-reducers';
 import { t } from '../../core/i18n';
 import { createHash } from 'node:crypto';
-import type { Anchor, NodeKind } from '../../core/model';
+import type { CardContent, ContentVersion } from '../../core/model';
+import {
+  ASCENDING_TODO_PRIORITY_SCALE,
+  DEFAULT_PRIORITY,
+  isPriorityInteger,
+  legacyTodoPriorityToAscending,
+} from '../../core/priority-queue';
 
-export type CardContent = {
-  kind: NodeKind;
-  parentId: string | null;
-  sourceId: string | null;
-  title: string;
-  content: string;
-  answer: string;
-  anchor: Anchor | null;
-  position: number;
-  priority: number | null;
-};
-
-export type ContentVersion = {
-  id: string;
-  nodeId: string;
-  parents: string[];
-  value: CardContent | null;
-
-  createdAt?: number;
-};
+export type { CardContent, ContentVersion };
 
 export const CONTENT_BATCH_SIZE = 200;
 export const isVersionId = (value: unknown): value is string =>
@@ -46,7 +35,13 @@ export function validateContentVersion(version: ContentVersion): void {
     !['folder', 'topic', 'material', 'cloze'].includes(value.kind) ||
     ![value.title, value.content, value.answer].every(text => typeof text === 'string') ||
     !Number.isSafeInteger(value.position) ||
-    (value.priority !== null && !Number.isInteger(value.priority)) ||
+    !validAdjustment(value) ||
+    !validTransition(version.id, value) ||
+    !validTodoStart(version.id, value) ||
+    (value.priorityScale !== undefined && value.priorityScale !== ASCENDING_TODO_PRIORITY_SCALE) ||
+    (value.priorityScale === ASCENDING_TODO_PRIORITY_SCALE
+      ? !isPriorityInteger(value.priority)
+      : value.priority !== null && !Number.isInteger(value.priority)) ||
     ![value.parentId, value.sourceId].every(id => id === null || (typeof id === 'string' && id.length > 0))
   ) {
     throw Error(t('收到无效的卡片内容。'));
@@ -87,6 +82,8 @@ function sanitizeContent(value: CardContent | null): CardContent | null {
     answer: value.answer,
     position: value.position,
     priority: value.priority,
+    ...(value.todoAdjustment === undefined ? {} : { todoAdjustment: canonicalAdjustment(value.todoAdjustment) }),
+    ...(value.priorityScale === undefined ? {} : { priorityScale: value.priorityScale }),
     anchor: anchor
       ? {
           quote: anchor.quote,
@@ -146,6 +143,34 @@ export function contentVersionCandidates(
   ];
 }
 
+export function capturePriorityForScale(
+  priority: number | null,
+  ascending: boolean,
+): Pick<CardContent, 'priority' | 'priorityScale'> {
+  return ascending
+    ? { priority: priority ?? DEFAULT_PRIORITY, priorityScale: ASCENDING_TODO_PRIORITY_SCALE }
+    : { priority };
+}
+
+/** 只在比较本机物化内容时临时换算旧快照，旧版本的值和哈希不变。 */
+export function matchesCapturedContent(nodeId: string, before: ContentVersion, captured: CardContent | null): boolean {
+  const ids = contentVersionCandidates(nodeId, before.parents, captured);
+  if (ids.includes(before.id)) return true;
+  const old = before.value;
+  if (
+    captured?.priorityScale !== ASCENDING_TODO_PRIORITY_SCALE ||
+    !old ||
+    old.priorityScale !== undefined ||
+    (old.priority !== null && !isPriorityInteger(old.priority, 9))
+  )
+    return false;
+  return contentVersionCandidates(nodeId, before.parents, {
+    ...old,
+    priority: legacyTodoPriorityToAscending(old.priority),
+    priorityScale: ASCENDING_TODO_PRIORITY_SCALE,
+  }).some(id => ids.includes(id));
+}
+
 export function makeContentVersion(
   nodeId: string,
   parents: readonly string[],
@@ -155,6 +180,9 @@ export function makeContentVersion(
   const orderedParents = [...new Set(parents)].sort();
   const content = sanitizeContent(value);
   const id = versionId(nodeId, orderedParents, value, true);
+  // 保持旧版正文哈希逐字节一致。新端额外核对随版本携带的转型凭据。
+  if (content && value?.kindTransition) content.kindTransition = bindTransition(id, value.kindTransition);
+  if (content && value?.todoStart) content.todoStart = bindTodoStart(id, value.todoStart);
   return createdAt === undefined
     ? { id, nodeId, parents: orderedParents, value: content }
     : { id, nodeId, parents: orderedParents, value: content, createdAt };
@@ -183,22 +211,31 @@ export function inspectVersionGraph(
   return { missing, headIds };
 }
 
+export function assertConflictHeads(
+  heads: readonly ContentVersion[],
+  missing: readonly string[],
+  expectedHeads: readonly string[],
+): void {
+  const ids = heads.map(version => version.id).sort();
+  const expected = [...new Set(expectedHeads)].sort();
+  if (
+    missing.length ||
+    ids.length < 2 ||
+    expected.length !== expectedHeads.length ||
+    ids.length !== expected.length ||
+    ids.some((id, index) => id !== expected[index])
+  ) {
+    throw Error(t('卡片版本已经变化，请重新查看冲突详情。'));
+  }
+}
+
 export function pickConflictHead(
   heads: readonly ContentVersion[],
   missing: readonly string[],
   expectedHeads: readonly string[],
   choice: string,
 ): ContentVersion {
-  const ids = heads.map(version => version.id).sort();
-  const expected = [...new Set(expectedHeads)].sort();
-  if (
-    missing.length ||
-    ids.length < 2 ||
-    ids.length !== expected.length ||
-    ids.some((id, index) => id !== expected[index])
-  ) {
-    throw Error(t('卡片版本已经变化，请重新查看冲突详情。'));
-  }
+  assertConflictHeads(heads, missing, expectedHeads);
   const selected = heads.find(version => version.id === choice);
   if (!selected) throw Error(t('所选卡片版本无效。'));
   return selected;

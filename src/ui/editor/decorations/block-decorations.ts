@@ -5,9 +5,11 @@ import { attachmentCharacter, type AttachmentObject } from '../../../core/attach
 import { RichWidget } from '../widgets';
 import { quoteCallouts, QuoteCalloutMarker, hiddenCalloutBody, foldedCallouts } from '../quotes';
 import { attachmentField } from '../attachments';
+import { parseGrid } from '../widgets/table-enhanced';
+import { EDITABLE_TABLE_LINES } from '../widgets/table-source';
 import { scanPipeTablesInWindow, IntervalSet } from './fast-scan';
 import { buildMathHighlight, collectPlacedAnchors } from './anchor-decorations';
-import { type EditorDecorationInput, makeEditHelpers, pushMathSourceTokens } from './index';
+import { type EditorDecorationInput, makeEditHelpers, pushMathSourceTokens } from './decoration-input';
 
 /** 块级公式匹配模式（块级收集与块级公式高亮共用）。 */
 export const blockMathPattern = /\\\[[\s\S]+?\\\]|(?<!\\)\$\$[\s\S]+?\$\$/g;
@@ -22,6 +24,8 @@ export function collectBlockRanges(
   const objects = state.field(attachmentField);
   const sourceMode = mode === 'source';
   const { tree, escapedFormula, head, inside, touches, within, inCode } = makeEditHelpers(input);
+  const partialTable = (from: number, to: number) =>
+    touches(from, to) && (state.selection.main.from > from || state.selection.main.to < to);
   const placed = collectPlacedAnchors(input);
   const result: DecorationRange<Decoration>[] = [];
   const replaced = new IntervalSet();
@@ -35,13 +39,16 @@ export function collectBlockRanges(
     showSource = false,
     object?: AttachmentObject,
     quotePrefix?: RegExp,
+    editable = type !== 'markdown',
+    managedTable = false,
   ) => {
     const relFrom = Math.max(0, from - winFrom),
       relTo = Math.min(slice.length, to - winFrom);
     const localSeg = slice.slice(relFrom, relTo);
     const idx = type === 'math' ? localSeg.indexOf(value) : 0;
     const formulaStart = type === 'math' ? from + (idx >= 0 ? idx : 0) : from;
-    if (replaced.overlaps(from, to) || (type !== 'media' && (sourceMode || inCode(formulaStart)))) return;
+    if (replaced.overlaps(from, to) || (type !== 'media' && (sourceMode || (!managedTable && inCode(formulaStart)))))
+      return;
     let math: RichWidget['math'];
     if (type === 'math') {
       const fence = value.startsWith('$$') || value.startsWith('\\') ? 2 : 1;
@@ -78,14 +85,20 @@ export function collectBlockRanges(
       math,
       highlight,
       type === 'markdown' ? from : undefined,
-      !state.readOnly,
+      editable && !state.readOnly,
     );
     if (showSource) {
       replaced.add(from, to);
       result.push(Decoration.widget({ widget, block: true, side: 1 }).range(to));
       return;
     }
-    result.push(Decoration.replace({ widget, block: true }).range(from, to));
+    result.push(
+      Decoration.replace({
+        widget,
+        block: true,
+        inclusiveEnd: type !== 'markdown' || !editable || to !== state.doc.length,
+      }).range(from, to),
+    );
     replaced.add(from, to);
   };
 
@@ -127,11 +140,22 @@ export function collectBlockRanges(
         to: winTo,
         enter: node => {
           if (
-            node.name === 'Table' &&
+            (node.name === 'Table' ||
+              (node.name === 'HTMLBlock' &&
+                node.node.parent?.name === 'Document' &&
+                !!parseGrid(state.sliceDoc(node.from, node.to)))) &&
             node.from >= winFrom &&
             node.to <= winTo &&
             !replaced.overlaps(node.from, node.to)
           ) {
+            const ordinary =
+              node.node.parent?.name === 'Document' &&
+              state.doc.lineAt(node.to).number - state.doc.lineAt(node.from).number < EDITABLE_TABLE_LINES;
+            if (
+              (inside(node.from, node.to, true) && (!ordinary || (head > node.from && head < node.to))) ||
+              partialTable(node.from, node.to)
+            )
+              return false;
             const lineFrom = state.doc.lineAt(node.from).from;
             const quoteDepth = (state.doc.sliceString(lineFrom, node.from).match(/>/g) ?? []).length;
             const markdown = state.doc.sliceString(node.from, node.to);
@@ -142,6 +166,10 @@ export function collectBlockRanges(
               'markdown',
               quoteDepth ? markdown.replace(quotePrefix, '') : markdown,
               false,
+              undefined,
+              undefined,
+              ordinary,
+              node.name === 'HTMLBlock',
             );
             return false;
           }
@@ -149,9 +177,9 @@ export function collectBlockRanges(
       });
     } else if (slice.includes('|')) {
       for (const tbl of scanPipeTablesInWindow(state.doc, winFrom, winTo)) {
-        if (!replaced.overlaps(tbl.from, tbl.to)) {
-          addBlockRich(tbl.from, tbl.to, 'markdown', state.doc.sliceString(tbl.from, tbl.to), false);
-        }
+        if (replaced.overlaps(tbl.from, tbl.to)) continue;
+        if (inside(tbl.from, tbl.to, true) || partialTable(tbl.from, tbl.to)) continue;
+        addBlockRich(tbl.from, tbl.to, 'markdown', state.doc.sliceString(tbl.from, tbl.to));
       }
     }
   }

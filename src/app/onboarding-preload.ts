@@ -5,21 +5,27 @@ const ONBOARDING_EN: Record<string, string> = {
   '设置资料库': 'Set Up Your Library',
   '资料库位置': 'Library location',
   '选择文件夹': 'Choose folder',
-  '可以新建资料库，也可以打开已有的 Kasaneri 资料库。': 'Create a new library or open an existing Kasaneri library.',
+  '新建资料库': 'New library',
+  '打开已有资料库': 'Open an existing library',
+  '资料库名称': 'Library name',
+  '用英文字母或数字开头，可含短横线和下划线，最多 64 个字符。':
+    'Start with a letter (A–Z) or digit. Hyphens and underscores are allowed. Maximum 64 characters.',
+  '选择存放新库的父文件夹': 'Choose the parent folder for the new library',
+  '创建资料库': 'Create library',
   '新资料库设置': 'New library settings',
   '自动备份新资料库': 'Automatically back up the new library',
   '启用新资料库的桌面同步': 'Enable desktop sync for the new library',
-  '打开已有库会沿用其设置。新库的对端可稍后在同步设置中添加。':
-    'An existing library keeps its settings. You can add peers for a new library later in Sync settings.',
+  '打开已有库会沿用其设置。': 'An existing library keeps its settings.',
+  '新库的对端可稍后在同步设置中添加。': 'You can add peers later in Sync settings.',
   '退出': 'Exit',
   '打开资料库': 'Open library',
 };
 
-function localizeOnboarding(): void {
+function localizeOnboarding() {
   const isEn = new URLSearchParams(location.search).get('locale') === 'en';
   document.documentElement.lang = isEn ? 'en' : 'zh-CN';
-  if (!isEn) return;
-  const tr = (text: string): string => (Object.hasOwn(ONBOARDING_EN, text) ? ONBOARDING_EN[text]! : text);
+  const tr = (text: string): string => (isEn && Object.hasOwn(ONBOARDING_EN, text) ? ONBOARDING_EN[text]! : text);
+  if (!isEn) return tr;
   for (const element of document.querySelectorAll('[data-i18n]')) {
     element.textContent = tr(element.textContent ?? '');
   }
@@ -30,12 +36,21 @@ function localizeOnboarding(): void {
       if (value !== null) element.setAttribute(name, tr(value));
     }
   }
+  return tr;
 }
 
 window.addEventListener('DOMContentLoaded', () => {
-  localizeOnboarding();
+  const tr = localizeOnboarding();
   const form = document.querySelector<HTMLFormElement>('form')!;
+  const create = document.querySelector<HTMLInputElement>('#create')!;
+  const open = document.querySelector<HTMLInputElement>('#open')!;
+  const name = document.querySelector<HTMLInputElement>('#library-name')!;
   const path = document.querySelector<HTMLInputElement>('#library-path')!;
+  const submit = document.querySelector<HTMLButtonElement>('button[type=submit]')!;
+  const choose = document.querySelector<HTMLButtonElement>('#choose')!;
+  const cancel = document.querySelector<HTMLButtonElement>('#cancel')!;
+  const options = document.querySelector<HTMLFieldSetElement>('#options')!;
+  const preview = document.querySelector<HTMLOutputElement>('#preview')!;
   const backup = document.querySelector<HTMLInputElement>('#backup')!;
   const sync = document.querySelector<HTMLInputElement>('#sync')!;
   const error = document.querySelector<HTMLElement>('#error')!;
@@ -43,32 +58,97 @@ window.addEventListener('DOMContentLoaded', () => {
     const message = reason instanceof Error ? reason.message : String(reason);
     error.textContent = message.replace(/^Error invoking remote method .*?: Error: /u, '');
   };
+  const paths = { create: '', open: '' };
+  let busy = false;
+  let nameEdited = false;
+  let parentEdited = false;
+  const mode = (): keyof typeof paths => (create.checked ? 'create' : 'open');
+  const update = () => {
+    const creating = create.checked;
+    const dir = path.value.trim();
+    const title = name.value.trim();
+    document.querySelector<HTMLElement>('#name-fields')!.hidden = !creating;
+    document.querySelector<HTMLElement>('#destination')!.hidden = !creating;
+    document.querySelector<HTMLElement>('#existing-tip')!.hidden = creating;
+    document.querySelector<HTMLElement>('#path-label')!.textContent = tr(
+      creating ? '选择存放新库的父文件夹' : '资料库位置',
+    );
+    preview.textContent =
+      creating && dir && title ? dir.replace(/[\\/]+$/u, '') + (dir.startsWith('/') ? '/' : '\\') + title : '';
+    options.hidden = !creating;
+    name.disabled = options.disabled = busy || !creating;
+    create.disabled = open.disabled = path.disabled = choose.disabled = cancel.disabled = busy;
+    submit.disabled = busy || !dir || (creating && !title);
+    submit.textContent = tr(creating ? '创建资料库' : '打开资料库');
+  };
+  const edit = () => {
+    error.textContent = '';
+    paths[mode()] = path.value;
+    update();
+  };
+  create.onchange = open.onchange = () => {
+    path.value = paths[mode()];
+    edit();
+  };
+  path.oninput = () => {
+    if (create.checked) parentEdited = true;
+    edit();
+  };
+  name.oninput = () => {
+    nameEdited = true;
+    edit();
+  };
+  update();
   void ipcRenderer
-    .invoke('onboarding:default')
-    .then(value => {
-      if (!path.value) path.value = value;
+    .invoke('onboarding:defaults')
+    .then(defaults => {
+      if (!nameEdited) name.value = defaults.name;
+      if (!parentEdited) paths.create = defaults.path;
+      if (create.checked) path.value = paths.create;
+      update();
     })
     .catch(showError);
-  document.querySelector<HTMLButtonElement>('#choose')!.onclick = async () => {
+  choose.onclick = async () => {
+    if (busy) return;
+    busy = true;
+    update();
     try {
-      const chosen = await ipcRenderer.invoke('onboarding:choose');
-      if (chosen) path.value = chosen;
+      const chosen = await ipcRenderer.invoke('onboarding:choose', mode());
+      if (chosen) {
+        if (create.checked) parentEdited = true;
+        path.value = chosen;
+        edit();
+      }
     } catch (reason) {
       showError(reason);
+    } finally {
+      busy = false;
+      update();
     }
   };
-  document.querySelector<HTMLButtonElement>('#cancel')!.onclick = () =>
-    void ipcRenderer.invoke('onboarding:cancel').catch(showError);
-  form.onsubmit = async event => {
-    event.preventDefault();
-    const submit = document.querySelector<HTMLButtonElement>('button[type=submit]')!;
-    submit.disabled = true;
+  const finish = async (exit: boolean) => {
+    if (busy || (!exit && submit.disabled)) return;
+    busy = true;
+    update();
     error.textContent = '';
     try {
-      await ipcRenderer.invoke('onboarding:submit', { path: path.value, backup: backup.checked, sync: sync.checked });
+      if (exit) await ipcRenderer.invoke('onboarding:cancel');
+      else {
+        const input = { mode: mode(), path: path.value.trim() };
+        await ipcRenderer.invoke(
+          'onboarding:submit',
+          create.checked ? { ...input, name: name.value.trim(), backup: backup.checked, sync: sync.checked } : input,
+        );
+      }
     } catch (reason) {
       showError(reason);
-      submit.disabled = false;
+      busy = false;
+      update();
     }
+  };
+  cancel.onclick = () => finish(true);
+  form.onsubmit = event => {
+    event.preventDefault();
+    return finish(false);
   };
 });

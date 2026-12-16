@@ -1,14 +1,19 @@
 /** 检测卡复习队列规划、紧急学习步查找与考前突击筛选。 */
-import { isReviewDeckId, type StudySnapshot } from '../../core/model';
+import { isReviewDeckId, type DailySlots, type StudySnapshot } from '../../core/model';
+import { dayStartMs } from '../../core/study-day';
 import { availableByFolder, dailySlots, type QuotaContext, type StatsContext } from '../analytics';
+import { INCREMENTAL_ENABLE_THRESHOLD, type QueueDeckBuckets } from '../cache-bus';
 import { buildQueue, cardStudyScope, type QueueContext, reviewQueueCounts } from '../queue';
-import { unlockedFilter } from '../store';
 import {
   type FilteredClozeFilter,
+  inStudyTransaction,
+  loadBalanceStamp,
   queryLearnAheadClozeIds,
+  queryNextReviewBoundary,
   queryNextReviewDueAt,
   queryUrgentLearningClozeId,
   type StudyStore,
+  unlockedFilter,
 } from '../store';
 
 export function buildReviewCandidates(context: QueueContext): string[] {
@@ -59,7 +64,65 @@ export function computeReviewSessionCounts(
   learnAheadMs: number,
 ): StudySnapshot['counts'] {
   const slots = dailySlots(quota);
-  const { direct, intradayLearning, dayLearningByDeck } = reviewQueueCounts(quota, blockedJson, learnAheadMs);
+  const now = quota.now();
+  const dayStart = dayStartMs(now, quota.settings.dayStartHour);
+  const scopeKey = folderId ?? '__all__';
+  const repository = stats.store.repository;
+  const standalone = !inStudyTransaction(repository);
+  const stamp = standalone ? loadBalanceStamp(repository) : '';
+  const cached = standalone
+    ? stats.cacheHub.counts.getQueueCounts(scopeKey, blockedJson, dayStart, learnAheadMs, now, stamp)
+    : null;
+
+  const direct = new Map<string, DailySlots>();
+  const dayLearningByDeck = new Map<string, number>();
+  let intradayLearning = 0;
+
+  if (cached) {
+    for (const [id, buckets] of cached.decks) {
+      if (buckets.fresh || buckets.review) {
+        direct.set(id, { new: buckets.fresh, review: buckets.review, reading: 0 });
+      }
+      intradayLearning += buckets.intradayLearning;
+      if (buckets.dayLearning > 0) dayLearningByDeck.set(id, buckets.dayLearning);
+    }
+  } else {
+    const computed = reviewQueueCounts(quota, blockedJson, learnAheadMs);
+    for (const [id, entry] of computed.direct) direct.set(id, { ...entry });
+    intradayLearning = computed.intradayLearning;
+    for (const [id, count] of computed.dayLearningByDeck) dayLearningByDeck.set(id, count);
+
+    if (standalone) {
+      let totalDue = 0;
+      const decks = new Map<string, QueueDeckBuckets>();
+      const deckIds = new Set([
+        ...computed.direct.keys(),
+        ...computed.dayLearningByDeck.keys(),
+        ...computed.intradayLearningByDeck.keys(),
+      ]);
+      for (const id of deckIds) {
+        const entry = computed.direct.get(id);
+        const fresh = entry?.new ?? 0;
+        const review = entry?.review ?? 0;
+        const il = computed.intradayLearningByDeck.get(id) ?? 0;
+        const dl = computed.dayLearningByDeck.get(id) ?? 0;
+        totalDue += fresh + review + il + dl;
+        decks.set(id, { fresh, review, intradayLearning: il, dayLearning: dl });
+      }
+      if (totalDue >= INCREMENTAL_ENABLE_THRESHOLD) {
+        stats.cacheHub.counts.setQueueCounts({
+          scopeKey,
+          blockedJson,
+          dayStart,
+          learnAheadMs,
+          stamp: loadBalanceStamp(repository),
+          nextBoundaryAt: queryNextReviewBoundary(repository, now, now + learnAheadMs),
+          totalDue,
+          decks,
+        });
+      }
+    }
+  }
   const deckId = folderId && isReviewDeckId(folderId) ? folderId : null;
   if (folderId && !deckId) slots.set(null, { new: Infinity, review: Infinity, reading: Infinity });
   let dayLearning = 0;

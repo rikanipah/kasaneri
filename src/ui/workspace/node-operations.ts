@@ -1,12 +1,19 @@
 /** 节点搬移、拖为父级、删除撤销与外部启动命令协调逻辑。 */
 import { t } from '../../core/i18n';
-import type { Anchor, LaunchRequest, Material, StudySnapshot, TreeNode } from '../../core/model';
-import type { DirectoryMoveRequest } from '../../data/directory-moves';
-import type { TrashRequest } from '../../data/contracts';
-import type { StudyRequest } from '../../study/contracts';
+import type {
+  Anchor,
+  DirectoryMoveRequest,
+  LaunchRequest,
+  Material,
+  StudyRequest,
+  StudySnapshot,
+  TrashRequest,
+  TreeNode,
+} from '../../core/model';
 import type { Draft } from '../primitives';
 import type { StudySession } from './session';
 import type { UndoEntry } from '../primitives';
+import type { WorkspaceEvent } from './events';
 
 export interface NodeOperationsDeps {
   services: {
@@ -49,9 +56,7 @@ export interface NodeOperationsDeps {
     setActiveFolderId: (id: string | null) => void;
   };
   refresh: {
-    anchors: () => Promise<void>;
-    relations: () => Promise<void>;
-    counts: () => Promise<void>;
+    emit: (event: WorkspaceEvent) => Promise<void>;
   };
 }
 
@@ -61,9 +66,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
     ...groupedDeps.views,
     ...groupedDeps.editor,
     ...groupedDeps.state,
-    refreshAnchors: groupedDeps.refresh.anchors,
-    refreshRelations: groupedDeps.refresh.relations,
-    refreshCounts: groupedDeps.refresh.counts,
+    emit: groupedDeps.refresh.emit,
   };
   async function loadLaunch(id: string): Promise<LaunchRequest | undefined> {
     const note = await deps.request<Material>('get', { id });
@@ -95,6 +98,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
     previous: string | null,
     parentId: string | null,
     otherParents: Array<string | null> = [],
+    refreshAnchors = false,
   ): Promise<void> {
     await deps.tree.refresh([previous, parentId, ...otherParents]);
     await deps.tree.reveal(id);
@@ -107,8 +111,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
         await deps.renderBreadcrumbs(live);
       }
     }
-    await deps.refreshRelations();
-    await deps.refreshCounts();
+    await deps.emit({ type: 'relations:changed', refreshAnchors });
   }
 
   async function moveNode(node: TreeNode, parentId: string | null): Promise<void> {
@@ -128,11 +131,11 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
           ...(converted ? { converted } : {}),
         });
         applied();
-        await refreshMovedNode(node.id, parentId, previous);
+        await refreshMovedNode(node.id, parentId, previous, [], !!converted?.length);
         deps.message(t('已把「{0}」移回原处。', node.title));
       },
     });
-    await refreshMovedNode(node.id, previous, parentId);
+    await refreshMovedNode(node.id, previous, parentId, [], !!converted?.length);
   }
 
   async function moveGroup(
@@ -164,6 +167,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
         first.parentId,
         parentId,
         others.map(item => item.parentId),
+        !!converted?.length,
       );
       if (ids.length > 1 && includeFolders) deps.tree.selectMany(ids);
       if (deps.browser.visible) void deps.browser.refresh();
@@ -209,8 +213,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
             await deps.renderBreadcrumbs(live);
           }
         }
-        await deps.refreshRelations();
-        await deps.refreshCounts();
+        await deps.emit({ type: 'relations:changed', refreshAnchors: !!undo.converted?.length });
         if (deps.browser.visible) void deps.browser.refresh();
       };
       deps.recordUndo({
@@ -245,19 +248,15 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
         deps.setActiveFolderId(null);
       }
     }
-    let presented = false;
     if (deps.session.study) {
       const previous = deps.session.study;
       const keepTemporaryCard = previous.mode === 'reading' && !!live && live.id !== previous.item?.id;
       deps.session.study = await deps.studyRequest('reviewRefresh', { sessionId: previous.sessionId });
       if (currentRemoved || (!keepTemporaryCard && deps.session.study?.item?.id !== previous.item?.id)) {
         await deps.session.present();
-        presented = true;
       } else deps.session.applyPresentation();
     }
-    await deps.refreshAnchors();
-    await deps.refreshRelations();
-    if (!presented) await deps.refreshCounts();
+    await deps.emit({ type: 'relations:changed', refreshAnchors: true });
     if (deps.browser.visible) void deps.browser.refresh();
   }
 
@@ -292,8 +291,11 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
           await deps.save();
           const restored = await deps.trashRequest('trashRestore', { id: node.id });
           applied();
-          await deps.refreshAnchors();
-          await deps.tree.refresh([null, restored.parentId, result.destinationId, node.id]);
+          await deps.emit({
+            type: 'nodes:changed',
+            ids: [null, restored.parentId, result.destinationId, node.id],
+            refreshAnchors: true,
+          });
           await deps.tree.reveal(node.id);
           if (deps.session.study) {
             deps.session.study =
@@ -305,8 +307,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
           } else if (!deps.currentDraft() && node.kind !== 'folder') {
             await deps.open(node.id, undefined, false, 'preserve');
           }
-          await deps.refreshRelations();
-          await deps.refreshCounts();
+          await deps.emit({ type: 'relations:changed' });
           if (deps.browser.visible) void deps.browser.refresh();
           deps.message(t('已撤销删除：「{0}」', restored.title));
         },

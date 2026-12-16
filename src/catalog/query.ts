@@ -1,18 +1,19 @@
 /** 根据已解析筛选条件查询浏览列表、排序和数量。 */
 import type { CatalogCursor, CatalogRow } from '../core/model';
-import type { DomainRepository } from '../data/database';
+import type { DomainRepository } from '../core/model';
 import { containerIds, from, due, stateExpr } from './where';
 
 export type CatalogSort = 'created' | 'updated' | 'title' | 'due' | 'kind' | 'folder' | 'state' | 'reps';
 
 export interface ListQuery {
   where: string;
-  args: any[];
+  args: Array<string | number | null>;
   sort: CatalogSort;
   direction: 'asc' | 'desc';
   limit: number;
   offset: number;
   now?: number;
+  blocked: string;
 }
 
 const orderOf = (sort: CatalogSort): string =>
@@ -76,7 +77,7 @@ function seekOf(
   sort: CatalogSort,
   direction: string,
   cursor: CatalogCursor,
-): { sql: string; args: any[] } {
+): { sql: string; args: Array<string | number | null> } {
   const op = direction === 'ASC' ? '>' : '<';
   // 排序键为空的整段始终排在末尾，续读时要整体带上，否则会漏掉这一批。
   if (sort === 'due' && cursor.sortValue === null)
@@ -101,7 +102,7 @@ export function listRows(
   const seek = keyset && query.cursor ? seekOf(keyset, query.sort, direction, query.cursor) : null;
   const scope = `${query.where} ${sortSql}${keyset ?? ''}${withState ? ` ${stateExpr}` : ''}`;
   const joins = joinsFor(scope);
-  const leading = withState ? [now, ...query.args] : query.args;
+  const leading = withState ? [now, query.blocked, ...query.args] : query.args;
   const where = seek ? `${query.where} AND ${seek.sql}` : query.where;
   const tail = seek ? [query.limit] : [query.limit, query.offset];
   const ids = repository.catalog.listIds({
@@ -114,12 +115,15 @@ export function listRows(
   });
   if (!ids.length) return { items: [], nextCursor: null };
   const pageIds = ids.map(row => String(row.id));
-  const rows = repository.catalog.listRowsByIds(now, pageIds, from, stateExpr, due);
+  const rows = repository.catalog.listRowsByIds(query.blocked, now, pageIds, from, stateExpr, due);
   const byId = new Map(rows.map(row => [String(row.id), row as unknown as CatalogRow]));
   const items: CatalogRow[] = [];
   for (const id of pageIds) {
     const row = byId.get(id);
-    if (row) items.push(row);
+    if (row) {
+      row.hold = row.state === 'hold';
+      items.push(row);
+    }
   }
   const last = ids.at(-1);
   const nextCursor: CatalogCursor | null =

@@ -155,6 +155,7 @@ test('answer previews, leech handling, card info and rescheduling use each assig
       const {state}=repository.query('SELECT state FROM review_cards WHERE node_id=?').get(card.id);
       const mature={...JSON.parse(state),state:2,stability:20,stabilityFast:20,difficulty:5,reps:5,
         lastReviewAt:new Date(now-2*86400000),dueAt:new Date(now)};
+      require('./seed-review-history.cjs')(repository,card.id,mature);
       repository.query('UPDATE review_cards SET stage=2,state=?,due_at=? WHERE node_id=?').run(JSON.stringify(mature),now,card.id);
     }
     const due=id=>repository.query('SELECT due_at FROM review_cards WHERE node_id=?').get(id).due_at;
@@ -167,7 +168,7 @@ test('answer previews, leech handling, card info and rescheduling use each assig
       repository.query('UPDATE review_cards SET due_at=? WHERE node_id=?').run(now,card.id);
       const snapshot=study.startDeck(deck,'cards');
       study.grade(submit(snapshot,{rating:1}));
-      const row=repository.query('SELECT details FROM review_log WHERE node_id=?').get(card.id);
+      const row=repository.query('SELECT details FROM review_log WHERE node_id=? ORDER BY reviewed_at DESC LIMIT 1').get(card.id);
       assert.equal(JSON.parse(row.details).deckId,deck);
       const info=study.cardInfo({id:card.id});
       assert.equal(info.settings.leechAction,leechAction);
@@ -221,7 +222,7 @@ test('counts, catalog, statistics and training use review membership and preserv
       const before=JSON.stringify({state:2,lastReviewAt:new Date(at-2*86400000)});
       for(let i=0;i<count;i++)write.run(card.id+':'+i,card.id,at+i,before);
     }
-    assert.deepEqual(listOptimizationDecks(repository).map(row=>({...row})),[{folderId:child,title:'复习子级',count:50}]);
+    assert.deepEqual(listOptimizationDecks(repository).map(row=>({...row})),[{folderId:review,title:'复习父级',count:50},{folderId:child,title:'复习子级',count:50}]);
     assert.equal(retentionReport(repository,{folderId:review,now}).overall.total,50);
     const statistics=study.statistics({folderId:review});
     assert.equal(statistics.summary.total,3);

@@ -292,6 +292,8 @@ test('worker keeps prerequisite flags explicit on memory-child requests', {timeo
 }));
 
 test('review queue learns the prerequisite child, then the current card, then its prerequisite parent', {timeout:15000}, async()=>await open('prerequisite-review-order',async(req)=>{
+  const cfg=await req('configGet');
+  await req('configSave',{settings:{...cfg.settings,buryNew:false,buryReview:false,buryLearning:false},shortcuts:cfg.shortcuts});
   const deck=await req('zoneCreateContainer',{zone:'review',title:'Unlock order',parentId:null});
   const cards=[];
   for(const title of ['A','B','C']){

@@ -7,7 +7,8 @@ const createCards = ['新建提取', '新建检测卡'];
 const oldCardCreateItems = ['新建主题卡片', '新建检测卡片', '新建提取卡片'];
 const createCardGroup = '新建…卡片';
 const tools = ['运行启动命令', '设置启动命令…', '内嵌终端'];
-const review = ['卡片信息', '记录一次遗忘', '重置记忆信息…', '清空记忆记录…'];
+const burial = '搁置／取消搁置';
+const review = ['卡片信息', '记录一次遗忘', '重置待办数据…', '重置卡片复习数据…', '清除卡片算法数据…'];
 const folders = [
   ...common,
   '新建子文件夹',
@@ -24,9 +25,10 @@ const cards = (kind: string) => [
   '转换为…',
   '添加先修卡片',
   '添加关联卡片',
-  ...(kind === '检测卡' ? review : ['卡片信息']),
+  ...(kind === '检测卡' ? review : ['卡片信息', '重置待办数据…']),
   ...tools,
-  ...(kind === '检测卡' ? ['加入／暂停复习', '搁置／恢复待办'] : ['搁置／恢复待办']),
+  ...(kind === '检测卡' ? ['加入／暂停复习'] : []),
+  burial,
   '仅删除此卡',
   '删除全部卡片',
 ];
@@ -77,20 +79,15 @@ function layout(kind: MenuKind): Layout {
     saved = layouts[kind];
   const groupedCreate = defaults.includes(createCardGroup);
 
-  const currentId = (id: string) =>
-    id === '新建关联卡片'
-      ? '添加关联卡片'
-      : kind === 'relation' && id === '定向关联卡片'
-        ? '定向直属卡片'
-        : kind === 'folder'
-          ? id === '复习设置'
-            ? '设置'
-            : id === '删除文件夹'
-              ? '删除整个文件夹'
-              : id
-          : groupedCreate && oldCardCreateItems.includes(id)
-            ? createCardGroup
-            : id;
+  const currentId = (id: string) => {
+    if (id === '重置卡片待办数据…') return '重置待办数据…';
+    if (id === '搁置／恢复待办') return burial;
+    if (id === '新建关联卡片') return '添加关联卡片';
+    if (kind === 'relation' && id === '定向关联卡片') return '定向直属卡片';
+    if (kind === 'folder' && id === '复习设置') return '设置';
+    if (kind === 'folder' && id === '删除文件夹') return '删除整个文件夹';
+    return groupedCreate && oldCardCreateItems.includes(id) ? createCardGroup : id;
+  };
   const order = Array.isArray(saved?.order) ? saved.order.map(currentId).filter(id => defaults.includes(id)) : [];
 
   const merged = [...new Set(order)];
@@ -168,7 +165,8 @@ export function contextMenuPreferences(): HTMLElement {
       check.checked = !hidden.includes(id);
       check.onchange = () =>
         void save(kind, { order, hidden: check.checked ? hidden.filter(key => key !== id) : [...hidden, id] });
-      label.append(check, ' ' + t(id));
+      const caption = id === burial ? t('搁置') + ' / ' + t('取消搁置') : t(id);
+      label.append(check, ' ' + caption);
       const controls = document.createElement('div');
       controls.className = 'context-order-buttons';
       for (const [direction, text] of [
@@ -178,7 +176,7 @@ export function contextMenuPreferences(): HTMLElement {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = text;
-        button.setAttribute('aria-label', text + ' ' + t(id));
+        button.setAttribute('aria-label', text + ' ' + caption);
         button.disabled = index + direction < 0 || index + direction >= order.length;
         button.onclick = () => {
           const next = [...order];

@@ -1,5 +1,6 @@
 /** 记忆同步存储：memory_events 归并、关系与先修覆写、分区容器 SQL。 */
 import type { SqlQuery } from './ops-sql';
+import { systemFolderExists } from './system-card-sql';
 
 type ZoneTables = {
   containers: string;
@@ -20,15 +21,20 @@ export type MemoryRow = {
   updated_at: number;
 };
 
-export function containerExists(db: SqlQuery, tables: ZoneTables, containerId: string): boolean {
+export function containerExists(db: SqlQuery, tables: ZoneTables, containerId: string, at: number): boolean {
+  if (tables.membershipScope === 'system_card') return systemFolderExists(db, containerId, at);
   return Boolean(db.query(`SELECT 1 FROM ${tables.containers} WHERE id=? AND deleted_at IS NULL`).get(containerId));
 }
 
-export function readLatestMembershipPayload(db: SqlQuery, scope: string, id: string): { payload: string } | undefined {
+export function readLatestMembershipPayload(
+  db: SqlQuery,
+  scope: string,
+  id: string,
+): { payload: string; updated_at: number } | undefined {
   return db
-    .query(`SELECT payload FROM memory_events WHERE scope=? AND a_id=? AND b_id='__membership__'
+    .query(`SELECT payload,updated_at FROM memory_events WHERE scope=? AND a_id=? AND b_id='__membership__'
       AND state='on' ORDER BY updated_at DESC,event_id DESC LIMIT 1`)
-    .get(scope, id) as { payload: string } | undefined;
+    .get(scope, id) as { payload: string; updated_at: number } | undefined;
 }
 
 export function writeSystemCardFolder(
@@ -111,20 +117,6 @@ export function updateContainerParent(db: SqlQuery, tables: ZoneTables, id: stri
   db.query(`UPDATE ${tables.containers} SET parent_id=? WHERE id=?`).run(parentId, id);
 }
 
-export function readSystemCardParent(db: SqlQuery, id: string): { parent_card_id: string | null } | undefined {
-  return db.query('SELECT parent_card_id FROM system_cards WHERE node_id=?').get(id) as
-    | { parent_card_id: string | null }
-    | undefined;
-}
-
-export function writeSystemCardParent(db: SqlQuery, childId: string, parentId: string | null): void {
-  db.query('UPDATE system_cards SET parent_card_id=? WHERE node_id=?').run(parentId, childId);
-}
-
-export function isMaterialNode(db: SqlQuery, id: string): boolean {
-  return Boolean(db.query(`SELECT 1 FROM nodes WHERE id=? AND kind='material' AND deleted_at IS NULL`).get(id));
-}
-
 export function writeZoneContainerOff(db: SqlQuery, tables: ZoneTables, id: string, at: number): void {
   db.query(`INSERT INTO ${tables.containers}(id,parent_id,title,position,created_at,updated_at,deleted_at)
     VALUES(?,NULL,'',0,?,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,deleted_at=excluded.deleted_at`).run(
@@ -173,6 +165,23 @@ export function lastMemoryEventAt(
   ) as { at: number | null } | undefined;
 }
 
+/** 父卡改挂按子卡归并，其余事件按完整边归并。 */
+export function lastMemoryEventTimes(db: SqlQuery, keys: [string, string, string | undefined][]): number[] {
+  return db
+    .query(`SELECT CASE WHEN k.value->>2 IS NULL
+    THEN (SELECT MAX(updated_at) FROM memory_events WHERE scope=k.value->>0 AND a_id=k.value->>1)
+    ELSE (SELECT MAX(updated_at) FROM memory_events WHERE scope=k.value->>0 AND a_id=k.value->>1 AND b_id=k.value->>2)
+    END AS stamp FROM json_each(?) k ORDER BY k.key`)
+    .all(JSON.stringify(keys))
+    .map(row => Number(row.stamp ?? 0));
+}
+
+export function insertMemoryRows(db: SqlQuery, rows: MemoryRow[], at: number): void {
+  db.query(`INSERT INTO memory_events(event_id,scope,a_id,b_id,state,payload,updated_at,created_at)
+    SELECT value->>'event_id', value->>'scope', value->>'a_id', value->>'b_id', value->>'state', value->>'payload',
+      value->>'updated_at', ? FROM json_each(?)`).run(at, JSON.stringify(rows));
+}
+
 export function insertMemoryEvent(
   db: SqlQuery,
   eventId: string,
@@ -183,9 +192,13 @@ export function insertMemoryEvent(
   payload: string,
   updatedAt: number,
   createdAt: number,
-): void {
-  db.query(`INSERT OR IGNORE INTO memory_events(event_id,scope,a_id,b_id,state,payload,updated_at,created_at)
-    VALUES(?,?,?,?,?,?,?,?)`).run(eventId, scope, a, b, state, payload, updatedAt, createdAt);
+): boolean {
+  return Boolean(
+    db
+      .query(`INSERT OR IGNORE INTO memory_events(event_id,scope,a_id,b_id,state,payload,updated_at,created_at)
+    VALUES(?,?,?,?,?,?,?,?)`)
+      .run(eventId, scope, a, b, state, payload, updatedAt, createdAt).changes,
+  );
 }
 
 export function readRelatedRelation(
@@ -330,7 +343,7 @@ export function readLatestRelationMemoryEvent(
 ): { updated_at: number; event_id: string } | undefined {
   return db
     .query(`SELECT updated_at,event_id FROM memory_events WHERE scope=? AND a_id=? AND b_id=?
-      AND (scope<>'relation' OR json_extract(payload,'$.kind') IS ?)
+      AND (scope<>'relation' OR COALESCE(json_extract(payload,'$.kind'),'memory') IS ?)
       ORDER BY updated_at DESC,event_id DESC LIMIT 1`)
     .get(scope, a, b, kind) as { updated_at: number; event_id: string } | undefined;
 }

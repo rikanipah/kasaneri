@@ -1,7 +1,18 @@
 /** 同步操作存储：事件索引触发器、操作日志、排程读写与挂起队列 SQL。 */
+import { shareReview } from './history-export';
+export { readReviewLogRows, readReadingLogRows, readHistoryEventIds, readDiscardedEventIds } from './history-export';
 import type { StatementSync } from 'node:sqlite';
 
-type SqlRow = { [key: string]: unknown };
+import type {
+  LatestLocalOpRow,
+  ReadingLogRow,
+  ReadingStateRow,
+  ReviewCardRow,
+  ReviewLogRow,
+  StudyChangeRow,
+} from './sql-rows';
+
+export type { LatestLocalOpRow, ReadingLogRow, ReadingStateRow, ReviewCardRow, ReviewLogRow, StudyChangeRow };
 
 /** 阅读排程行：reading_state 的同步读取投影。 */
 export type ReadingScheduleRow = {
@@ -40,52 +51,6 @@ export function isInTransaction(db: SqlQuery & { db: { isTransaction: boolean } 
 
 export function readDataVersion(db: SqlQuery): number {
   return Number(db.query('PRAGMA main.data_version').get()!.data_version);
-}
-
-export function readReviewLogRows(db: SqlQuery, payload: string): SqlRow[] {
-  return db
-    .query('SELECT * FROM review_log WHERE event_id IN(SELECT value FROM json_each(?))')
-    .all(payload) as SqlRow[];
-}
-
-export function readReadingLogRows(db: SqlQuery, payload: string): SqlRow[] {
-  return db
-    .query('SELECT * FROM reading_log WHERE event_id IN(SELECT value FROM json_each(?))')
-    .all(payload) as SqlRow[];
-}
-
-export function readHistoryEventIds(db: SqlQuery, includeStudyChanges: boolean, session: string): string[] {
-  if (includeStudyChanges) {
-    return db
-      .query(`WITH events AS (
-        SELECT event_id,reviewed_at FROM review_log UNION ALL
-        SELECT event_id,reviewed_at FROM reading_log
-      )
-      SELECT event_id FROM (
-        SELECT e.event_id,e.reviewed_at,COALESCE(s.rowid,0) AS sequence
-          FROM events e LEFT JOIN study_operations s ON s.event_id=e.event_id
-        UNION ALL
-        SELECT event_id,reviewed_at,rowid FROM study_operations WHERE session_id=?
-      ) ORDER BY reviewed_at,sequence,event_id`)
-      .all(session)
-      .map(row => String((row as { event_id: unknown }).event_id));
-  }
-  const review = db
-    .query('SELECT event_id FROM review_log')
-    .all()
-    .map(row => String((row as { event_id: unknown }).event_id));
-  const reading = db
-    .query('SELECT event_id FROM reading_log')
-    .all()
-    .map(row => String((row as { event_id: unknown }).event_id));
-  return review.concat(reading);
-}
-
-export function readDiscardedEventIds(db: SqlQuery): string[] {
-  return db
-    .query('SELECT event_id FROM sync_discarded_events')
-    .all()
-    .map(row => String((row as { event_id: unknown }).event_id));
 }
 
 export function installEventIndexRevision(db: SqlQuery & { db: DatabaseSyncLike }): void {
@@ -136,16 +101,19 @@ export function installEventIndexTriggers(
       `);
 
       const sessionColumn = table === 'study_operations';
+      const review = table === 'review_log';
+      const visibleId = (scope: string) =>
+        review ? `CASE WHEN ${shareReview(scope + '.')} THEN ${scope}.event_id END` : `${scope}.event_id`;
       const deltaCondition =
         action === 'UPDATE'
-          ? `WHEN NEW.event_id IS NOT OLD.event_id${sessionColumn ? ' OR NEW.session_id IS NOT OLD.session_id' : ''}`
+          ? `WHEN ${visibleId('NEW')} IS NOT ${visibleId('OLD')}${sessionColumn ? ' OR NEW.session_id IS NOT OLD.session_id' : ''}`
           : '';
       const values =
         action === 'INSERT'
-          ? `NULL,NEW.event_id,NULL,${sessionColumn ? 'NEW.session_id' : 'NULL'}`
+          ? `NULL,${visibleId('NEW')},NULL,${sessionColumn ? 'NEW.session_id' : 'NULL'}`
           : action === 'DELETE'
-            ? `OLD.event_id,NULL,${sessionColumn ? 'OLD.session_id' : 'NULL'},NULL`
-            : `OLD.event_id,NEW.event_id,${sessionColumn ? 'OLD.session_id' : 'NULL'},${sessionColumn ? 'NEW.session_id' : 'NULL'}`;
+            ? `${visibleId('OLD')},NULL,${sessionColumn ? 'OLD.session_id' : 'NULL'},NULL`
+            : `${visibleId('OLD')},${visibleId('NEW')},${sessionColumn ? 'OLD.session_id' : 'NULL'},${sessionColumn ? 'NEW.session_id' : 'NULL'}`;
 
       db.db.exec(`
         CREATE TEMP TRIGGER IF NOT EXISTS index_delta_${serial}_${table}_${action}
@@ -204,12 +172,12 @@ export function readLatestLocalOp(
   nodeId: string,
   localAt: number,
   opId: string,
-): SqlRow | undefined {
+): LatestLocalOpRow | undefined {
   return db
     .query(`SELECT * FROM ${table}
       WHERE node_id=? AND reviewed_at=? AND undone_at IS NULL AND event_id<>?
       ORDER BY event_id DESC LIMIT 1`)
-    .get(nodeId, localAt, opId) as SqlRow | undefined;
+    .get(nodeId, localAt, opId) as LatestLocalOpRow | undefined;
 }
 
 export function isNodeStudyReady(db: SqlQuery, table: 'review_cards' | 'reading_state', nodeId: string): boolean {
@@ -282,8 +250,8 @@ export function markReadingLogUndone(db: SqlQuery, eventId: string, undoneAt: nu
   );
 }
 
-export function readReviewCard(db: SqlQuery, nodeId: string): SqlRow | undefined {
-  return db.query('SELECT * FROM review_cards WHERE node_id=?').get(nodeId) as SqlRow | undefined;
+export function readReviewCard(db: SqlQuery, nodeId: string): ReviewCardRow | undefined {
+  return db.query('SELECT * FROM review_cards WHERE node_id=?').get(nodeId) as ReviewCardRow | undefined;
 }
 
 export function setReviewCardEnabled(db: SqlQuery, nodeId: string, enabled: number): void {
@@ -300,14 +268,18 @@ export function updateReviewCard(
   learningStep: number,
   algorithmVersion: string,
   updatedAt: number,
-): void {
-  db.query(
-    `UPDATE review_cards SET state=?,stage=?,due_at=?,day_learning=?,learning_step=?,algorithm_version=?,revision=revision+1,updated_at=? WHERE node_id=?`,
-  ).run(state, stage, dueAt, dayLearning, learningStep, algorithmVersion, updatedAt, nodeId);
+): boolean {
+  return (
+    db
+      .query(
+        `UPDATE review_cards SET state=?,stage=?,due_at=?,day_learning=?,learning_step=?,algorithm_version=?,revision=revision+1,updated_at=? WHERE node_id=?`,
+      )
+      .run(state, stage, dueAt, dayLearning, learningStep, algorithmVersion, updatedAt, nodeId).changes === 1
+  );
 }
 
-export function readReadingState(db: SqlQuery, nodeId: string): SqlRow | undefined {
-  return db.query('SELECT * FROM reading_state WHERE node_id=?').get(nodeId) as SqlRow | undefined;
+export function readReadingState(db: SqlQuery, nodeId: string): ReadingStateRow | undefined {
+  return db.query('SELECT * FROM reading_state WHERE node_id=?').get(nodeId) as ReadingStateRow | undefined;
 }
 
 export function setReadingStateEnabled(db: SqlQuery, nodeId: string, enabled: number, dueAt: number): void {
@@ -351,6 +323,7 @@ export function updateReadingState(
 export function deleteDiscardedPendingSettings(db: SqlQuery): Array<{ id: string; node_id: string }> {
   return db
     .query(`DELETE FROM settings WHERE key GLOB 'syncPendingOp:*'
+      AND (value->>'kind'<>'memory' OR value->>'afterState'->>'scope'='system_card_parent')
       AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.id=json_extract(value,'$.nodeId'))
       AND EXISTS(SELECT 1 FROM trash t WHERE t.node_id=json_extract(value,'$.nodeId') AND t.purged_at IS NOT NULL)
       AND NOT EXISTS(SELECT 1 FROM sync_content_pending p WHERE p.node_id=json_extract(value,'$.nodeId'))
@@ -359,14 +332,27 @@ export function deleteDiscardedPendingSettings(db: SqlQuery): Array<{ id: string
 }
 
 export function readPendingSyncOps(db: SqlQuery): Array<{ value: string }> {
-  return db
-    .query(`SELECT pending.value FROM settings pending
-      JOIN nodes n ON n.id=json_extract(pending.value,'$.nodeId')
-      WHERE pending.key GLOB 'syncPendingOp:*' AND CASE json_extract(pending.value,'$.kind')
-        WHEN 'fsrs' THEN EXISTS(SELECT 1 FROM review_cards WHERE node_id=n.id)
-        ELSE EXISTS(SELECT 1 FROM reading_state WHERE node_id=n.id) END
-      ORDER BY json_extract(pending.value,'$.reviewedAt'),pending.rowid LIMIT 5000`)
-    .all() as Array<{ value: string }>;
+  const sql = `SELECT p.value FROM settings p LEFT JOIN nodes n ON n.id=p.value->>'nodeId'
+    WHERE p.key GLOB 'syncPendingOp:*' AND CASE p.value->>'kind'
+      WHEN 'memory' THEN CASE WHEN p.value->>'afterState'->>'scope' IN ('relation','sibling','prerequisite') THEN
+        (n.id IS NOT NULL AND EXISTS(SELECT 1 FROM nodes WHERE id=p.value->>'afterState'->>'b'))
+        OR EXISTS(WITH endpoints(id) AS (VALUES (p.value->>'nodeId'),(p.value->>'afterState'->>'b'))
+          SELECT 1 FROM endpoints e WHERE NOT EXISTS(SELECT 1 FROM nodes WHERE id=e.id)
+            AND NOT EXISTS(SELECT 1 FROM sync_content_pending WHERE node_id=e.id)
+            AND (EXISTS(SELECT 1 FROM trash WHERE node_id=e.id AND purged_at IS NOT NULL)
+              OR EXISTS(SELECT 1 FROM sync_content_local l JOIN sync_content_versions v ON v.version_id=l.version_id
+                WHERE l.node_id=e.id AND v.value='null')))
+        ELSE EXISTS(SELECT 1 FROM nodes WHERE id=p.value->>'afterState'->>'b')
+        OR EXISTS(SELECT 1 FROM memory_events WHERE scope='system_card_parent' AND a_id=p.value->>'nodeId'
+          AND (updated_at,event_id)>=(p.value->>'reviewedAt',p.value->>'id'))
+        OR (NOT EXISTS(SELECT 1 FROM sync_content_pending WHERE node_id=p.value->>'afterState'->>'b')
+          AND (EXISTS(SELECT 1 FROM trash WHERE node_id=p.value->>'afterState'->>'b' AND purged_at IS NOT NULL)
+            OR EXISTS(SELECT 1 FROM sync_content_local l JOIN sync_content_versions v ON v.version_id=l.version_id
+              WHERE l.node_id=p.value->>'afterState'->>'b' AND v.value='null'))) END
+      WHEN 'fsrs' THEN EXISTS(SELECT 1 FROM review_cards WHERE node_id=n.id)
+      ELSE EXISTS(SELECT 1 FROM reading_state WHERE node_id=n.id) END
+    ORDER BY json_extract(p.value,'$.reviewedAt'),p.rowid LIMIT 5000`;
+  return db.query(sql).all() as Array<{ value: string }>;
 }
 
 export function readReadingScheduleRow(db: SqlQuery, id: string): ReadingScheduleRow | undefined {
@@ -451,10 +437,10 @@ export function insertStudyOperation(
   return inserted > 0;
 }
 
-export function readStudyChangeRows(db: SqlQuery, sessionId: string, ids: string[]): SqlRow[] {
+export function readStudyChangeRows(db: SqlQuery, sessionId: string, ids: string[]): StudyChangeRow[] {
   return db
     .query(`SELECT * FROM study_operations WHERE session_id=? AND event_id IN(SELECT value FROM json_each(?))`)
-    .all(sessionId, JSON.stringify(ids)) as SqlRow[];
+    .all(sessionId, JSON.stringify(ids)) as StudyChangeRow[];
 }
 
 export function markUndoTarget(

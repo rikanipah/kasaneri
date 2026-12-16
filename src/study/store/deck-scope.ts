@@ -21,7 +21,7 @@ export function unlockedFilter(
 }
 
 export const readingEligible =
-  "n.kind<>'folder' AND n.deleted_at IS NULL AND n.push_ready=1 AND s.enabled=1 AND (n.kind<>'cloze' OR r.enabled=0)";
+  "n.kind<>'folder' AND n.deleted_at IS NULL AND s.enabled=1 AND (n.kind<>'cloze' OR r.enabled=0)";
 export const readingReleaseAt = 'MAX(s.due_at,COALESCE(s.buried_until,0))';
 export const readingDue = readingEligible + ' AND s.due_at<=? AND COALESCE(s.buried_until,0)<=?';
 export const deckScope = (folderId: string | null) =>

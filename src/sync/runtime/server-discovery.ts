@@ -1,24 +1,49 @@
 /** 同步服务器与局域网发现的生命周期：HTTP 监听、对端播报匹配与地址退避清理。 */
 import { join } from 'node:path';
 import { t } from '../../core/i18n';
-import { createLanDiscovery, createSyncHttpServer, isVirtualInterface, localAddresses } from '../auth-transport';
+import {
+  createLanDiscovery,
+  createSyncHttpServer,
+  isVirtualInterface,
+  localAddresses,
+  type ServerDependencies,
+} from '../auth-transport';
+import { canTransfer, receiveShare } from './library-sharing';
 import { scheduleSync } from './round-scheduler';
-import { librarySyncAllowed, refreshPendingCounts, refreshSettingsConflicts, type RuntimeState } from './state-store';
+import { librarySyncAllowed, type RuntimeState, refreshPendingCounts, refreshSettingsConflicts } from './state-store';
 
 export async function startSyncServer(state: RuntimeState): Promise<void> {
-  if (state.server) {
-    const previous = state.server;
-    state.server = null;
-    if (previous.listening)
-      await new Promise<void>((resolve, reject) => {
-        previous.close(error => (error ? reject(error) : resolve()));
-        previous.closeAllConnections();
-      });
-  }
+  if (state.bindServer) return state.bindServer();
+  const previous = state.server;
+  state.server = null;
+  if (previous) await closeSyncServer(previous);
   if (!state.config.enabled || !librarySyncAllowed(state)) return;
+  const server = createSyncHttpServer(serverOptions(state));
+  state.server = server;
+  await listenSyncServer(server, state.config.port, Boolean(state.passphrase));
+}
+
+export function closeSyncServer(server: ReturnType<typeof createSyncHttpServer>): Promise<void> {
+  if (!server.listening) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    server.close(error => (error ? reject(error) : resolve()));
+    server.closeAllConnections();
+  });
+}
+
+export function serverOptions(state: RuntimeState): ServerDependencies {
   const deps = state.deps;
-  const server = createSyncHttpServer({
+  return {
     contentSync: deps.contentSync,
+    requirePriorityScale: deps.requirePriorityScale,
+    sharing: {
+      allow: route => canTransfer(state, route),
+      receive: message => {
+        const ack = receiveShare(state, message);
+        scheduleSync(state);
+        return ack;
+      },
+    },
     passphrase: () => state.passphrase,
     verify: state.verify,
     waitForDatabase: deps.waitForDatabase,
@@ -38,8 +63,14 @@ export async function startSyncServer(state: RuntimeState): Promise<void> {
     onError: error => {
       state.status.error = error instanceof Error ? error.message : String(error);
     },
-  });
-  state.server = server;
+  };
+}
+
+export async function listenSyncServer(
+  server: ReturnType<typeof createSyncHttpServer>,
+  port: number,
+  remote: boolean,
+): Promise<void> {
   await new Promise<void>(resolve => {
     const settled = () => {
       server.off('listening', settled);
@@ -48,7 +79,7 @@ export async function startSyncServer(state: RuntimeState): Promise<void> {
     };
     server.once('listening', settled);
     server.once('error', settled);
-    server.listen({ port: state.config.port, host: state.passphrase ? undefined : '127.0.0.1' });
+    server.listen({ port, host: remote ? undefined : '127.0.0.1' });
   });
 }
 
@@ -99,6 +130,8 @@ export function handlePeerSeen(
   }
   if (matchedName && info.deviceId) state.deviceIdByName.set(matchedName, info.deviceId);
   clearDeviceBackoff(state, matchedName, info.remoteIp);
+  // 回收后的后台状态不代表对端离线。普通 ping 不得在两个冷库之间无限互相唤醒。
+  if (state.requestRound && !info.nudge) return;
   if (info.nudge && !matchedName) state.peerBackoff.clear();
   if (info.nudge) {
     scheduleSync(state);
@@ -113,7 +146,10 @@ export function handlePeerSeen(
 
 export function syncDiscoveryLifecycle(state: RuntimeState): void {
   const shouldRun =
-    state.config.enabled && librarySyncAllowed(state) && Boolean(state.passphrase) && state.config.peers.length > 0;
+    state.config.enabled &&
+    librarySyncAllowed(state) &&
+    Boolean(state.passphrase) &&
+    (state.config.peers.length > 0 || state.discoveryRequested);
   if (!shouldRun) {
     state.discovery?.close();
     state.discovery = undefined;

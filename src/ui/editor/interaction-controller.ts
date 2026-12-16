@@ -11,6 +11,7 @@ import {
 } from '@codemirror/view';
 import { history, historyField, historyKeymap, invertedEffects, undoDepth } from '@codemirror/commands';
 import { defaultKeymap } from '@codemirror/commands';
+import { separateTableParagraph } from './widgets/table-source';
 import { t } from '../../core/i18n';
 import type { AttachmentDocument } from '../../core/attachment-document';
 import type { Asset } from '../../core/model';
@@ -18,6 +19,7 @@ import { type TextAnchorEdit } from '../primitives';
 import { fileLink } from './markdown-ext';
 import { attachmentField, resetAutoplay, setAttachmentObjects, startAutomaticPlayback } from './attachments';
 import { copyEditorObjects, pasteEditorObjects, type EditorClipboardHost } from './clipboard-dnd';
+import { lineSelection, trimPointerSelection } from './selection-trim';
 import {
   createClipboardHost,
   readDroppedImage,
@@ -30,8 +32,9 @@ import { focusChanged, focusedField, redraw, type EditorOptions } from './core-s
 import { leaveFormula, moveVerticalCursor } from './cursor-nav';
 import { hitsText } from './mouse-pointer';
 import { trackSelectionDrag } from './selection-drag';
+import type { ReadingPointMark } from './reading-points';
 import { restoreDocument } from './restore-document';
-import { handleViewUpdate } from './change-emitter';
+import { ChangeDelivery, handleViewUpdate } from './change-emitter';
 import { hiddenMarkdownMarker } from './decorations';
 import { hiddenCalloutBody } from './quotes';
 import type { BlockDecorationState } from './decorations';
@@ -55,6 +58,7 @@ export interface InteractionHost {
 export class InteractionController {
   private destroyed = false;
   private readonly mouseEvents = new AbortController();
+  private readonly changes = new ChangeDelivery();
   private mousePress: EditorState | null = null;
   private mousePoint: { x: number; y: number; target: Element | null } | null = null;
   private cursorFrame = 0;
@@ -82,12 +86,22 @@ export class InteractionController {
       history({ newGroupDelay: 800 }),
       focusedField,
       drawSelection(),
+      lineSelection,
       dropCursor(),
       highlightActiveLine(),
+      trimPointerSelection(),
       invertedEffects.of(tr =>
         tr.startState.field(attachmentField) !== tr.state.field(attachmentField)
           ? [setAttachmentObjects.of(tr.startState.field(attachmentField))]
           : [],
+      ),
+      EditorState.transactionFilter.of(tr =>
+        separateTableParagraph(tr, state => state.field(this.host.blockField()).decos),
+      ),
+      EditorView.atomicRanges.of(view =>
+        view.state.field(this.host.blockField()).decos.update({
+          filter: (_from, _to, value) => value.spec.widget?.tableFrom !== undefined && value.spec.widget.editable,
+        }),
       ),
       EditorView.atomicRanges.of(view => {
         const inline = view.plugin(this.host.inlinePlugin()!)?.decorations;
@@ -240,15 +254,26 @@ export class InteractionController {
 
   /** 文档/选区变化：公式选区重绘、语法降级迟滞与变更防抖派发。 */
   private onUpdate(update: import('@codemirror/view').ViewUpdate): void {
-    handleViewUpdate(update, {
-      view: this.host.view,
-      currentSyntaxMode: () => this.host.currentSyntaxMode(),
-      reconfigureSyntax: mode => this.host.reconfigureSyntax(mode),
-      anchorEditsFor: tr => this.host.anchorEditsFor(tr),
-      onChange: (document, typing, documentFull, compositionId, anchors) =>
-        this.options.onChange(document, typing, documentFull, compositionId, anchors),
-      onStructureChange: this.options.onStructureChange,
-    });
+    handleViewUpdate(
+      update,
+      {
+        beforeChange: this.options.beforeChange,
+        currentSyntaxMode: () => this.host.currentSyntaxMode(),
+        reconfigureSyntax: mode => this.host.reconfigureSyntax(mode),
+        anchorEditsFor: tr => this.host.anchorEditsFor(tr),
+        onChange: this.options.onChange,
+        onStructureChange: this.options.onStructureChange,
+      },
+      this.changes,
+    );
+  }
+
+  get hasPendingChange(): boolean {
+    return this.changes.waiting;
+  }
+
+  flushPendingChange(): void {
+    this.changes.flush();
   }
 
   private leaveFormula(view: EditorView): boolean {
@@ -319,10 +344,20 @@ export class InteractionController {
     if (view.state.readOnly) return false;
     const at = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
     event.preventDefault();
+    const line = view.state.doc.lineAt(at);
+    const addReadingPoint = this.options.onAddReadingPoint
+      ? () =>
+          this.options.onAddReadingPoint?.(
+            this.options.section,
+            this.host.sourcePosition(line.from),
+            this.host.sourcePosition(line.to),
+          )
+      : undefined;
     this.options.onInsertMenu(
       event,
       () => this.pickAttachments(at),
       () => void this.insertFileLink(at),
+      addReadingPoint,
     );
     return true;
   }
@@ -394,8 +429,8 @@ export class InteractionController {
     return pasteEditorObjects(this.host.view, event);
   }
   /** 文档快照恢复（前缀 diff + 滚动锚定，失败回退 setState）。 */
-  restoreDocument(document: AttachmentDocument, caret?: number): void {
-    restoreDocument(this.host.view, document, caret);
+  restoreDocument(document: AttachmentDocument, caret?: number, points?: readonly ReadingPointMark[]): void {
+    restoreDocument(this.host.view, document, caret, points);
   }
 
   selectedDocument(): AttachmentDocument {
@@ -432,6 +467,7 @@ export class InteractionController {
   destroy(): void {
     this.destroyed = true;
     this.mouseEvents.abort();
+    this.changes.cancel();
     cancelAnimationFrame(this.cursorFrame);
     this.clearMousePointer();
     this.host.view.destroy();

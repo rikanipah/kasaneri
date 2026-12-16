@@ -1,11 +1,26 @@
 /** 生成、校验和恢复包含资料库及附件的完整快照。 */
-import { t } from '../core/i18n';
+
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
-import { copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import {
+  copyFile,
+  cp,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  opendir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { t } from '../core/i18n';
 import { SNAPSHOT_PREFIX } from '../core/snapshot-retention';
-import { copySnapshotDatabase, resetRestoredSyncCursors } from '../data/snapshot-io';
+import { inspectSnapshotFiles, settleStagedAssets } from '../data/snapshot-integrity';
+import { copySnapshotDatabase, resetRestoredSyncCursors, upgradeStagedSnapshot } from '../data/snapshot-io';
 import { readSnapshotSchemaVersion } from './snapshot-schema';
 
 const attachmentDirectories = ['assets', 'cache'];
@@ -20,13 +35,142 @@ const snapshotEntries = [
 ];
 const stagingPrefix = '.ir-snapshot-';
 
-async function databaseHash(file: string): Promise<string> {
+async function databaseHash(file: string, size = 256 * 1024): Promise<string> {
   const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest('hex');
+  const chunk = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(4096, size)));
+  const handle = await open(file, 'r');
+  try {
+    for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (!bytesRead) break;
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+    return hash.digest('hex');
+  } finally {
+    await handle.close();
+  }
 }
 
-export async function writeSnapshot(libraryDir: string, destination: string): Promise<string> {
+/** 拒绝链接和目录逃逸，防止复制时带入库外文件或在恢复后留下外部依赖。 */
+async function snapshotEntry(path: string): Promise<boolean> {
+  const entry = await lstat(path);
+  if (!entry.isFile() && !entry.isDirectory()) throw Error(t('附件路径无效。'));
+  return true;
+}
+
+/** 文件流始终有界；失败时先等本批句柄释放，再让上层清理暂存目录。 */
+async function processBatch<T, R>(
+  rows: Iterable<T> | AsyncIterable<T>,
+  process: (row: T) => Promise<R>,
+  accept?: (result: R) => void,
+) {
+  const batch: T[] = [];
+  async function flush() {
+    const results = await Promise.allSettled(batch.map(process));
+    batch.length = 0;
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      accept?.(result.value);
+    }
+  }
+  for await (const row of rows) {
+    batch.push(row);
+    if (batch.length === 8) await flush();
+  }
+  if (batch.length) await flush();
+}
+
+async function* filesToCopy(source: string, target: string): AsyncGenerator<[string, string]> {
+  await mkdir(target);
+  for await (const child of await opendir(source)) {
+    const from = join(source, child.name),
+      to = join(target, child.name);
+    if (child.isDirectory()) yield* filesToCopy(from, to);
+    else if (child.isFile()) yield [from, to];
+    else throw Error(t('附件路径无效。'));
+  }
+}
+
+async function stageAttachments(source: string, target: string) {
+  for (const name of attachmentDirectories) {
+    const from = join(source, name);
+    if (!existsSync(from)) continue;
+    if (!(await lstat(from)).isDirectory()) throw Error(t('附件路径无效。'));
+    const rel = relative(await realpath(from), await realpath(target));
+    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) throw Error(t('附件路径无效。'));
+    await processBatch(filesToCopy(from, join(target, name)), ([src, dst]) => copyFile(src, dst));
+  }
+}
+
+/** 快照数据库必须自包含，不能让未参与摘要的日志覆盖校验过的内容。 */
+async function checkDatabaseFiles(library: string) {
+  for (const name of ['library.sqlite', 'history.sqlite']) {
+    const file = join(library, name);
+    if (existsSync(file) && !(await lstat(file)).isFile()) throw Error(t('资料库完整性校验失败。'));
+    for (const sidecar of ['-wal', '-journal']) {
+      const path = file + sidecar;
+      if (existsSync(path) && (await lstat(path)).size > 0) throw Error(t('资料库完整性校验失败。'));
+    }
+  }
+}
+
+async function stagedAsset(root: string, relativePath: string, size: number, optional: boolean) {
+  const parts = relativePath.split(/[\\/]/);
+  if (parts.some(name => !name || /[<>:"|?*]|[. ]$/.test(name) || [...name].some(char => char.charCodeAt(0) < 32)))
+    throw Error(t('附件路径无效。'));
+  let path = root;
+  try {
+    for (const name of parts.slice(0, -1)) {
+      path = join(path, name);
+      if (!(await lstat(path)).isDirectory()) throw Error(t('附件路径无效。'));
+    }
+    path = join(path, parts[parts.length - 1]);
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.size !== size) throw Error(t('附件 SHA-256 校验失败。'));
+    return path;
+  } catch (error) {
+    if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+}
+
+async function settleCleanup(library: string) {
+  const root = join(library, 'assets');
+  await settleStagedAssets(
+    join(library, 'library.sqlite'),
+    async (path, size) => !!(await stagedAsset(root, path, size, true)),
+  );
+}
+
+async function checkSnapshotFiles(library: string, version: number): Promise<string> {
+  const database = join(library, 'library.sqlite'),
+    history = join(library, 'history.sqlite');
+  if (version >= 45 && !existsSync(history)) throw Error(t('快照缺少历史日志库文件。'));
+  const digest = createHash('sha256');
+  const root = join(library, 'assets');
+  if (existsSync(root) && !(await lstat(root)).isDirectory()) throw Error(t('附件路径无效。'));
+  await processBatch(
+    inspectSnapshotFiles(database, history, version),
+    async asset => {
+      const path = await stagedAsset(root, asset.relativePath, asset.size, !asset.required);
+      if (!path) return;
+      const hash = await databaseHash(path, asset.size);
+      if (/^[0-9a-f]{64}$/i.test(asset.id) && hash !== asset.id.toLowerCase())
+        throw Error(t('附件 SHA-256 校验失败。'));
+      if (!asset.pending) return JSON.stringify([asset.id, asset.size, asset.relativePath, hash]);
+    },
+    entry => {
+      if (entry) digest.update(entry);
+    },
+  );
+  return digest.digest('hex');
+}
+
+export async function writeSnapshot(
+  libraryDir: string,
+  destination: string,
+  preparePackage?: (stagedDatabase: string) => void,
+): Promise<string> {
   const parent = resolve(destination);
   await mkdir(parent, { recursive: true });
   const staging = await mkdtemp(join(parent, stagingPrefix));
@@ -34,19 +178,19 @@ export async function writeSnapshot(libraryDir: string, destination: string): Pr
     database = join(library, 'library.sqlite');
   try {
     await mkdir(library);
-    await copySnapshotDatabase(join(libraryDir, 'library.sqlite'), database);
     const history = join(library, 'history.sqlite');
-    if (existsSync(join(libraryDir, 'history.sqlite')))
-      await copySnapshotDatabase(join(libraryDir, 'history.sqlite'), history);
-    for (const name of attachmentDirectories) {
-      const from = join(libraryDir, name);
-      if (existsSync(from)) await cp(from, join(library, name), { recursive: true });
-    }
+    // 先暂存附件，稍后的数据库读视图决定哪些内容必须匹配；缺少新文件时拒绝发布。
+    await stageAttachments(libraryDir, library);
+    await copySnapshotDatabase(join(libraryDir, 'library.sqlite'), database, history);
+    preparePackage?.(database);
+    const schemaVersion = readSnapshotSchemaVersion(database, true);
+    if (schemaVersion >= 45) await settleCleanup(library);
     const now = new Date().toISOString();
     const manifest = {
       app: 'kasaneri',
       snapshotVersion: 1,
-      schemaVersion: readSnapshotSchemaVersion(database, true),
+      schemaVersion,
+      assetsSha256: await checkSnapshotFiles(library, schemaVersion),
       librarySha256: await databaseHash(database),
       ...(existsSync(history) ? { historySha256: await databaseHash(history) } : {}),
       exportedAt: now,
@@ -72,6 +216,7 @@ export async function validateSnapshot(folder: string): Promise<string> {
   const library = join(folder, 'library'),
     database = join(library, 'library.sqlite');
   if (!existsSync(database)) throw Error(t('快照缺少资料库文件。'));
+  await checkDatabaseFiles(library);
   if (manifest.librarySha256 && (await databaseHash(database)) !== manifest.librarySha256)
     throw Error(t('快照校验失败（sha256 不匹配）。'));
   const version = readSnapshotSchemaVersion(database, true);
@@ -85,6 +230,12 @@ export async function validateSnapshot(folder: string): Promise<string> {
     if (!existsSync(history)) throw Error(t('快照缺少历史日志库文件。'));
     if ((await databaseHash(history)) !== manifest.historySha256) throw Error(t('快照校验失败（sha256 不匹配）。'));
   }
+  if (version >= 45 && !manifest.librarySha256) throw Error(t('快照校验失败（sha256 不匹配）。'));
+  if (manifest.schemaVersion !== undefined && manifest.schemaVersion !== version)
+    throw Error(t('资料库完整性校验失败。'));
+  const assetsSha256 = await checkSnapshotFiles(library, version);
+  if (manifest.assetsSha256 !== undefined && manifest.assetsSha256 !== assetsSha256)
+    throw Error(t('附件 SHA-256 校验失败。'));
   return library;
 }
 
@@ -106,10 +257,15 @@ export async function restoreSnapshot(
     await copyFile(manifest, join(stage, 'manifest.json'));
     for (const entry of snapshotEntries) {
       const from = join(source, entry);
-      if (existsSync(from)) await cp(from, join(prepared, entry), { recursive: true });
+      if (existsSync(from)) await cp(from, join(prepared, entry), { recursive: true, filter: snapshotEntry });
     }
+    await checkDatabaseFiles(source);
     await validateSnapshot(stage);
-    resetRestoredSyncCursors(join(prepared, 'library.sqlite'));
+    const stagedDatabase = join(prepared, 'library.sqlite');
+    const upgraded = upgradeStagedSnapshot(stagedDatabase);
+    await settleCleanup(prepared);
+    if (upgraded) await checkSnapshotFiles(prepared, readSnapshotSchemaVersion(stagedDatabase, true));
+    resetRestoredSyncCursors(stagedDatabase);
     await closeLibrary();
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const previous = join(parent, `import-backup-${stamp}-${randomUUID().slice(0, 8)}`);

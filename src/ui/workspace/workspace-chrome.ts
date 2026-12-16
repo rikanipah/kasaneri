@@ -11,8 +11,8 @@ export function renderCardStateBadge(draft: Draft | null, flags: CardFlags | und
   const isCard = draft?.note.kind === 'cloze';
   if (flags?.hold) {
     badge.hidden = false;
-    badge.textContent = t('留存判定');
-    badge.title = t('留存判定：暂存点，可在浏览卡片里取消或删除');
+    badge.textContent = t('留存判断');
+    badge.title = t('留存判断：暂存点，可在浏览卡片里取消或删除');
     return;
   }
   if (flags?.buried || !id) {

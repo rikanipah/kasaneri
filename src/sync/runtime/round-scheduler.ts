@@ -2,14 +2,16 @@
 import { t } from '../../core/i18n';
 import type { SyncPeer } from '../auth-transport';
 import { failureKind, firstReachable, LAN_ANNOUNCE_TTL_MS, syncErrorMessage, syncPeerPost } from '../auth-transport';
-import { createChangePush, isLocalChangeAction, type ChangePush } from '../op-reducers';
+import { type ChangePush, createChangePush, isLocalChangeAction } from '../op-reducers';
+import { sharedPeers, shareRoute } from './library-sharing';
 import { type PeerSyncContext, runSyncWithPeer } from './peer-protocol';
+
 import {
   librarySyncAllowed,
   pushSyncLog,
+  type RuntimeState,
   recordFailure,
   refreshPendingCounts,
-  type RuntimeState,
   type SyncPeerResult,
   writeLastOk,
 } from './state-store';
@@ -23,6 +25,7 @@ function peerContext(state: RuntimeState): PeerSyncContext {
   return {
     contentSync: state.deps.contentSync,
     identity: {
+      requirePriorityScale: state.deps.requirePriorityScale,
       deviceId: state.deviceId,
       deviceName: state.deviceName,
       passphrase: state.passphrase,
@@ -59,12 +62,14 @@ async function syncWithPeer(
   base: string,
   signal: AbortSignal,
   onConnect: () => void,
+  expectedId?: string,
 ): Promise<{ deviceId: string }> {
-  return runSyncWithPeer(peerContext(state), base, signal, onConnect);
+  return runSyncWithPeer(peerContext(state), base, signal, onConnect, expectedId, shareRoute(state, expectedId));
 }
 
 const transient = (error: unknown) => {
-  const item = error as Error & { cause?: { code?: string }; name?: string };
+  const item = error as Error & { cause?: { code?: string }; name?: string; status?: number };
+  if (item?.status === 503) return true;
   if (item?.name === 'TimeoutError') return true;
   const code = item?.cause?.code || '';
   if (code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EPIPE' || code === 'UND_ERR_SOCKET') return true;
@@ -76,14 +81,15 @@ async function syncPeerWithRetry(
   address: string,
   signal: AbortSignal,
   onConnect: () => void,
+  expectedId?: string,
 ): Promise<{ deviceId: string }> {
   try {
-    return await syncWithPeer(state, address, signal, onConnect);
+    return await syncWithPeer(state, address, signal, onConnect, expectedId);
   } catch (error) {
     if (signal.aborted || !transient(error)) throw error;
     await new Promise(resolve => setTimeout(resolve, 1500));
     if (signal.aborted) throw error;
-    return await syncWithPeer(state, address, signal, onConnect);
+    return await syncWithPeer(state, address, signal, onConnect, expectedId);
   }
 }
 
@@ -111,6 +117,7 @@ function backgroundSync(state: RuntimeState): void {
 }
 
 export function scheduleSync(state: RuntimeState, nudgeAfter = false): void {
+  if (state.requestRound) return state.requestRound();
   if (nudgeAfter) state.pendingNudge = true;
   clearTimeout(state.nextSync);
   state.nextSync = setTimeout(() => backgroundSync(state), 1000).unref();
@@ -120,9 +127,11 @@ export async function nudgePeersToPull(state: RuntimeState): Promise<void> {
   const addresses = [...new Set(state.lastOkAddresses.filter(address => state.nudgeAddresses.has(address)))];
   for (const address of addresses) {
     try {
+      const share = shareRoute(state, state.devices.pinnedId(address));
+      const data = { deviceId: state.deviceId, name: state.deviceName, port: state.config.port };
       await syncPeerPost(address, state.passphrase)(
         '/sync/notify',
-        { deviceId: state.deviceId, name: state.deviceName, port: state.config.port },
+        share ? { share, data } : data,
         AbortSignal.timeout(5000),
       );
     } catch {
@@ -136,7 +145,7 @@ export function createRuntimeChangePush(state: RuntimeState): ChangePush {
     push: async () => {
       if (!state.deps.isDatabaseRunning() || !state.passphrase) return;
       await runSyncCycle(state);
-
+      if (!state.config.enabled || !librarySyncAllowed(state)) return;
       scheduleAutomaticSync(state);
       await nudgePeersToPull(state);
     },
@@ -145,16 +154,27 @@ export function createRuntimeChangePush(state: RuntimeState): ChangePush {
 }
 
 export function notifyLocalChange(state: RuntimeState, action?: string): void {
-  if (!state.config.enabled || !librarySyncAllowed(state) || !state.config.peers.length || !state.passphrase) return;
+  if (!state.config.enabled || !librarySyncAllowed(state) || !sharedPeers(state).length || !state.passphrase) return;
   if (action && !isLocalChangeAction(action)) return;
+  if (action === 'deckConfigSave') {
+    if (!state.deps.requirePriorityScale || !state.deps.isDatabaseRunning()) return;
+    void state.deps
+      .call('syncPriorityScale')
+      .then(scale => {
+        if (scale === 'ascending-v1' && state.config.enabled && librarySyncAllowed(state)) state.changePush?.notify();
+      })
+      .catch(error => state.deps.writeLog(t('设置同步失败 {0}', state.deviceName), error));
+    return;
+  }
   state.changePush!.notify();
 }
 
 export function runSyncCycle(state: RuntimeState): Promise<void> {
   if (state.activeSyncCycle) return state.activeSyncCycle;
-  if (!state.config.enabled || !librarySyncAllowed(state) || !state.config.peers.length) return Promise.resolve();
+  const peers = sharedPeers(state);
+  if (!state.config.enabled || !librarySyncAllowed(state) || !peers.length) return Promise.resolve();
   state.cycleController = new AbortController();
-  state.activeSyncCycle = performSyncCycle(state, [...state.config.peers], state.cycleController.signal).finally(() => {
+  state.activeSyncCycle = performSyncCycle(state, [...peers], state.cycleController.signal).finally(() => {
     state.activeSyncCycle = undefined;
     state.cycleController = undefined;
   });
@@ -174,11 +194,17 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
   state.status.running = true;
   state.status.lastCheck = started;
 
+  // A legacy peer can have several addresses. Once any address is paired,
+  // do not silently use its other addresses without the confirmed identity.
+  const pairedNames = new Set(peers.filter(peer => state.devices.pinnedId(peer.address)).map(peer => peer.name));
   const devices = new Map<string, SyncPeer[]>();
   for (const peer of peers) {
-    const list = devices.get(peer.name) || [];
+    const pinned = state.devices.pinnedId(peer.address);
+    if (!pinned && pairedNames.has(peer.name)) continue;
+    const key = pinned ? 'id:' + pinned : 'legacy:' + peer.name;
+    const list = devices.get(key) || [];
     list.push(peer);
-    devices.set(peer.name, list);
+    devices.set(key, list);
   }
   const record = (address: string, name: string, ok: boolean, message: string) => {
     const hit = peerResults.find(item => item.address === address);
@@ -187,11 +213,19 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
     else peerResults.push(result);
   };
   try {
-    for (const [name, addresses] of devices) {
+    for (const configured of devices.values()) {
       if (signal.aborted) break;
-
-      const learned = state.deviceIdByName.get(name);
-      const discovered = learned ? (state.discovery?.addressesFor(learned) ?? []) : [];
+      const pinned = state.devices.pinnedId(configured[0].address);
+      const bound = pinned ? state.devices.list().find(device => device.deviceId === pinned) : undefined;
+      if (pinned && !bound) {
+        failures.push(t('设备标识与对端不匹配，已拒绝连接。'));
+        continue;
+      }
+      if (bound?.paused) continue;
+      const name = configured[0].name;
+      const addresses = bound ? bound.addresses.map(address => ({ name, address })) : configured;
+      const learned = bound?.deviceId ?? state.deviceIdByName.get(name);
+      const discovered = learned && !bound ? (state.discovery?.addressesFor(learned) ?? []) : [];
       const fresh = learned ? Date.now() - (state.discovery?.lastSeenAt(learned) ?? 0) <= LAN_ANNOUNCE_TTL_MS : false;
       const extra = discovered
         .filter(address => !addresses.some(peer => peer.address === address))
@@ -204,8 +238,10 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
       };
       const activeCandidates = candidates.filter(peer => !backedOff(peer));
       const probeErrors = new Map<string, unknown>();
+      const route = shareRoute(state, pinned);
       const winner = await firstReachable(
-        (address, probeSignal) => syncPeerPost(address, state.passphrase)('/sync/health', {}, probeSignal),
+        (address, probeSignal) =>
+          syncPeerPost(address, state.passphrase)('/sync/health', route ? { share: route, data: {} } : {}, probeSignal),
         activeCandidates.map(peer => peer.address),
         {
           signal,
@@ -218,7 +254,7 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
         ? [...candidates.filter(peer => peer.address === winner), ...candidates.filter(peer => peer.address !== winner)]
         : candidates;
       let deviceOk = false,
-        lastError: unknown = undefined,
+        lastError: unknown,
         skipped = 0,
         attempted = 0;
       const recordPeerError = (peer: { address: string }, error: unknown, startedAt: number) => {
@@ -262,10 +298,16 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
           const startedAt = Date.now();
           state.status.activePeer = peer.address;
           try {
-            const reachable = await syncPeerWithRetry(state, peer.address, signal, () => {
-              connected = true;
-              state.status.connected = true;
-            });
+            const reachable = await syncPeerWithRetry(
+              state,
+              peer.address,
+              signal,
+              () => {
+                connected = true;
+                state.status.connected = true;
+              },
+              bound?.deviceId,
+            );
             if (reachable?.deviceId) state.deviceIdByName.set(name, reachable.deviceId);
             state.peerBackoff.delete(peer.address);
             succeeded += 1;

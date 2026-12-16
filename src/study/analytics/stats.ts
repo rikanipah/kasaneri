@@ -1,44 +1,37 @@
 /** 查询复习及阅读数量、历史统计、卡片信息与预测。 */
+import {
+  knownReviewAlgorithm,
+  learnedDates,
+  memoryTime,
+  missingFastTrack,
+  validLearnedMemory,
+} from '../../core/memory-gap';
 import { t } from '../../core/i18n';
 import {
   DEFAULT_REVIEW_DECK_ID,
   isReviewDeckId,
-  isSystemFolderId,
+  type CardInfoInput,
   type DailySlots,
   type FolderCounts,
 } from '../../core/model';
-import { dayStartMs, scheduledIntervalDays } from '../../core/study-day';
+import { scheduledIntervalDays } from '../../core/study-day';
+import { replayCardHistory } from './card-replay';
 import { deckChain } from '../queue';
-import {
-  inDeck,
-  inReviewDeck,
-  studyScope,
-  readingDue,
-  readingEligible,
-  readingReleaseAt,
-  unlockedFilter,
-} from '../store';
-import { validRecall } from './optimizer';
-import { Rating } from 'ts-fsrs';
+import { unlockedFilter } from '../store';
 import { DeckSchedulerPool, parseReviewCardState } from '../deck-scheduler';
-import { profileKey } from '../../folders/decks';
 import type { StudyCacheHub } from '../cache-bus';
 import {
   queryActiveFolderIds,
+  verifiedReviewIds,
+  queryCardCurvePage,
   queryCardInfoRows,
   queryReadingCountsByFolder,
-  queryReadingStatisticsData,
   queryReviewCountsByDeck,
   queryReviewCountsByFolder,
   queryReviewDeckTotals,
-  querySimulationData,
-  queryStatisticsSummaryAndForecast,
   type StudyStore,
 } from '../store';
 import { parseSchedule, studyChangeSession, type Schedule } from '../../sync/op-reducers';
-import { computeAnkiStats, studyDayDateKey, type StatsFilter } from './stats-graphs';
-
-type Scheduler = Awaited<ReturnType<typeof DeckSchedulerPool.createScheduler>>;
 
 export interface StatsContext {
   store: StudyStore;
@@ -218,62 +211,122 @@ export function computeReviewDeckCounts(
 export function scheduleEventLabel(
   before: Schedule,
   after: Schedule,
-  details: { action?: string },
+  details: { action?: string; operation?: unknown; reset?: unknown },
   everReviewed: boolean,
 ): string {
+  if (details?.operation === 'reset-todo') return t('重置待办数据');
+  if (!!before.hold !== !!after.hold) return after.hold ? t('留存判断') : t('取消留存判断');
+  if (!!before.buried !== !!after.buried) return after.buried ? t('搁置') : t('取消搁置');
   if (details?.action === 'tags') {
-    if (!!before.hold !== !!after.hold) return after.hold ? t('留存判定') : t('取消留存判定');
-    if (!!before.buried !== !!after.buried) return after.buried ? t('搁置') : t('取消搁置');
     return t('状态变更');
   }
+  if (details?.operation === 'reset-review-data' || details?.operation === 'reset-review') return t('重置卡片复习数据');
+  if (details?.operation === 'clear-algorithm-data') return t('清除卡片算法数据');
   const reviewBefore = Number(before.review?.enabled || 0),
     reviewAfter = Number(after.review?.enabled || 0);
   const readBefore = Number(before.reading.enabled || 0),
     readAfter = Number(after.reading.enabled || 0);
   if (reviewBefore && !reviewAfter && readAfter) return t('待办暂停');
 
-  if (!reviewBefore && reviewAfter) return everReviewed ? t('返回复习') : t('加入复习');
+  if (!reviewBefore && reviewAfter) {
+    if (details?.operation === 'enroll-review' && details.reset) return t('加入复习');
+    return everReviewed ? t('返回复习') : t('加入复习');
+  }
   if (readBefore && !readAfter) return t('暂停待办');
   if (!readBefore && readAfter) return t('恢复待办');
   return t('排程变更');
 }
 
-export function cardInfo(context: StatsContext, input: { id: string; offset?: number; horizon?: number }) {
+/** 单条旧记录损坏时，仍允许查看卡片和其余历史。 */
+function readInfoObject(raw: unknown) {
+  try {
+    const value = JSON.parse(String(raw));
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function cardInfo(context: StatsContext, input: CardInfoInput) {
   const repository = context.store.repository;
   const profiles = context.pool.getProfiles();
   const node = repository.getNode(input.id);
   if (!node || node.kind === 'folder') throw Error(t('卡片不存在。'));
   const offset = Math.max(0, Math.floor(Number(input.offset) || 0)),
     horizon = Math.max(1, Math.min(36500, Number(input.horizon) || 180));
+  const now = context.now();
+  const curvePage = (deckId: string | null) => {
+    const { rows, curveCursor } = queryCardCurvePage(repository, node.id, input.curveCursor);
+    return { curveHistory: replayCardHistory({ ...context, now: () => now }, node.id, rows, deckId), curveCursor };
+  };
+  // 只续取曲线时不重新统计卡片，也不拉取混合账本。
+  if (input.curveCursor != null) {
+    return curvePage(node.kind === 'cloze' ? context.store.getReviewDeckId(node.id) : null);
+  }
   const {
     reviewRow: r,
     readingRow: push,
     total,
-    everReviewed,
     historyRows,
     aggregate,
     totalSeconds,
     tags,
     timestamps,
-  } = queryCardInfoRows(repository, node.id, studyChangeSession, offset);
-  const now = context.now();
+  } = queryCardInfoRows(repository, node.id, studyChangeSession, offset, input.category);
   const reviewDeckId = node.kind === 'cloze' ? String(r?.review_deck_id ?? DEFAULT_REVIEW_DECK_ID) : null;
   const profile = profiles.resolve(reviewDeckId ?? node.folderId);
   const reviewDeckPath =
     reviewDeckId && profiles.folders.has(reviewDeckId) ? profiles.configuration(reviewDeckId).path : null;
 
   const history = historyRows.map(row => {
-    if (String(row.source) === 'event') {
+    const source = String(row.source);
+    const meta = { category: row.category, groupId: row.groupId };
+    if (source === 'todo' || source === 'clear' || source === 'local' || source === 'leech') {
+      const action = String(row.details || '');
+      const label =
+        source === 'leech'
+          ? t('难记卡待办暂停')
+          : source === 'local'
+            ? action === 'excerpt'
+              ? t('制卡后待评价')
+              : t('修改优先度')
+            : source === 'clear'
+              ? t('清除卡片算法数据')
+              : action === 'read'
+                ? t('读完')
+                : action === 'later'
+                  ? t('稍后')
+                  : action === 'dismiss'
+                    ? t('完成')
+                    : t('待办记录');
+      return {
+        ...meta,
+        id: String(row.id),
+        at: Number(row.at),
+        kind: source === 'local' || source === 'leech' ? 'event' : source,
+        label,
+        rating: null,
+        intervalDays: null,
+        type: null,
+        stability: null,
+        difficulty: null,
+        elapsedDays: null,
+        seconds: null,
+        undone: row.undone_at != null,
+      };
+    }
+    if (source === 'event') {
       let label = t('排程变更');
       try {
         label = scheduleEventLabel(
           parseSchedule(String(row.before_state)),
           parseSchedule(String(row.after_state)),
           JSON.parse(String(row.details || '{}')),
-          everReviewed,
+          Number(readInfoObject(readInfoObject(row.before_state)?.review?.state)?.reps ?? 0) > 0,
         );
       } catch {}
       return {
+        ...meta,
         id: String(row.id),
         at: Number(row.at),
         kind: 'event' as const,
@@ -285,15 +338,18 @@ export function cardInfo(context: StatsContext, input: { id: string; offset?: nu
         difficulty: null,
         elapsedDays: null,
         seconds: null,
-        undone: !!row.undone_at,
+        undone: row.undone_at != null,
       };
     }
-    const details = JSON.parse(String(row.details)),
-      after = JSON.parse(String(row.after_state)),
-      before = JSON.parse(String(row.before_state));
+    const details = readInfoObject(row.details) ?? {},
+      after = readInfoObject(row.after_state),
+      before = readInfoObject(row.before_state);
+    const previousAt = memoryTime(before?.lastReviewAt),
+      nextAt = memoryTime(after?.lastReviewAt);
     const original = details.anki,
       ivl = original?.ivl;
     return {
+      ...meta,
       id: String(row.id),
       at: Number(row.at),
       kind: 'review' as const,
@@ -309,22 +365,43 @@ export function cardInfo(context: StatsContext, input: { id: string; offset?: nu
         typeof before?.state === 'number' ? before.state : typeof original?.type === 'number' ? original.type : null,
       stability: after?.stability ?? null,
       difficulty: after?.difficulty ?? null,
-      elapsedDays:
-        after?.lastReviewAt && before?.lastReviewAt
-          ? (new Date(after.lastReviewAt).getTime() - new Date(before.lastReviewAt).getTime()) / 86400000
-          : null,
+      elapsedDays: Number.isFinite(previousAt) && Number.isFinite(nextAt) ? (nextAt - previousAt) / 86400000 : null,
       seconds: original
         ? Number(original.time || 0) / 1000
         : details.durationMs === undefined
           ? null
           : details.durationMs / 1000,
-      undone: !!row.undone_at,
+      undone: row.undone_at != null,
     };
   });
-  const state = r ? JSON.parse(String(r.state)) : null,
+  const rawState = r ? readInfoObject(r.state) : null;
+  const learned = !!(
+    rawState?.lastReviewAt ||
+    (typeof rawState?.reps === 'number' && rawState.reps > 0) ||
+    Number(r?.stage) > 0
+  );
+  const invalidState =
+    r &&
+    (!rawState ||
+      (learned &&
+        (!knownReviewAlgorithm(r.algorithm_version) ||
+          rawState.state !== r.stage ||
+          !validLearnedMemory(rawState) ||
+          !learnedDates(rawState))));
+  const state = invalidState ? null : rawState,
     curve: Array<{ days: number; probability: number }> = [];
   let retrievability: number | null = null;
-  if (r && state?.lastReviewAt && state.stability > 0) {
+  const memoryGap = invalidState
+    ? 'history-gap'
+    : r && learned && missingFastTrack(r.algorithm_version, profile.fsrsVersion, state?.stabilityFast)
+      ? 'missing-fast'
+      : learned &&
+          profile.fsrsVersion === 'FSRS-6' &&
+          r &&
+          !verifiedReviewIds(repository, [{ id: node.id, state: r.state, stage: r.stage }]).has(node.id)
+        ? 'history-gap'
+        : null;
+  if (r && memoryGap !== 'missing-fast' && state?.lastReviewAt && state.stability > 0) {
     const scheduler = context.pool.schedulerForDeck(reviewDeckId),
       card = parseReviewCardState(String(r.algorithm_version), String(r.state));
     for (let i = 0; i <= 80; i++) {
@@ -375,8 +452,11 @@ export function cardInfo(context: StatsContext, input: { id: string; offset?: nu
     elapsedDays,
     totalSeconds,
     averageSeconds: liveCount && totalSeconds !== null ? totalSeconds / liveCount : null,
+    memoryGap,
     retrievability,
+    forecastAt: now,
     curve,
+    ...(offset ? { curveHistory: [], curveCursor: null } : curvePage(reviewDeckId)),
     horizon,
     history,
     total,
@@ -384,205 +464,4 @@ export function cardInfo(context: StatsContext, input: { id: string; offset?: nu
   };
 }
 
-export interface StatisticsInput {
-  folderId?: string;
-  days?: number;
-  span?: 'year' | 'all';
-  query?: string;
-  filter?: StatsFilter;
-}
-
-export function statistics(context: StatsContext, input: StatisticsInput = {}) {
-  const repository = context.store.repository;
-  if (input.query && input.query.trim()) repository.flushFtsDirty();
-  const now = context.now(),
-    days = Math.max(7, Math.min(366, Math.floor(Number(input.days) || 30))),
-    start = new Date(now);
-  start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - days + 1);
-  const from = start.getTime(),
-    args: Array<string | number | null> = [],
-    where = ['n.deleted_at IS NULL', "n.kind!='folder'"];
-  const isGlobal = !input.folderId && !input.filter?.where;
-  if (input.folderId) {
-    if (isReviewDeckId(input.folderId)) where.push("n.kind='cloze'", inReviewDeck);
-    else where.push(inDeck);
-    args.push(input.folderId);
-  }
-  if (input.filter?.where) {
-    where.push(`(${input.filter.where})`);
-    args.push(...input.filter.args);
-  }
-  const scope = where.join(' AND ');
-  const { summary, forecast, addedRows } = queryStatisticsSummaryAndForecast(repository, scope, args, now, from);
-  const { extra, ...anki } = computeAnkiStats(context, scope, args, input.span === 'all' ? 'all' : 'year', {
-    fromMs: from,
-    isGlobal,
-  });
-  return {
-    title: input.folderId ? context.pool.getProfiles().configuration(input.folderId).path : t('全部牌组'),
-    folderId: input.folderId ?? null,
-    query: input.query ?? '',
-    days,
-    summary,
-    daily: extra.daily,
-    ratings: extra.ratings,
-    forecast,
-    today: extra.today,
-    intervalBuckets: extra.intervalBuckets,
-    stabilityBuckets: extra.stabilityBuckets,
-    difficultyBuckets: extra.difficultyBuckets,
-    buttons: extra.buttons,
-    hourly: extra.hourly,
-    added: addedRows,
-    studiedDays: extra.studiedDays,
-    ...anki,
-  };
-}
-
-export function readingStatistics(context: StatsContext, input: StatisticsInput = {}) {
-  const repository = context.store.repository;
-  const profiles = context.pool.getProfiles();
-  if (input.query && input.query.trim()) repository.flushFtsDirty();
-  const now = context.now(),
-    hour = context.pool.getSettings().dayStartHour;
-  const span = input.span === 'all' ? 'all' : 'year';
-  const days = Math.max(7, Math.min(366, Math.floor(Number(input.days) || 30))),
-    start = new Date(now);
-  start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - days + 1);
-  const from = span === 'all' ? 0 : start.getTime(),
-    args: Array<string | number | null> = [],
-    where = ['n.deleted_at IS NULL', "n.kind!='folder'"];
-  if (input.folderId) {
-    if (isReviewDeckId(input.folderId)) where.push("n.kind='cloze'", inReviewDeck);
-    else where.push(inDeck);
-    args.push(input.folderId);
-  }
-  if (input.filter?.where) {
-    where.push(`(${input.filter.where})`);
-    args.push(...input.filter.args);
-  }
-  const scope = where.join(' AND ');
-  const { summary, actions, daily, forecast, allReadBuckets } = queryReadingStatisticsData(repository, {
-    scope,
-    args,
-    now,
-    from,
-    readingEligible,
-    readingDue,
-    readingReleaseAt,
-  });
-  const calendar: Record<string, number> = {};
-  const todayStart = dayStartMs(now, hour);
-  const todayDetail = { actionCount: 0, readCount: 0, laterCount: 0, soonCount: 0, doneCount: 0 };
-  for (const row of allReadBuckets) {
-    const at = Number(row.bucket) * 900000;
-    const cnt = Number(row.cnt);
-    const key = studyDayDateKey(at, hour);
-    calendar[key] = (calendar[key] || 0) + cnt;
-    if (at >= todayStart) {
-      todayDetail.actionCount += cnt;
-      if (row.action === 'read') todayDetail.readCount += cnt;
-      else if (row.action === 'later') todayDetail.laterCount += cnt;
-      else if (row.action === 'soon') todayDetail.soonCount += cnt;
-      else if (row.action === 'dismiss') todayDetail.doneCount += cnt;
-    }
-  }
-  const folders = [...profiles.folders.keys()]
-    .filter(id => !isReviewDeckId(id) && !isSystemFolderId(id))
-    .map(id => ({ id, path: profiles.configuration(id).path }))
-    .sort((a, b) => a.path.localeCompare(b.path, 'zh-Hans-CN'));
-  const studiedDays = new Set(daily.map(row => String(row.day))).size;
-  const countOf = (action: string) => Number(actions.find(row => row.action === action)?.count || 0);
-  return {
-    title: input.folderId ? profiles.configuration(input.folderId).path : t('全部目录'),
-    folderId: input.folderId ?? null,
-    query: input.query ?? '',
-    span,
-    days,
-    summary,
-    actions,
-    daily,
-    forecast,
-    studiedDays,
-    read: countOf('read'),
-    later: countOf('later'),
-    soon: countOf('soon'),
-    done: countOf('dismiss'),
-    calendar,
-    todayDetail,
-    folders,
-  };
-}
-
-export async function simulateWorkload(context: StatsContext, folderId: string | null) {
-  const scope = studyScope('cards', folderId),
-    now = context.now(),
-    day = 86400000,
-    days = 30;
-  const lock = unlockedFilter(context.cacheHub.blockedJson());
-  const { rows, history } = querySimulationData(context.store.repository, lock, scope, validRecall);
-  const profiles = context.pool.getProfiles();
-  const countsByFolder = new Map<string, number[]>(),
-    overall = [0, 0, 0, 0];
-  for (const row of history) {
-    const id = String(row.review_deck_id),
-      index = Number(row.rating) - 1,
-      count = Number(row.count);
-    const counts = countsByFolder.get(id) ?? [0, 0, 0, 0];
-    counts[index] += count;
-    overall[index] += count;
-    countsByFolder.set(id, counts);
-  }
-  const total = (counts: number[]) => counts.reduce((sum, count) => sum + count, 0);
-  const historyCount = total(overall);
-  const results = [];
-  for (const retention of [0.85, 0.9, 0.95]) {
-    const schedulers = new Map<string, Scheduler>(),
-      counts = Array<number>(days).fill(0);
-    let processed = 0;
-    for (const row of rows) {
-      if (++processed % 256 === 0) await new Promise<void>(resolve => setImmediate(resolve));
-      const deckId = String(row.review_deck_id),
-        profile = profiles.resolve(deckId),
-        key = profileKey(profile);
-      let scheduler = schedulers.get(key);
-      if (!scheduler) {
-        scheduler = await DeckSchedulerPool.createScheduler({
-          ...profile,
-          desiredRetention: retention,
-          enableShortTerm: false,
-        });
-        schedulers.set(key, scheduler);
-      }
-      let card = parseReviewCardState(String(row.algorithm_version), String(row.state)),
-        at = Math.max(now, Number(row.due_at));
-      const local = countsByFolder.get(deckId);
-      const ratings = local && total(local) >= 50 ? local : overall;
-      const ratingCount = total(ratings);
-
-      let seed = 2166136261;
-      for (const char of String(row.id)) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619);
-      while (at < now + days * day) {
-        counts[Math.floor((at - now) / day)]++;
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        const pick = (seed / 4294967296) * ratingCount;
-        const grade = !ratingCount
-          ? Rating.Good
-          : pick < ratings[0]
-            ? Rating.Again
-            : pick < ratings[0] + ratings[1]
-              ? Rating.Hard
-              : pick < ratingCount - ratings[3]
-                ? Rating.Good
-                : Rating.Easy;
-        const next = scheduler.review({ card, grade, now: new Date(at) }).card;
-        card = parseReviewCardState(String(row.algorithm_version), JSON.stringify(next));
-        at = Math.max(at + day, card.dueAt.getTime());
-      }
-    }
-    results.push({ retention, total: counts.reduce((sum, count) => sum + count, 0), peak: Math.max(...counts) });
-  }
-  return { days, cards: rows.length, historyCount, results };
-}
+export { readingStatistics, simulateWorkload, statistics, type StatisticsInput } from './stats-reports';

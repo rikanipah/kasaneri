@@ -11,8 +11,8 @@ export interface Draft {
   savedContent: string;
   savedAnswer: string;
   documents: CardDocuments;
-  questionState?: any;
-  answerState?: any;
+  questionState?: unknown;
+  answerState?: unknown;
 }
 
 export function isDirty(draft: Draft): boolean {

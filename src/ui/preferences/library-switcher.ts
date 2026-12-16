@@ -2,8 +2,7 @@
 import { t } from '../../core/i18n';
 import type { LibraryRegistry } from '../../core/model';
 import type { AskFn } from '../primitives';
-import { positionMenu } from '../primitives';
-import { icon } from '../primitives';
+import { icon, positionMenu } from '../primitives';
 
 export interface LibrarySwitcherDeps {
   button: HTMLButtonElement;
@@ -22,6 +21,7 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps): void {
   }
 
   let registry: LibraryRegistry | null = null;
+  let creating = false;
 
   const renderButton = () => {
     if (!registry) return;
@@ -96,10 +96,13 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps): void {
     menu.append(document.createElement('hr'));
 
     addItem(t('新建资料库…'), () => {
+      if (creating) return;
+      creating = true;
       void (async () => {
-        const name = await ask(t('新建资料库'), '');
-        if (!name?.trim()) return;
         try {
+          const name = await ask(t('新建资料库（英文目录名，如 Study-01）'), '');
+          if (!name?.trim()) return;
+          await save();
           const { registry: next, created, cancelled } = await window.reading.librariesCreate(name.trim(), '__pick__');
           if (cancelled || !created) return;
           registry = next;
@@ -108,6 +111,8 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps): void {
           await window.reading.librariesSwitch(created.id);
         } catch (error) {
           message(error instanceof Error ? error.message : String(error));
+        } finally {
+          creating = false;
         }
       })();
     });
@@ -127,12 +132,21 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps): void {
       })();
     });
 
-    if (active) {
+    if (active && active.layout !== 'named') {
+      addItem(t('旧库迁移预览'), () => {
+        void (async () => {
+          const name = await ask(t('旧库迁移预览'), active.id === 'default' ? 'total' : active.id);
+          if (!name) return;
+          await window.reading.librariesPreview(active.id, name);
+        })().catch(error => message(String(error)));
+      });
+    } else if (active) {
       addItem(t('重命名当前资料库…'), () => {
         void (async () => {
           const name = await ask(t('重命名资料库'), active.name);
           if (!name?.trim() || name.trim() === active.name) return;
           try {
+            await save();
             const { registry: next } = await window.reading.librariesRename(active.id, name.trim());
             registry = next;
             renderButton();

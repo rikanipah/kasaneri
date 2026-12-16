@@ -6,26 +6,26 @@ export type MemoryBranch = 'memory' | 'prerequisite' | 'related';
 
 export type CardRelationKind = 'memory' | 'related' | 'sibling';
 
-export interface CardRelationKey {
+export type CardRelationKey = {
   parentId: string;
   childId: string;
   kind: CardRelationKind;
-}
+};
 
-export interface CardRelation extends CardRelationKey {
+export type CardRelation = CardRelationKey & {
   title: string;
-}
+};
 
-export interface CardRelationCandidate {
+export type CardRelationCandidate = {
   id: string;
   path: string;
-}
+};
 
-export interface MemoryTreeLink {
+export type MemoryTreeLink = {
   id: string;
   title: string;
   kind: Exclude<NodeKind, 'folder'>;
-}
+};
 
 export interface MemoryTreeCard {
   id: string;

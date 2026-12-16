@@ -1,189 +1,56 @@
 /** Anki 对齐的统计聚合计算：今天、预测、日程、复习、分布、保留率、逐小时、按钮与新增。 */
+import { knownReviewAlgorithm, missingFastTrack } from '../../core/memory-gap';
 import { t } from '../../core/i18n';
-import { DEFAULT_REVIEW_DECK_ID, isReviewDeckId } from '../../core/model';
+import {
+  DEFAULT_REVIEW_DECK_ID,
+  isReviewDeckId,
+  type AnkiStatsExtra,
+  type AnkiStatsPayload,
+  type AnswerButtonsData,
+  type ButtonGroupCounts,
+  type CardCountSet,
+  type HourStat,
+  type HourlyBreakdownData,
+  type ReviewDayBucket,
+  type TodayDetail,
+  type TrueRetentionBucket,
+  type TrueRetentionData,
+} from '../../core/model';
 import { dayStartMs, offsetStudyDayStart, scheduledIntervalDays, studyDayInterval } from '../../core/study-day';
-import { iterateClozeStatsRows, queryGlobalReviewBuckets, queryScopedReviewBuckets } from '../store';
+import { iterateClozeStatsRows, iterateReviewBuckets } from '../store';
+import { MedianSink } from './stats-median';
 import type { StatsContext } from './stats';
+
+export type {
+  AddedDaysData,
+  AnkiStatsExtra,
+  AnkiStatsPayload,
+  AnswerButtonsData,
+  ButtonGroupCounts,
+  CardCountSet,
+  CardCountsData,
+  DistributionData,
+  FutureDueData,
+  HourStat,
+  HourlyBreakdownData,
+  RetrievabilityData,
+  ReviewDayBucket,
+  ReviewsData,
+  TodayDetail,
+  TrueRetentionBucket,
+  TrueRetentionData,
+} from '../../core/model';
 
 export interface StatsFilter {
   where: string;
-  args: any[];
-}
-
-export interface TodayDetail {
-  answerCount: number;
-  answerMillis: number;
-  correctCount: number;
-  matureCount: number;
-  matureCorrect: number;
-  learnCount: number;
-  reviewCount: number;
-  relearnCount: number;
-}
-
-export interface FutureDueData {
-  days: Record<string, number>;
-  haveBacklog: boolean;
-  dailyLoad: number;
-}
-
-export interface ReviewDayBucket {
-  learn: number;
-  relearn: number;
-  young: number;
-  mature: number;
-}
-
-export interface ReviewsData {
-  count: Record<string, ReviewDayBucket>;
-  time: Record<string, ReviewDayBucket>;
-}
-
-export interface CardCountSet {
-  newCards: number;
-  learn: number;
-  relearn: number;
-  young: number;
-  mature: number;
-  suspended: number;
-  buried: number;
-  total: number;
-}
-
-export interface CardCountsData {
-  excludingInactive: CardCountSet;
-  includingInactive: CardCountSet;
-}
-
-export interface DistributionData {
-  bins: Record<string, number>;
-  median: number;
-  total: number;
-}
-
-export interface RetrievabilityData {
-  bins: Record<string, number>;
-  average: number;
-  estimatedKnown: number;
-  total: number;
-}
-
-export interface TrueRetentionBucket {
-  youngPassed: number;
-  youngFailed: number;
-  maturePassed: number;
-  matureFailed: number;
-}
-
-export interface TrueRetentionData {
-  today: TrueRetentionBucket;
-  yesterday: TrueRetentionBucket;
-  week: TrueRetentionBucket;
-  month: TrueRetentionBucket;
-  year: TrueRetentionBucket;
-  allTime: TrueRetentionBucket;
-}
-
-export interface HourStat {
-  total: number;
-  correct: number;
-}
-
-export interface HourlyBreakdownData {
-  oneMonth: HourStat[];
-  threeMonths: HourStat[];
-  oneYear: HourStat[];
-  allTime: HourStat[];
-}
-
-export interface ButtonGroupCounts {
-  learning: [number, number, number, number];
-  young: [number, number, number, number];
-  mature: [number, number, number, number];
-}
-
-export interface AnswerButtonsData {
-  oneMonth: ButtonGroupCounts;
-  threeMonths: ButtonGroupCounts;
-  oneYear: ButtonGroupCounts;
-  allTime: ButtonGroupCounts;
-}
-
-export interface AddedDaysData {
-  days: Record<string, number>;
-  total: number;
-}
-
-export interface AnkiStatsExtra {
-  daily: Array<{ day: string; answers: number; forgot: number }>;
-  ratings: Array<{ rating: number; count: number }>;
-  buttons: { again: number; hard: number; good: number; easy: number };
-  hourly: Array<{ label: string; count: number }>;
-  today: { review: number; learning: number };
-  studiedDays: number;
-  intervalBuckets: Array<{ label: string; count: number }>;
-  stabilityBuckets: Array<{ label: string; count: number }>;
-  difficultyBuckets: Array<{ label: string; count: number }>;
-}
-
-export interface AnkiStatsPayload {
-  span: 'year' | 'all';
-  todayDetail: TodayDetail;
-  futureDue: FutureDueData;
-  calendar: Record<string, number>;
-  reviews: ReviewsData;
-  cardCounts: CardCountsData;
-  intervals: DistributionData;
-  stability: DistributionData;
-  difficulty: DistributionData;
-  retrievability: RetrievabilityData;
-  trueRetention: TrueRetentionData;
-  hourlyBreakdown: HourlyBreakdownData;
-  answerButtons: AnswerButtonsData;
-  addedDays: AddedDaysData;
-  decks: Array<{ id: string; path: string }>;
-}
-
-function localCalendarDateKey(ms: number): string {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  args: Array<string | number | null>;
 }
 
 const MATURE_INTERVAL_DAYS = 21;
-/** 中位数样本上限：超出后改用定长水塘抽样，堆内存不再随卡片数增长。 */
-const MEDIAN_SAMPLE_LIMIT = 200_000;
-
-class MedianSink {
-  private slots = new Float64Array(MEDIAN_SAMPLE_LIMIT);
-  private filled = 0;
-  private seen = 0;
-
-  add(value: number): void {
-    this.seen++;
-    if (this.filled < MEDIAN_SAMPLE_LIMIT) {
-      this.slots[this.filled++] = value;
-      return;
-    }
-    const at = Math.floor(Math.random() * this.seen);
-    if (at < MEDIAN_SAMPLE_LIMIT) this.slots[at] = value;
-  }
-
-  get total(): number {
-    return this.seen;
-  }
-
-  median(): number {
-    if (!this.filled) return 0;
-    const values = this.slots.subarray(0, this.filled);
-    values.sort();
-    const mid = Math.floor(values.length / 2);
-    return values.length % 2 === 0 ? (values[mid - 1]! + values[mid]!) / 2 : values[mid]!;
-  }
-}
 
 function percentToBin(pct: number, binSize = 1): number {
   const clamped = Math.max(0, Math.min(100, pct));
-  if (clamped >= 100) return 100 - binSize;
+  if (clamped >= 100) return 100;
   return Math.floor(clamped / binSize) * binSize;
 }
 
@@ -200,11 +67,17 @@ function emptyHours(): HourStat[] {
 }
 
 function emptyButtons(): ButtonGroupCounts {
-  return { learning: [0, 0, 0, 0], young: [0, 0, 0, 0], mature: [0, 0, 0, 0] };
+  return {
+    filtered: [0, 0, 0, 0],
+    durationMs: { learning: 0, young: 0, mature: 0, filtered: 0 },
+    learning: [0, 0, 0, 0],
+    young: [0, 0, 0, 0],
+    mature: [0, 0, 0, 0],
+  };
 }
 
 function emptyReviewDay(): ReviewDayBucket {
-  return { learn: 0, relearn: 0, young: 0, mature: 0 };
+  return { filtered: 0, learn: 0, relearn: 0, young: 0, mature: 0 };
 }
 
 function incrementCardStage(set: CardCountSet, stage: number, intervalDays: number) {
@@ -232,14 +105,13 @@ export function studyDayDateKey(ms: number, dayStartHour: number): string {
 export function computeAnkiStats(
   context: StatsContext,
   scope: string,
-  args: any[],
+  args: unknown[],
   span: 'year' | 'all',
   options?: { fromMs?: number; isGlobal?: boolean },
 ): AnkiStatsPayload & { extra: AnkiStatsExtra } {
   const now = context.now();
   const hour = context.pool.getSettings().dayStartHour;
   const fromMs = options?.fromMs ?? 0;
-  const isGlobal = options?.isGlobal === true;
   const todayStart = dayStartMs(now, hour);
   const yesterdayStart = offsetStudyDayStart(now, hour, -1);
   const weekStart = offsetStudyDayStart(now, hour, -6);
@@ -265,6 +137,7 @@ export function computeAnkiStats(
   const retrievabilityBins: Record<string, number> = {};
   let retrievabilitySum = 0;
   let retrievabilityCount = 0;
+  let unavailable = 0;
   const addedDayBins: Record<string, number> = {};
 
   const bucketsOf = (value: number, edges: number[]) => edges.findIndex(edge => value < edge);
@@ -287,8 +160,7 @@ export function computeAnkiStats(
   const nowDate = new Date(now);
   for (const row of cardRows) {
     const stage = Number(row.stage || 0);
-    const rawEnabled = Number(row.enabled || 0) === 1;
-    const enabled = rawEnabled && Number(row.studyReady || 0) === 1;
+    const enabled = Number(row.enabled || 0) === 1;
     const buriedUntil = Number(row.buriedUntil || 0);
     const isBuried = enabled && buriedUntil > now;
     const dueAt = row.dueAt === null || row.dueAt === undefined ? now : Number(row.dueAt);
@@ -312,7 +184,7 @@ export function computeAnkiStats(
     );
     const safeInterval = Number.isFinite(intervalDays) ? Math.max(0, intervalDays) : 0;
 
-    if (rawEnabled) {
+    if (enabled) {
       if (Number.isFinite(intervalDays)) intervalBuckets[Math.max(0, bucketsOf(intervalDays, intervalEdges))]!.count++;
       const st = row.stability === null || row.stability === undefined ? NaN : Number(row.stability);
       if (Number.isFinite(st) && st > 0) stabilityBuckets[Math.max(0, bucketsOf(st, intervalEdges))]!.count++;
@@ -363,24 +235,37 @@ export function computeAnkiStats(
     if (row.lastReviewAt !== null && row.lastReviewAt !== undefined && Number.isFinite(stability) && stability > 0) {
       try {
         const deckId = row.reviewDeckId ? String(row.reviewDeckId) : DEFAULT_REVIEW_DECK_ID;
-        const scheduler = context.pool.schedulerForDeck(deckId);
-        const lastReviewAt = new Date(Number(row.lastReviewAt));
-        if (Number.isFinite(lastReviewAt.getTime())) {
-          const elapsed = Math.max(0, scheduler.chrono.difference(lastReviewAt, nowDate));
-          const r = Math.max(
-            0,
-            Math.min(
-              1,
-              scheduler.model.forgettingCurve(
-                { stability, stabilityFast: stability, difficulty: Number(row.difficulty) || 5 },
-                elapsed,
+        if (
+          !knownReviewAlgorithm(row.algorithm_version) ||
+          missingFastTrack(
+            row.algorithm_version,
+            context.pool.getProfiles().resolve(deckId).fsrsVersion,
+            row.stabilityFast,
+          )
+        ) {
+          unavailable++;
+        } else {
+          const scheduler = context.pool.schedulerForDeck(deckId);
+          const lastReviewAt = new Date(Number(row.lastReviewAt));
+          if (Number.isFinite(lastReviewAt.getTime())) {
+            const elapsed = Math.max(0, scheduler.chrono.difference(lastReviewAt, nowDate));
+            const r = Math.max(
+              0,
+              Math.min(
+                1,
+                scheduler.model.forgettingCurve(
+                  { stability, stabilityFast: row.stabilityFast ?? 0, difficulty: Number(row.difficulty) || 5 },
+                  elapsed,
+                ),
               ),
-            ),
-          );
-          const key = String(percentToBin(r * 100, 1));
-          retrievabilityBins[key] = (retrievabilityBins[key] || 0) + 1;
-          retrievabilitySum += r;
-          retrievabilityCount++;
+            );
+            if (Number.isFinite(r)) {
+              const key = String(percentToBin(r * 100, 1));
+              retrievabilityBins[key] = (retrievabilityBins[key] || 0) + 1;
+              retrievabilitySum += r;
+              retrievabilityCount++;
+            }
+          }
         }
       } catch {}
     }
@@ -394,22 +279,11 @@ export function computeAnkiStats(
   }
 
   const calendar: Record<string, number> = {};
-  let revBuckets: Array<{ bucket: number; rating: number; stage: number; ivlBand: number; cnt: number; durMs: number }>;
-  if (isGlobal) {
-    revBuckets = queryGlobalReviewBuckets(context.store.repository);
-  } else {
-    const needsReviewJoin = /\br\./.test(scope);
-    const needsReadingJoin = /\bs\./.test(scope);
-    const revJoin =
-      `FROM review_log_node_rollup l JOIN nodes n ON n.id=l.node_id` +
-      (needsReviewJoin ? ' LEFT JOIN review_cards r ON r.node_id=n.id' : '') +
-      (needsReadingJoin ? ' LEFT JOIN reading_state s ON s.node_id=n.id' : '');
-    revBuckets = queryScopedReviewBuckets(context.store.repository, revJoin, scope, args);
-  }
-
+  const revBuckets = iterateReviewBuckets(context.store.repository, scope, args, now);
   const todayDetail: TodayDetail = {
     answerCount: 0,
     answerMillis: 0,
+    filteredCount: 0,
     correctCount: 0,
     matureCount: 0,
     matureCorrect: 0,
@@ -456,7 +330,7 @@ export function computeAnkiStats(
     const localHour = new Date(at).getHours();
 
     if (at >= fromMs) {
-      const dayKey = localCalendarDateKey(at);
+      const dayKey = calKey;
       let dEntry = dailyMap.get(dayKey);
       if (!dEntry) {
         dEntry = { day: dayKey, answers: 0, forgot: 0 };
@@ -468,7 +342,7 @@ export function computeAnkiStats(
       hourlyCounts[localHour] += cnt;
     }
     if (at >= todayStart) {
-      if (rawStage === 2) today.review += cnt;
+      if (rawStage === 2 || rawStage === 4) today.review += cnt;
       else today.learning += cnt;
     }
 
@@ -477,6 +351,7 @@ export function computeAnkiStats(
     const correct = rating > 1;
     const ivlBand = Number(row.ivlBand);
     const isReview = rawStage === 2;
+    const filtered = rawStage === 4;
     const isRelearn = rawStage === 3;
     const isMature = ivlBand === 2;
     const takenMs = Number(row.durMs) || 0;
@@ -489,7 +364,9 @@ export function computeAnkiStats(
         todayDetail.matureCount += cnt;
         if (correct) todayDetail.matureCorrect += cnt;
       }
-      if (isReview) todayDetail.reviewCount += cnt;
+      if (row.missingTime) todayDetail.missingTime = true;
+      if (filtered) todayDetail.filteredCount += cnt;
+      else if (isReview) todayDetail.reviewCount += cnt;
       else if (isRelearn) todayDetail.relearnCount += cnt;
       else todayDetail.learnCount += cnt;
     }
@@ -498,23 +375,12 @@ export function computeAnkiStats(
     const dayKey = String(dayOffset);
     const countBucket = reviewCounts[dayKey] || (reviewCounts[dayKey] = emptyReviewDay());
     const timeBucket = reviewTimes[dayKey] || (reviewTimes[dayKey] = emptyReviewDay());
-    if (isReview) {
-      if (isMature) {
-        countBucket.mature += cnt;
-        timeBucket.mature += takenMs;
-      } else {
-        countBucket.young += cnt;
-        timeBucket.young += takenMs;
-      }
-    } else if (isRelearn) {
-      countBucket.relearn += cnt;
-      timeBucket.relearn += takenMs;
-    } else {
-      countBucket.learn += cnt;
-      timeBucket.learn += takenMs;
-    }
+    const key = filtered ? 'filtered' : isReview ? (isMature ? 'mature' : 'young') : isRelearn ? 'relearn' : 'learn';
+    countBucket[key] += cnt;
+    timeBucket[key] += takenMs;
+    if (row.missingTime) timeBucket.missingTime = true;
 
-    if (isReview || ivlBand >= 1) {
+    if (isReview || filtered || ivlBand >= 1) {
       const recordRetention = (bucket: TrueRetentionBucket) => {
         if (isMature) {
           if (correct) bucket.maturePassed += cnt;
@@ -544,12 +410,10 @@ export function computeAnkiStats(
 
     const btnIdx = rating - 1;
     const recordBtn = (group: ButtonGroupCounts) => {
-      if (isReview) {
-        if (isMature) group.mature[btnIdx] += cnt;
-        else group.young[btnIdx] += cnt;
-      } else {
-        group.learning[btnIdx] += cnt;
-      }
+      const band = filtered ? 'filtered' : isReview ? (isMature ? 'mature' : 'young') : 'learning';
+      group[band][btnIdx] += cnt;
+      const ms = group.durationMs[band];
+      group.durationMs[band] = row.missingTime || ms === null ? null : ms + takenMs;
     };
     recordBtn(answerButtons.allTime);
     if (at >= yearStart) recordBtn(answerButtons.oneYear);
@@ -576,16 +440,33 @@ export function computeAnkiStats(
     span,
     todayDetail,
     futureDue: { days: futureDays, haveBacklog, dailyLoad: Math.round(dailyLoad) },
+    studyToday: studyDayDateKey(now, hour),
     calendar,
     reviews: { count: reviewCounts, time: reviewTimes },
     cardCounts: { excludingInactive, includingInactive },
-    intervals: { bins: intervalBins, median: intervalValues.median(), total: intervalValues.total },
-    stability: { bins: stabilityBins, median: stabilityValues.median(), total: stabilityValues.total },
-    difficulty: { bins: difficultyBins, median: difficultyValues.median(), total: difficultyValues.total },
+    intervals: {
+      bins: intervalBins,
+      median: intervalValues.median(),
+      sampled: intervalValues.sampled,
+      total: intervalValues.total,
+    },
+    stability: {
+      bins: stabilityBins,
+      median: stabilityValues.median(),
+      sampled: stabilityValues.sampled,
+      total: stabilityValues.total,
+    },
+    difficulty: {
+      bins: difficultyBins,
+      median: difficultyValues.median(),
+      sampled: difficultyValues.sampled,
+      total: difficultyValues.total,
+    },
     retrievability: {
+      unavailable,
       bins: retrievabilityBins,
-      average: retrievabilityCount ? (retrievabilitySum * 100) / retrievabilityCount : 0,
-      estimatedKnown: Math.round(retrievabilitySum),
+      average: retrievabilityCount ? (retrievabilitySum * 100) / retrievabilityCount : null,
+      estimatedKnown: retrievabilityCount ? Math.round(retrievabilitySum) : null,
       total: retrievabilityCount,
     },
     trueRetention,

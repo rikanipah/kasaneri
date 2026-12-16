@@ -1,8 +1,9 @@
 /** 装配桌面窗口、资料库、同步、备份及受限 IPC 接口。 */
-import { app, dialog, ipcMain, protocol } from 'electron';
+
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { getLocale, t } from '../core/i18n';
+import { app, dialog, ipcMain, protocol } from 'electron';
+import { getLocale, parseLocale, setLocale, t } from '../core/i18n';
 import { assetHandler } from './assets';
 import { createIpcHost } from './ipc-host';
 import { createLibraryHost } from './library-host';
@@ -34,6 +35,7 @@ const stateDir = join(dirname(baseDataDir), 'state');
 const startupFile = join(stateDir, 'startup.json');
 
 const uiState = new LocalUiState(stateDir);
+setLocale(parseLocale(uiState.get('language')) ?? getLocale());
 app.commandLine.appendSwitch('lang', getLocale());
 const writeLog = installApplicationLogging(stateDir);
 app.setPath('userData', join(stateDir, 'window-profile'));
@@ -59,7 +61,7 @@ const ipc = createIpcHost({
 
 windows.registerIpc(ipcMain);
 ipc.registerIpc(ipcMain);
-libraries.registerIpc(ipcMain, windows, ipc.call);
+libraries.registerIpc(ipcMain, windows, ipc);
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {

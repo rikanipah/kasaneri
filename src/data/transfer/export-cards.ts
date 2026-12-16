@@ -1,24 +1,33 @@
 /** 按选中卡片/文件夹导出为独立资料库目录，并在移除导出成功后从源库清理。 */
-import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { SQLOutputValue } from 'node:sqlite';
 import { t } from '../../core/i18n';
-import { DEFAULT_REVIEW_DECK_ID } from '../../core/model';
+import { DEFAULT_REVIEW_DECK_ID, DEFAULT_SYSTEM_FOLDER_ID } from '../../core/model';
+import { upgradeV48 } from '../migrations';
+import { copySelectedParameters } from './import-parameters';
 import { Repository } from '../database';
-import { ftsIndexDelete, ftsIndexSync } from '../fts-sync';
+import { ftsIndexSync } from '../fts-sync';
+import { parentFirstFolders } from './folder-order';
+import { selectedSystemFolders, transferRelations } from './relation-transfer';
+import { embeddedAssets, transferExternal } from './anki-transfer';
+import { transferHistory, transferReadingState } from './history-transfer';
 
-type Row = Record<string, unknown>;
-type SqlVal = string | number | null;
+type Row = Record<string, SQLOutputValue>;
 
-export interface ExportCardsStageReport {
-  cards: number;
-  folders: number;
-  assets: number;
-  reviews: number;
+export interface ExportSelectionScope {
   exportedCardIds: string[];
   removableFolderIds: string[];
 }
 
-function hasTable(repo: Repository, table: string): boolean {
+export interface ExportCardsStageReport extends ExportSelectionScope {
+  cards: number;
+  folders: number;
+  assets: number;
+  reviews: number;
+}
+
+export function hasTable(repo: Repository, table: string): boolean {
   return Boolean(repo.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1").get(table));
 }
 
@@ -30,7 +39,86 @@ function numOrNull(v: unknown): number | null {
   return typeof v === 'number' ? v : null;
 }
 
-function collectAssetHashesFromNode(row: Row, out: Set<string>): void {
+/** 只读取此次选卡实际引用的默认体系目录，未自定义时沿用原行为。 */
+export function selectedDefaultLabel(source: Repository, selected: string): string | undefined {
+  const row = source
+    .query('SELECT title FROM (' + selectedSystemFolders + ') WHERE id=?')
+    .get(selected, DEFAULT_SYSTEM_FOLDER_ID);
+  if (!row || row.title === '默认文件夹') return;
+  if (typeof row.title !== 'string' || !row.title.trim()) throw Error(t('资料库完整性校验失败。'));
+  return row.title;
+}
+
+/** 仅为本次独占新建的独立导出包初始化默认标签，决不在已有目录或接收库中写入。 */
+function initializeNewPackage(directory: string, label: string): Repository {
+  const fail = (): never => {
+    throw Error(t('资料库完整性校验失败。'));
+  };
+  mkdirSync(dirname(directory), { recursive: true });
+  // 叶目录必须由本次创建；即使已有目录为空也不得复用。
+  mkdirSync(directory, { mode: 0o700 });
+  const original = lstatSync(directory, { bigint: true });
+  const files: Array<{ file: string; fd: number }> = [];
+  const check = (empty: boolean) => {
+    const current = lstatSync(directory, { bigint: true });
+    if (
+      !current.isDirectory() ||
+      current.ino !== original.ino ||
+      current.dev !== original.dev ||
+      current.birthtimeNs !== original.birthtimeNs ||
+      (empty && readdirSync(directory).length !== files.length)
+    )
+      fail();
+    for (const { file, fd } of files) {
+      const opened = fstatSync(fd, { bigint: true }),
+        here = lstatSync(file, { bigint: true });
+      if (
+        !opened.isFile() ||
+        !here.isFile() ||
+        here.nlink !== 1n ||
+        here.ino !== opened.ino ||
+        here.dev !== opened.dev ||
+        here.birthtimeNs !== opened.birthtimeNs ||
+        (empty && opened.size !== 0n)
+      )
+        fail();
+    }
+  };
+  try {
+    check(true);
+    for (const name of ['library.sqlite', 'history.sqlite', 'fts.sqlite']) {
+      const file = join(directory, name);
+      files.push({ file, fd: openSync(file, 'wx+', 0o600) });
+    }
+    check(true);
+    const fresh = new Repository(directory);
+    try {
+      fresh.transaction(() => {
+        check(false);
+        // 仅认刚创建的空库及迁移自带的占位行，不改用户已命名的记录。
+        const initialized = fresh
+          .query(`UPDATE system_folders SET title=?
+          WHERE id=? AND title='默认文件夹' AND parent_id IS NULL AND position=-999999
+          AND created_at=updated_at AND deleted_at IS NULL
+          AND NOT EXISTS(SELECT 1 FROM system_folders WHERE id<>?)
+          AND NOT EXISTS(SELECT 1 FROM system_cards)
+          AND NOT EXISTS(SELECT 1 FROM nodes WHERE id<>'folder:unfiled')
+          AND NOT EXISTS(SELECT 1 FROM memory_events)`)
+          .run(label, DEFAULT_SYSTEM_FOLDER_ID, DEFAULT_SYSTEM_FOLDER_ID);
+        if (initialized.changes !== 1) fail();
+        check(false);
+      });
+      return fresh;
+    } catch (error) {
+      fresh.close();
+      throw error;
+    }
+  } finally {
+    for (const file of files) closeSync(file.fd);
+  }
+}
+
+export function collectAssetHashesFromNode(row: Row, out: Set<string>): void {
   for (const field of [row.content, row.answer, row.content_objects, row.answer_objects]) {
     if (typeof field !== 'string' || !field) continue;
     for (const m of field.matchAll(/asset:([a-f0-9]{64})/g)) {
@@ -39,115 +127,102 @@ function collectAssetHashesFromNode(row: Row, out: Set<string>): void {
   }
 }
 
-/**
- * 将源库中选中的卡片/文件夹（含完整数据与目录层级）写入目标资料库目录 `targetLibraryDir`。
- * 目标目录本身是完整的 schema 46 资料库，可直接打包为 `.kasaneri` 或合并到其他资料库。
- */
+function readSelection(repository: Repository, selectedIds: string[]) {
+  const uniqueSelected = [...new Set(selectedIds.filter(id => typeof id === 'string' && id.trim()))];
+  if (uniqueSelected.length === 0) throw Error(t('请先选择要导出的卡片。'));
+
+  // 只递归节点身份；重叠根由 UNION 去重。补齐的祖先目录不参与子树展开或源库移除。
+  const members = repository.query(`WITH RECURSIVE
+    roots(id,kind,parent_id,folder_id) AS (
+      SELECT n.id,n.kind,n.parent_id,n.folder_id FROM json_each(?) r
+      CROSS JOIN nodes n ON n.id=r.value WHERE n.deleted_at IS NULL
+    ),
+    branch(id,kind,parent_id) AS (
+      SELECT id,kind,parent_id FROM roots
+      UNION
+      SELECT n.id,n.kind,n.parent_id FROM branch b JOIN nodes n ON n.parent_id=b.id WHERE n.deleted_at IS NULL
+    ),
+    ancestors(id,parent_id) AS (
+      SELECT p.id,p.parent_id FROM roots r JOIN nodes p
+        ON p.id=CASE WHEN r.kind='folder' THEN r.parent_id ELSE r.folder_id END
+        WHERE p.kind='folder' AND p.deleted_at IS NULL
+      UNION
+      SELECT p.id,p.parent_id FROM ancestors a JOIN nodes p ON p.id=a.parent_id
+        WHERE p.kind='folder' AND p.deleted_at IS NULL
+    )
+    SELECT id,kind,parent_id,1 AS member FROM branch
+    UNION ALL SELECT id,'folder',parent_id,0 FROM ancestors`);
+  const folderParents = new Map<string, string | null>();
+  const exportedCardIds: string[] = [];
+  const removableFolderIds: string[] = [];
+  for (const row of members.iterate(JSON.stringify(uniqueSelected))) {
+    const id = String(row.id);
+    if (row.kind === 'folder') folderParents.set(id, row.parent_id ? String(row.parent_id) : null);
+    if (!row.member) continue;
+    if (row.kind !== 'folder') exportedCardIds.push(id);
+    else if (id !== 'folder:unfiled') removableFolderIds.push(id);
+  }
+  if (!exportedCardIds.length && !removableFolderIds.length) throw Error(t('请先选择要导出的卡片。'));
+  return { folderParents, exportedCardIds, removableFolderIds };
+}
+
+/** 与实际副本共用同一展开规则，只读将被导出移除的节点，补齐的祖先不计。 */
+export function previewExportRemoval(repository: Repository, selectedIds: string[]): ExportSelectionScope {
+  const { exportedCardIds, removableFolderIds } = readSelection(repository, selectedIds);
+  return { exportedCardIds, removableFolderIds };
+}
+
+export function sameExportScope(expected: unknown, actual: ExportSelectionScope): boolean {
+  if (!expected || typeof expected !== 'object') return false;
+  const value = expected as Partial<ExportSelectionScope>;
+  const same = (ids: unknown, observed: string[]) => {
+    if (!Array.isArray(ids) || ids.length !== observed.length) return false;
+    const set = new Set<unknown>(ids);
+    return set.size === observed.length && observed.every(id => set.has(id));
+  };
+  return (
+    same(value.exportedCardIds, actual.exportedCardIds) && same(value.removableFolderIds, actual.removableFolderIds)
+  );
+}
+
+/** 将所选卡片/文件夹和目录层级写入独立资料库，保持原包格式。 */
 export function exportSelectedCardsToDirectory(
   repository: Repository,
   selectedIds: string[],
   targetLibraryDir: string,
+  expectedScope?: unknown,
 ): ExportCardsStageReport {
-  const uniqueSelected = [...new Set(selectedIds.filter(id => typeof id === 'string' && id.trim()))];
-  if (uniqueSelected.length === 0) throw Error(t('请先选择要导出的卡片。'));
+  const { folderParents, exportedCardIds, removableFolderIds } = readSelection(repository, selectedIds);
+  if (expectedScope !== undefined && !sameExportScope(expectedScope, { exportedCardIds, removableFolderIds }))
+    throw Error(t('移除导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
 
-  const nodeMap = new Map<string, Row>();
-  const getNodeStmt = repository.query(
-    `SELECT id, parent_id, source_id, kind, title, content, answer, content_objects, answer_objects,
-            anchor, position, metadata, created_at, updated_at, folder_id, priority, study_ready, push_ready
-     FROM nodes WHERE id=? AND deleted_at IS NULL`,
-  );
-  const getChildrenStmt = repository.query(
-    `SELECT id, parent_id, source_id, kind, title, content, answer, content_objects, answer_objects,
-            anchor, position, metadata, created_at, updated_at, folder_id, priority, study_ready, push_ready
-     FROM nodes WHERE parent_id=? AND deleted_at IS NULL ORDER BY position, id`,
-  );
+  // 目录父级由插入触发器立即检查；卡片的外键在目标事务提交时才检查。
+  const exportedIdSet = new Set(parentFirstFolders(folderParents, parent => parent));
+  for (const id of exportedCardIds) exportedIdSet.add(id);
 
-  const removableFolderIds = new Set<string>();
-  const queue: string[] = [];
-
-  for (const id of uniqueSelected) {
-    const row = getNodeStmt.get(id) as Row | undefined;
-    if (!row) continue;
-    nodeMap.set(id, row);
-    if (row.kind === 'folder') {
-      if (id !== 'folder:unfiled') removableFolderIds.add(id);
-      queue.push(id);
-    }
-  }
-
-  // 递归展开所有被显式选中的文件夹
-  while (queue.length > 0) {
-    const parentId = queue.shift()!;
-    const children = getChildrenStmt.all(parentId) as Row[];
-    for (const child of children) {
-      const cid = String(child.id);
-      if (!nodeMap.has(cid)) nodeMap.set(cid, child);
-      if (child.kind === 'folder') {
-        if (cid !== 'folder:unfiled') removableFolderIds.add(cid);
-        queue.push(cid);
-      }
-    }
-  }
-
-  const exportedCardIds = [...nodeMap.values()].filter(n => n.kind !== 'folder').map(n => String(n.id));
-
-  if (exportedCardIds.length === 0 && removableFolderIds.size === 0) {
-    throw Error(t('请先选择要导出的卡片。'));
-  }
-
-  // 补齐所有导出节点的祖先文件夹，保持原目录层级结构
-  const ancestorQueue = [...nodeMap.values()];
-  while (ancestorQueue.length > 0) {
-    const cur = ancestorQueue.shift()!;
-    const pid = cur.parent_id ? String(cur.parent_id) : null;
-    const fid = cur.folder_id ? String(cur.folder_id) : null;
-    for (const refId of [pid, fid]) {
-      if (!refId || nodeMap.has(refId)) continue;
-      const refRow = getNodeStmt.get(refId) as Row | undefined;
-      if (refRow && refRow.kind === 'folder') {
-        nodeMap.set(refId, refRow);
-        ancestorQueue.push(refRow);
-      }
-    }
-  }
-
-  // 按深度排序（先祖先文件夹，后子节点），确保插入顺序满足父子关系
-  const depthCache = new Map<string, number>();
-  const getDepth = (id: string, visiting = new Set<string>()): number => {
-    const cached = depthCache.get(id);
-    if (cached !== undefined) return cached;
-    if (visiting.has(id)) return 0;
-    visiting.add(id);
-    const row = nodeMap.get(id);
-    const pid = row?.parent_id ? String(row.parent_id) : null;
-    const d = pid && nodeMap.has(pid) ? getDepth(pid, visiting) + 1 : 0;
-    depthCache.set(id, d);
-    return d;
-  };
-
-  const orderedNodes = [...nodeMap.values()].sort((a, b) => {
-    const af = a.kind === 'folder' ? 0 : 1;
-    const bf = b.kind === 'folder' ? 0 : 1;
-    if (af !== bf) return af - bf;
-    const da = getDepth(String(a.id));
-    const db = getDepth(String(b.id));
-    if (da !== db) return da - db;
-    return Number(a.position || 0) - Number(b.position || 0);
-  });
-
-  const exportedIdSet = new Set(nodeMap.keys());
+  // 按 ID 流式读取正文，避免全量保留卡片正文。
+  const nodeRows = repository.query(`SELECT n.id,n.parent_id,n.source_id,n.kind,n.title,n.content,n.answer,
+      n.content_objects,n.answer_objects,n.anchor,n.position,n.metadata,n.created_at,n.updated_at,
+      n.folder_id,n.priority,n.study_ready,n.push_ready
+    FROM json_each(?) picked CROSS JOIN nodes n ON n.id=picked.value WHERE n.deleted_at IS NULL`);
   const exportedIdJson = JSON.stringify([...exportedIdSet]);
   const inExported = 'SELECT value FROM json_each(?)';
 
-  mkdirSync(targetLibraryDir, { recursive: true });
-  const targetRepo = new Repository(targetLibraryDir);
+  const label = selectedDefaultLabel(repository, exportedIdJson);
+  const fresh = !existsSync(join(targetLibraryDir, 'library.sqlite'));
+  let targetRepo = label ? initializeNewPackage(targetLibraryDir, label) : new Repository(targetLibraryDir);
 
   let copiedAssets = 0;
   let copiedReviews = 0;
   let copiedFolders = 0;
 
   try {
+    // 空包先切换到来源的新版布局，防止再次打开时把已复制的待办当作旧版重置。
+    if (fresh && repository.ascendingTodoPriority && !targetRepo.ascendingTodoPriority) {
+      upgradeV48(targetRepo, Date.now());
+      targetRepo.close();
+      targetRepo = new Repository(targetLibraryDir);
+    }
     targetRepo.transaction(() => {
       const insNode = targetRepo.query(
         `INSERT OR REPLACE INTO nodes(
@@ -156,7 +231,20 @@ export function exportSelectedCardsToDirectory(
          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       );
 
-      for (const n of orderedNodes) {
+      const assetHashes = new Set<string>();
+      const addEmbedded = embeddedAssets(targetRepo, assetHashes);
+      let hasDefault = false;
+      let copiedNodes = 0;
+      for (const n of nodeRows.iterate(exportedIdJson)) {
+        copiedNodes++;
+        const needsDefault =
+          n.id === 'folder:unfiled' ||
+          (n.kind !== 'folder' && (!n.folder_id || !exportedIdSet.has(String(n.folder_id))));
+        if (needsDefault && !hasDefault) {
+          targetRepo.ensureDefaultFolder();
+          hasDefault = true;
+        }
+        collectAssetHashesFromNode(n, assetHashes);
         const id = String(n.id);
         if (id === 'folder:unfiled') continue;
         const isFolder = n.kind === 'folder';
@@ -188,6 +276,7 @@ export function exportSelectedCardsToDirectory(
           Number(n.study_ready ?? 1),
           Number(n.push_ready ?? 1),
         );
+        addEmbedded(id, n);
         if (isFolder) {
           copiedFolders += 1;
         } else {
@@ -195,9 +284,9 @@ export function exportSelectedCardsToDirectory(
         }
       }
 
+      if (copiedNodes !== exportedIdSet.size) throw Error(t('来源卡片已删除。'));
+
       // 1. 附件元数据、node_assets 与物理文件
-      const assetHashes = new Set<string>();
-      for (const n of orderedNodes) collectAssetHashesFromNode(n, assetHashes);
 
       const nodeAssetRows = hasTable(repository, 'node_assets')
         ? (repository
@@ -249,31 +338,8 @@ export function exportSelectedCardsToDirectory(
         for (const r of tagRows) insTag.run(String(r.node_id), String(r.tag));
       }
 
-      // 3. 卡片关系（两端均在导出集合内）
-      if (hasTable(repository, 'card_relations')) {
-        const insRel = targetRepo.query(
-          `INSERT OR IGNORE INTO card_relations(parent_id, child_id, kind, source_id, anchor, related_role)
-           VALUES(?,?,?,?,?,?)`,
-        );
-        const relRows = repository
-          .query(
-            `SELECT parent_id, child_id, kind, source_id, anchor, related_role
-             FROM card_relations
-             WHERE parent_id IN (${inExported}) AND child_id IN (${inExported})`,
-          )
-          .all(exportedIdJson, exportedIdJson) as Row[];
-        for (const r of relRows) {
-          const s = r.source_id && exportedIdSet.has(String(r.source_id)) ? String(r.source_id) : null;
-          insRel.run(
-            String(r.parent_id),
-            String(r.child_id),
-            String(r.kind),
-            s,
-            strOrNull(r.anchor),
-            strOrNull(r.related_role),
-          );
-        }
-      }
+      const selection = { selected: exportedIdSet, selectedIds: exportedIdJson };
+      transferRelations(targetRepo, repository.db, selection);
 
       // 4. 复习牌组与复习状态
       const reviewRows = hasTable(repository, 'review_cards')
@@ -287,6 +353,7 @@ export function exportSelectedCardsToDirectory(
             .all(exportedIdJson) as Row[])
         : [];
 
+      const parameterDecks = new Set<string>();
       if (reviewRows.length > 0 && hasTable(repository, 'review_decks')) {
         const deckMap = new Map<string, Row>();
         const getDeckStmt = repository.query(
@@ -306,6 +373,12 @@ export function exportSelectedCardsToDirectory(
           const pid = d.parent_id ? String(d.parent_id) : null;
           if (pid && pid !== DEFAULT_REVIEW_DECK_ID && !deckMap.has(pid)) deckQueue.push(pid);
         }
+        for (const id of deckMap.keys()) parameterDecks.add(id);
+        if (
+          reviewRows.some(r => r.review_deck_id === DEFAULT_REVIEW_DECK_ID) ||
+          [...deckMap.values()].some(d => d.parent_id === DEFAULT_REVIEW_DECK_ID)
+        )
+          parameterDecks.add(DEFAULT_REVIEW_DECK_ID);
         const deckDepth = (id: string, seen = new Set<string>()): number => {
           if (seen.has(id)) return 0;
           seen.add(id);
@@ -372,90 +445,10 @@ export function exportSelectedCardsToDirectory(
         }
       }
 
-      // 5. 待办阅读状态
-      if (hasTable(repository, 'reading_state')) {
-        const readRows = repository
-          .query(
-            `SELECT node_id, due_at, interval_ms, reps, enabled, revision, reading_position, postponed_at,
-                    buried_until, folder_id, eligible
-             FROM reading_state WHERE node_id IN (${inExported})`,
-          )
-          .all(exportedIdJson) as Row[];
-        const insRead = targetRepo.query(
-          `INSERT OR REPLACE INTO reading_state(
-             node_id, due_at, interval_ms, reps, enabled, revision, reading_position, postponed_at,
-             buried_until, folder_id, eligible
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-        );
-        for (const r of readRows) {
-          const fid = r.folder_id && exportedIdSet.has(String(r.folder_id)) ? String(r.folder_id) : 'folder:unfiled';
-          insRead.run(
-            String(r.node_id),
-            Number(r.due_at || Date.now()),
-            Number(r.interval_ms || 86400000),
-            Number(r.reps ?? 0),
-            Number(r.enabled ?? 1),
-            Number(r.revision ?? 1),
-            Number(r.reading_position ?? 0),
-            Number(r.postponed_at ?? 0),
-            Number(r.buried_until ?? 0),
-            fid,
-            Number(r.eligible ?? 1),
-          );
-        }
-      }
-
-      // 6. 外部映射记录
-      if (hasTable(repository, 'external_links')) {
-        const linkRows = repository
-          .query(`SELECT node_id, system, external_id, details FROM external_links WHERE node_id IN (${inExported})`)
-          .all(exportedIdJson) as Row[];
-        const insLink = targetRepo.query(
-          'INSERT OR IGNORE INTO external_links(node_id, system, external_id, details) VALUES(?,?,?,?)',
-        );
-        for (const r of linkRows) {
-          insLink.run(
-            String(r.node_id),
-            String(r.system || ''),
-            String(r.external_id || ''),
-            typeof r.details === 'string' ? r.details : '{}',
-          );
-        }
-      }
-
-      // 7. 复习历史日志（hist.review_log）
-      const logRows = repository
-        .query(
-          `SELECT event_id, node_id, reviewed_at, rating, algorithm_version, before_state, after_state, details,
-                  undone_at, before_stage, last_interval, duration_ms
-           FROM hist.review_log WHERE node_id IN (${inExported})`,
-        )
-        .all(exportedIdJson) as Row[];
-      if (logRows.length > 0) {
-        const insLog = targetRepo.query(
-          `INSERT OR IGNORE INTO hist.review_log(
-             event_id, node_id, reviewed_at, rating, algorithm_version, before_state, after_state, details,
-             undone_at, before_stage, last_interval, duration_ms
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-        );
-        for (const l of logRows) {
-          const res = insLog.run(
-            String(l.event_id),
-            String(l.node_id),
-            Number(l.reviewed_at || Date.now()),
-            Number(l.rating || 3),
-            String(l.algorithm_version || 'ts-fsrs/6.0.0:FSRS-6'),
-            String(l.before_state || '{}'),
-            String(l.after_state || '{}'),
-            String(l.details || '{}'),
-            numOrNull(l.undone_at),
-            numOrNull(l.before_stage),
-            numOrNull(l.last_interval),
-            numOrNull(l.duration_ms),
-          );
-          if (Number(res.changes) > 0) copiedReviews += 1;
-        }
-      }
+      if (fresh) copySelectedParameters(repository, targetRepo, parameterDecks);
+      transferReadingState(targetRepo, repository.db, selection);
+      transferExternal(targetRepo, repository.db, repository.db, selection, new Map());
+      copiedReviews = transferHistory(targetRepo, repository.db, selection);
     });
   } finally {
     targetRepo.close();
@@ -467,159 +460,6 @@ export function exportSelectedCardsToDirectory(
     assets: copiedAssets,
     reviews: copiedReviews,
     exportedCardIds,
-    removableFolderIds: [...removableFolderIds],
+    removableFolderIds,
   };
-}
-
-/**
- * 仅在「移除导出」已成功写入目标文件或合并到目标资料库后调用：
- * 将已导出的卡片及显式选中的文件夹从源资料库彻底移除，并清理孤立附件。
- */
-export function removeExportedNodes(
-  repository: Repository,
-  exportedCardIds: string[],
-  removableFolderIds: string[],
-): { removed: number } {
-  const removeSet = new Set<string>([
-    ...exportedCardIds.filter(id => id && id !== 'folder:unfiled'),
-    ...removableFolderIds.filter(id => id && id !== 'folder:unfiled'),
-  ]);
-  if (removeSet.size === 0) return { removed: 0 };
-
-  repository.transaction(() => {
-    const idList = [...removeSet];
-    const idsJson = JSON.stringify(idList);
-    const inRemoved = 'SELECT value FROM json_each(?)';
-
-    // 若存在未被选中的子节点挂在即将移除的节点下，先将其提升到最近的存活祖先或默认文件夹
-    const orphanedChildren = repository
-      .query(
-        `SELECT id, kind, parent_id FROM nodes
-         WHERE deleted_at IS NULL AND parent_id IN (${inRemoved}) AND id NOT IN (${inRemoved})`,
-      )
-      .all(idsJson, idsJson) as Array<{ id: string; kind: string; parent_id: string | null }>;
-
-    if (orphanedChildren.length > 0) {
-      const parentLookup = repository.query('SELECT id, kind, parent_id, folder_id FROM nodes WHERE id=?');
-      const findSurvivingParent = (
-        startParent: string | null,
-        childKind: string,
-      ): { parentId: string | null; folderId: string | null } => {
-        let cur = startParent;
-        const visited = new Set<string>();
-        while (cur && removeSet.has(cur) && !visited.has(cur)) {
-          visited.add(cur);
-          const row = parentLookup.get(cur) as { parent_id?: string | null } | undefined;
-          cur = row?.parent_id ? String(row.parent_id) : null;
-        }
-        if (childKind === 'folder') return { parentId: cur, folderId: null };
-        if (!cur) {
-          const def = repository.ensureDefaultFolder();
-          return { parentId: def, folderId: def };
-        }
-        const p = parentLookup.get(cur) as { kind?: string; folder_id?: string | null } | undefined;
-        const fid = p?.kind === 'folder' ? cur : p?.folder_id ? String(p.folder_id) : repository.ensureDefaultFolder();
-        return { parentId: cur, folderId: fid };
-      };
-
-      const updParent = repository.query('UPDATE nodes SET parent_id=?, folder_id=? WHERE id=?');
-      for (const ch of orphanedChildren) {
-        const dest = findSurvivingParent(ch.parent_id, ch.kind);
-        updParent.run(dest.parentId, dest.folderId, ch.id);
-      }
-    }
-
-    // 收集被移除节点引用的附件哈希
-    const candidateHashes = new Set<string>();
-    const nodeRows = repository
-      .query(
-        `SELECT id, parent_id, content, answer, content_objects, answer_objects FROM nodes WHERE id IN (${inRemoved})`,
-      )
-      .all(idsJson) as Row[];
-    const parentById = new Map<string, string | null>();
-    for (const r of nodeRows) {
-      parentById.set(String(r.id), r.parent_id ? String(r.parent_id) : null);
-      collectAssetHashesFromNode(r, candidateHashes);
-    }
-    if (hasTable(repository, 'node_assets')) {
-      const naRows = repository
-        .query(`SELECT asset_id FROM node_assets WHERE node_id IN (${inRemoved})`)
-        .all(idsJson) as Array<{ asset_id: string }>;
-      for (const r of naRows) candidateHashes.add(String(r.asset_id));
-    }
-
-    // 删除附属表记录
-    for (const table of [
-      'review_log',
-      'review_log_node_rollup',
-      'reading_log',
-      'study_operations',
-      'review_cards',
-      'reading_state',
-      'anki_review_log',
-      'creation_undo',
-      'node_tags',
-      'node_assets',
-      'external_links',
-      'trash',
-    ]) {
-      if (table === 'review_log' || hasTable(repository, table)) {
-        repository.query(`DELETE FROM ${table} WHERE node_id IN (${inRemoved})`).run(idsJson);
-      }
-    }
-    if (hasTable(repository, 'card_relations')) {
-      repository
-        .query(`DELETE FROM card_relations WHERE parent_id IN (${inRemoved}) OR child_id IN (${inRemoved})`)
-        .run(idsJson, idsJson);
-    }
-    if (hasTable(repository, 'deck_settings')) {
-      repository.query(`DELETE FROM deck_settings WHERE folder_id IN (${inRemoved})`).run(idsJson);
-    }
-    repository.query(`UPDATE nodes SET source_id=NULL WHERE source_id IN (${inRemoved})`).run(idsJson);
-
-    // 按深度从深到浅删除节点（子节点先于父节点）
-    const depthOf = (id: string, seen = new Set<string>()): number => {
-      if (seen.has(id)) return 0;
-      seen.add(id);
-      const pid = parentById.get(id) ?? null;
-      return pid && removeSet.has(pid) ? depthOf(pid, seen) + 1 : 0;
-    };
-    const deleteOrder = [...idList].sort((a, b) => depthOf(b) - depthOf(a));
-    const delNode = repository.query('DELETE FROM nodes WHERE id=?');
-    for (const id of deleteOrder) {
-      ftsIndexDelete(repository, id);
-      delNode.run(id);
-    }
-
-    // 清理不再被任何剩余节点引用的孤立附件
-    if (candidateHashes.size > 0 && hasTable(repository, 'assets')) {
-      const assetsDir = join(repository.dataDir, 'assets');
-      for (const hash of candidateHashes) {
-        const usedByNode = repository
-          .query(
-            'SELECT 1 FROM nodes WHERE content LIKE ? OR answer LIKE ? OR content_objects LIKE ? OR answer_objects LIKE ? LIMIT 1',
-          )
-          .get(...(Array(4).fill('%' + hash + '%') as SqlVal[]));
-        if (usedByNode) continue;
-        const usedByJoin = hasTable(repository, 'node_assets')
-          ? repository.query('SELECT 1 FROM node_assets WHERE asset_id=? LIMIT 1').get(hash)
-          : null;
-        if (usedByJoin) continue;
-        const row = repository.query('SELECT relative_path AS path FROM assets WHERE id=?').get(hash) as
-          | { path?: string }
-          | undefined;
-        if (row?.path) {
-          try {
-            const file = join(assetsDir, row.path);
-            if (existsSync(file)) rmSync(file, { force: true });
-          } catch {
-            // 物理附件可能已不存在
-          }
-        }
-        repository.query('DELETE FROM assets WHERE id=?').run(hash);
-      }
-    }
-  });
-
-  return { removed: exportedCardIds.length };
 }

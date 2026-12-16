@@ -1,4 +1,6 @@
 export { Repository } from '../src/data/database';
+export { migrateRelationsV48, migrateNodePriorityV48, migrateTodoAlgorithmV48 } from '../src/data/migrations';
+export { queryGraphData } from '../src/data/graph';
 export {
   createZoneTreeAdapter,
   buildContainerTargets,
@@ -42,6 +44,8 @@ export { importAnkiExport, importAnkiSource, importMarkdownToSystem } from '../s
 export {
   computeMinimumRecommendedRetention,
   listOptimizationDecks,
+  optimizationGlobalSummary,
+  optimizationFingerprint,
   optimizeParameters,
   retentionReport,
 } from '../src/study/analytics';
@@ -50,6 +54,10 @@ export {
   collectSyncIds,
   createEventIndexReader,
   collectSyncOps,
+  isValidIncomingSyncOp,
+  parseLeechEffect,
+  previousOperationAt,
+  reduceIncomingSyncOp,
   replayPendingSyncOps,
 } from '../src/sync/op-reducers';
 export { collectMemoryGarbage, recordMemoryEvent } from '../src/sync/op-reducers';
@@ -62,6 +70,7 @@ export {
   syncDecisionDispute,
 } from '../src/sync/conflicts';
 export {
+  canonicalShortcut,
   normalizeSettings,
   normalizeShortcuts,
   shortcutFromEvent,
@@ -69,13 +78,18 @@ export {
   DEFAULT_SETTINGS,
   COMMANDS,
 } from '../src/core/settings';
+export { createBackupService } from '../src/app/backup';
 export { snapshotsToPrune, SNAPSHOT_PREFIX } from '../src/core/snapshot-retention';
 export { readSnapshotSchemaVersion } from '../src/app/snapshot-schema';
 export { writeSnapshot, validateSnapshot, restoreSnapshot } from '../src/app/snapshot';
+export { createSharingHost } from '../src/app/library-host/sharing';
 export { DatabaseClient } from '../src/app/database-client';
 export { LocalUiState } from '../src/app/local-state';
 export {
   DEFAULT_LIBRARY_ID,
+  checkedLibraryPaths,
+  initializeNamedDefault,
+  previewLibraryMigration,
   createLibraryEntry,
   isLibrarySyncEnabled,
   readLibraryRegistry,
@@ -98,6 +112,8 @@ export {
 } from '../src/sync/content-sync';
 export { ContentAssets, localContentAsset } from '../src/sync/content-sync';
 export { ContentJournal } from '../src/sync/content-sync';
+export { exchangeReadingPoints, withReadingPointSave } from '../src/sync/content-sync';
+export { READING_POINT_HANDLERS } from '../src/worker/handlers/reading-points';
 export { createSyncHttpServer } from '../src/sync/auth-transport';
 export {
   createChangePush,
@@ -128,6 +144,7 @@ export {
 export { parseSearch } from '../src/catalog/search-syntax';
 export { parseCardSearch, prefixClauses } from '../src/core/search-filter';
 export { syncIndicatorState } from '../src/ui/preferences';
+export { createUndoStack } from '../src/ui/primitives/undo-stack';
 export {
   renderer as markdownRenderer,
   renderFormula,
@@ -139,7 +156,30 @@ export {
   IntervalSet,
   getPlacedMaxSpan,
   buildMathHighlight,
+  attachmentField,
+  setAttachmentObjects,
+  copyEditorObjects,
+  insertDocumentIntoEditor,
+  pasteEditorObjects,
+  clipboardAttachmentType,
+  addReadingPoint,
+  clearReadingPointFlash,
+  defaultReadingPointName,
+  flashingReadingPointId,
+  isReadingPointVisible,
+  listReadingPoints,
+  locateReadingPoint,
+  readingPointExtension,
+  readingPointField,
+  removeReadingPoint,
+  renameReadingPoint,
+  setReadingPointVisibility,
+  visibleReadingPoints,
 } from '../src/ui/editor';
+export { attachmentCharacter, validAttachmentDocument } from '../src/core/attachment-document';
+export { EditorView } from '@codemirror/view';
+export { EditorState } from '@codemirror/state';
+export { history, invertedEffects, isolateHistory, redo, undo } from '@codemirror/commands';
 export {
   SYNC_SETTING_KEYS,
   isSyncSettingKey,
@@ -152,9 +192,17 @@ export {
 
 export { parseBuildIdentity, hasPeerBuildMismatch } from '../src/core/build-identity';
 export { readWindowFlags } from '../src/ui/workspace';
+export { createCardCreators } from '../src/ui/workspace/card-creation';
+export { newNode, recordCreation } from '../src/ui/workspace/node-actions';
+export {
+  directCreateSourceId,
+  readingSessionCredential,
+  withReadingSession,
+} from '../src/ui/workspace/creation-session';
 
 export { storedScheduleConflicts, rememberScheduleConflict, archiveScheduleConflict } from '../src/sync/conflicts';
 export { createSyncService, backoffDelay, runSyncWithPeer } from '../src/sync/runtime';
+export { notifyLocalChange } from '../src/sync/runtime/round-scheduler';
 export {
   EventIdSet,
   eventBucketDigests,
@@ -170,3 +218,96 @@ export { clampTreeSplit } from '../src/ui/trees';
 export { parseInlineTitleMath } from '../src/ui/trees';
 export { writeDirectoryMove } from '../src/data/directory-moves';
 export { WorkerTaskQueue, isLowPriorityAction, LOW_PRIORITY_ACTIONS } from '../src/worker/worker-queue';
+export {
+  BinaryHeap,
+  assembleReadingPriorityQueue,
+  assembleReviewPriorityQueue,
+  clampPriority,
+  disperseByAncestorPath,
+  inheritPriority,
+  priorityBucketWeight,
+} from '../src/core/priority-queue';
+
+export {
+  HIGHLIGHT_KEYS,
+  SYSTEM_HIGHLIGHT_KEYS,
+  createDefaultHighlightVisibility,
+  normalizeHighlightVisibility,
+  systemZoneHighlights,
+  effectiveHighlightVisibility,
+  zoneHighlightKeys,
+  isHighlightControlVisible,
+  toggleHighlightVisibility,
+  isHighlightToggleActive,
+} from '../src/core/settings';
+export {
+  READING_POINTS_SETTING_PREFIX,
+  MAX_STORED_READING_POINTS,
+  readingPointsSettingKey,
+  normalizeStoredReadingPoints,
+  serializeReadingPoints,
+  readingPointsForSection,
+  normalizeReadingPointSection,
+} from '../src/ui/editor';
+export {
+  DEFAULT_READING_POINT_FLASH_MS,
+  OUTLINE_MODES,
+  OutlineReadingPointController,
+  createOutlineTarget,
+  normalizeOutlineMode,
+  outlineReadingPointItems,
+  outlineFlashScheduler,
+} from '../src/ui/editor';
+export { buildReadingPointDecorations } from '../src/ui/editor';
+export {
+  CARD_VIEW_STATE_PREFIX,
+  MAX_VIEW_POSITION,
+  cardViewStateKey,
+  normalizeCardViewPosition,
+  normalizeCardViewState,
+  resolveOpenViewPosition,
+  createCardViewStateStore,
+} from '../src/ui/workspace';
+export { LoadBalancer, constrainedFuzzBounds, stableRandom } from '../src/study/deck-scheduler';
+export { dayStartMs, offsetStudyDayStart, studyDayInterval } from '../src/core/study-day';
+export {
+  algorithmOverdueDays,
+  isVisibleByActualDue,
+  relativeOverdueRate,
+  resolveReadingReadInterval,
+  resolveThreeLayerInterval,
+  reviewStateInterval,
+  roundAlgorithmDays,
+} from '../src/core/study-interval';
+export {
+  clearConflictKey,
+  clearEventType,
+  decideClearOfflineConflicts,
+  latestClearSnapshots,
+  planClearConflictChoice,
+  planClearChoiceBatch,
+  prepareClearChoiceConfirmation,
+  confirmClearChoiceBatch,
+} from '../src/sync/op-reducers';
+export { summarizeReschedulePreview } from '../src/core/reschedule-preview';
+
+export { openLibraryV48, prepareLibraryV48 } from '../src/app/open-library-v48';
+
+import { resolveClearRatings as chooseClearRatings } from '../src/sync/op-reducers';
+import { replayClearedRatings } from '../src/study/clear-replay';
+export { listClearRatings } from '../src/sync/op-reducers';
+export function resolveClearRatings(
+  db: Parameters<typeof chooseClearRatings>[0],
+  input: Parameters<typeof chooseClearRatings>[1],
+) {
+  return chooseClearRatings(db, input, replayClearedRatings);
+}
+
+export { collectClearMarkers, applyClearMarkers } from '../src/study/clear-exchange';
+import { applyClearDecisions as receiveClearDecisions } from '../src/sync/op-reducers';
+export { collectClearDecisions } from '../src/sync/op-reducers';
+export function applyClearDecisions(db: Parameters<typeof receiveClearDecisions>[0], items: unknown) {
+  return receiveClearDecisions(db, items, replayClearedRatings);
+}
+export { onboardingDefaults, validateLibraryChoice, prepareLibraryStartup } from '../src/app/startup-library';
+export { pullReadingPoints } from '../src/sync/auth-transport';

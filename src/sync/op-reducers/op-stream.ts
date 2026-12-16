@@ -1,13 +1,19 @@
 /** 同步事件单调游标流：按 `seq` 增量收发，避免全量事件编号驻留内存。 */
 import { randomUUID } from 'node:crypto';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 
 const INDEX_KEY = 'syncOpIndexId';
 
+/** 握手只看已有索引；未通过版本检查之前不得初始化。 */
+export function readSyncOpIndexId(repository: Repository): string | null {
+  const existing = repository.getSetting(INDEX_KEY);
+  return typeof existing === 'string' && existing ? existing : null;
+}
+
 /** 本机事件流的稳定标识，用于让对端判断游标是否仍可用。 */
 export function syncOpIndexId(repository: Repository): string {
-  const existing = repository.getSetting(INDEX_KEY);
-  if (typeof existing === 'string' && existing) return existing;
+  const existing = readSyncOpIndexId(repository);
+  if (existing) return existing;
   const created = randomUUID();
   repository.setSetting(INDEX_KEY, created);
   return created;

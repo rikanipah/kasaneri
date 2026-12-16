@@ -1,9 +1,9 @@
-import { build } from 'esbuild';
-import { createRequire, builtinModules } from 'node:module';
-import { statSync, readFileSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { builtinModules, createRequire } from 'node:module';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
 import { copyTree } from './copy-tree.mjs';
-import { resolve, dirname, join, extname, relative, isAbsolute, sep } from 'node:path';
 
 mkdirSync('dist', { recursive: true });
 const builtins = new Set([...builtinModules, ...builtinModules.map(name => 'node:' + name)]);
@@ -101,6 +101,8 @@ await Promise.all([
   bundle('src/app/main.ts', 'dist/main.cjs', 'node'),
   bundle('src/app/preload.ts', 'dist/preload.cjs', 'node'),
   bundle('src/app/onboarding-preload.ts', 'dist/onboarding-preload.cjs', 'node'),
+  bundle('src/app/sync-preload.ts', 'dist/sync-preload.cjs', 'node'),
+  bundle('src/ui/preferences/sync-window.ts', 'dist/sync.js', 'browser'),
   bundle('src/ui/app.ts', 'dist/renderer.js', 'browser'),
   ...(statSync('tests/storage-api.ts', { throwIfNoEntry: false })?.isFile()
     ? [bundle('tests/storage-api.ts', 'dist/storage-test.cjs', 'node')]
@@ -108,6 +110,7 @@ await Promise.all([
 ]);
 
 copyTree('src/ui/index.html', 'dist/index.html');
+copyTree('src/ui/sync.html', 'dist/sync.html');
 copyTree('src/ui/onboarding.html', 'dist/onboarding.html');
 function bundleCss(entry, output) {
   const dir = dirname(resolve(entry));

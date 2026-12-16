@@ -1,7 +1,15 @@
-import { archiveScheduleConflict } from './conflict-store';
 /** 记录和交换排程裁决，校验旧冲突并应用选择结果。 */
+import {
+  legacyPauseSuccessor,
+  orderEnrollmentDecisions,
+  acceptLegacyRejoin,
+  retiredConflict,
+  reconciledRejoin,
+} from '../op-reducers';
+import { isDeepStrictEqual as equal } from 'node:util';
+import { archiveScheduleConflict, scheduleConflictFile, type StoredScheduleConflict } from './conflict-store';
 import { t } from '../../core/i18n';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import { applyLeechEffect, collectSyncOps, syncedReviewColumns, type SyncConflict, type SyncOp } from '../op-reducers';
 import { parseSchedule, readSchedule, sameSchedule, selectStudyChange, studyChangePrefix } from '../op-reducers';
 import type { SyncConflictChoice, SyncConflictResolution } from '../../core/model';
@@ -67,8 +75,11 @@ function reviewSchedule(state: string) {
   return { state, due, stage };
 }
 function readingSchedule(state: unknown): number[] {
-  const row = state as Record<string, unknown> | null;
-  const values = ['due_at', 'interval_ms', 'reps', 'last_read_at', 'enabled'].map(key => row?.[key]);
+  const row =
+    state && typeof state === 'object'
+      ? (state as { [K in 'due_at' | 'interval_ms' | 'reps' | 'last_read_at' | 'enabled']?: unknown })
+      : null;
+  const values = (['due_at', 'interval_ms', 'reps', 'last_read_at', 'enabled'] as const).map(key => row?.[key]);
   if (values.some(value => typeof value !== 'number' || !Number.isFinite(value)))
     throw Error(t('冲突中的阅读排程不完整。'));
   return values as number[];
@@ -78,6 +89,7 @@ function applySelection(repository: Repository, incoming: SyncOp, local: SyncOp,
   const node = repository.getNode(incoming.nodeId);
   if (!node || node.kind === 'folder') throw Error(t('卡片已删除。'));
   if (incoming.kind === 'schedule') {
+    if (reconciledRejoin(repository, incoming, local)) throw Error(t('卡片的排程已变化，旧冲突不能覆盖。'));
     selectStudyChange(repository, incoming, local, selected);
     return;
   }
@@ -123,7 +135,7 @@ export function applySyncDecisions(repository: Repository, values: unknown): { a
   if (!Array.isArray(values) || values.length > 200) throw Error(t('同步选择批次无效。'));
   const errors: string[] = [];
   let applied = 0;
-  for (const value of values) {
+  for (const value of orderEnrollmentDecisions(repository, values)) {
     try {
       if (
         !Array.isArray(value?.pair) ||
@@ -177,13 +189,59 @@ export function applySyncDecisions(repository: Repository, values: unknown): { a
   return { applied, errors: [...new Set(errors)] };
 }
 
+export function supersededPause(repository: Repository, conflict: SyncConflict): boolean {
+  try {
+    const next = legacyPauseSuccessor(repository, conflict);
+    if (!next) return false;
+    const { incoming, local } = next;
+    const pair = pairOf(incoming.id, local.id);
+    const decision = repository.getSetting(decisionKey(pair)) as SyncDecision | null;
+    if (
+      !decision ||
+      !equal(decision.pair, pair) ||
+      decision.operationId !== incoming.id ||
+      !Number.isSafeInteger(roundOf(decision)) ||
+      roundOf(decision) < 0 ||
+      !Number.isFinite(decision.at) ||
+      decision.at <= 0 ||
+      activeDispute(repository, decision)
+    )
+      return false;
+    const detail = {
+      ...conflict,
+      incoming,
+      local,
+      opId: incoming.id,
+      opAt: incoming.reviewedAt,
+      localAt: local.reviewedAt,
+    };
+    const file = scheduleConflictFile(detail);
+    const record = repository.getSetting('syncConflictRecord:' + file) as StoredScheduleConflict | null;
+    const chosen = repository.getSetting(conflictResolutionKey(file)) as SyncConflictResolution | null;
+    return (
+      record?.archived === true &&
+      record.file === file &&
+      record.at === incoming.reviewedAt &&
+      equal(record.detail, detail) &&
+      chosen?.choice === 'incoming' &&
+      chosen.at === decision.at &&
+      chosen.operationId === incoming.id
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function isObsoleteConflict(repository: Repository, conflict: SyncConflict): boolean {
   const incoming = conflict?.incoming,
     local = conflict?.local;
-  if (!incoming || !local || incoming.kind !== local.kind) return false;
-  const nodeId = String(conflict.nodeId || '');
-  if (!nodeId) return false;
-  const at = Number(conflict.opAt || (conflict as unknown as { at?: number }).at || 0);
+  const nodeId = String(conflict?.nodeId || '');
+  if (!nodeId || !incoming) return false;
+  if (retiredConflict(repository, nodeId, incoming.id, local?.id)) return true;
+  if (local && incoming.kind === 'schedule' && reconciledRejoin(repository, incoming, local)) return true;
+  if (!local || incoming.kind !== local.kind) return false;
+  if (incoming.kind === 'schedule' && supersededPause(repository, conflict)) return true;
+  const at = Number(conflict.opAt || ('at' in conflict ? (conflict as { at?: number }).at : 0) || 0);
 
   if (incoming.kind === 'schedule') {
     const current = readSchedule(repository, nodeId);
@@ -258,6 +316,8 @@ export function resolveSyncConflict(
   conflict: SyncConflict,
   choice: SyncConflictChoice,
 ): SyncConflictResolution {
+  if (conflict?.incoming && retiredConflict(repository, conflict.nodeId, conflict.incoming.id, conflict.local?.id))
+    throw Error(t('卡片已清除算法数据，旧请求已失效。'));
   if (!isConflictFile(file) || !['local', 'incoming'].includes(choice)) throw Error(t('冲突选择无效。'));
   const incoming = conflict?.incoming,
     local = conflict?.local;
@@ -295,7 +355,16 @@ export function resolveSyncConflict(
           !row.undoneAt,
       );
     if (!isCurrent(incoming) || !isCurrent(local)) throw Error(t('原始操作已改变或撤销，无法应用。'));
-    if (!previous || reselect) applySelection(repository, incoming, local, selected);
+    if (!previous || reselect) {
+      const accepted =
+        !shared &&
+        !previous &&
+        choice === 'incoming' &&
+        incoming.kind === 'schedule' &&
+        repository.getNode(incoming.nodeId)?.kind === 'cloze' &&
+        acceptLegacyRejoin(repository, file, conflict);
+      if (!accepted) applySelection(repository, incoming, local, selected);
+    }
     const result = !reselect && previous ? previous : { choice, at: Date.now(), operationId: selected.id };
     repository.setSetting(key, result);
     archiveScheduleConflict(repository, file, '已选择');

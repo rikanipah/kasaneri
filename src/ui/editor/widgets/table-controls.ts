@@ -6,7 +6,7 @@ import type { EditorView } from '@codemirror/view';
 import type { SyntaxNode } from '@lezer/common';
 import { columnChanges } from './table-column';
 import { tableAt } from './table-source';
-import { commitActiveCell, liveTableFrom } from './table';
+import { commitActiveCell, liveTableFrom } from './table-dom';
 
 /** 给渲染表格套上控制条并装配表头列拖拽（移动/键盘）。 */
 export function tableControls(wrapper: HTMLElement, view: EditorView, sourceFrom: number) {

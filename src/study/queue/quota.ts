@@ -2,9 +2,9 @@
 import type { DailySlots } from '../../core/model';
 import type { StudySettings } from '../../core/settings';
 import { dayStartMs, nextDayStartMs, scheduledIntervalDays } from '../../core/study-day';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import type { DeckProfiles } from '../../folders/decks';
-import { queryDailyQuotaUsage } from '../store';
+import { queryDailyQuotaUsage, queryDailyReadingPushNodes } from '../store';
 
 export type { DailySlots };
 export { scheduledIntervalDays };
@@ -54,14 +54,42 @@ export function dailySlots(
   )
     return slots;
 
-  const usage = queryDailyQuotaUsage(repository, start);
-  for (const row of usage) {
-    for (const id of [null, ...deckChain(profiles, row.folder_id ? String(row.folder_id) : null)]) {
+  if (mode !== 'reading') {
+    const usage = queryDailyQuotaUsage(repository, start);
+    for (const row of usage) {
+      for (const id of [null, ...deckChain(profiles, row.folder_id ? String(row.folder_id) : null)]) {
+        const remaining = slots.get(id)!;
+        remaining.new = Math.max(0, remaining.new - Number(row.newCount));
+        const newUsesReview = settings.newCardsIgnoreReviewLimit ? 0 : Number(row.newCount);
+        remaining.review = Math.max(0, remaining.review - Number(row.reviewCount) - newUsesReview);
+      }
+    }
+  }
+
+  if (mode !== 'cards') {
+    const pushedGlobal = new Set<string>();
+    const pushedByFolder = new Map<string, Set<string>>();
+    for (const row of queryDailyReadingPushNodes(repository, start, nextDayStartMs(start, settings.dayStartHour))) {
+      const nodeId = String(row.node_id);
+      pushedGlobal.add(nodeId);
+      const folderId = row.folder_id ? String(row.folder_id) : null;
+      for (const id of deckChain(profiles, folderId)) {
+        let bucket = pushedByFolder.get(id);
+        if (!bucket) {
+          bucket = new Set<string>();
+          pushedByFolder.set(id, bucket);
+        }
+        bucket.add(nodeId);
+      }
+    }
+    const globalSlot = slots.get(null)!;
+    globalSlot.reading = Math.max(0, globalSlot.reading - pushedGlobal.size);
+    for (const id of profiles.folders.keys()) {
       const remaining = slots.get(id)!;
-      remaining.new = Math.max(0, remaining.new - Number(row.newCount));
-      const newUsesReview = settings.newCardsIgnoreReviewLimit ? 0 : Number(row.newCount);
-      remaining.review = Math.max(0, remaining.review - Number(row.reviewCount) - newUsesReview);
-      remaining.reading = Math.max(0, remaining.reading - Number(row.readingCount));
+      remaining.reading = Math.max(0, remaining.reading - (pushedByFolder.get(id)?.size ?? 0));
+      if (!profiles.hasReadingLimitOverride(id)) {
+        remaining.reading = Math.min(remaining.reading, globalSlot.reading);
+      }
     }
   }
 
@@ -76,7 +104,10 @@ export function quotaChain(
   slots: Map<string | null, DailySlots>,
 ): DailySlots[] {
   const chain: Array<string | null> = deckChain(context.profiles, folderId);
-  if (!context.active().folderId) chain.push(null);
+  const active = context.active();
+  if (!active.folderId || (active.mode === 'reading' && !context.profiles.hasReadingLimitOverride(folderId))) {
+    chain.push(null);
+  }
   return chain.map(id => slots.get(id)!);
 }
 

@@ -1,6 +1,6 @@
 /** 卡片关系边（memory / related / sibling）的底层增删与连通性查询。 */
 import type { Anchor, CardRelationKey, RelationRole } from '../../core/model';
-import { recordMemoryEvent } from '../../sync/op-reducers';
+import { recordMemoryEvent, recordRelatedRelation, relatedSlot, hasDirectedRelations } from '../../sync/op-reducers';
 import type { Repository } from '../database';
 
 export type MemoryEdge = { parentId: string; childId: string; kind?: 'sibling' };
@@ -40,15 +40,35 @@ export function memoryEdgesAmong(repository: Repository, ids: Set<string>): Memo
 }
 
 export function deleteRelationEdge(repository: Repository, { parentId, childId, kind }: CardRelationKey): boolean {
-  const [a, b] = kind === 'memory' ? [parentId, childId] : [parentId, childId].sort();
+  const [a, b] =
+    kind === 'memory' || (kind === 'related' && hasDirectedRelations(repository))
+      ? [parentId, childId]
+      : [parentId, childId].sort();
   const changes = Number(
     repository.query('DELETE FROM card_relations WHERE parent_id=? AND child_id=? AND kind=?').run(a, b, kind).changes,
   );
-  if (changes) recordMemoryEvent(repository, { scope: 'relation', a, b, state: 'off', payload: { kind } });
+  if (changes)
+    recordMemoryEvent(repository, {
+      scope: 'relation',
+      a,
+      b,
+      state: 'off',
+      payload: { kind, ...(kind === 'related' && a > b ? { reverseSlot: true } : {}) },
+    });
   return changes > 0;
 }
 
 export function insertRelationEdge(repository: Repository, { parentId, childId, kind }: CardRelationKey): boolean {
+  if (kind === 'memory' && hasDirectedRelations(repository)) {
+    const { a, b, role } = relatedSlot(repository, parentId, childId, 'child');
+    const changed = repository
+      .query(
+        "INSERT INTO card_relations(parent_id,child_id,kind,related_role) VALUES(?,?,'related',?) ON CONFLICT DO NOTHING",
+      )
+      .run(a, b, role ?? null).changes;
+    if (changed) recordRelatedRelation(repository, a, b);
+    return !!changed;
+  }
   const changes = Number(
     repository
       .query('INSERT INTO card_relations(parent_id,child_id,kind) VALUES (?,?,?) ON CONFLICT DO NOTHING')

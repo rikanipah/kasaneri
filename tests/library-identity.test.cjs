@@ -1,0 +1,147 @@
+/** 临时目录覆盖库身份迁移、目录别名和旧注册表冲突。 */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { join } = require('node:path');
+const { tmpdir } = require('node:os');
+const { mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, symlinkSync, cpSync, linkSync } = require('node:fs');
+const {
+  createLibraryEntry, readLibraryRegistry, registerLibraryAtPath, removeLibraryEntry,
+  renameLibraryEntry, resolveLibraryPaths, setActiveLibrary, setLibrarySyncEnabled, checkedLibraryPaths, previewLibraryMigration, initializeNamedDefault,
+} = require('../dist/storage-test.cjs');
+
+function setup(t) {
+  const root = mkdtempSync(join(tmpdir(), 'kn-identity-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const data = join(root,'data'), state = join(root,'state');
+  mkdirSync(state);
+  return {root, data, state, file:join(state,'libraries.json')};
+}
+
+test('旧注册表首次迁移备份原文，重启、暂停与切换保留共享身份', t => {
+  const {state, file} = setup(t);
+  const old = JSON.stringify({activeId:'lib-a',libraries:[
+    {id:'default',name:'Home',createdAt:'a'},
+    {id:'lib-a',name:'Second',createdAt:'b',syncEnabled:false},
+  ]});
+  writeFileSync(file,old);
+  const first = readLibraryRegistry(state);
+  assert.equal(first.schemaVersion,2);
+  const shared = first.libraries[1].sharedId;
+  assert.match(shared,/^[a-f0-9-]{36}$/);
+  assert.notEqual(shared,first.libraries[0].sharedId);
+  assert.equal(first.activeId,'lib-a');
+  assert.equal(first.libraries[1].syncEnabled,false);
+  assert.deepEqual(readLibraryRegistry(state),first);
+  assert.throws(() => renameLibraryEntry(state,'lib-a','New'));
+  setLibrarySyncEnabled(state,'lib-a',true);
+  setActiveLibrary(state,'default');
+  assert.equal(readLibraryRegistry(state).libraries[1].sharedId,shared);
+  assert.equal(readFileSync(file+'.v1.bak','utf8'),old);
+});
+
+test('新建拒绝同目录、嵌套路径和别名，打开别名复用已登记库', t => {
+  const {root,data,state} = setup(t);
+  const entry = createLibraryEntry(state,data,'One').created;
+  const dir = resolveLibraryPaths(data,entry).libraryDir;
+  const alias = join(root,'alias');
+  symlinkSync(dir,alias,'junction');
+  writeFileSync(join(dir,'library.sqlite'),'fixture');
+  for (const path of [dir,alias,join(alias,'child'),join(data,'library'),join(data,'libraries','One')])
+    assert.throws(() => createLibraryEntry(state,data,'Other',path));
+  assert.throws(() => createLibraryEntry(state,data,'Relative','relative'));
+  assert.equal(registerLibraryAtPath(state,data,alias,undefined,true).entry.id,entry.id);
+  const hard = join(root,'hard');
+  mkdirSync(hard);
+  linkSync(join(dir,'library.sqlite'),join(hard,'library.sqlite'));
+  assert.throws(() => registerLibraryAtPath(state,data,hard,undefined,true));
+  assert.equal(readLibraryRegistry(state).libraries.length,2);
+});
+
+test('旧库目录冲突不能删除托管库或向其导出', t => {
+  const {data,state,file} = setup(t);
+  const dir = join(data,'libraries','lib-a');
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(join(dir,'library.sqlite'),'sentinel');
+  writeFileSync(file, JSON.stringify({activeId:'lib-b',libraries:[
+    {id:'lib-a',name:'Managed'}, {id:'lib-b',name:'Alias',path:dir},
+  ]}));
+  const registry = readLibraryRegistry(state);
+  assert.throws(() => removeLibraryEntry(state,data,'lib-a'));
+  assert.equal(readFileSync(join(dir,'library.sqlite'),'utf8'),'sentinel');
+  assert.throws(() => checkedLibraryPaths(data,registry,'lib-a'));
+});
+
+test('移动资料库后重新打开保留原 ID 和暂停设置，仍存在的副本不能接管身份', t => {
+  const {root,data,state} = setup(t);
+  const src = join(root,'One'), dest = join(root,'moved'), clone = join(root,'clone');
+  const entry = createLibraryEntry(state,data,'One',root).created;
+  writeFileSync(join(src,'library','library.sqlite'),'fixture');
+  setLibrarySyncEnabled(state,entry.id,false);
+  cpSync(src,clone,{recursive:true});
+  assert.throws(() => registerLibraryAtPath(state,data,clone,undefined,true));
+  renameSync(src,dest);
+  const moved = registerLibraryAtPath(state,data,dest,undefined,true).entry;
+  assert.equal(moved.id,entry.id);
+  assert.equal(moved.sharedId,entry.sharedId);
+  assert.equal(moved.path,dest);
+  assert.equal(moved.syncEnabled,false);
+  assert.equal(readLibraryRegistry(state).libraries.length,2);
+});
+
+test('无法解析、新版本、重复共享 ID 均不得覆盖注册表', t => {
+  const {state,file} = setup(t);
+  const sharedId = 'aa7c5693-b581-4d85-9c5f-bb3df1718527';
+  for (const raw of ['{', '{"schemaVersion":99}', JSON.stringify({schemaVersion:2,activeId:'default',
+    libraries:[{id:'default',sharedId},{id:'lib-b',sharedId}]})]) {
+    writeFileSync(file,raw);
+    assert.throws(() => renameLibraryEntry(state,'default','New'));
+    assert.equal(readFileSync(file,'utf8'),raw);
+  }
+});
+
+test('库名对应整库文件夹，拒绝中文、系统名、路径片段与覆盖，改名保留两个 ID', t => {
+  const {root,data,state} = setup(t);
+  for (const name of ['中文','NUL','com1','LPT9','a/b','A:B','../Bad','A.','A ','','x'.repeat(65)])
+    assert.throws(() => createLibraryEntry(state,data,name,root));
+  const first = createLibraryEntry(state,data,'Study-01',root).created;
+  assert.equal(first.path,join(root,'Study-01'));
+  assert.throws(() => createLibraryEntry(state,data,'study-01',root));
+  const paths = resolveLibraryPaths(data, first);
+  assert.equal(paths.libraryDir,join(first.path,'library'));
+  assert.equal(paths.trashDir,join(first.path,'trash'));
+  writeFileSync(join(paths.libraryDir,'library.sqlite'),'sentinel');
+  mkdirSync(join(root,'Existing'));
+  assert.throws(() => renameLibraryEntry(state,first.id,'Existing',data));
+  const renamed = renameLibraryEntry(state,first.id,'Study-02',data).entry;
+  assert.equal(renamed.sharedId,first.sharedId);
+  assert.equal(renamed.id,first.id);
+  assert.equal(readFileSync(join(root,'Study-02','library','library.sqlite'),'utf8'),'sentinel');
+  assert.equal(registerLibraryAtPath(state,data,renamed.path,undefined,true).entry.id,first.id);
+});
+
+test('首次引导以所选英文目录为整库，其他托管库不嵌入其中', t => {
+  const {root,state}=setup(t);
+  const data=join(root,'MyLibrary');
+  assert.throws(()=>initializeNamedDefault(state,join(root,'中文')));
+  const initial=initializeNamedDefault(state,data).entry;
+  assert.equal(initial.name,'MyLibrary');
+  assert.equal(initial.path,data);
+  assert.equal(initializeNamedDefault(state,data).entry.sharedId,initial.sharedId);
+  const other=createLibraryEntry(state,data,'Work').created;
+  assert.equal(other.path,join(root,'libraries','Work'));
+  assert.throws(()=>createLibraryEntry(state,data,'Nested',data));
+});
+
+test('旧库 total 迁移预览不移动、改名或新建目标', t => {
+  const {data,state,file}=setup(t);
+  mkdirSync(join(data,'library'),{recursive:true});
+  writeFileSync(join(data,'library','library.sqlite'),'unchanged');
+  writeFileSync(file,JSON.stringify({activeId:'default',libraries:[{id:'default',name:'旧库'}]}));
+  const old = readLibraryRegistry(state);
+  const plan = previewLibraryMigration(state,data,'default','total');
+  assert.equal(plan.target,join(data,'libraries','total'));
+  assert.equal(plan.sharedId,old.libraries[0].sharedId);
+  assert.equal(readFileSync(join(plan.source.libraryDir,'library.sqlite'),'utf8'),'unchanged');
+  assert.equal(require('node:fs').existsSync(plan.target),false);
+  assert.deepEqual(readLibraryRegistry(state),old);
+});

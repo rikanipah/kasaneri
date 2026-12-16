@@ -1,6 +1,6 @@
 /** 计算手动先修依赖及被锁定的卡片集合。 */
 import { t } from '../../core/i18n';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import type { DependencyOverride } from '../../core/model';
 import { recordMemoryEvent, recordPrerequisiteRelation } from '../../sync/op-reducers';
 import { scheduledIntervalDays } from '../../core/study-day';
@@ -38,14 +38,19 @@ interface MasteryRow {
   lastReviewAt: number | null;
   dueAt: number | null;
   stage: number | null;
+  buriedUntil: number | null;
+  holdTag: number | null;
 }
 
 function isMasteredRow(
   row: MasteryRow | undefined,
-  limits: { reviewDays: number; readingDays: number; dayStartHour: number },
+  limits: { reviewDays: number; dayStartHour: number },
+  now: number,
 ): boolean {
   if (!row || row.kind !== 'cloze') return false;
   if (Number(row.reviewEnabled) !== 1 || Number(row.hasState) !== 1) return false;
+  if (Number(row.holdTag || 0) === 1) return false;
+  if (Number(row.buriedUntil || 0) > now) return false;
   const last = row.lastReviewAt;
   if (last === null || !Number.isFinite(Number(last)) || Number(row.stage) !== 2) return false;
   const interval = scheduledIntervalDays(
@@ -74,13 +79,14 @@ export class CardDependencies {
   private readonly thresholds: (
     id: string,
     location?: { folderId: string | null; reviewDeckId: string | null },
-  ) => { reviewDays: number; readingDays: number; dayStartHour: number };
+  ) => { reviewDays: number; dayStartHour: number };
   constructor(
     private readonly repository: Repository,
     thresholds?: (
       id: string,
       location?: { folderId: string | null; reviewDeckId: string | null },
-    ) => { reviewDays: number; readingDays: number; dayStartHour: number },
+    ) => { reviewDays: number; dayStartHour: number },
+    private readonly now: () => number = () => Date.now(),
   ) {
     this.thresholds =
       thresholds ??
@@ -88,7 +94,6 @@ export class CardDependencies {
         const settings = repository.getSetting('studySettings') as any;
         return {
           reviewDays: settings?.prerequisiteReviewDays ?? 4,
-          readingDays: settings?.prerequisiteReadingDays ?? 4,
           dayStartHour: settings?.dayStartHour ?? 4,
         };
       });
@@ -108,13 +113,14 @@ export class CardDependencies {
     const ids = rows.map(row => row.prerequisiteId);
     const mastery = this.masteryRows(ids);
     const ratings = this.effectiveRatings(ids, mastery);
+    const now = this.now();
     return rows.map(({ prerequisiteId, title, mode }) => {
       const row = mastery.get(prerequisiteId);
       return {
         id: prerequisiteId,
         title,
         mode,
-        mastered: isMasteredRow(row, this.thresholds(prerequisiteId, row)),
+        mastered: isMasteredRow(row, this.thresholds(prerequisiteId, row), now),
         rating: ratings.get(prerequisiteId) ?? null,
       };
     });
@@ -173,13 +179,19 @@ export class CardDependencies {
 
     const parents = this.masteryRows([...downstream.keys()]);
     const blocked = new Set<string>();
+    const now = this.now();
     for (const [id, children] of downstream) {
       const row = parents.get(id);
-      if (!isMasteredRow(row, this.thresholds(id, row))) for (const child of children) blocked.add(child);
+      if (!isMasteredRow(row, this.thresholds(id, row), now)) for (const child of children) blocked.add(child);
     }
 
     for (const id of blocked) for (const child of downstream.get(id) ?? []) blocked.add(child);
     return blocked;
+  }
+
+  mastered(id: string): boolean {
+    const row = this.masteryRows([id]).get(id);
+    return isMasteredRow(row, this.thresholds(id, row), this.now());
   }
 
   private masteryRows(ids: readonly string[]): Map<string, MasteryRow> {

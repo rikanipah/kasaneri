@@ -4,7 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { inflateRawSync, zstdDecompressSync } from 'node:zlib';
 import { t } from '../../core/i18n';
 
-type Row = Record<string, unknown>;
+import type { SQLOutputValue } from 'node:sqlite';
+
+type Row = Record<string, SQLOutputValue>;
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 

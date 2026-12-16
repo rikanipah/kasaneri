@@ -4,7 +4,7 @@
  * 支持的写法（对齐 Anki 的高频子集）：
  *   deck:日语           按目录名（含子目录）
  *   tag:leech           按标签（含子标签）
- *   is:new|learning|review|suspended|buried|due
+ *   is:new|learning|review|suspended|buried|due|unscheduled|completed|blocked|push|hold
  *   prop:ivl>=7         卡片标签比较（ivl/reps/lapses/ease/due）
  *   review:>=3          复习次数（等价 prop:reps>=3）
  *   rated:7 / rated:7:1 最近 7 天答过 / 最近 7 天答过「重来」（1–4 评价）
@@ -40,7 +40,19 @@ export interface ParsedSearch {
 
 const COMPARISON = /^(>=|<=|!=|=|<|>)(.+)$/u;
 const PROP_NAMES = new Set(['ivl', 'reps', 'lapses', 'ease', 'due']);
-const STATE_NAMES = new Set(['new', 'learning', 'review', 'suspended', 'buried', 'due']);
+const STATE_NAMES = new Set([
+  'new',
+  'learning',
+  'review',
+  'suspended',
+  'buried',
+  'due',
+  'unscheduled',
+  'completed',
+  'blocked',
+  'push',
+  'hold',
+]);
 
 function tokenize(query: string): string[] {
   const tokens: string[] = [];

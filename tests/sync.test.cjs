@@ -245,12 +245,11 @@ test('留存判定和搁置标签随排程同步',async()=>{
   assert.equal(tag(b,'hold'),true);
   assert.equal(Number(b.query('SELECT enabled FROM review_cards WHERE node_id=?').get(ca.id).enabled),0);
   assert.equal(Number(b.query('SELECT enabled FROM reading_state WHERE node_id=?').get(ca.id).enabled),0);
-  // A 取消留存判定 → B 跟着恢复待办
+  // A 取消留存判断 → B 跟着按原来源恢复复习
   sa.setHold(ca.id,false);transfer();
   assert.equal(tag(b,'hold'),false);
-  assert.equal(Number(b.query('SELECT enabled FROM reading_state WHERE node_id=?').get(ca.id).enabled),1);
-  // 重新加入复习后再测搁置（hold 取消后只恢复待办，复习仍是暂停的）
-  sa.setEnabled(ca.id,true);transfer();
+  assert.equal(Number(b.query('SELECT enabled FROM review_cards WHERE node_id=?').get(ca.id).enabled),1);
+  assert.equal(Number(b.query('SELECT enabled FROM reading_state WHERE node_id=?').get(ca.id).enabled),0);
   // A 搁置到次日 → B 的 buried 标签与到期时间一致
   sa.bury(ca.id);transfer();
   assert.equal(tag(b,'buried'),true);
@@ -415,7 +414,7 @@ test('prerequisite settings and final schedules converge in either arrival order
   const a=repo(),b=repo();let now=Date.now()+1000;
   try{
    const sa=await StudyService.create(a,()=>now),cfg=sa.config();
-   await sa.saveConfig({settings:{...cfg.settings,enableShortTerm:false,reviewFuzz:false,loadBalance:false},shortcuts:cfg.shortcuts});
+   await sa.saveConfig({settings:{...cfg.settings,rescheduleOnChange:true,enableShortTerm:false,reviewFuzz:false,loadBalance:false,buryNew:false,buryReview:false,buryLearning:false},shortcuts:cfg.shortcuts});
    const f=a.create({kind:'folder',title:'Source'}).node;
    const target=a.create({kind:'folder',title:'Dependent'}).node;
    await sa.hierarchyChanged();
@@ -428,6 +427,10 @@ test('prerequisite settings and final schedules converge in either arrival order
    sa.grade({sessionId:p.sessionId,token:p.item.token,revision:p.item.revision,rating:4});
    const state=db=>JSON.parse(db.query('SELECT state FROM review_cards WHERE node_id=?').get(child.id).state);
    const days=state(a).finalIntervalDays;
+   const graded=state(a);
+   assert.equal(graded.algorithmIntervalDays,graded.scheduledDays);
+   assert.equal(graded.algorithmRoundedDays,days);
+   assert.equal(graded.algorithmDueAt,graded.dueAt);
    assert.ok(days>=4);
    now++;
    await sa.saveConfig({settings:{...sa.config().settings,prerequisiteReviewDays:days+1},shortcuts:cfg.shortcuts});
@@ -445,8 +448,9 @@ test('prerequisite settings and final schedules converge in either arrival order
    await settings();
    assert.equal(sb.startDeck(target.id,'cards').item.id,parent.id);
    now++;
+   assert.equal(JSON.stringify(state(b)),JSON.stringify(graded),'receiver reload must preserve serialized memory');
    const paused=sa.setEnabled(child.id,false);
-   transfer();
+   assert.equal(transfer().conflicts.length,0);
    assert.equal(sb.refresh().item,null,'pause relocks an already displayed review parent');
    now++;
    sa.restoreEnabledBatch([paused],true);transfer();
@@ -463,7 +467,7 @@ test('choosing a remote review conflict restores final intervals and prerequisit
   const transfer=(from,to)=>{const known=new Set(collectSyncIds(to,true));return applySyncOps(to,collectSyncOps(from,collectSyncIds(from,true).filter(id=>!known.has(id))),{clockToleranceMs:365*86400000});};
   try{
    const sa=await StudyService.create(a,()=>now),cfg=sa.config();
-   await sa.saveConfig({settings:{...cfg.settings,enableShortTerm:false,reviewFuzz:false,loadBalance:false},shortcuts:cfg.shortcuts});
+   await sa.saveConfig({settings:{...cfg.settings,enableShortTerm:false,reviewFuzz:false,loadBalance:false,buryNew:false,buryReview:false,buryLearning:false},shortcuts:cfg.shortcuts});
    const f=a.create({kind:'folder',title:'Child deck'}).node,target=a.create({kind:'folder',title:'Parents'}).node;
    await sa.hierarchyChanged();
    const child=create(a,sa,f.id),parent=create(a,sa,target.id,'cloze','Review parent'),todo=create(a,sa,target.id,'topic','Todo parent','Content');
@@ -564,7 +568,7 @@ test('signed dual-library replay converges on both enrollment choices, their und
  let now=Date.now()-20*day,server;
  try{
   const sa=await StudyService.create(a,()=>now),config=sa.config();
-  const settings={...config.settings,enableShortTerm:false,reviewFuzz:false,loadBalance:false,readingInitialDays:4,dayStartHour:4};
+  const settings={...config.settings,enableShortTerm:false,reviewFuzz:false,loadBalance:false,readingInitialDays:4,dayStartHour:4,buryNew:false,buryReview:false,buryLearning:false};
   await sa.saveConfig({settings,shortcuts:config.shortcuts});
   const deck=a.create({kind:'folder',title:'Child deck'}).node,target=a.create({kind:'folder',title:'Parents'}).node;
   await sa.hierarchyChanged();

@@ -36,6 +36,14 @@ export const READING_HANDLERS: { [key: string]: WorkerActionHandler } = {
       invalidStudyRequest();
     return ctx.study.undoReadingEnrollment(change, sessionId, previousDeckId);
   },
+  setTodoBuried: (ctx, _payload, body) => {
+    const { id, buried, undoEventId } = body;
+    if (!validStudyId(id) || typeof buried !== 'boolean' || (undoEventId !== undefined && !validStudyId(undoEventId)))
+      invalidStudyRequest();
+    const result = ctx.study.setTodoBuried(id, buried, undoEventId);
+    ctx.directory.invalidate();
+    return result;
+  },
   setPushEnabled: (ctx, _payload, body) => {
     const { id, enabled } = body;
     if (!validStudyId(id) || typeof enabled !== 'boolean') invalidStudyRequest();
@@ -50,6 +58,7 @@ export const READING_HANDLERS: { [key: string]: WorkerActionHandler } = {
     const filter = query
       ? buildWhere(
           {
+            blockedJson: ctx.repository.catalog.blockedJson,
             now: () => Date.now(),
             dayStartNow: () => dayStartMs(Date.now(), ctx.study.config().settings.dayStartHour),
           },
@@ -59,7 +68,7 @@ export const READING_HANDLERS: { [key: string]: WorkerActionHandler } = {
     return ctx.study.readingStatistics({ ...body, query, filter } as Parameters<StudyService['readingStatistics']>[0]);
   },
   readingUnqueue: (ctx, _payload, body) => {
-    if (!validStudyId(body.id)) invalidStudyRequest();
-    return ctx.study.unqueue(body.id);
+    if (!validStudyId(body.id) || !validStudyId(body.sessionId)) invalidStudyRequest();
+    return ctx.study.unqueue(body.id, body.sessionId);
   },
 };

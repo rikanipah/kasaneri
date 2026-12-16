@@ -108,9 +108,31 @@ export class SyncRepository {
       );
   }
 
-  getReadingState(nodeId: string): { [key: string]: unknown } | undefined {
+  getReadingState(nodeId: string):
+    | {
+        node_id: string;
+        enabled: number;
+        due_at: number;
+        interval_ms: number;
+        reps: number;
+        last_read_at: number | null;
+        buried_until: number;
+        reading_position: number;
+        revision: number;
+      }
+    | undefined {
     return this.sql.query('SELECT * FROM reading_state WHERE node_id=?').get(nodeId) as
-      | { [key: string]: unknown }
+      | {
+          node_id: string;
+          enabled: number;
+          due_at: number;
+          interval_ms: number;
+          reps: number;
+          last_read_at: number | null;
+          buried_until: number;
+          reading_position: number;
+          revision: number;
+        }
       | undefined;
   }
 
@@ -174,9 +196,23 @@ export class SyncRepository {
     return Boolean(this.sql.query('SELECT 1 FROM sync_content_dirty LIMIT 1').get());
   }
 
-  pendingSyncCounts(): { dirty: number; staged: number; pending: number } {
+  pendingSyncCounts(): {
+    clearPending?: number;
+    clearDisputes?: number;
+    clearRatings?: number;
+    dirty: number;
+    staged: number;
+    pending: number;
+  } {
     const count = (query: string) => Number(this.sql.query(query).get()?.n) || 0;
     return {
+      clearPending: count(
+        "SELECT count(*) AS n FROM settings WHERE key GLOB 'clearAfter:*' OR key GLOB 'clearRatingWaiting:*' OR (key GLOB 'clearMarkerPending:*' AND json_extract(value,'$.disputed')=0)",
+      ),
+      clearDisputes: count(
+        "SELECT count(*) AS n FROM settings WHERE key GLOB 'clearRatingDispute:*' OR (key GLOB 'clearMarkerPending:*' AND json_extract(value,'$.disputed')=1)",
+      ),
+      clearRatings: count("SELECT count(*) AS n FROM settings WHERE key GLOB 'clearRatingPending:*'"),
       dirty: count('SELECT count(*) AS n FROM sync_content_dirty'),
       staged: count("SELECT count(*) AS n FROM settings WHERE key GLOB 'syncPendingOp:*'"),
       pending: count('SELECT count(*) AS n FROM sync_content_pending'),

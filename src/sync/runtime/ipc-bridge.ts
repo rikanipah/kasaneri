@@ -4,11 +4,10 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import type { IpcMain, WebContents } from 'electron';
 import { t } from '../../core/i18n';
-import type { SyncConflictItem } from '../../core/model';
-import type { SettingsConflict, SettingsSnapshot } from '../../settings/sync';
-import { localAddresses, normalizePeers, syncPeerPost, SYNC_CLOCK_TOLERANCE_MS } from '../auth-transport';
+import type { SettingsConflict, SettingsSnapshot, SyncConflictHistory, SyncConflictItem } from '../../core/model';
+import { localAddresses, normalizePeers, SYNC_CLOCK_TOLERANCE_MS, syncPeerPost, syncTraffic } from '../auth-transport';
 import type { StoredScheduleConflict } from '../conflicts';
-import { isConflictFile } from '../conflicts';
+import { checkConflictDeletion, isConflictFile } from '../conflicts';
 import { isVersionId } from '../content-sync';
 import type { SyncConfigState, SyncFailureState, SyncStatus } from './state-store';
 
@@ -22,12 +21,14 @@ export type ContentHistoryEntry = {
 
 export type SyncIpcConfig = {
   getConfig: () => SyncConfigState;
+  effectivePeers?: () => SyncConfigState['peers'];
   setConfig: (next: SyncConfigState) => void;
   getPassphrase: () => string;
   setPassphrase: (next: string) => void;
   getDeviceName: () => string;
   setDeviceName: (next: string) => void;
   isServerListening: () => boolean;
+  listeningAddress?: () => { port: number; local: boolean } | undefined;
 };
 
 export type SyncIpcDatabase = {
@@ -38,6 +39,7 @@ export type SyncIpcDatabase = {
 };
 
 export type SyncIpcWindows = {
+  isSyncWindow?: (sender: WebContents) => boolean;
   isMainWindow: (sender: WebContents) => boolean;
   canHandleConflicts: (sender: WebContents) => boolean;
   isEditingElsewhere: (sender: WebContents, nodeId: string) => boolean;
@@ -89,19 +91,18 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     } catch {
       // 数据库尚未就绪或已关闭时保留上次计数
     }
+    if (!light) await ctx.records.listScheduleConflicts();
     const cfg = ctx.config.getConfig();
     return {
       status: {
         ...ctx.records.syncStatus,
-        conflicts: light
-          ? Number(ctx.records.syncStatus.conflicts) || 0
-          : (await ctx.records.listScheduleConflicts()).length,
+        conflicts: Number(ctx.records.syncStatus.conflicts) || 0,
         contentConflicts: Number(ctx.records.syncStatus.contentConflicts) || 0,
         settingsConflicts,
         pendingPush: ctx.records.isChangePushBusy(),
         failures: ctx.records.failureState(),
       },
-      config: cfg,
+      config: light && ctx.config.effectivePeers ? { ...cfg, peers: ctx.config.effectivePeers() } : cfg,
       deviceId: ctx.records.syncDeviceId,
       deviceName: ctx.config.getDeviceName(),
       hasPassphrase: Boolean(ctx.config.getPassphrase()),
@@ -193,7 +194,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     await ctx.database.waitForDatabase();
     const prepared = await ctx.database.call<{ queued: number; captured: number }>('syncContentPrepareFull');
     const cfg = ctx.config.getConfig();
-    if (cfg.enabled && cfg.peers.length) {
+    if (cfg.enabled && (ctx.config.effectivePeers?.() ?? cfg.peers).length) {
       ctx.lifecycle.clearPeerBackoff();
       await ctx.lifecycle.runSyncCycle();
       await ctx.lifecycle.nudgePeersToPull();
@@ -201,12 +202,28 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     return { ...(await state()), prepared };
   });
 
+  ipcMain.handle('sync:point-issues', async (event, after: unknown) => {
+    if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
+    if (
+      after !== null &&
+      (!after ||
+        typeof after !== 'object' ||
+        Array.isArray(after) ||
+        Object.keys(after).some(k => k !== 'cardId' && k !== 'pointId'))
+    )
+      throw Error(t('无效请求。'));
+    return ctx.database.call('syncPointIssues', { after });
+  });
+  const updateContentCounts = (items: SyncConflictItem[]) => {
+    ctx.records.syncStatus.contentConflicts = items.filter(item => item.kind === 'content').length;
+    ctx.records.syncStatus.structureConflicts = items.filter(item => item.kind === 'structure').length;
+  };
   ipcMain.handle('sync:conflicts', async event => {
     if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
     const items = await ctx.records.listScheduleConflicts();
     if (ctx.contentSync) {
       const contentItems = await ctx.database.call<SyncConflictItem[]>('syncContentConflicts');
-      ctx.records.syncStatus.contentConflicts = contentItems.filter(item => item.kind === 'content').length;
+      updateContentCounts(contentItems);
       items.push(...contentItems);
     }
     return { count: new Set(items.map(item => item.nodeId)).size, items };
@@ -215,7 +232,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   ipcMain.handle('sync:conflict-history', async event => {
     if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
     const content = ctx.records.readContentHistory();
-    const schedule: Array<{ file: string; at: number; peer: string; nodeId: string }> = [];
+    const schedule: SyncConflictHistory['schedule'] = [];
     try {
       const dir = join(ctx.records.conflictsDir, 'resolved');
       for (const name of readdirSync(dir)
@@ -225,7 +242,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
         .slice(0, 100)) {
         let info: { at?: number; peer?: string; nodeId?: string } = {};
         try {
-          info = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+          info = JSON.parse(readFileSync(join(dir, name), 'utf8')) ?? {};
         } catch {
           // 历史损坏归档文件降级为空对象
         }
@@ -240,11 +257,41 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       // 归档目录尚未创建时视为空列表
     }
     const stored = await ctx.database.call<StoredScheduleConflict[]>('syncConflictRecords', { includeArchived: true });
-    for (const record of stored)
-      if (record.archived && !schedule.some(item => item.file === record.file))
-        schedule.push({ file: record.file, at: record.at, peer: record.peer, nodeId: record.detail.nodeId });
+    for (const record of stored) {
+      if (!record.archived) continue;
+      const nodeId = record.detail.nodeId;
+      const prior = schedule.find(item => item.file === record.file && (!item.nodeId || item.nodeId === nodeId));
+      const item: SyncConflictHistory['schedule'][number] = prior ?? {
+        file: record.file,
+        at: record.at,
+        peer: record.peer,
+        nodeId,
+      };
+      if (prior) {
+        prior.nodeId = nodeId;
+        prior.peer = record.peer || prior.peer;
+        prior.at = record.at || prior.at;
+      } else schedule.push(item);
+      if (record.reason === '已被最新选择取代') item.reason = record.reason;
+    }
     schedule.sort((a, b) => b.at - a.at);
     return { content, schedule: schedule.slice(0, 100) };
+  });
+
+  ipcMain.handle('sync:clear-ratings', event => {
+    if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
+    return ctx.database.call('syncClearRatings');
+  });
+  ipcMain.handle('sync:choose-ratings', async (event, payload: unknown) => {
+    if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
+    const cardId = (payload as { cardId?: unknown } | null)?.cardId;
+    if (typeof cardId !== 'string' || !cardId) throw Error(t('无效请求。'));
+    if (ctx.windows.isEditingElsewhere(event.sender, cardId)) throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
+    const result = await ctx.database.call('syncChooseRatings', payload);
+    await ctx.lifecycle.refreshPendingCounts();
+    const cfg = ctx.config.getConfig();
+    if (cfg.enabled && (ctx.config.effectivePeers?.() ?? cfg.peers).length) ctx.lifecycle.scheduleSync(true);
+    return result;
   });
 
   ipcMain.handle('sync:resolve-conflict', async (event, file: unknown, choice: unknown) => {
@@ -258,7 +305,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     const result = await ctx.database.call('syncResolveConflict', { file, choice, conflict });
     await ctx.records.archiveConflict(file, '已选择');
     const cfg = ctx.config.getConfig();
-    if (cfg.enabled && cfg.peers.length) ctx.lifecycle.scheduleSync(true);
+    if (cfg.enabled && (ctx.config.effectivePeers?.() ?? cfg.peers).length) ctx.lifecycle.scheduleSync(true);
     return result;
   });
 
@@ -268,6 +315,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     const { nodeId, choice } = payload as { nodeId?: unknown; choice?: unknown };
     if (typeof nodeId !== 'string' || !nodeId) throw Error(t('无效的冲突处理。'));
     if (ctx.windows.isEditingElsewhere(event.sender, nodeId)) throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
+    if (choice === 'incoming') await checkConflictDeletion(ctx.database, ctx.records.conflictsDir, nodeId);
     const result = await ctx.database.call<{ status: string; title: string; versionId: string }>(
       'syncResolveStructure',
       payload,
@@ -276,9 +324,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     ctx.records.syncStatus.pendingItems = ctx.records.syncStatus.pendingItems.filter(item => item.nodeId !== nodeId);
     await ctx.lifecycle.refreshPendingCounts();
     try {
-      ctx.records.syncStatus.contentConflicts = (
-        await ctx.database.call<SyncConflictItem[]>('syncContentConflicts')
-      ).filter(item => item.kind === 'content').length;
+      updateContentCounts(await ctx.database.call<SyncConflictItem[]>('syncContentConflicts'));
     } catch {
       // 刷新计数失败不阻断已完成的冲突裁决
     }
@@ -290,7 +336,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       title: result.title,
     });
     const cfg = ctx.config.getConfig();
-    if (cfg.enabled && cfg.peers.length) ctx.lifecycle.scheduleSync(true);
+    if (cfg.enabled && (ctx.config.effectivePeers?.() ?? cfg.peers).length) ctx.lifecycle.scheduleSync(true);
     return result;
   });
 
@@ -306,13 +352,12 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     )
       throw Error(t('无效的冲突选择。'));
     if (ctx.windows.isEditingElsewhere(event.sender, nodeId)) throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
+    await checkConflictDeletion(ctx.database, ctx.records.conflictsDir, nodeId, selected);
     const result = await ctx.database.call('syncChooseContent', { nodeId, heads, selected });
     ctx.records.syncStatus.pendingItems = ctx.records.syncStatus.pendingItems.filter(item => item.nodeId !== nodeId);
     await ctx.lifecycle.refreshPendingCounts();
     try {
-      ctx.records.syncStatus.contentConflicts = (
-        await ctx.database.call<SyncConflictItem[]>('syncContentConflicts')
-      ).filter(item => item.kind === 'content').length;
+      updateContentCounts(await ctx.database.call<SyncConflictItem[]>('syncContentConflicts'));
     } catch {
       // 刷新计数失败不阻断已完成的冲突裁决
     }
@@ -330,21 +375,20 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       title,
     });
     const cfg = ctx.config.getConfig();
-    if (cfg.enabled && cfg.peers.length) ctx.lifecycle.scheduleSync(true);
+    if (cfg.enabled && (ctx.config.effectivePeers?.() ?? cfg.peers).length) ctx.lifecycle.scheduleSync(true);
     return result;
   });
 
-  ipcMain.handle('sync:discard-content', async (event, nodeId: unknown) => {
+  ipcMain.handle('sync:discard-content', async (event, nodeId: unknown, heads?: unknown) => {
     if (!ctx.contentSync || !ctx.windows.canHandleConflicts(event.sender) || typeof nodeId !== 'string' || !nodeId)
       throw Error(t('无效的冲突处理。'));
     if (ctx.windows.isEditingElsewhere(event.sender, nodeId)) throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
-    const result = await ctx.database.call('syncDiscardContent', { nodeId });
+    await checkConflictDeletion(ctx.database, ctx.records.conflictsDir, nodeId);
+    const result = await ctx.database.call('syncDiscardContent', { nodeId, heads });
     ctx.records.syncStatus.pendingItems = ctx.records.syncStatus.pendingItems.filter(item => item.nodeId !== nodeId);
     await ctx.lifecycle.refreshPendingCounts();
     try {
-      ctx.records.syncStatus.contentConflicts = (
-        await ctx.database.call<SyncConflictItem[]>('syncContentConflicts')
-      ).filter(item => item.kind === 'content').length;
+      updateContentCounts(await ctx.database.call<SyncConflictItem[]>('syncContentConflicts'));
     } catch {
       // 刷新计数失败不阻断已完成的冲突裁决
     }
@@ -356,7 +400,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     }
     await ctx.records.appendContentHistory({ at: Date.now(), nodeId, choice: 'discard', versionId: '', title });
     const cfg = ctx.config.getConfig();
-    if (cfg.enabled && cfg.peers.length) ctx.lifecycle.scheduleSync(true);
+    if (cfg.enabled && (ctx.config.effectivePeers?.() ?? cfg.peers).length) ctx.lifecycle.scheduleSync(true);
     return result;
   });
 
@@ -397,6 +441,18 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   });
 
   ipcMain.handle('sync:status', async (event, payload) => {
+    if (ctx.windows.isSyncWindow?.(event.sender)) {
+      const snapshot = await state(true);
+      const listener = ctx.config.listeningAddress?.();
+      return {
+        ...snapshot,
+        traffic: syncTraffic.read(),
+        uptime: process.uptime(),
+        listening: !!listener,
+        port: listener?.port,
+        addresses: !listener ? [] : listener.local ? [{ kind: t('仅本机'), address: '127.0.0.1' }] : snapshot.addresses,
+      };
+    }
     if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
     return state(Boolean((payload as { light?: boolean } | undefined)?.light));
   });
@@ -429,7 +485,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       // 刷新计数失败不阻断已完成的设置裁决
     }
     const cfg = ctx.config.getConfig();
-    if (cfg.enabled && cfg.peers.length) ctx.lifecycle.scheduleSync(true);
+    if (cfg.enabled && (ctx.config.effectivePeers?.() ?? cfg.peers).length) ctx.lifecycle.scheduleSync(true);
     return resolved;
   });
 }

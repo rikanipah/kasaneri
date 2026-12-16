@@ -105,17 +105,17 @@ test('deck settings inherit, override, follow folder moves and persist independe
   await service.saveDeckConfig({folderId:a.id,overrides:{desiredRetention:.95,enableShortTerm:false}});
   assert.equal(service.deckConfig(c.id).effective.desiredRetention,.95);assert.equal(service.deckConfig(c.id).inheritedFrom,'A');
   assert.equal(service.deckConfig(a.id).effective.enableShortTerm,false);
-  assert.equal(service.deckConfig(b.id).inherited.enableShortTerm,true);
-  assert.equal(service.deckConfig(b.id).effective.enableShortTerm,true);
+  assert.equal(service.deckConfig(b.id).inherited.enableShortTerm,false);
+  assert.equal(service.deckConfig(b.id).effective.enableShortTerm,false);
   await service.saveDeckConfig({folderId:b.id,overrides:{maximumInterval:50,enableShortTerm:false}});
   assert.equal(service.deckConfig(b.id).effective.enableShortTerm,false);
-  assert.equal(service.deckConfig(c.id).effective.enableShortTerm,true);
-  assert.equal(service.deckConfig(c.id).effective.maximumInterval,50);assert.equal(service.deckConfig(c.id).effective.desiredRetention,.9);
+  assert.equal(service.deckConfig(c.id).effective.enableShortTerm,false);
+  assert.equal(service.deckConfig(c.id).effective.maximumInterval,50);assert.equal(service.deckConfig(c.id).effective.desiredRetention,.95);
   const config=service.config();await service.saveConfig({settings:{...config.settings,desiredRetention:.8,maximumInterval:200},shortcuts:config.shortcuts});
-  assert.equal(service.deckConfig(other.id).effective.desiredRetention,.8);assert.equal(service.deckConfig(c.id).effective.desiredRetention,.8);assert.equal(service.deckConfig(a.id).effective.maximumInterval,200);
+  assert.equal(service.deckConfig(other.id).effective.desiredRetention,.8);assert.equal(service.deckConfig(c.id).effective.desiredRetention,.95);assert.equal(service.deckConfig(a.id).effective.maximumInterval,200);
   db.move(b.id,other.id);await service.hierarchyChanged();assert.equal(service.deckConfig(c.id).effective.desiredRetention,.8);assert.equal(service.deckConfig(c.id).effective.maximumInterval,50);
   assert.equal(service.deckConfig(b.id).effective.enableShortTerm,false);
-  assert.equal(service.deckConfig(c.id).effective.enableShortTerm,true);
+  assert.equal(service.deckConfig(c.id).effective.enableShortTerm,false);
   await service.saveDeckConfig({folderId:b.id,overrides:null});assert.equal(service.deckConfig(c.id).effective.maximumInterval,200);
   assert.equal(service.deckConfig(b.id).effective.enableShortTerm,true);
   await assert.rejects(()=>service.saveDeckConfig({folderId:'missing',overrides:{}}),/不存在/);
@@ -146,7 +146,7 @@ test('parent daily allowances are shared by descendants even when studying a chi
   await service.saveDeckConfig({folderId:deck,overrides:{newPerDay:2,reviewPerDay:1,desiredRetention:.75}});
   await service.saveDeckConfig({folderId:deckA,overrides:{newPerDay:9,reviewPerDay:9,maximumInterval:365}});
   await service.saveDeckConfig({folderId:deckB,overrides:{newPerDay:null,reviewPerDay:null}});
-  assert.equal(service.deckConfig(deckA).effective.desiredRetention,.9);
+  assert.equal(service.deckConfig(deckA).effective.desiredRetention,.75);
   assert.equal(service.deckConfig(deckB).effective.desiredRetention,.75);
   const mature=folderId=>{
    const card=enroll(folderId),row=db.query('SELECT state FROM review_cards WHERE node_id=?').get(card.id);
@@ -173,7 +173,7 @@ test('parent daily allowances are shared by descendants even when studying a chi
   snapshot=service.startDeck(outsideDeck);assert.equal(snapshot.item.id,outside.id);
   snapshot=grade(service,snapshot);assert.equal(snapshot.item,null);
   await service.saveDeckConfig({folderId:deck,overrides:{newPerDay:4,reviewPerDay:2,desiredRetention:.85}});
-  assert.equal(service.deckConfig(deckA).effective.desiredRetention,.9);
+  assert.equal(service.deckConfig(deckA).effective.desiredRetention,.85);
   assert.equal(service.deckConfig(deckB).effective.desiredRetention,.85);
   snapshot=service.startDeck(deckB);
   assert.equal(snapshot.counts.new,1);assert.equal(snapshot.counts.review,1);
@@ -266,7 +266,13 @@ test('global FSRS uses each deck scheduler for preview and grading, while readin
    }
    const expected=oracle.review({card,grade:4,now:new Date(now)}).card;snapshot=grade(service,snapshot);
    expected.dayLearning=0;
-   if(expected.state===2)expected.dueAt=new Date(reviewDue(expected));
+   if(expected.state===2){
+    expected.dueAt=new Date(reviewDue(expected));
+    expected.algorithmIntervalDays=expected.scheduledDays;
+    expected.algorithmRoundedDays=Math.min(config.maximumInterval,Math.max(1,Math.round(expected.scheduledDays)));
+    const due=new Date(alignDay(now));due.setDate(due.getDate()+expected.algorithmRoundedDays);
+    expected.algorithmDueAt=due.toISOString();
+   }
    expected.finalIntervalDays=expected.state===2
     ?Math.round((alignDay(expected.dueAt.getTime())-alignDay(now))/86400000):(expected.dueAt.getTime()-now)/86400000;
    assert.deepEqual(JSON.parse(db.query('SELECT state FROM review_cards WHERE node_id=?').get(id).state),JSON.parse(JSON.stringify(expected)));
@@ -358,7 +364,7 @@ test('schema 3 upgrade adds deck settings without changing saved bodies, setting
   const names=['nodes','settings','assets','creation_undo','review_cards','review_log','reading_state','reading_log','study_operations'];
   const snapshot=Object.fromEntries(names.map(name=>[name,db.query('SELECT * FROM '+name+' ORDER BY rowid').all()]));
   db.db.exec('DROP TABLE card_dependency_overrides;DROP TABLE card_relations;DROP TABLE deck_settings;DROP TABLE IF EXISTS trash;DROP TRIGGER folder_parent_insert;DROP TRIGGER folder_parent_update;DROP INDEX folders_parent;ALTER TABLE reading_state DROP COLUMN reading_position;ALTER TABLE reading_state DROP COLUMN postponed_at;PRAGMA user_version=3');
-  const path=db.dataDir;db.close();reopened=new Repository(path);assert.equal(reopened.info().schemaVersion,46);
+  const path=db.dataDir;db.close();reopened=new Repository(path);assert.equal(reopened.info().schemaVersion,47);
   for(const name of names)assert.deepEqual(reopened.query('SELECT * FROM '+name+' ORDER BY rowid').all(),snapshot[name],name);
   assert.equal(reopened.query('PRAGMA integrity_check').get().integrity_check,'ok');assert.deepEqual(reopened.query('PRAGMA foreign_key_check').all(),[]);
  }finally{try{db.close();}catch{}reopened?.close();}

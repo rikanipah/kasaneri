@@ -13,6 +13,14 @@ import type { EditorState } from '@codemirror/state';
 import { EditorView, WidgetType } from '@codemirror/view';
 import { setIcon } from '../primitives';
 import { formulaMatches } from './markdown-ext';
+import type { ReadingEditor } from './reading-editor';
+import {
+  normalizeOutlineMode,
+  OutlineReadingPointController,
+  type OutlineMode,
+  type OutlineReadingPointItem,
+  type OutlineReadingPointTarget,
+} from './outline-reading-points';
 
 type Heading = { from: number; to: number; level: number; label: string };
 const headingsCache = new WeakMap<ReturnType<typeof syntaxTree>, Heading[]>();
@@ -104,33 +112,142 @@ export function headingFoldControl(state: EditorState, heading: Heading): Headin
   return range && range.from === end ? new HeadingFoldControl(range.from, range.to, !!folded) : null;
 }
 
-type OutlineEditors = { question: { view: EditorView }; answer?: { view: EditorView } } | null;
+type OutlineEditors = { question: ReadingEditor; answer?: ReadingEditor } | null;
 
 export function mountHeadingOutline(getEditors: () => OutlineEditors) {
   const toggle = document.getElementById('toggle-outline') as HTMLButtonElement;
   const panel = document.getElementById('editor-outline')!;
   const list = document.getElementById('editor-outline-list')!;
   const trees = document.getElementById('directory-pane')!;
+  const modeHeadings = document.getElementById('outline-mode-headings') as HTMLButtonElement | null;
+  const modePoints = document.getElementById('outline-mode-reading-points') as HTMLButtonElement | null;
   let frame: number | undefined;
+  let mode: OutlineMode = 'headings';
+  const pointController = new OutlineReadingPointController(undefined, undefined, () => refresh());
+
+  const visibleEditors = () => {
+    const editors = getEditors();
+    if (!editors) return [];
+    const entries: Array<{ editor: ReadingEditor }> = [{ editor: editors.question }];
+    if (editors.answer) entries.push({ editor: editors.answer });
+    return entries.filter(entry => !entry.editor.view.dom.closest('.is-answer-hidden,[hidden]'));
+  };
+
+  const pointTarget = (editor: ReadingEditor): OutlineReadingPointTarget => ({
+    get state() {
+      return editor.view.state;
+    },
+    dispatch: tr => editor.view.dispatch(tr),
+    focus: () => editor.focus(),
+    renameReadingPoint: (id, name) => editor.renameReadingPoint(id, name),
+    removeReadingPoint: id => editor.removeReadingPoint(id),
+    locateReadingPoint: id => editor.locateReadingPoint(id),
+  });
+
+  const beginRename = (
+    row: HTMLElement,
+    item: OutlineReadingPointItem,
+    targets: readonly OutlineReadingPointTarget[],
+  ) => {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'outline-point-input';
+    input.value = item.name;
+    input.spellcheck = false;
+    input.setAttribute('aria-label', t('重命名阅读点'));
+    row.replaceChildren(input);
+    let finished = false;
+    const finish = (commit: boolean) => {
+      if (finished) return;
+      finished = true;
+      if (commit) {
+        const name = input.value.trim();
+        if (name && name !== item.name) pointController.rename(targets, item.id, name);
+      }
+      refresh();
+    };
+    input.onkeydown = event => {
+      if (event.isComposing) return;
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        finish(true);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        finish(false);
+      }
+    };
+    input.onblur = () => finish(true);
+    input.focus();
+    input.select();
+  };
+
+  const renderReadingPoints = (targets: readonly OutlineReadingPointTarget[]) => {
+    const items = pointController.items(targets);
+    list.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement('p');
+      empty.className = 'editor-outline-empty';
+      empty.textContent = t('暂无阅读点');
+      list.append(empty);
+      return;
+    }
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'outline-point-row';
+      const nameButton = document.createElement('button');
+      nameButton.type = 'button';
+      nameButton.className = 'outline-heading outline-point-name';
+      nameButton.textContent = item.name;
+      nameButton.title = item.name;
+      if (item.flashing) {
+        nameButton.classList.add('is-flashing');
+        nameButton.setAttribute('aria-current', 'true');
+      }
+      nameButton.onclick = () => {
+        pointController.locate(targets, item.id);
+        refresh();
+      };
+      const renameButton = document.createElement('button');
+      renameButton.type = 'button';
+      renameButton.className = 'outline-point-action';
+      renameButton.title = t('重命名阅读点');
+      renameButton.setAttribute('aria-label', t('重命名阅读点'));
+      setIcon(renameButton, 'pencil');
+      renameButton.onmousedown = event => event.preventDefault();
+      renameButton.onclick = () => beginRename(row, item, targets);
+      const removeButton = document.createElement('button');
+      removeButton.type = 'button';
+      removeButton.className = 'outline-point-action';
+      removeButton.title = t('删除阅读点');
+      removeButton.setAttribute('aria-label', t('删除阅读点'));
+      setIcon(removeButton, 'trash-2');
+      removeButton.onmousedown = event => event.preventDefault();
+      removeButton.onclick = () => {
+        pointController.remove(targets, item.id);
+        refresh();
+      };
+      row.append(nameButton, renameButton, removeButton);
+      list.append(row);
+    }
+  };
 
   const refresh = () => {
     toggle.disabled = !getEditors();
     if (panel.hidden || frame !== undefined) return;
     frame = requestAnimationFrame(() => {
-      if (panel.hidden) {
-        frame = undefined;
+      frame = undefined;
+      if (panel.hidden) return;
+      const entries = visibleEditors();
+      const views = entries.map(entry => entry.editor.view);
+      if (mode === 'reading-points') {
+        renderReadingPoints(entries.map(entry => pointTarget(entry.editor)));
         return;
       }
-      const editors = getEditors();
-      const views = [editors?.question.view, editors?.answer?.view].filter(
-        (view): view is EditorView => !!view && !view.dom.closest('.is-answer-hidden,[hidden]'),
-      );
       let complete = true;
       for (const view of views) {
         if (!syntaxTreeAvailable(view.state, view.state.doc.length))
           complete = forceParsing(view, view.state.doc.length, 20) && complete;
       }
-      frame = undefined;
       if (!complete) refresh();
       const headings = views.flatMap(view => editorHeadings(view.state).map(heading => ({ view, heading })));
       list.replaceChildren();
@@ -168,6 +285,17 @@ export function mountHeadingOutline(getEditors: () => OutlineEditors) {
     });
   };
 
+  const applyMode = (next: OutlineMode) => {
+    mode = normalizeOutlineMode(next);
+    panel.dataset.mode = mode;
+    modeHeadings?.setAttribute('aria-selected', String(mode === 'headings'));
+    modePoints?.setAttribute('aria-selected', String(mode === 'reading-points'));
+    refresh();
+  };
+  modeHeadings?.addEventListener('click', () => applyMode('headings'));
+  modePoints?.addEventListener('click', () => applyMode('reading-points'));
+  panel.dataset.mode = mode;
+
   const togglePanel = (open: boolean) => {
     panel.hidden = !open;
     trees.inert = open;
@@ -175,12 +303,14 @@ export function mountHeadingOutline(getEditors: () => OutlineEditors) {
     if (open) {
       for (const popover of trees.querySelectorAll<HTMLElement>(':popover-open')) popover.hidePopover();
       refresh();
-    }
+    } else pointController.cancelFlash();
   };
 
   toggle.onclick = () => togglePanel(panel.hidden === true);
   return {
     refresh,
+    setMode: applyMode,
+    getMode: () => mode,
     setVisible: (available: boolean) => {
       toggle.hidden = !available;
       if (!available) togglePanel(false);

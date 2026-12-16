@@ -5,8 +5,8 @@ import type { StatementSync } from 'node:sqlite';
 export function readEventIds(statement: StatementSync, ...args: string[]): string[] {
   statement.setReturnArrays(true);
   try {
-    const rows = statement.all(...args) as unknown as [unknown][];
-    return rows.map(row => String(row[0]));
+    const rows = statement.all(...args) as Array<unknown>;
+    return rows.map(row => String(Array.isArray(row) ? row[0] : ''));
   } finally {
     statement.setReturnArrays(false);
   }

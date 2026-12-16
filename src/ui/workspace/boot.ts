@@ -1,14 +1,15 @@
-/** 主工作区装配入口：初始化内核状态并按顺序挂载各控制器与宿主事件。 */
+/** 主工作区装配入口：初始化编译期核并按严格拓扑顺序挂载各控制器与宿主事件。 */
 import type { AttachmentDocument } from '../../core/attachment-document';
 import { registerFeatures } from '../../features';
+import { canGradeTreeReading } from '../primitives';
 import { bindAppChromeAndBoot } from './app-boot';
 import { initShellChrome } from './app-panels';
 import { bindAppShortcuts } from './app-shortcuts';
 import { mountCardController } from './card-controller';
-import { createAppKernel } from './kernel-state';
+import { createWorkspaceCore } from './kernel-state';
 import { localizeMarkup } from './localize-markup';
-import { mountRefreshController } from './refresh-controller';
-import { mountTreesController } from './trees-controller';
+import { mountRefreshController, type ShellLayer } from './refresh-controller';
+import { mountTreesController, type TreesLayer } from './trees-controller';
 import { bindWindowEvents } from './window-events';
 
 /** 启动渲染进程主工作区应用。 */
@@ -16,21 +17,23 @@ export function bootRendererApp(): void {
   localizeMarkup();
   for (const problem of registerFeatures()) console.error('[features]', problem);
 
-  const k = createAppKernel();
-  initShellChrome(k.windowFlags.mode, k.$);
-  mountCardController(k);
-  mountTreesController(k);
-  mountRefreshController(k);
+  const core = createWorkspaceCore();
+  initShellChrome(core.windowFlags.mode, core.$);
 
-  const workspaceEditor = k.slot('workspaceEditor');
-  const session = k.slot('session');
-  const editorMount = k.slot('editorMount');
-  const panels = k.slot('panels');
-  const tree = k.slot('tree');
-  const browser = k.slot('browser');
-  const nodeOps = k.slot('nodeOps');
+  let treeLayer!: TreesLayer;
+  let shellLayer!: ShellLayer;
+  const cardLayer = mountCardController(core, {
+    treeLayer: () => treeLayer,
+    shellLayer: () => shellLayer,
+  });
+  treeLayer = mountTreesController(core, cardLayer, () => shellLayer);
+  shellLayer = mountRefreshController(core, cardLayer, treeLayer);
+
+  const { workspaceEditor, session, editorMount, nodeOps } = cardLayer;
+  const { tree, zoneTree, zoneTriage } = treeLayer;
+  const { panels, browser } = shellLayer;
   const save = () => workspaceEditor.save();
-  const { $, request, studyRequest, enqueue, ask, message, windowFlags, zone } = k;
+  const { $, request, studyRequest, enqueue, ask, message, windowFlags, zone } = core;
 
   bindAppShortcuts({
     state: {
@@ -39,19 +42,26 @@ export function bootRendererApp(): void {
         editing: session.editing,
         answerShown: session.answerShown,
         currentCardId: workspaceEditor.current?.note.id ?? null,
+        treeReading:
+          workspaceEditor.current &&
+          workspaceEditor.current.note.kind !== 'folder' &&
+          tree.selectedNode()?.id === workspaceEditor.current.note.id &&
+          canGradeTreeReading(core.cardFlags.get(workspaceEditor.current.note.id))
+            ? workspaceEditor.current.note.kind
+            : undefined,
         hasTaggableCard: !!workspaceEditor.current && workspaceEditor.current.note.kind !== 'folder',
         mode: windowFlags.mode,
-        soloWindow: k.soloWindow,
+        soloWindow: core.soloWindow,
         browserVisible: browser.visible,
       }),
-      getConfiguration: () => k.configuration,
+      getConfiguration: () => core.configuration,
       getCurrentDraft: () => workspaceEditor.current,
       getSelectedNode: () => tree.selectedNode(),
-      getDirectoryCollapsed: () => k.directoryCollapsed,
+      getDirectoryCollapsed: () => core.directoryCollapsed,
       getZone: () => zone,
     },
     ui: {
-      directoryPanel: k.slot('directoryPanel'),
+      directoryPanel: treeLayer.directoryPanel,
       contextMenu: $('context-menu'),
       ignoreKeysOn: () => editorMount.editorModeButton,
       focusedEditor: editorMount.focusedEditor,
@@ -61,9 +71,10 @@ export function bootRendererApp(): void {
     },
     services: {
       enqueue,
-      undoLatest: k.slot('undo').undoLatest,
-      cancelReselection: () => k.slot('anchorActions').cancelReselection(),
-      hideStudyMenu: k.hideStudyMenu,
+      undoLatest: cardLayer.undo.undoLatest,
+      redoLatest: cardLayer.undo.redoLatest,
+      cancelReselection: () => cardLayer.anchorActions.cancelReselection(),
+      hideStudyMenu: core.hideStudyMenu,
       saveAndRefreshCounts: async () => {
         await save();
         await panels.refreshCounts();
@@ -71,31 +82,37 @@ export function bootRendererApp(): void {
     },
     cards: {
       createExcerpt: (draft, section, kind, from, to, selected, fromEditor) =>
-        k
-          .slot('cardCreators')
-          .createExcerpt(draft, section, kind, from, to, selected as AttachmentDocument | undefined, fromEditor),
-      createParentAbove: k.slot('cardCreators').createParentAbove,
+        cardLayer.cardCreators.createExcerpt(
+          draft,
+          section,
+          kind,
+          from,
+          to,
+          selected as AttachmentDocument | undefined,
+          fromEditor,
+        ),
+      createParentAbove: cardLayer.cardCreators.createParentAbove,
       showRelatedMenu: (draft, section, from, to, event) =>
-        k.slot('anchorActions').showRelatedMenu(draft, section, from, to, event),
-      directChildParent: k.slot('cardCreators').directChildParent,
+        cardLayer.anchorActions.showRelatedMenu(draft, section, from, to, event),
+      directChildParent: cardLayer.cardCreators.directChildParent,
       newNode: (kind, parentId, content, anchor) =>
-        k.slot('newNode')(kind, parentId, content as AttachmentDocument | undefined, anchor),
+        cardLayer.newNode(kind, parentId, content as AttachmentDocument | undefined, anchor),
       createTopicInDefaultFolder: content =>
-        k.slot('createTopicInDefaultFolder')(content as AttachmentDocument | undefined),
+        cardLayer.createTopicInDefaultFolder(content as AttachmentDocument | undefined),
     },
     navigation: {
       toggleDirectory: panels.toggleDirectory,
       clearTreeSelection: () => tree.clearSelection(),
-      clearRelationsSelection: () => k.slot('relationsPanel').clearSelection(),
-      navigateBack: k.slot('navigateBack'),
-      navigateForward: k.slot('navigateForward'),
+      clearRelationsSelection: () => cardLayer.relationsPanel.clearSelection(),
+      navigateBack: treeLayer.navigateBack,
+      navigateForward: treeLayer.navigateForward,
       revealInTree: id => tree.reveal(id),
       collapseAll: async () => tree.collapseAll(),
     },
     actions: {
-      showSwitcher: () => k.slot('switcher').show(),
-      toggleCardTags: () => k.slot('cardTags').toggle(true),
-      renameNode: k.slot('renameTreeNode'),
+      showSwitcher: () => treeLayer.switcher.show(),
+      toggleCardTags: () => cardLayer.cardTags.toggle(true),
+      renameNode: treeLayer.renameTreeNode,
       removeNode: nodeOps.remove,
       toggleHighlightKey: editorMount.toggleHighlightKey,
       openPreferences: panels.openPreferences,
@@ -106,10 +123,10 @@ export function bootRendererApp(): void {
     flags: {
       mode: windowFlags.mode,
       zone,
-      hasZoneTree: !!k.zoneTree,
-      soloBrowser: k.soloBrowser,
-      soloCard: k.soloCard,
-      soloWindow: k.soloWindow,
+      hasZoneTree: !!zoneTree,
+      soloBrowser: core.soloBrowser,
+      soloCard: core.soloCard,
+      soloWindow: core.soloWindow,
     },
     services: {
       request,
@@ -125,52 +142,52 @@ export function bootRendererApp(): void {
       session,
       tree,
       browser,
-      zoneTriage: k.zoneTriage,
+      zoneTriage,
     },
     state: {
-      setActiveReviewDeckId: id => (k.activeReviewDeckId = id),
-      setActiveFolderId: id => (k.activeFolderId = id),
-      setPinnedReturnCardId: id => (k.pinnedReturnCardId = id),
-      setConfiguration: next => (k.configuration = next),
+      setActiveReviewDeckId: id => (core.activeReviewDeckId = id),
+      setActiveFolderId: id => (core.activeFolderId = id),
+      setPinnedReturnCardId: id => (core.pinnedReturnCardId = id),
+      setConfiguration: next => (core.configuration = next),
       applyConfiguration: panels.applyConfiguration,
     },
     refresh: {
-      renderBreadcrumbs: k.slot('renderBreadcrumbs'),
+      renderBreadcrumbs: cardLayer.renderBreadcrumbs,
       refreshCounts: panels.refreshCounts,
-      refreshRelations: k.slot('refreshRelations'),
-      refreshAnchors: k.slot('refreshAnchors'),
+      refreshRelations: shellLayer.refreshRelations,
+      refreshAnchors: cardLayer.refreshAnchors,
       refreshStudyView: panels.refreshStudyView,
-      refreshZoneTree: k.slot('refreshZoneTree'),
+      refreshZoneTree: shellLayer.refreshZoneTree,
       refreshAfterDirectoryRemoval: nodeOps.refreshAfterDirectoryRemoval,
-      recordCreation: k.slot('recordCreation'),
+      recordCreation: cardLayer.recordCreation,
     },
   });
 
   bindAppChromeAndBoot({
-    flags: { windowFlags, zone, hasZoneTree: !!k.zoneTree, soloCard: k.soloCard, soloWindow: k.soloWindow },
+    flags: { windowFlags, zone, hasZoneTree: !!zoneTree, soloCard: core.soloCard, soloWindow: core.soloWindow },
     services: { el: $, request, studyRequest, enqueue, ask, message },
     views: { workspaceEditor, session, tree, browser },
     state: {
-      setConfiguration: next => (k.configuration = next),
+      setConfiguration: next => (core.configuration = next),
       applyConfiguration: panels.applyConfiguration,
-      getConfiguration: () => k.configuration,
+      getConfiguration: () => core.configuration,
       applyEditorFontSize: editorMount.applyEditorFontSize,
-      getFontSize: () => k.fontSize,
+      getFontSize: () => core.fontSize,
     },
     directory: {
-      setDirectoryCollapsed: next => (k.directoryCollapsed = next),
+      setDirectoryCollapsed: next => (core.directoryCollapsed = next),
       applyDirectory: panels.applyDirectory,
-      getDirectoryTypes: () => k.directoryTypes,
-      setDirectoryTypes: next => (k.directoryTypes = next),
+      getDirectoryTypes: () => core.directoryTypes,
+      setDirectoryTypes: next => (core.directoryTypes = next),
       applyDirectoryTypes: panels.applyDirectoryTypes,
-      setActiveFolderId: id => (k.activeFolderId = id),
+      setActiveFolderId: id => (core.activeFolderId = id),
     },
     actions: {
       open: editorMount.open,
       emptyWorkspace: editorMount.emptyWorkspace,
       refreshCounts: panels.refreshCounts,
-      undoLatest: k.slot('undo').undoLatest,
-      hideStudyMenu: k.hideStudyMenu,
+      undoLatest: cardLayer.undo.undoLatest,
+      hideStudyMenu: core.hideStudyMenu,
       toggleHighlightKey: editorMount.toggleHighlightKey,
     },
   });

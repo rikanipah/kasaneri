@@ -1,7 +1,6 @@
 /** 渲染进程启动初始化、学习栏按钮绑定与周期计数刷新。 */
 import { t } from '../../core/i18n';
-import type { ActionName, HighlightKey, Material, TreeNode } from '../../core/model';
-import type { StudyRequest } from '../../study/contracts';
+import type { ActionName, Anchor, HighlightKey, Material, StudyRequest, TreeNode } from '../../core/model';
 import type { AskFn } from '../primitives';
 import type { CardBrowser } from '../browser';
 import { mountSoloWindow, type WindowFlags } from './card-window';
@@ -25,7 +24,7 @@ export interface AppBootDeps {
   };
   services: {
     el: <T extends HTMLElement>(id: string) => T;
-    request: <T = unknown>(action: ActionName, payload?: any) => Promise<T>;
+    request: <T = unknown>(action: ActionName, payload?: unknown) => Promise<T>;
     studyRequest: StudyRequest;
     enqueue: (action: () => Promise<void>) => Promise<void>;
     ask: AskFn;
@@ -53,7 +52,12 @@ export interface AppBootDeps {
     setActiveFolderId: (id: string | null) => void;
   };
   actions: {
-    open: (id: string, source?: any, force?: boolean, treeScroll?: 'center' | 'preserve' | 'selected') => Promise<void>;
+    open: (
+      id: string,
+      source?: Anchor,
+      force?: boolean,
+      treeScroll?: 'center' | 'preserve' | 'selected',
+    ) => Promise<void>;
     emptyWorkspace: (text: string) => void;
     refreshCounts: () => Promise<void>;
     undoLatest: () => void;
@@ -128,18 +132,24 @@ export function bindAppChromeAndBoot(groupedDeps: AppBootDeps): void {
   $('resize').onpointerdown = event => {
     const element = event.currentTarget as HTMLElement;
     element.setPointerCapture(event.pointerId);
-    element.onpointermove = move =>
-      document.documentElement.style.setProperty(
-        '--sidebar-width',
-        Math.max(175, Math.min(520, innerWidth - move.clientX)) + 'px',
-      );
+    const style = document.documentElement.style;
+    const prior = style.getPropertyValue('--sidebar-width');
+    let width: number | undefined;
+    element.onpointermove = move => {
+      if (move.clientX === event.clientX && width === undefined) return;
+      width = Math.max(175, Math.min(520, innerWidth - move.clientX));
+      style.setProperty('--sidebar-width', width + 'px');
+    };
+    const stop = () => {
+      element.onpointermove = element.onpointerup = element.onpointercancel = element.onlostpointercapture = null;
+    };
+    element.onpointercancel = element.onlostpointercapture = () => {
+      stop();
+      style.setProperty('--sidebar-width', prior);
+    };
     element.onpointerup = () => {
-      element.onpointermove = null;
-      element.onpointerup = null;
-      void deps.request('settingSet', {
-        key: 'sidebarWidth',
-        value: parseInt(getComputedStyle(document.documentElement).getPropertyValue('--sidebar-width')),
-      });
+      stop();
+      if (width !== undefined) void deps.request('settingSet', { key: 'sidebarWidth', value: width });
     };
   };
 
@@ -159,11 +169,16 @@ export function bindAppChromeAndBoot(groupedDeps: AppBootDeps): void {
       const item = deps.session.study?.item,
         node = deps.workspaceEditor.current?.note;
       if (item?.kind !== 'reading' || node?.id !== item.id) return;
-      const text = await deps.ask(t('设置优先级（0–9，0 绝对优先、1 最高、9 最低）'), String(item.priority));
+      const text = await deps.ask(
+        item.ascendingTodoPriority
+          ? t('待办优先度（10 最高，0 未设置）')
+          : t('设置优先级（0–9，0 绝对优先、1 最高、9 最低）'),
+        String(item.priority),
+      );
       if (text === null) return;
       const parsed = Number(text);
-      if (!text.trim() || !Number.isInteger(parsed) || parsed < 0 || parsed > 9) {
-        deps.message(t('优先级需为 0–9 的整数。'));
+      if (!text.trim() || !Number.isInteger(parsed) || parsed < 0 || parsed > (item.ascendingTodoPriority ? 10 : 9)) {
+        deps.message(item.ascendingTodoPriority ? t('优先度需为 0 到 {0} 的整数。', 10) : t('优先级需为 0–9 的整数。'));
         return;
       }
       if (parsed !== item.priority) await deps.session.setPriority(node, parsed);

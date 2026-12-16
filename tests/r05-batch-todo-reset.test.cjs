@@ -1,0 +1,141 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join, resolve } = require('node:path');
+const { Worker } = require('node:worker_threads');
+const { openLibraryV48, StudyService, DatabaseClient } = require('../dist/storage-test.cjs');
+
+test('批量重置待办按卡去重，仅整批撤销，截断、混选和后续修改不产生部分写入', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'r05-batch-reset-'));
+  let db, study, now = new Date(Date.now() + 86400000).setHours(12, 0, 0, 0);
+  async function open() {
+    db?.close();
+    db = (await openLibraryV48(join(root, 'db'), join(root, 'backup'), now)).repository;
+    study = await StudyService.create(db, () => now);
+  }
+  try {
+    await open();
+    const parentId = db.create({ kind: 'folder', title: '重置' }).node.id;
+    await study.hierarchyChanged();
+    function add(kind, priority) {
+      const id = db.create({ parentId, kind, title: kind + priority, content: '题', answer: '答' }).node.id;
+      study.register(id);
+      study.setPriority(id, priority);
+      return id;
+    }
+    const a = add('topic', 8), b = add('material', 0), c = add('cloze', 10);
+    const ids = [a, b, c];
+    study.gradeTreeReading({ id: a, action: 'read' });
+    study.gradeTreeReading({ id: b, action: 'dismiss' });
+    study.setEnabled(c, true);
+    const held = add('topic', 4);
+    study.setHold(held, true);
+    const current = () => ids.map(id => ({
+      priority: db.getNode(id).priority,
+      reading: db.query('SELECT enabled,due_at,interval_ms,reps,last_read_at FROM reading_state WHERE node_id=?').get(id),
+      review: db.query('SELECT enabled,state,due_at,review_deck_id FROM review_cards WHERE node_id=?').get(id),
+      origin: db.getSetting('todoOrigin:' + id),
+    }));
+    const logs = () => db.query('SELECT * FROM reading_log ORDER BY event_id').all();
+    const entries = () => db.query(`SELECT node_id,reviewed_at,event_id,undone_at,after_state FROM study_operations
+      WHERE session_id='sync-schedule-v1' AND json_extract(json_extract(after_state,'$.details'),'$.operation')='reset-todo'
+      ORDER BY rowid`).all();
+    const writes = () => db.query('SELECT total_changes() n').get().n;
+    const original = current(), originalLogs = logs(), start = writes();
+    assert.equal(originalLogs.length, 2);
+    assert.throws(() => study.resetTodoBatch([a, held]), /请分开选择/);
+    assert.throws(() => study.resetTodoBatch([held]), /取消留存判断/);
+    assert.throws(() => study.resetTodoBatch([a, parentId]));
+    assert.throws(() => study.resetTodoBatch([a, 'missing']));
+    assert.throws(() => study.resetTodoBatch([]));
+    assert.equal(writes(), start);
+    db.query(`CREATE TEMP TRIGGER reject_second BEFORE UPDATE OF enabled ON reading_state
+      WHEN OLD.enabled=0 AND NEW.enabled=1 BEGIN SELECT RAISE(ABORT,'reset-conflict'); END`).run();
+    assert.throws(() => study.resetTodoBatch(ids), /reset-conflict/);
+    db.query('DROP TRIGGER reject_second').run();
+    assert.deepEqual(current(), original);
+    assert.deepEqual(entries(), []);
+    now += 3600000;
+    const changes = study.resetTodoBatch([...ids, a]);
+    assert.deepEqual(changes.map(x => x.id), ids);
+    assert.deepEqual(current().map(x => [x.priority, x.reading.enabled, x.reading.reps]), [[8, 1, 0], [0, 1, 0], [10, 0, 0]]);
+    assert.deepEqual(current()[2].review, original[2].review);
+    const rows = entries();
+    assert.deepEqual(rows.map(x => x.event_id), changes.map(x => x.eventId));
+    const batch = JSON.parse(rows[0].after_state).batch;
+    assert.ok(batch.id);
+    assert.equal(batch.size, 3);
+    for (const row of rows) {
+      const data = JSON.parse(row.after_state);
+      assert.equal(Object.hasOwn(data, 'priorPriority'), false);
+      assert.deepEqual(data.batch, batch);
+      assert.equal(JSON.parse(data.details).groupId, batch.id);
+      assert.equal(row.reviewed_at, now);
+      assert.equal(row.undone_at, null);
+    }
+    await open();
+    const attempts = writes();
+    assert.throws(() => study.restoreEnabledBatch(changes.slice(1)), e => e.conflictCount === 1);
+    assert.equal(writes(), attempts);
+    const reset = current();
+    db.query(`CREATE TEMP TRIGGER reject_undo BEFORE UPDATE OF enabled ON reading_state
+      WHEN OLD.enabled=1 AND NEW.enabled=0 BEGIN SELECT RAISE(ABORT,'undo-conflict'); END`).run();
+    assert.throws(() => study.restoreEnabledBatch(changes), /undo-conflict/);
+    db.query('DROP TRIGGER reject_undo').run();
+    assert.deepEqual(current(), reset);
+    assert.deepEqual(entries(), rows);
+    now += 1000;
+    study.restoreEnabledBatch([...changes].reverse());
+    assert.deepEqual(current(), original);
+    assert.deepEqual(logs(), originalLogs);
+    assert.deepEqual(entries().map(x => x.undone_at), [now, now, now]);
+    assert.throws(() => study.restoreEnabledBatch(changes), e => e.conflictCount === 3);
+    const next = study.resetTodoBatch(ids);
+    study.setPriority(a, 7);
+    study.setPriority(c, 9);
+    const changed = current(), count = writes();
+    assert.throws(() => study.restoreEnabledBatch(next), e => e.conflictCount === 2);
+    assert.equal(writes(), count);
+    assert.deepEqual(current(), changed);
+    assert.deepEqual(entries().slice(3).map(x => x.undone_at), [null, null, null]);
+  } finally {
+    db?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Worker 重置待办兼容单张，批量请求一次还原且拒绝混合参数', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'r05-reset-worker-'));
+  const worker = new Worker(resolve(__dirname, '../dist/worker.cjs'), {
+    workerData: { libraryDir: join(root, 'db'), trashDir: join(root, 'trash'), locale: 'zh-CN' },
+  });
+  const client = new DatabaseClient(worker, () => {});
+  try {
+    await client.ready;
+    const request = (name, body) => client.request(name, body);
+    const parentId = (await request('create', { kind: 'folder', title: '待办' })).node.id;
+    const ids = [];
+    for (const priority of [2, 8]) {
+      const { id } = (await request('create', { parentId, kind: 'topic', title: '题' + priority, content: '正文' })).node;
+      await request('setPriority', { id, priority });
+      ids.push(id);
+    }
+    const priorities = () => Promise.all(ids.map(async id => (await request('nodeStudy', { id })).priority));
+    for (const invalid of [{ ids: [] }, { id: ids[0], ids }, { ids: [ids[0], ''] }, { ids: 'bad' }])
+      await assert.rejects(request('resetTodoMemory', invalid));
+    assert.deepEqual(await priorities(), [2, 8]);
+    const single = await request('resetTodoMemory', { id: ids[0] });
+    assert.equal(single.id, ids[0]);
+    assert.deepEqual(await priorities(), [2, 8]);
+    await request('restoreStudyEnabledBatch', { changes: [single] });
+    const changes = await request('resetTodoMemory', { ids });
+    assert.deepEqual(changes.map(x => x.id), ids);
+    assert.deepEqual(await priorities(), [2, 8]);
+    await request('restoreStudyEnabledBatch', { changes });
+    assert.deepEqual(await priorities(), [2, 8]);
+  } finally {
+    await client.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

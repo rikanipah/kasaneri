@@ -5,7 +5,7 @@ export type AskFn = (
   heading: string,
   initial: string,
   description?: string,
-  options?: { onDontAsk?: () => Promise<void> },
+  options?: { acceptLabel?: string; onDontAsk?: () => Promise<void> },
 ) => Promise<string | null>;
 
 export function createAskDialog(getElement: <T extends HTMLElement = HTMLElement>(id: string) => T): AskFn {
@@ -24,7 +24,7 @@ export function createAskDialog(getElement: <T extends HTMLElement = HTMLElement
     dontAskRow.hidden = !options?.onDontAsk;
     dontAsk.checked = false;
     const accept = getElement<HTMLButtonElement>('prompt-accept');
-    accept.textContent = description ? t('删除') : t('确定');
+    accept.textContent = options?.acceptLabel ?? (description ? t('删除') : t('确定'));
     input.onkeydown = event => {
       if (event.isComposing || event.key !== 'Enter') return;
       event.preventDefault();

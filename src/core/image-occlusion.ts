@@ -109,8 +109,7 @@ export function hasImageMask(content: string): boolean {
   );
 }
 
-export function studyReady(kind: string, content: string, answer: string): number {
-  return Number(
-    kind !== 'folder' && !!content.trim() && (kind !== 'cloze' || !!answer.trim() || hasImageMask(content)),
-  );
+/** 内容完整度不影响卡片的队列资格，目录本身不出卡。 */
+export function studyReady(kind: string): number {
+  return Number(kind !== 'folder');
 }

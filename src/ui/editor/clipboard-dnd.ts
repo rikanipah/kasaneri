@@ -6,11 +6,14 @@ import {
   readLegacyDocument,
   validAttachmentDocument,
   type AttachmentDocument,
+  type AttachmentObject,
 } from '../../core/attachment-document';
+import type { AssetEmbed, ImageBox } from '../../core/image-occlusion';
 import type { Asset } from '../../core/model';
 import { webImageUrl } from '../../core/web-image';
 import { attachmentField, mapAttachments, setAttachmentObjects } from './attachments';
 import { clipboardAttachmentType } from './core-setup';
+import { beginEditorInput } from './write-hold';
 
 export interface EditorClipboardHost {
   view: EditorView;
@@ -35,6 +38,35 @@ export function droppedImageSource(transfer: DataTransfer | null): string | null
   return image ? source || 'unsupported-image' : null;
 }
 
+function projectImageBox(box: ImageBox): ImageBox {
+  return { id: box.id, x: box.x, y: box.y, width: box.width, height: box.height };
+}
+
+function projectAssetEmbed(embed: AssetEmbed): AssetEmbed {
+  const projected: AssetEmbed = {
+    assetId: embed.assetId,
+    display: embed.display,
+    boxes: embed.boxes.map(projectImageBox),
+    mask: embed.mask ? projectImageBox(embed.mask) : null,
+  };
+  if (embed.name !== undefined) projected.name = embed.name;
+  return projected;
+}
+
+function projectAttachmentObject(entry: AttachmentObject, offset = 0): AttachmentObject {
+  return {
+    at: entry.at + offset,
+    embed: projectAssetEmbed(entry.embed),
+  };
+}
+
+function projectAttachmentDocument(document: AttachmentDocument): AttachmentDocument {
+  return {
+    text: document.text,
+    objects: document.objects.map(entry => projectAttachmentObject(entry, 0)),
+  };
+}
+
 export function insertDocumentIntoEditor(
   view: EditorView,
   from: number,
@@ -42,14 +74,15 @@ export function insertDocumentIntoEditor(
   document: AttachmentDocument,
 ): void {
   const state = view.state;
-  const changes = state.changes({ from, to, insert: document.text });
+  const sanitized = projectAttachmentDocument(document);
+  const changes = state.changes({ from, to, insert: sanitized.text });
   const objects = mapAttachments(state.field(attachmentField), changes)
-    .concat(document.objects.map(entry => ({ ...entry, at: entry.at + from })))
+    .concat(sanitized.objects.map(entry => projectAttachmentObject(entry, from)))
     .sort((a, b) => a.at - b.at);
   view.dispatch({
     changes,
     effects: setAttachmentObjects.of(objects),
-    selection: { anchor: from + document.text.length },
+    selection: { anchor: from + sanitized.text.length },
     userEvent: 'input.paste',
     annotations: isolateHistory.of('full'),
   });
@@ -64,6 +97,7 @@ export async function insertAttachmentsIntoEditor(
 ): Promise<void> {
   if (host.isDestroyed() || host.view.state.readOnly) return;
   const before = host.view.state.doc;
+  const finish = beginEditorInput(host.view);
   try {
     const filesInLibrary = await load();
     if (host.isDestroyed() || host.view.state.readOnly || !filesInLibrary.length) return;
@@ -81,11 +115,15 @@ export async function insertAttachmentsIntoEditor(
     host.view.focus();
   } catch (error) {
     host.onError(error instanceof Error ? error.message : String(error));
+  } finally {
+    finish();
   }
 }
 
 export async function insertFileLinkIntoEditor(host: EditorClipboardHost, at: number): Promise<void> {
+  if (host.isDestroyed() || host.view.state.readOnly) return;
   const before = host.view.state.doc;
+  const finish = beginEditorInput(host.view);
   try {
     const file = await window.reading.request<{ name: string; url: string } | null>('pickFileLink');
     if (!file || host.isDestroyed() || host.view.state.readOnly) return;
@@ -100,6 +138,8 @@ export async function insertFileLinkIntoEditor(host: EditorClipboardHost, at: nu
     host.view.focus();
   } catch (error) {
     host.onError(error instanceof Error ? error.message : String(error));
+  } finally {
+    finish();
   }
 }
 
@@ -129,7 +169,7 @@ export function copyEditorObjects(view: EditorView, event: ClipboardEvent, cut: 
   const objects = state
     .field(attachmentField)
     .filter(entry => entry.at >= from && entry.at < to)
-    .map(entry => ({ ...entry, at: entry.at - from }));
+    .map(entry => projectAttachmentObject(entry, -from));
   if (!event.clipboardData) return false;
   const text = state.doc.sliceString(from, to);
   if (!objects.length) return false;
@@ -148,7 +188,7 @@ export function pasteEditorObjects(view: EditorView, event: ClipboardEvent): boo
   if (raw) {
     try {
       const parsed = JSON.parse(raw) as AttachmentDocument;
-      if (validAttachmentDocument(parsed)) document = parsed;
+      if (validAttachmentDocument(parsed)) document = projectAttachmentDocument(parsed);
     } catch {}
   }
   if (!document) {

@@ -3,6 +3,7 @@ import type { StatementSync } from 'node:sqlite';
 import type { CatalogTreeNode } from '../../core/model';
 
 export class CatalogRepository {
+  blockedJson?: () => string;
   constructor(private readonly query: (sql: string) => StatementSync) {}
 
   materializedCount(kinds: string[], folderId?: string | null, containerIdsSql?: string): number {
@@ -43,42 +44,78 @@ export class CatalogRepository {
   }
 
   listRowsByIds(
+    blocked: string,
     now: number,
     pageIds: string[],
     fromSql: string,
     stateExpr: string,
     dueExpr: string,
-  ): Array<{ [key: string]: unknown }> {
+  ): Array<{
+    id: string;
+    title: string;
+    kind: string;
+    folderId: string | null;
+    folderTitle: string | null;
+    deletedAt: string | null;
+    reviewReady: number;
+    reviewEnabled: number;
+    pushEnabled: number;
+    state: string;
+    dueAt: number | null;
+    reps: number;
+    createdAt: string;
+    updatedAt: string;
+  }> {
     return this.query(`SELECT n.id,n.title,n.kind,n.folder_id AS folderId,f.title AS folderTitle,n.deleted_at AS deletedAt,
-    n.study_ready AS reviewReady,COALESCE(r.enabled,0) AS reviewEnabled,COALESCE(s.enabled,0) AS pushEnabled,
+    (n.kind='cloze' AND n.deleted_at IS NULL) AS reviewReady,COALESCE(r.enabled,0) AS reviewEnabled,COALESCE(s.enabled,0) AS pushEnabled,
     ${stateExpr} AS state,
-    CASE WHEN n.study_ready=1 THEN (${dueExpr}) ELSE NULL END AS dueAt,
+    (${dueExpr}) AS dueAt,
     CASE WHEN n.kind='cloze' THEN COALESCE(r.reps,0) ELSE COALESCE(s.reps,0) END AS reps,
     n.created_at AS createdAt,n.updated_at AS updatedAt ${fromSql}
-    WHERE n.id IN(SELECT value FROM json_each(?))`).all(now, JSON.stringify(pageIds)) as Array<{
-      [key: string]: unknown;
+    WHERE n.id IN(SELECT value FROM json_each(?))`).all(now, blocked, JSON.stringify(pageIds)) as Array<{
+      id: string;
+      title: string;
+      kind: string;
+      folderId: string | null;
+      folderTitle: string | null;
+      deletedAt: string | null;
+      reviewReady: number;
+      reviewEnabled: number;
+      pushEnabled: number;
+      state: string;
+      dueAt: number | null;
+      reps: number;
+      createdAt: string;
+      updatedAt: string;
     }>;
   }
 
   treeRows(
+    state: { sql: string; now: number; blocked: string },
     fromSql: string,
     where: string,
     kindFilter: string,
     args: unknown[],
+    limit?: number,
   ): Array<CatalogTreeNode & { matched: number }> {
+    const cap = typeof limit === 'number' && limit > 0 ? Math.floor(limit) : 20000;
     return this.query(`WITH RECURSIVE hits(id) AS (
-      SELECT n.id ${fromSql} ${where}${kindFilter}
+      SELECT n.id ${fromSql} ${where}${kindFilter} ORDER BY n.position,n.id LIMIT ?
     ), lineage(id) AS (
       SELECT id FROM hits
       UNION SELECT n.parent_id FROM nodes n JOIN lineage l ON l.id=n.id WHERE n.parent_id IS NOT NULL
     )
     SELECT n.id,n.parent_id AS parentId,n.folder_id AS folderId,n.priority,n.source_id AS sourceId,n.kind,n.title,n.position,
-      n.deleted_at AS deletedAt,n.study_ready AS reviewReady,COALESCE(rc.enabled,0) AS reviewEnabled,
-      COALESCE(rs.enabled,0) AS pushEnabled,EXISTS(SELECT 1 FROM hits WHERE hits.id=n.id) AS matched
+      ${state.sql} AS state,n.deleted_at AS deletedAt,(n.kind='cloze' AND n.deleted_at IS NULL) AS reviewReady,COALESCE(r.enabled,0) AS reviewEnabled,
+      COALESCE(s.enabled,0) AS pushEnabled,EXISTS(SELECT 1 FROM hits WHERE hits.id=n.id) AS matched,
+      EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=n.id AND ht.tag='hold') AS hold
     FROM lineage l JOIN nodes n ON n.id=l.id
-      LEFT JOIN review_cards rc ON rc.node_id=n.id LEFT JOIN reading_state rs ON rs.node_id=n.id
-    ORDER BY n.position,n.id`).all(...(args as Array<string | number | null>)) as unknown as Array<
-      CatalogTreeNode & { matched: number }
-    >;
+      LEFT JOIN review_cards r ON r.node_id=n.id LEFT JOIN reading_state s ON s.node_id=n.id
+    ORDER BY n.position,n.id`).all(
+      ...(args as Array<string | number | null>),
+      cap,
+      state.now,
+      state.blocked,
+    ) as unknown as Array<CatalogTreeNode & { matched: number }>;
   }
 }

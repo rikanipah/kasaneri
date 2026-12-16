@@ -1,6 +1,6 @@
 /** 卡片学习状态投影与标签快捷操作（hold/buried/leech）。 */
 import { t } from '../../core/i18n';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import { queryNodeStateRows, setNodeTagFlag } from '../store';
 
 export function buildNodeState(repository: Repository, now: number, priority: (id: string) => number, id: string) {
@@ -11,7 +11,7 @@ export function buildNodeState(repository: Repository, now: number, priority: (i
   const buriedReview = Number(review?.buried_until || 0) > now;
   const buriedTodo = Number(push?.buried_until || 0) > now;
   const buried = buriedReview || buriedTodo;
-  const dismissed = !push?.enabled && lastReadAction === 'dismiss';
+  const dismissed = !active && !push?.enabled && lastReadAction === 'dismiss';
   const reviewed = Boolean(review && Number(review.stage || 0) > 0);
   return {
     enabled: node.kind === 'cloze' ? !!review?.enabled : !!push?.enabled,

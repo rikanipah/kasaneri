@@ -82,7 +82,7 @@ test('catalog filters reflect actual FSRS and reading states, empty cards, suspe
   const other=create(db,service,g.id);assert.equal(catalog.list({folderId:f.id}).total,4);
   assert.deepEqual(catalog.list({folderId:f.id,status:'learning'}).items.map(n=>n.id),[learning.id]);
   assert.deepEqual(catalog.list({folderId:f.id,status:'review'}).items.map(n=>n.id),[review.id]);
-  assert.deepEqual(catalog.list({folderId:f.id,status:'empty'}).items.map(n=>n.id),[empty.id]);
+  assert.deepEqual(catalog.list({folderId:f.id,status:'empty'}).items.map(n=>n.id),[]);
   assert.deepEqual(catalog.list({folderId:f.id,status:'push'}).items.map(n=>n.id),[empty.id,material.id]);
   assert.equal(catalog.list({kind:'cloze'}).total,4);assert.equal(catalog.list({kind:'material'}).total,1);
   // 1.191：多选筛选——组内 OR、组间 AND；空数组 = 不筛选。

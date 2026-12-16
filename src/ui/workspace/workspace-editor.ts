@@ -1,11 +1,22 @@
 /** 协调工作区编辑草稿、自动保存与编辑器生命周期。 */
-import { cardDocuments, type AttachmentDocument } from '../../core/attachment-document';
+import { type AttachmentDocument, cardDocuments } from '../../core/attachment-document';
+import { ReadingPointSaves } from './reading-point-saves';
 import { t } from '../../core/i18n';
 import type { HighlightVisibility, OpenedCard, ReadingBridge } from '../../core/model';
-import { isDirty, type Presentation } from '../primitives';
-import { type Draft } from '../primitives';
-import { ReadingEditor, type EditorOptions, type EditorMode, type AttachmentTarget } from '../editor';
-import type { TextAnchorEdit } from '../primitives';
+import {
+  type AttachmentTarget,
+  type EditorMode,
+  type EditorOptions,
+  hasPendingEditorInput,
+  holdEditorWrites,
+  type ReadingPointMark,
+  type StoredReadingPoint,
+  readingPointsForSection,
+  ReadingEditor,
+} from '../editor';
+import { normalizeHighlightVisibility } from '../../core/settings';
+import type { TextAnchorEdit, TextPointEdit } from '../primitives';
+import { type Draft, isDirty, type Presentation } from '../primitives';
 
 type Section = EditorOptions['section'];
 type MountedEditors = { question: ReadingEditor; answer?: ReadingEditor };
@@ -17,6 +28,7 @@ type WorkspaceEditorDeps = Pick<
   | 'onSelectionContext'
   | 'onSelectionDrag'
   | 'onInsertMenu'
+  | 'onAddReadingPoint'
   | 'onAttachments'
   | 'onError'
 > & {
@@ -31,18 +43,26 @@ type WorkspaceEditorDeps = Pick<
     typing: boolean,
     composition?: string,
     anchors?: TextAnchorEdit[],
+    points?: TextPointEdit,
   ) => void;
   onImageContext: (draft: Draft, section: Section, event: MouseEvent, image: AttachmentTarget) => void;
+  /** 切走或关闭卡片前记录最近视图位置（本机 settings 键，不触碰修订与排程）。 */
+  onLeaveCard: (id: string, position: number) => void;
+  /** 显式阅读点新增/重命名/删除后的本机持久化回调。 */
+  onReadingPointsChanged: (id: string, points: readonly StoredReadingPoint[]) => void;
 };
 type MountOptions = {
   mode: EditorMode;
   audioAutoplay: boolean;
   presentation: (draft: Draft) => Presentation;
   effectiveHighlights?: (raw: HighlightVisibility) => HighlightVisibility;
+  readingPoints?: readonly StoredReadingPoint[];
 };
 
 export class WorkspaceEditor {
   private readonly drafts = new Map<string, Draft>();
+  private readonly moving = new Set<string>();
+  private readonly undoingText = new Set<string>();
   private activeDraft: Draft | null = null;
   private activeEditors: MountedEditors | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -66,40 +86,170 @@ export class WorkspaceEditor {
   }
 
   clear(): void {
+    this.recordLeavePosition();
     this.disposeEditors();
     this.activeDraft = null;
   }
 
+  /** 当前卡片阅读视图位置（顶行优先，其次焦点选区），用于切走前记录与待办续读。 */
+  readingPosition(): number {
+    const editor = this.activeEditors?.question;
+    if (!editor) return 0;
+    const view = editor.view;
+    try {
+      const block = view.lineBlockAtHeight(0);
+      if (view.scrollDOM.scrollTop > 0 && block.from > 0) return editor.sourcePosition(block.from);
+      if (block.from > 0 && !view.hasFocus) return editor.sourcePosition(block.from);
+    } catch {}
+    if (view.hasFocus) return editor.sourcePosition(view.state.selection.main.head);
+    try {
+      const block = view.lineBlockAtHeight(0);
+      if (block.from > 0) return editor.sourcePosition(block.from);
+    } catch {}
+    return 0;
+  }
+
+  /** 把当前卡片最近的视图位置交由外层持久化（重复调用幂等）。 */
+  recordLeavePosition(): void {
+    const id = this.activeDraft?.note.id;
+    if (!id || !this.activeEditors) return;
+    this.deps.onLeaveCard(id, this.readingPosition());
+  }
+
+  /** 汇总当前卡片题面与答案编辑区的全部阅读点。 */
+  collectReadingPoints(): StoredReadingPoint[] {
+    const result: StoredReadingPoint[] = [];
+    for (const section of ['question', 'answer'] as const) {
+      const editor = this.activeEditors?.[section];
+      if (!editor) continue;
+      for (const point of editor.listReadingPoints()) result.push({ ...point, section });
+    }
+    return result;
+  }
+
+  private readingPointsFor(section: 'question' | 'answer', points?: readonly StoredReadingPoint[]): ReadingPointMark[] {
+    return readingPointsForSection(points ?? [], section);
+  }
+
+  private saving?: Promise<void>;
+  private readonly pointSaves = new ReadingPointSaves();
+  private failedSaves = 0;
+
+  get saveFailures() {
+    return this.failedSaves;
+  }
+
+  get hasPendingCurrentEdits(): boolean {
+    return Boolean(
+      this.editors?.question.hasPendingChange ||
+        this.editors?.answer?.hasPendingChange ||
+        (this.current && (isDirty(this.current) || this.pointSaves.pending.has(this.current))),
+    );
+  }
+
+  get hasPendingEdits() {
+    if (this.saving || this.hasPendingCurrentEdits) return true;
+    for (const draft of this.drafts.values()) if (isDirty(draft) || this.pointSaves.pending.has(draft)) return true;
+    return false;
+  }
+
+  flushEditorChanges(): void {
+    this.editors?.question.flushPendingChange();
+    this.editors?.answer?.flushPendingChange();
+  }
+
+  acceptUndoPoints(draft: Draft, raw: unknown) {
+    this.pointSaves.pending.delete(draft);
+    this.pointSaves.baseline.set(draft, raw);
+  }
+
+  beginTextUndo(id: string): () => void {
+    if (this.moving.has(id)) throw Error(t('移除导出') + ' · ' + t('正在处理…'));
+    this.undoingText.add(id);
+    return () => this.undoingText.delete(id);
+  }
+
+  lockCardMove(ids: string[], commitFocusedTableCell: () => void) {
+    const cards = new Set(ids);
+    if (ids.some(id => this.moving.has(id) || this.undoingText.has(id))) return;
+    const current = this.current;
+    const mounted = current && cards.has(current.note.id) ? this.editors : null;
+    if (
+      [mounted?.question, mounted?.answer].some(
+        editor => editor && (editor.view.composing || hasPendingEditorInput(editor.view)),
+      )
+    )
+      return;
+
+    const unlockEditors: Array<() => void> = [];
+    const release = () => {
+      for (const id of cards) this.moving.delete(id);
+      for (const unlock of unlockEditors) {
+        try {
+          unlock();
+        } catch {
+          // 即使视图已重新装载，本次保留的其余编辑器也需要恢复交互。
+        }
+      }
+    };
+    for (const id of cards) this.moving.add(id);
+    try {
+      if (mounted) {
+        commitFocusedTableCell();
+        unlockEditors.push(holdEditorWrites(mounted.question.view));
+        if (mounted.answer) unlockEditors.push(holdEditorWrites(mounted.answer.view));
+      }
+    } catch (error) {
+      release();
+      throw error;
+    }
+    return {
+      release,
+      save: async () => {
+        const relevant = () => this.current && cards.has(this.current.note.id);
+        if (relevant()) await this.save();
+        // 不猜测未挂载脏草稿的锚点；任何选中卡尚未安全保存都不允许移除。
+        return (
+          !(relevant() && this.hasPendingCurrentEdits) &&
+          ids.every(id => {
+            const draft = this.drafts.get(id);
+            return !draft || !isDirty(draft);
+          })
+        );
+      },
+    };
+  }
+
   save = async (): Promise<void> => {
+    // 菜单和自动保存可能同时到达；同一份草稿不能并发提交相同修订号。
+    while (this.saving) await this.saving;
+    this.flushEditorChanges();
     clearTimeout(this.timer);
     const draft = this.current;
-    if (!draft) return;
-    let saved = false;
-    while (isDirty(draft)) {
-      const { content, answer, documents } = draft;
-
-      const anchors = [
-        ...(this.activeEditors?.question.anchorRangesForSave() ?? []),
-        ...(this.activeEditors?.answer?.anchorRangesForSave() ?? []),
-      ];
-      const result = await this.deps.request<{ revision: number }>('save', {
-        id: draft.note.id,
-        revision: draft.note.revision,
-        content: documents.content.text,
-        answer: documents.answer.text,
-        documents,
-        ...(anchors.length ? { anchors } : {}),
-      });
-      draft.note.revision = result.revision;
-      draft.note.content = content;
-      draft.note.answer = answer;
-      draft.note.documents = documents;
-      draft.savedContent = content;
-      draft.savedAnswer = answer;
-      saved = true;
+    if (!draft || (!isDirty(draft) && !this.pointSaves.pending.has(draft))) return;
+    this.saving = this.pointSaves.persist(
+      draft,
+      () => this.activeEditors,
+      this.deps.request,
+      () => {
+        this.flushEditorChanges();
+        clearTimeout(this.timer);
+      },
+      this.deps.onSaved,
+    );
+    try {
+      await this.saving;
+    } catch (error) {
+      this.failedSaves++;
+      if (!isDirty(draft)) throw error;
+      const detail = (error instanceof Error ? error.message : String(error)).replace(
+        /^Error invoking remote method 'reading:request': (?:Error: )?/,
+        '',
+      );
+      throw new Error(t('卡片未能保存。请保留当前窗口，处理后重试。') + '\n' + detail, { cause: error });
+    } finally {
+      this.saving = undefined;
     }
-
-    if (saved) this.deps.onSaved();
   };
 
   private change(
@@ -110,8 +260,9 @@ export class WorkspaceEditor {
     document: AttachmentDocument,
     composition?: string,
     anchors?: TextAnchorEdit[],
+    points?: TextPointEdit,
   ): void {
-    this.deps.onChange(draft, section, value, typing, composition, anchors);
+    this.deps.onChange(draft, section, value, typing, composition, anchors, points);
     if (section === 'answer') {
       draft.answer = value;
       draft.documents = { ...draft.documents, answer: document };
@@ -127,6 +278,8 @@ export class WorkspaceEditor {
   mount(opened: OpenedCard, options: MountOptions) {
     const note = opened.note;
     const { id } = note;
+    if (this.moving.has(id)) throw Error(t('移除导出') + ' · ' + t('正在处理…'));
+    this.recordLeavePosition();
     const stored = this.drafts.get(id);
     const draft: Draft =
       stored && stored.note.revision === note.revision
@@ -144,14 +297,8 @@ export class WorkspaceEditor {
       draft.answerState = this.editors.answer?.snapshot();
     }
     const anchors = (opened.anchors ?? []).map(entry => entry.anchor);
-    const storedHighlights = opened.highlights;
-    const nextHighlights: HighlightVisibility = {
-      extract: storedHighlights?.extract ?? true,
-      cloze: storedHighlights?.cloze ?? true,
-      topic: storedHighlights?.topic ?? true,
-      related: storedHighlights?.related ?? true,
-      prerequisite: storedHighlights?.prerequisite ?? storedHighlights?.related ?? true,
-    };
+    const nextHighlights: HighlightVisibility = normalizeHighlightVisibility(opened.highlights);
+    const storedPoints = options.readingPoints ?? [];
     const splitValue = Number(opened.cardSplit) || 50;
     const presentation = options.presentation(draft);
     const stage = document.createElement('div');
@@ -159,24 +306,45 @@ export class WorkspaceEditor {
     const prepared: ReadingEditor[] = [];
     const make = (host: HTMLElement, section: 'question' | 'answer') => {
       const editor = new ReadingEditor(host, {
+        tableLayoutScope: note.id + '.' + section,
         value: section === 'answer' ? draft.answer : draft.content,
         document: section === 'answer' ? draft.documents.answer : draft.documents.content,
         label: note.kind === 'cloze' ? (section === 'answer' ? t('答案区') : t('编辑区')) : t('笔记正文'),
         section,
         anchors,
         highlights: options.effectiveHighlights ? options.effectiveHighlights(nextHighlights) : nextHighlights,
+        readingPoints: this.readingPointsFor(section, storedPoints),
+        onReadingPointsChanged: () => {
+          if (this.activeDraft === draft && this.activeEditors) {
+            const points = this.collectReadingPoints();
+            this.pointSaves.pending.set(draft, points);
+            this.deps.onReadingPointsChanged(draft.note.id, points);
+            // 等编辑器完成本次事务，正文与点位共用同一保存队列。
+            queueMicrotask(() => {
+              if (this.activeDraft === draft && this.pointSaves.pending.get(draft) === points && !isDirty(draft))
+                this.deps.onAutosave();
+            });
+          }
+        },
         textOnlyCursor: note.kind === 'cloze',
         readOnly: presentation.readOnly,
         mode: options.mode,
         audioAutoplay: options.audioAutoplay,
         snapshot: section === 'answer' ? draft.answerState : draft.questionState,
         onStructureChange: this.deps.onStructureChange,
-        onChange: (value, typing, document, composition, anchors) =>
-          this.change(draft, section, value, typing, document, composition, anchors),
+        beforeChange: () => {
+          // 题面/答案共用撤销栈；切换编辑区域时先派发另一侧较早的输入。
+          if (this.activeDraft === draft) {
+            this.editors?.[section === 'answer' ? 'question' : 'answer']?.flushPendingChange();
+          }
+        },
+        onChange: (value, typing, document, composition, anchors, points) =>
+          this.change(draft, section, value, typing, document, composition, anchors, points),
         onNavigate: this.deps.onNavigate,
 
         onNavigateChoice: this.deps.onNavigateChoice,
         onInsertMenu: this.deps.onInsertMenu,
+        onAddReadingPoint: this.deps.onAddReadingPoint,
         onAnchorContext: this.deps.onAnchorContext,
         onSelectionContext: this.deps.onSelectionContext,
         onSelectionDrag: this.deps.onSelectionDrag,
@@ -291,6 +459,7 @@ export class WorkspaceEditor {
 
     this.disposeEditors();
     this.activeDraft = draft;
+    this.pointSaves.baseline.set(draft, opened.readingPoints ?? null);
     this.activeEditors = nextEditors;
     this.drafts.delete(id);
     this.drafts.set(id, draft);

@@ -1,6 +1,6 @@
 import { createSocket, type Socket } from 'node:dgram';
-import { networkInterfaces } from 'node:os';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 
 /**
  * 局域网对端自动发现（UDP 广播）：
@@ -23,24 +23,6 @@ export function isVirtualInterface(name: string): boolean {
   return /vmware|vmnet|virtualbox|vboxnet|vethernet|wsl|hyper-v|docker|virbr|flclash|mihomo|clash|utun|^br-|^veth/i.test(
     name,
   );
-}
-
-function dedupePeersByIdentity(peers: Map<string, LanPeer>, preferredId?: string): void {
-  const sorted = [...peers.values()].sort((a, b) => {
-    if (b.at !== a.at) return b.at - a.at;
-    if (preferredId) {
-      if (a.deviceId === preferredId) return -1;
-      if (b.deviceId === preferredId) return 1;
-    }
-    return a.deviceId.localeCompare(b.deviceId);
-  });
-  const keptByIdentity = new Set<string>();
-  for (const peer of sorted) {
-    if (!peer.name) continue;
-    const identity = `${peer.name}\0${peer.port}`;
-    if (keptByIdentity.has(identity)) peers.delete(peer.deviceId);
-    else keptByIdentity.add(identity);
-  }
 }
 
 export function broadcastAddresses(interfaces = networkInterfaces()): string[] {
@@ -71,7 +53,7 @@ export function isLanAddress(address: string): boolean {
 }
 
 export function parseAnnounce(raw: string): LanAnnounce | null {
-  let value: any;
+  let value: Partial<LanAnnounce> & { app?: unknown; v?: unknown };
   try {
     value = JSON.parse(raw);
   } catch {
@@ -93,15 +75,15 @@ export function loadDiscoveryCache(
   now = Date.now(),
 ): Map<string, LanPeer> {
   const result = new Map<string, LanPeer>();
-  let parsed: any;
+  let parsed: Record<string, Partial<LanPeer>>;
   try {
     parsed = JSON.parse(raw);
   } catch {
     return result;
   }
   if (!parsed || typeof parsed !== 'object') return result;
-  for (const [deviceId, value] of Object.entries<any>(parsed)) {
-    if (!value || !Number.isFinite(value.at) || now - value.at > retentionMs) continue;
+  for (const [deviceId, value] of Object.entries(parsed)) {
+    if (!value || typeof value.at !== 'number' || !Number.isFinite(value.at) || now - value.at > retentionMs) continue;
     const port = Number(value.port);
     if (!Number.isSafeInteger(port) || port < 1 || port > 65535) continue;
     const addresses = Array.isArray(value.addresses)
@@ -116,12 +98,11 @@ export function loadDiscoveryCache(
       at: Number(value.at),
     });
   }
-  dedupePeersByIdentity(result);
   return result;
 }
 
 export function serializeDiscoveryCache(peers: Map<string, LanPeer>): string {
-  const out: Record<string, unknown> = {};
+  const out: Record<string, Omit<LanPeer, 'deviceId'>> = Object.create(null);
   for (const [deviceId, peer] of peers)
     out[deviceId] = { name: peer.name, port: peer.port, addresses: peer.addresses, at: peer.at };
   return JSON.stringify(out);
@@ -220,17 +201,19 @@ export function createLanDiscovery(options: {
     const addresses = from ? [...new Set([from, ...parsed.addresses])] : parsed.addresses;
     const peer: LanPeer = { ...parsed, addresses, at: Date.now() };
     peers.set(peer.deviceId, peer);
-    dedupePeersByIdentity(peers, peer.deviceId);
+    // 同名、同端口的两台在线设备仍按设备 ID 分列。
     schedulePersist();
     options.onAnnounce?.(peer);
   });
   socket.on('error', () => {});
-  socket.bind({ port: LAN_DISCOVERY_PORT, exclusive: false });
-  try {
-    socket.setBroadcast(true);
-  } catch {
-    // 部分虚拟网卡或受限环境不支持广播标志
-  }
+  socket.bind({ port: LAN_DISCOVERY_PORT, exclusive: false }, () => {
+    if (closed) return;
+    try {
+      socket.setBroadcast(true);
+    } catch {
+      // 部分虚拟网卡或受限环境不支持广播标志
+    }
+  });
 
   timer = setInterval(() => {
     prune();

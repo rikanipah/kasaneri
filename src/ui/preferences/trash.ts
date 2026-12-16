@@ -1,5 +1,5 @@
 import { t, getLocale } from '../../core/i18n';
-import type { TrashRequest } from '../../data/contracts';
+import type { TrashRequest } from '../../core/model';
 // 垃圾桶面板与恢复操作。
 // 删除 = 软删除 + trash 条目；这里做「列表 / 恢复 / 彻底删除 / 立即清理」。
 // 清理策略见 database.ts trashCleanup()：超过保留天数即永久删除。

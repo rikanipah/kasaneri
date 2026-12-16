@@ -4,14 +4,18 @@ import { createTitleAllocator } from '../../core/card';
 import { readFileSync, existsSync, realpathSync, rmSync } from 'node:fs';
 import { resolve, join, relative, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
+import { nextBlankTitle } from '../blank-title';
 import { Repository } from '../database';
 import { importAsset } from './import-vault';
-import { normalizeReviewOverrides } from '../../core/settings';
+import { isAnkiRating } from './import-anki-revlog';
+import { applyAnkiParameters } from './import-anki-parameters';
 import { DEFAULT_REVIEW_DECK_ID } from '../../core/model';
 import { recordMemoryEvent } from '../../sync/op-reducers';
 import { appendSyncOp } from '../../sync/op-reducers';
 import { ftsIndexSync } from '../fts-sync';
-type Row = Record<string, unknown>;
+import type { SQLOutputValue } from 'node:sqlite';
+
+type Row = Record<string, SQLOutputValue>;
 export interface AnkiImportReport {
   sourceKey: string;
   cards: number;
@@ -29,6 +33,7 @@ export function importAnkiExport(
   bundle: string,
   mediaRoot: string,
   incremental = false,
+  adoptParameters?: boolean,
 ): AnkiImportReport {
   const objects = JSON.parse(readFileSync(join(bundle, 'objects.json'), 'utf8')),
     manifest = JSON.parse(readFileSync(join(bundle, 'manifest.json'), 'utf8'));
@@ -92,9 +97,12 @@ export function importAnkiExport(
   const lastReview = new Map<string, number>();
   for (const line of reviews) {
     const row = JSON.parse(line);
-    if (row.ease >= 1 && row.ease <= 4 && row.type !== 4) lastReview.set(String(row.cid), Number(row.id));
+    if (!isAnkiRating(row)) continue;
+    const cid = String(row.cid);
+    const at = Number(row.id);
+    if (at > (lastReview.get(cid) ?? 0)) lastReview.set(cid, at);
   }
-  const configs = new Map<string, Row>(objects.deckConfigs.map((c: Row) => [String(c.id), c])),
+  const configs = new Map<string, Row>((objects.deckConfigs ?? []).map((c: Row) => [String(c.id), c])),
     decks: Row[] = objects.decks;
   const folderIds = new Map<string, string>(),
     deckNames = new Map<string, Row>();
@@ -173,34 +181,13 @@ export function importAnkiExport(
         }
         const reviewId = reviewDeckId(id);
         const current = repository.query('SELECT deleted_at FROM review_decks WHERE id=?').get(reviewId);
+        const config = configs.get(String(deck.conf ?? '1'));
         if (current) {
+          if (current.deleted_at === null && adoptParameters === true)
+            applyAnkiParameters(repository, reviewId, config, deck.desiredRetention, now);
           reviewDeckIds.set(id, current.deleted_at === null ? reviewId : DEFAULT_REVIEW_DECK_ID);
           continue;
         }
-        const config = configs.get(String(deck.conf)) || configs.get('1');
-        if (!config) throw Error(t('Anki 牌组缺少选项预设。'));
-        const newCfg = config.new as { delays?: number[] } | undefined;
-        const lapseCfg = config.lapse as { delays?: number[]; leechFails?: number; leechAction?: number } | undefined;
-        const revCfg = config.rev as { maxIvl?: number } | undefined;
-        const fsrs6 = Array.isArray(config.fsrsParams6) ? (config.fsrsParams6 as number[]) : undefined;
-        const fsrs5 = Array.isArray(config.fsrsParams5) ? (config.fsrsParams5 as number[]) : undefined;
-        const learning = newCfg?.delays || [],
-          relearning = lapseCfg?.delays || [];
-        const effective = normalizeReviewOverrides({
-          desiredRetention: Number(Number(deck.desiredRetention ?? config.desiredRetention ?? 0.9).toFixed(4)),
-          maximumInterval: revCfg?.maxIvl || 36500,
-          enableShortTerm: false,
-          leechThreshold: lapseCfg?.leechFails ?? 8,
-          leechAction: lapseCfg?.leechAction === 1 ? 'tag' : 'suspend',
-          fsrsVersion: 'FSRS-6',
-          fsrsWeights: fsrs6?.length ? fsrs6 : fsrs5 || [],
-          learningSteps: learning.map((minutes: number) => minutes + 'm'),
-          relearningSteps: relearning.map((minutes: number) => minutes + 'm'),
-        });
-        const stored = folderExists
-          ? repository.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(id)?.overrides
-          : null;
-        const overrides = typeof stored === 'string' ? stored : JSON.stringify(effective);
         const folderPosition = Number(repository.query('SELECT position FROM nodes WHERE id=?').get(id)!.position);
         const parentId = parentFolderId ? (reviewDeckIds.get(parentFolderId) ?? null) : null;
         repository
@@ -219,9 +206,26 @@ export function importAnkiExport(
           },
           now,
         );
-        const save = repository.query('INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)');
-        if (!folderExists) save.run(id, overrides, now);
-        save.run(reviewId, overrides, now);
+        if (adoptParameters === false) continue;
+        if (adoptParameters === true) {
+          applyAnkiParameters(repository, reviewId, config, deck.desiredRetention, now);
+          continue;
+        }
+        const legacy = config ?? configs.get('1');
+        if (!legacy) throw Error(t('Anki 牌组缺少选项预设。'));
+        const stored =
+          folderExists && !repository.ascendingTodoPriority
+            ? repository.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(id)?.overrides
+            : null;
+        if (typeof stored === 'string') {
+          repository
+            .query('INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)')
+            .run(reviewId, stored, now);
+        } else {
+          applyAnkiParameters(repository, reviewId, legacy, deck.desiredRetention, now, true);
+          if (!repository.ascendingTodoPriority && !folderExists)
+            applyAnkiParameters(repository, id, legacy, deck.desiredRetention, now, true);
+        }
       }
       for (const item of cards) {
         const mapped = existing.get('card:' + item.card.id);
@@ -252,7 +256,11 @@ export function importAnkiExport(
           id,
           folderId,
           'cloze',
-          allocateTitle(item.title),
+          allocateTitle(
+            repository.ascendingTodoPriority && !String(item.title ?? '').trim()
+              ? nextBlankTitle(repository)
+              : item.title,
+          ),
           content,
           answer,
           position++,
@@ -271,13 +279,15 @@ export function importAnkiExport(
           new Date(Number(c.id)).toISOString(),
           new Date(Number(c.mod) * 1000).toISOString(),
           folderId,
-          content.trim() && answer.trim() ? 1 : 0,
+          1,
         );
         ftsIndexSync(repository, id, { deferBody: true });
         const reviewId = reviewDeckIds.get(folderId) ?? DEFAULT_REVIEW_DECK_ID;
         const preset =
           repository.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(reviewId) ??
-          repository.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(folderId);
+          (repository.ascendingTodoPriority
+            ? undefined
+            : repository.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(folderId));
         const conf = JSON.parse(String(preset?.overrides ?? '{}'));
         const due = c.odid ? Number(c.odue) : Number(c.due);
         const dueAt =
@@ -374,9 +384,7 @@ export function importAnkiExport(
         } else report.unlinkedHistory++;
       }
       repository
-        .query(
-          "UPDATE nodes SET push_ready=CASE WHEN trim(content)!='' OR trim(answer)!='' THEN 1 ELSE 0 END WHERE id IN(SELECT node_id FROM external_links WHERE system=?)",
-        )
+        .query('UPDATE nodes SET push_ready=1 WHERE id IN(SELECT node_id FROM external_links WHERE system=?)')
         .run(sourceKey);
       repository
         .query(

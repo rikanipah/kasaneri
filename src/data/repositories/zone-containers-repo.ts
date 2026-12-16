@@ -2,10 +2,6 @@
 import { randomUUID } from 'node:crypto';
 import { t } from '../../core/i18n';
 import {
-  DEFAULT_REVIEW_DECK_ID,
-  DEFAULT_SYSTEM_FOLDER_ID,
-  isReviewDeckId,
-  isSystemFolderId,
   type ChildrenPage,
   type DirectoryBranch,
   type TreeNode,
@@ -13,77 +9,28 @@ import {
   type ZoneKind,
 } from '../../core/model';
 import type { SqlCore } from '../connection';
-import { recordMemoryEvent } from '../../sync/op-reducers';
-
-const review = {
-  containers: 'review_decks',
-  memberships: 'review_cards',
-  containerId: 'review_deck_id',
-  containerScope: 'review_deck' as const,
-  membershipScope: 'review_deck_card' as const,
-  cardKind: 'cloze',
-  cardPosition: 'n.position',
-  defaultId: DEFAULT_REVIEW_DECK_ID,
-  isContainerId: isReviewDeckId,
-};
-const system = {
-  containers: 'system_folders',
-  memberships: 'system_cards',
-  containerId: 'folder_id',
-  containerScope: 'system_folder' as const,
-  membershipScope: 'system_card' as const,
-  cardKind: 'material',
-  cardPosition: 'm.position',
-  defaultId: DEFAULT_SYSTEM_FOLDER_ID,
-  isContainerId: isSystemFolderId,
-};
-type ZoneTables = typeof review | typeof system;
-type TreeRow = Omit<TreeNode, 'hasChildren'> & { hasChildren: number; cardRow: number };
-type Positioned = { id: string; position: number };
-
-function zoneTables(zone: ZoneKind): ZoneTables {
-  if (zone === 'review') return review;
-  if (zone === 'system') return system;
-  throw Error(t('无效请求。'));
-}
-
-function titleText(title: string): string {
-  if (typeof title !== 'string' || !title.trim()) throw Error(t('名称不能为空。'));
-  return title.trim();
-}
-
-function containerRows(zone: ZoneTables): string {
-  return `SELECT c.id,c.parent_id AS parentId,NULL AS folderId,NULL AS priority,NULL AS sourceId,
-    'folder' AS kind,c.title,c.position,0 AS cardRow,
-    (EXISTS(SELECT 1 FROM ${zone.containers} child WHERE child.parent_id=c.id AND child.deleted_at IS NULL)
-      OR EXISTS(SELECT 1 FROM ${zone.memberships} m JOIN nodes n ON n.id=m.node_id
-        WHERE m.${zone.containerId}=c.id AND n.kind='${zone.cardKind}' AND n.deleted_at IS NULL)) AS hasChildren
-    FROM ${zone.containers} c WHERE c.deleted_at IS NULL`;
-}
-
-function cardRows(zone: ZoneTables): string {
-  const parentExpr = zone === system ? 'COALESCE(m.parent_card_id,m.folder_id)' : 'm.' + zone.containerId;
-  const hasChildrenExpr =
-    zone === system
-      ? `EXISTS(SELECT 1 FROM system_cards sc JOIN nodes cn ON cn.id=sc.node_id WHERE sc.parent_card_id=n.id AND cn.kind='material' AND cn.deleted_at IS NULL)`
-      : '0';
-  return `SELECT n.id,${parentExpr} AS parentId,m.${zone.containerId} AS folderId,n.priority,n.source_id AS sourceId,
-    n.kind,n.title,${zone.cardPosition} AS position,1 AS cardRow,${hasChildrenExpr} AS hasChildren
-    FROM ${zone.memberships} m JOIN nodes n ON n.id=m.node_id
-    JOIN ${zone.containers} c ON c.id=m.${zone.containerId}
-    WHERE n.kind='${zone.cardKind}' AND n.deleted_at IS NULL AND c.deleted_at IS NULL`;
-}
-
-function treeNode({ cardRow: _, hasChildren, ...row }: TreeRow): TreeNode {
-  return { ...row, hasChildren: Boolean(hasChildren) };
-}
+import { recordMemoryEvent, recordMemoryEvents, systemCardProjection, type MemoryEdge } from '../../sync/op-reducers';
+import {
+  assertZoneMoveNotBlockedByHold,
+  cardRows,
+  containerRows,
+  hasRawZoneChildren,
+  titleText,
+  treeNode,
+  zoneBranchesSql,
+  zoneChildrenSql,
+  zoneTables,
+  type Positioned,
+  type TreeRow,
+  type ZoneTables,
+} from './zone-container-queries';
 
 export class ZoneContainersRepository {
   constructor(private readonly sql: SqlCore) {}
 
   listContainers(zone: ZoneKind): TreeNode[] {
     const rows = this.sql
-      .query(`${containerRows(zoneTables(zone))} ORDER BY c.parent_id,c.position,c.id`)
+      .query(`${containerRows(zoneTables(zone), true)} ORDER BY c.parent_id,c.position,c.id`)
       .all() as TreeRow[];
     return rows.map(treeNode);
   }
@@ -96,8 +43,6 @@ export class ZoneContainersRepository {
   ): ChildrenPage {
     const tables = zoneTables(zone);
     const pageSize = Math.max(1, Math.min(250, limit));
-    const cardParentPredicate = zone === 'system' ? 'COALESCE(m.parent_card_id,m.folder_id)=?' : 'c.id=?';
-    const cards = parentId === null ? '' : ` UNION ALL ${cardRows(tables)} AND ${cardParentPredicate}`;
     const args: (string | number | null)[] = [parentId];
     if (parentId !== null) args.push(parentId);
     if (cursor) {
@@ -105,10 +50,7 @@ export class ZoneContainersRepository {
       args.push(isContainer ? 0 : 1, cursor.position, cursor.id);
     }
     const rows = this.sql
-      .query(`SELECT * FROM (
-      ${containerRows(tables)} AND c.parent_id IS ?${cards}
-    ) ${cursor ? 'WHERE (cardRow,position,id)>(?,?,?)' : ''}
-    ORDER BY cardRow,position,id LIMIT ?`)
+      .query(zoneChildrenSql(zone, tables, parentId !== null, Boolean(cursor)))
       .all(...args, pageSize + 1) as TreeRow[];
     const items = rows.slice(0, pageSize).map(treeNode);
     const last = items.at(-1);
@@ -116,11 +58,7 @@ export class ZoneContainersRepository {
   }
 
   branches(zone: ZoneKind): DirectoryBranch[] {
-    const tables = zoneTables(zone);
-    const rows = this.sql
-      .query(`${containerRows(tables)} UNION ALL ${cardRows(tables)}
-      ORDER BY parentId,cardRow,position,id`)
-      .all() as TreeRow[];
+    const rows = this.sql.query(zoneBranchesSql(zone, zoneTables(zone))).all() as TreeRow[];
     const groups = new Map<string | null, TreeNode[]>();
     for (const row of rows) {
       const items = groups.get(row.parentId);
@@ -226,7 +164,7 @@ export class ZoneContainersRepository {
     this.requireMovable(tables, id);
     return this.sql.transaction(() => {
       this.requireContainer(tables, id);
-      if (onlyIfEmpty && this.children(zone, id, null, 1).items.length) throw Error(t('容器已有内容，无法撤销新建。'));
+      if (onlyIfEmpty && hasRawZoneChildren(this.sql, tables, id)) throw Error(t('容器已有内容，无法撤销新建。'));
       const subtree = `WITH RECURSIVE subtree(id) AS (
         SELECT ? UNION SELECT c.id FROM ${tables.containers} c JOIN subtree s ON c.parent_id=s.id WHERE c.deleted_at IS NULL
       )`;
@@ -297,7 +235,7 @@ export class ZoneContainersRepository {
       throw Error(t('无效请求。'));
     this.sql.transaction(() => {
       const now = Date.now();
-      const restoringIds = new Set(snapshot.containers.map(item => item.id));
+      const restoringIds = new Map(snapshot.containers.map(item => [item.id, now] as const));
       const writeContainer = this.sql.query(
         `UPDATE ${tables.containers} SET deleted_at=NULL,parent_id=?,title=?,position=?,updated_at=? WHERE id=?`,
       );
@@ -311,7 +249,16 @@ export class ZoneContainersRepository {
         writeContainer.run(parentId, container.title, container.position, now, container.id);
       }
       for (const container of snapshot.containers) this.recordContainer(tables, container.id, now);
-      const aliveCard = this.sql.query(`SELECT 1 FROM ${tables.memberships} m JOIN nodes n ON n.id=m.node_id
+      const projection = zone === 'system' ? systemCardProjection(this.sql) : null;
+      if (projection) {
+        // 各文件夹的事件时钟独立；同一刻撤销也必须让归属不早于各自的恢复事件。
+        const stamps = this.sql.query(`SELECT a_id,MAX(updated_at) AS stamp FROM memory_events
+          WHERE scope='system_folder' AND b_id='__container__' AND a_id IN (SELECT value FROM json_each(?)) GROUP BY a_id`);
+        for (const row of stamps.iterate(JSON.stringify([...restoringIds.keys()])))
+          restoringIds.set(String(row.a_id), Number(row.stamp));
+      }
+      const aliveCard =
+        this.sql.query(`SELECT ${zone === 'system' ? 'm.parent_card_id' : 'NULL'} AS previous_parent FROM ${tables.memberships} m JOIN nodes n ON n.id=m.node_id
         WHERE m.node_id=? AND n.kind='${tables.cardKind}' AND n.deleted_at IS NULL`);
       const writeCard =
         zone === 'system'
@@ -320,17 +267,22 @@ export class ZoneContainersRepository {
             )
           : this.sql.query(`UPDATE ${tables.memberships} SET ${tables.containerId}=? WHERE node_id=?`);
       for (const card of snapshot.cards) {
-        if (!aliveCard.get(card.id) || !aliveParent.get(card.containerId)) continue;
+        const current = aliveCard.get(card.id);
+        if (!current || !aliveParent.get(card.containerId)) continue;
         if (zone === 'system') {
           const parentCardId = card.parentCardId && aliveCard.get(card.parentCardId) ? card.parentCardId : null;
           writeCard.run(card.containerId, parentCardId, card.position ?? 0, now, card.id);
-          this.recordMembership(tables, card.id, card.containerId, now, card.position ?? undefined);
-          if (parentCardId) this.recordCardParent(tables, card.id, parentCardId, now);
+          const revivedAt = restoringIds.get(card.containerId) ?? now;
+          this.recordMembership(tables, card.id, card.containerId, revivedAt, card.position ?? undefined);
+          if (!parentCardId) projection?.add('system_card', card.id);
+          if (parentCardId) this.recordCardParent(card.id, parentCardId, now);
+          else if (current.previous_parent) this.recordCardParent(card.id, String(current.previous_parent), now, 'off');
         } else {
           writeCard.run(card.containerId, card.id);
           this.recordMembership(tables, card.id, card.containerId, now);
         }
       }
+      projection?.flush();
       if (zone === 'review' && Array.isArray(snapshot.deckSettings)) {
         const writeSetting = this.sql.query(
           'INSERT OR REPLACE INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)',
@@ -347,6 +299,7 @@ export class ZoneContainersRepository {
       ids = [...new Set(cardIds)];
     this.sql.transaction(() => {
       if (!ids.length) return;
+      assertZoneMoveNotBlockedByHold(this.sql, ids);
       if (zone === 'review') {
         this.requireContainer(tables, containerId);
         const read = this.sql.query(`${cardRows(tables)} AND n.id=?`);
@@ -392,12 +345,8 @@ export class ZoneContainersRepository {
     recordMemoryEvent(this.sql, { scope: zone.membershipScope, a: id, b: '__membership__', state: 'on', payload }, at);
   }
 
-  private recordCardParent(zone: ZoneTables, childId: string, parentCardId: string, at: number): void {
-    recordMemoryEvent(
-      this.sql,
-      { scope: 'system_card_parent', a: childId, b: parentCardId, state: 'on', payload: {} },
-      at,
-    );
+  private recordCardParent(childId: string, parentCardId: string, at: number, state: 'on' | 'off' = 'on'): void {
+    recordMemoryEvent(this.sql, { scope: 'system_card_parent', a: childId, b: parentCardId, state, payload: {} }, at);
   }
 
   private requireContainer(zone: ZoneTables, id: string): Positioned & { parentId: string | null } {
@@ -431,12 +380,7 @@ export class ZoneContainersRepository {
       const readParentCard = this.sql.query('SELECT parent_card_id FROM system_cards WHERE node_id=?');
       const clearParentEvent = (cardId: string) => {
         const prev = readParentCard.get(cardId) as { parent_card_id: string | null } | undefined;
-        if (prev?.parent_card_id)
-          recordMemoryEvent(
-            this.sql,
-            { scope: 'system_card_parent', a: cardId, b: prev.parent_card_id, state: 'off', payload: {} },
-            now,
-          );
+        if (prev?.parent_card_id) this.recordCardParent(cardId, prev.parent_card_id, now, 'off');
       };
       const write = this.sql.query(
         'UPDATE system_cards SET folder_id=?,parent_card_id=NULL,position=?,updated_at=? WHERE node_id=?',
@@ -472,6 +416,7 @@ export class ZoneContainersRepository {
           this.recordMembership(tables, card.id, containerId, now, position);
         });
       }
+      this.moveSystemDescendants(ids, containerId, now);
       return;
     }
 
@@ -481,9 +426,6 @@ export class ZoneContainersRepository {
     if (movingSet.has(containerId) || this.path('system', containerId).some(ancestor => movingSet.has(ancestor.id)))
       throw Error(t('无法移动到自身或自己的下级。'));
     const targetFolder = targetCard.folderId!;
-    const updateBranchFolder = this.sql.query(`WITH RECURSIVE sub(id) AS (
-      SELECT ? UNION ALL SELECT sc.node_id FROM system_cards sc JOIN sub s ON sc.parent_card_id=s.id
-    ) UPDATE system_cards SET folder_id=?,updated_at=? WHERE node_id IN (SELECT id FROM sub)`);
     const write = this.sql.query(
       'UPDATE system_cards SET parent_card_id=?,folder_id=?,position=?,updated_at=? WHERE node_id=?',
     );
@@ -495,9 +437,8 @@ export class ZoneContainersRepository {
       );
       for (const id of ids) {
         write.run(containerId, targetFolder, ++position, now, id);
-        updateBranchFolder.run(id, targetFolder, now);
         this.recordMembership(tables, id, targetFolder, now, position);
-        this.recordCardParent(tables, id, containerId, now);
+        this.recordCardParent(id, containerId, now);
       }
     } else {
       const ordered = (
@@ -514,10 +455,34 @@ export class ZoneContainersRepository {
       );
       ordered.forEach((card, position) => {
         write.run(containerId, targetFolder, position, now, card.id);
-        if (movingSet.has(card.id)) updateBranchFolder.run(card.id, targetFolder, now);
         this.recordMembership(tables, card.id, targetFolder, now, position);
-        this.recordCardParent(tables, card.id, containerId, now);
+        this.recordCardParent(card.id, containerId, now);
       });
     }
+    this.moveSystemDescendants(ids, targetFolder, now);
+  }
+
+  /** 根卡已写入目标；后代只改变归属，不改变父边和排序。 */
+  private moveSystemDescendants(ids: string[], folderId: string, at: number): void {
+    const branch = `WITH RECURSIVE sub(id) AS (
+      SELECT value FROM json_each(?) UNION SELECT c.node_id FROM system_cards c JOIN sub s ON c.parent_card_id=s.id
+    )`;
+    const roots = JSON.stringify(ids);
+    const rows = this.sql
+      .query(
+        `${branch} SELECT node_id,position FROM system_cards WHERE node_id IN (SELECT id FROM sub) AND folder_id<>?`,
+      )
+      .iterate(roots, folderId);
+    function* memberships(): Iterable<MemoryEdge> {
+      for (const row of rows) {
+        const payload = { containerId: folderId, position: Number(row.position) };
+        yield { scope: 'system_card', a: String(row.node_id), b: '__membership__', state: 'on', payload };
+      }
+    }
+    recordMemoryEvents(this.sql, memberships(), at);
+    this.sql
+      .query(`${branch} UPDATE system_cards SET folder_id=?,updated_at=?
+      WHERE node_id IN (SELECT id FROM sub) AND folder_id<>?`)
+      .run(roots, folderId, at, folderId);
   }
 }

@@ -36,14 +36,20 @@ test('settings metadata only records changed synced keys in transaction and igno
 
     // Changing only local/UI/temp keys writes ZERO rows to settings_meta
     const c1=service.config();
+    assert.equal(c1.settings.confirmTodoReset,true);
+    assert.equal(c1.settings.confirmBatchTodoReset,true);
     await service.saveConfig({
       settings:{
         ...c1.settings,
         fontSize:20,
+        fontFamily:'Microsoft YaHei UI',
+        letterSpacing:1.5,
         customCss:'body{color:red}',
         showHardRating:true,
         showEasyRating:true,
         confirmDelete:true,
+        confirmTodoReset:false,
+        confirmBatchTodoReset:false,
         audioAutoplay:true,
         defaultFolderName:'自定义默认',
         todayExtraNew:15,
@@ -55,6 +61,10 @@ test('settings metadata only records changed synced keys in transaction and igno
 
     // Changing two synced keys records exactly those two rows
     const c2=service.config();
+    assert.equal(c2.settings.fontFamily,'Microsoft YaHei UI');
+    assert.equal(c2.settings.letterSpacing,1.5);
+    assert.equal(c2.settings.confirmTodoReset,false);
+    assert.equal(c2.settings.confirmBatchTodoReset,false);
     await service.saveConfig({
       settings:{...c2.settings,desiredRetention:0.86,readingLaterDays:3},
       shortcuts:c2.shortcuts,

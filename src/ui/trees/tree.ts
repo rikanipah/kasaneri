@@ -1,48 +1,17 @@
 /** 呈现待办树，处理分支展开、选中、拖动及菜单。 */
-import { t } from '../../core/i18n';
 import type { ActionName, ChildrenPage, DirectoryBranch, TreeNode, FolderCounts } from '../../core/model';
-import { setIcon } from '../primitives';
-import { renderTitleWithMath, sortTreeRows, TreeSelection, updateTreeToggle, type TreeType } from './tree-controls';
-
-interface Branch {
-  items: TreeNode[];
-  cursor: ChildrenPage['cursor'];
-  loaded: boolean;
-  loading: boolean;
-}
-interface Row {
-  node: TreeNode | null;
-  parentId: string | null;
-  depth: number;
-  last: boolean;
-  ancestors: boolean[];
-  more?: boolean;
-}
-export interface TreeActions {
-  select: (node: TreeNode) => void;
-  context: (node: TreeNode | null, event: MouseEvent) => void;
-  move: (
-    nodes: TreeNode[],
-    parentId: string | null,
-    peerId?: string,
-    allowCardParent?: boolean,
-    afterPeer?: boolean,
-  ) => void;
-  moveAsParent: (nodes: TreeNode[], target: TreeNode) => void;
-  rename: (node: TreeNode) => void;
-  deselect?: () => void;
-  previewOutside?: (drag: { ids: string[]; x: number; y: number } | null) => void;
-  dropOutside?: (ids: string[], x: number, y: number) => boolean;
-}
-export interface DirectoryTreeOptions {
-  request?: (action: ActionName, payload: any) => Promise<any>;
-  open?: (node: TreeNode) => void;
-  selectionChanged?: () => void;
-  parentFor?: (node: TreeNode) => string | null;
-  preserveBranchOrder?: boolean;
-  pinnedRootId?: string | null;
-  allowCardNesting?: boolean;
-}
+import { sortTreeRows, TreeSelection, updateTreeToggle, type TreeType } from './tree-controls';
+import { TreeDragController } from './tree-drag';
+import {
+  renderTreeRows,
+  type DirectoryTreeOptions,
+  type TreeActions,
+  type TreeBranch as Branch,
+  type TreeRenderHost,
+  type TreeRequestPayload,
+  type TreeRow as Row,
+} from './tree-render';
+export type { DirectoryTreeOptions, TreeActions };
 export class DirectoryTree {
   private cache = new Map<string, Branch>();
   private expanded = new Set<string>();
@@ -50,24 +19,20 @@ export class DirectoryTree {
   private spacer: HTMLDivElement;
   private layer: HTMLDivElement;
   private readonly selection = new TreeSelection();
+  private readonly drag: TreeDragController;
   private pendingFrame = 0;
-  private dragged: TreeNode[] = [];
-  private pointer: { x: number; y: number; node: TreeNode; dragging: boolean; pointerId: number } | null = null;
-  private outsideIds: string[] = [];
   private rendered = new Map<string, { element: HTMLElement; signature: string }>();
   private countsMode: 'fsrs' | 'reading' | 'cards' | 'none' = 'fsrs';
   private counts: Record<string, FolderCounts & { total?: number }> = {};
   private maxRowWidth = 0;
   private types: TreeType[] = [];
   private generation = 0;
-
   private static readonly doubleClickDelay = 600;
   private static readonly maxScrollPx = 16_000_000;
   private lastClick: { id: string; at: number } = { id: '', at: 0 };
   private lastToggle: { id: string; at: number } = { id: '', at: 0 };
   readonly rowHeight = 28;
   readonly nodes = new Map<string, TreeNode>();
-
   constructor(
     readonly host: HTMLElement,
     readonly actions: TreeActions,
@@ -84,7 +49,6 @@ export class DirectoryTree {
       if ((event.target as HTMLElement).closest('.tree-row')) return;
       this.clearSelection();
     });
-
     const clickRow = (event: MouseEvent) => {
       const target = event.target as HTMLElement;
       if (target.closest('.tree-toggle')) return;
@@ -98,13 +62,24 @@ export class DirectoryTree {
       event.preventDefault();
       actions.context(null, event);
     };
-
-    document.addEventListener('pointermove', event => this.dragMove(event));
-    document.addEventListener('pointerup', event => this.dragEnd(event));
-    document.addEventListener('pointercancel', () => this.dragCancel());
+    const owner = this;
+    this.drag = new TreeDragController({
+      host: this.host,
+      layer: this.layer,
+      rowHeight: this.rowHeight,
+      nodes: this.nodes,
+      get flattened() {
+        return owner.flattened;
+      },
+      actions: this.actions,
+      options: this.options,
+      selectedForMove: node => this.selectedForMove(node),
+    });
+    document.addEventListener('pointermove', event => this.drag.dragMove(event));
+    document.addEventListener('pointerup', event => this.drag.dragEnd(event));
+    document.addEventListener('pointercancel', () => this.drag.dragCancel());
     new ResizeObserver(() => this.scheduleRender()).observe(host);
   }
-
   private scheduleRender(): void {
     if (!this.pendingFrame)
       this.pendingFrame = requestAnimationFrame(() => {
@@ -113,9 +88,8 @@ export class DirectoryTree {
         this.render();
       });
   }
-
-  private request<T = unknown>(action: ActionName, payload: any): Promise<T> {
-    return (this.options.request ?? window.reading.request)(action, payload);
+  private request<T = unknown>(action: ActionName, payload?: TreeRequestPayload): Promise<T> {
+    return (this.options.request ?? window.reading.request)(action, payload) as Promise<T>;
   }
   selectionIds(): string[] {
     return [...this.nodes.keys()].filter(id => this.selection.includes(id));
@@ -123,7 +97,6 @@ export class DirectoryTree {
   private key(parentId: string | null): string {
     return parentId || '$root';
   }
-
   async initialize(): Promise<void> {
     await this.load(null);
     this.flatten();
@@ -442,6 +415,8 @@ export class DirectoryTree {
       if (!row.node) continue;
       let textWidth = 0;
       for (const ch of row.node.title) textWidth += ch.charCodeAt(0) > 0x7f ? 14 : 8;
+      if (this.options.rowStatus)
+        for (const ch of this.options.rowStatus(row.node)) textWidth += ch.charCodeAt(0) > 0x7f ? 13 : 7;
       const titleWidth = Math.min(3200, Math.max(120, textWidth + 24));
       const countsWidth = row.node.kind === 'folder' ? 48 : 0;
       this.maxRowWidth = Math.max(this.maxRowWidth, row.depth * 20 + titleWidth + 52 + countsWidth);
@@ -470,359 +445,36 @@ export class DirectoryTree {
   }
 
   private render(): void {
-    const { scale } = this.scrollMetrics();
-    const virtualTop = this.host.scrollTop * scale;
-    const first = Math.max(0, Math.floor(virtualTop / this.rowHeight) - 8);
-    const count = Math.ceil(this.host.clientHeight / this.rowHeight) + 16;
-    const baseTop = Math.round(this.host.scrollTop - (virtualTop - first * this.rowHeight));
-    this.layer.style.transform = `translateY(${baseTop}px)`;
-    const elements: HTMLElement[] = [],
-      keep = new Set<string>();
-    for (let index = first; index < Math.min(this.flattened.length, first + count); index++) {
-      const row = this.flattened[index];
-      const key = row.node ? 'node:' + row.node.id : 'more:' + row.parentId;
-      const selected = !!row.node && this.selection.includes(row.node.id);
-      const signature = JSON.stringify([
-        row.depth,
-        row.last,
-        row.ancestors,
-        row.parentId,
-        row.node?.title,
-        row.node?.kind,
-        row.node?.hasChildren,
-        row.node?.sourceId,
-        row.node?.parentId,
-        this.expanded.has(row.node?.id || ''),
-        row.node?.kind === 'folder' ? [this.countsMode, this.counts[row.node.id]] : null,
-      ]);
-      const rowTop = (index - first) * this.rowHeight + 'px';
-      keep.add(key);
-      const previous = this.rendered.get(key);
-      if (previous?.signature === signature) {
-        previous.element.style.top = rowTop;
-        previous.element.classList.toggle('is-active', selected);
-        elements.push(previous.element);
-        continue;
-      }
-      const element = document.createElement('div');
-      this.rendered.set(key, { element, signature });
-      element.className = 'tree-row' + (selected ? ' is-active' : '');
-      element.style.top = rowTop;
-      element.style.paddingLeft = row.depth * 20 + 3 + 'px';
-      if (row.depth) {
-        row.ancestors.forEach((last, depth) => {
-          if (last || depth === 0) return;
-          const guide = document.createElement('span');
-          guide.className = 'tree-rail';
-          guide.style.left = depth * 20 - 7 + 'px';
-          element.append(guide);
-        });
-        const elbow = document.createElement('span');
-        elbow.className = 'tree-elbow' + (row.last ? ' is-last' : '');
-        elbow.style.left = row.depth * 20 - 7 + 'px';
-        element.append(elbow);
-      }
-      if (row.more) {
-        const more = document.createElement('button');
-        more.tabIndex = -1;
-        more.className = 'tree-more';
-        more.textContent = t('加载更多…');
-        more.onclick = () => this.load(row.parentId, true).then(() => this.flatten());
-        element.append(more);
-        elements.push(element);
-        continue;
-      }
-      const node = row.node!;
-      element.dataset.id = node.id;
-      element.dataset.kind = node.kind;
-      const toggle = document.createElement('button');
-      toggle.tabIndex = -1;
-      toggle.className = 'tree-toggle';
-      const expandable = node.kind === 'folder' || node.hasChildren;
-      toggle.disabled = !expandable;
-      if (expandable) {
-        const open = this.expanded.has(node.id);
-        toggle.textContent = open ? '−' : '+';
-        toggle.setAttribute('aria-expanded', String(open));
-        toggle.setAttribute('aria-label', open ? t('折叠') : t('展开'));
-      }
-      toggle.onclick = event => {
-        event.stopPropagation();
-        void this.toggle(node);
-      };
-      const label = document.createElement('button');
-      label.tabIndex = -1;
-      label.className = 'tree-label';
-      label.title = node.title;
-      const badge = document.createElement('span');
-      badge.className = 'tree-type tree-type-' + node.kind;
-      if (node.kind === 'folder') setIcon(badge, 'folder');
-      else badge.textContent = node.kind === 'cloze' ? 'L' : 'T';
-      badge.setAttribute('aria-hidden', 'true');
-      const text = document.createElement('span');
-      text.className = 'tree-name';
-      renderTitleWithMath(text, node.title);
-      label.append(badge, text);
-      if (node.kind === 'folder' && this.countsMode !== 'none') {
-        const counts = this.counts[node.id] ?? { new: 0, learning: 0, review: 0, readingDue: 0 };
-        const group = document.createElement('span');
-        group.className = 'folder-counts';
-        const reading = this.countsMode === 'reading';
-        const cards = this.countsMode === 'cards';
-        const total = counts.total ?? 0;
-        group.setAttribute(
-          'aria-label',
-          cards
-            ? t('提取卡 {0} 张', total)
-            : reading
-              ? t('待办可出 {0}', counts.readingDue)
-              : t('新卡 {0}，学习中 {1}，到期复习 {2}', counts.new, counts.learning, counts.review),
-        );
-        const entries = cards
-          ? ([['cards', total]] as const)
-          : reading
-            ? ([['reading', counts.readingDue]] as const)
-            : ([
-                ['new', counts.new],
-                ['learning', counts.learning],
-                ['review', counts.review],
-              ] as const);
-        for (const [name, value] of entries) {
-          const item = document.createElement('span');
-          item.className = 'count-' + name + (value === 0 ? ' is-zero' : '');
-          item.textContent = String(value);
-          group.append(item);
-        }
-        label.append(group);
-      }
-
-      label.onkeydown = event => {
-        if (event.key === 'ArrowRight' && expandable && !this.expanded.has(node.id)) void this.toggle(node);
-        if (event.key === 'ArrowLeft' && this.expanded.has(node.id)) void this.toggle(node);
-      };
-      this.bindDragSource(element, node);
-      element.oncontextmenu = event => {
-        event.preventDefault();
-        event.stopPropagation();
-        this.actions.context(node, event);
-      };
-      element.append(toggle, label);
-      elements.push(element);
-    }
-    for (const [key, record] of this.rendered)
-      if (!keep.has(key)) {
-        record.element.remove();
-        this.rendered.delete(key);
-      }
-    const desired = new Set(elements);
-    for (const element of Array.from(this.layer.children)) if (!desired.has(element as HTMLElement)) element.remove();
-    let reference = this.layer.firstChild;
-    for (const element of elements) {
-      if (element === reference) reference = reference.nextSibling;
-      else this.layer.insertBefore(element, reference);
-    }
+    renderTreeRows(this.renderHost());
   }
-  private bindDragSource(row: HTMLElement, node: TreeNode): void {
-    row.addEventListener('pointerdown', event => {
-      if (event.button !== 0 || event.isPrimary === false) return;
-
-      if ((event.target as HTMLElement).closest('.tree-toggle')) return;
-      this.pointer = { x: event.clientX, y: event.clientY, node, dragging: false, pointerId: event.pointerId };
-    });
-  }
-
-  private dragMove(event: PointerEvent): void {
-    const pointer = this.pointer;
-    if (!pointer) return;
-    if (!pointer.dragging) {
-      if (Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) < 4) return;
-      pointer.dragging = true;
-      this.dragged = this.selectedForMove(pointer.node);
-      if (this.actions.dropOutside) this.outsideIds = this.cardsForOutsideDrop();
-      document.body.classList.add('is-dragging-tree');
-    }
-    event.preventDefault();
-    this.paintDropTarget(event.clientX, event.clientY);
-    if (this.outsideIds.length)
-      this.actions.previewOutside?.({ ids: this.outsideIds, x: event.clientX, y: event.clientY });
-  }
-
-  private dragEnd(event: PointerEvent): void {
-    const pointer = this.pointer;
-    this.pointer = null;
-    this.clearDropPaint();
-    document.body.classList.remove('is-dragging-tree');
-    if (!pointer?.dragging) return;
-    const drop = this.dropAt(event.clientX, event.clientY);
-    const nodes = this.dragged;
-    const cards = this.outsideIds;
-    this.dragged = [];
-    this.outsideIds = [];
-    if (cards.length) this.actions.previewOutside?.(null);
-    if (!drop || !nodes.length) {
-      if (cards.length) this.actions.dropOutside?.(cards, event.clientX, event.clientY);
-      return;
-    }
-    if (drop.zone === 'parent' && drop.target) this.actions.moveAsParent(nodes, drop.target);
-    else this.actions.move(nodes, drop.parentId, drop.peerId, drop.allowCardParent, drop.after);
-  }
-
-  private dragCancel(): void {
-    this.pointer = null;
-    this.dragged = [];
-    if (this.outsideIds.length) this.actions.previewOutside?.(null);
-    this.outsideIds = [];
-    this.clearDropPaint();
-    document.body.classList.remove('is-dragging-tree');
-  }
-
-  private cardsForOutsideDrop(): string[] {
-    const dragged = new Set(this.dragged.map(node => node.id));
-    const parentOf = new Map(this.flattened.flatMap(({ node }) => (node ? [[node.id, node.parentId] as const] : [])));
-    const underDragged = (node: TreeNode) => {
-      let parent = node.parentId;
-      for (let guard = 0; parent && guard < 64; guard++) {
-        if (dragged.has(parent)) return true;
-        parent = parentOf.get(parent) ?? null;
-      }
-      return false;
+  private renderHost(): TreeRenderHost {
+    const owner = this;
+    return {
+      host: this.host,
+      layer: this.layer,
+      rowHeight: this.rowHeight,
+      get flattened() {
+        return owner.flattened;
+      },
+      selection: this.selection,
+      expanded: this.expanded,
+      countsMode: this.countsMode,
+      counts: this.counts,
+      rendered: this.rendered,
+      cache: this.cache,
+      get maxRowWidth() {
+        return owner.maxRowWidth;
+      },
+      set maxRowWidth(v) {
+        owner.maxRowWidth = v;
+      },
+      actions: this.actions,
+      options: this.options,
+      scrollMetrics: () => this.scrollMetrics(),
+      toggle: node => this.toggle(node),
+      load: (parentId, more) => this.load(parentId, more),
+      flatten: () => this.flatten(),
+      bindDragSource: (row, node) => this.drag.bindDragSource(row, node),
     };
-    return this.dragged.filter(node => node.kind !== 'folder' && !underDragged(node)).map(node => node.id);
-  }
-
-  private dropTargetAt(
-    x: number,
-    y: number,
-  ): {
-    zone: 'parent' | 'sibling' | 'child';
-    target: TreeNode;
-    parentId: string | null;
-    peerId?: string;
-    after: boolean;
-    allowCardParent: boolean;
-    row?: HTMLElement;
-  } | null {
-    const element = document.elementFromPoint(x, y) as HTMLElement | null;
-    const row = element?.closest('.tree-row') as HTMLElement | null;
-    if (!row || !row.dataset.id || !this.host.contains(row)) return null;
-    const target = this.nodes.get(row.dataset.id);
-    if (!target) return null;
-    if (!this.dragged.length || this.dragged.some(node => node.id === target.id)) return null;
-
-    if (this.isDraggedBranch(target)) return null;
-    const folder = target.kind === 'folder';
-    const bounds = row.getBoundingClientRect();
-    const offset = bounds.height ? (y - bounds.top) / bounds.height : 0.5;
-    if (this.options.allowCardNesting === false) {
-      if (this.dragged.some(node => node.id === this.options.pinnedRootId)) return null;
-      const containers = this.dragged.filter(node => node.kind === 'folder').length;
-      if (containers && containers !== this.dragged.length) return null;
-      if (!folder)
-        return containers
-          ? null
-          : {
-              zone: 'sibling',
-              target,
-              parentId: target.parentId,
-              peerId: target.id,
-              after: offset >= 0.5,
-              allowCardParent: false,
-              row,
-            };
-      if (!containers || offset > 0.75)
-        return { zone: 'child', target, parentId: target.id, after: false, allowCardParent: false, row };
-      return {
-        zone: 'sibling',
-        target,
-        parentId: target.parentId,
-        peerId: target.id,
-        after: target.id === this.options.pinnedRootId || offset >= 0.5,
-        allowCardParent: false,
-        row,
-      };
-    }
-    let zone: 'parent' | 'sibling' | 'child' = offset < 0.25 ? 'parent' : offset > 0.75 ? 'child' : 'sibling';
-
-    if (zone === 'parent' && (this.dragged.length !== 1 || (folder && this.dragged[0].kind !== 'folder')))
-      zone = 'sibling';
-    if (zone === 'sibling') {
-      const parent = target.parentId ? this.nodes.get(target.parentId) : null;
-      const allowCardParent = this.dragged.every(node => node.kind !== 'folder');
-      if (parent && parent.kind !== 'folder' && !allowCardParent) return null;
-      const peerId = target.id;
-      return { zone, target, parentId: target.parentId, peerId, after: false, allowCardParent, row };
-    }
-    if (zone === 'child') {
-      if (!folder && this.dragged.some(node => node.kind === 'folder')) return null;
-      return { zone, target, parentId: target.id, after: false, allowCardParent: !folder, row };
-    }
-    return { zone, target, parentId: target.parentId, peerId: target.id, after: false, allowCardParent: false, row };
-  }
-
-  private isDraggedBranch(target: TreeNode): boolean {
-    const ids = new Set(this.dragged.map(node => node.id));
-    let cursor: TreeNode | undefined = target;
-    while (cursor) {
-      if (ids.has(cursor.id)) return true;
-      const parentId: string | null = this.options.parentFor ? this.options.parentFor(cursor) : cursor.parentId;
-      cursor = parentId ? this.nodes.get(parentId) : undefined;
-    }
-    return false;
-  }
-
-  private paintDropTarget(x: number, y: number): void {
-    this.clearDropPaint();
-    const drop = this.dropTargetAt(x, y);
-    if (!drop) {
-      if (this.canDropAtRoot(x, y)) this.host.classList.add('drop-root');
-      return;
-    }
-    const row = drop.row;
-    if (!row) return;
-    row.classList.add(
-      drop.zone === 'parent'
-        ? 'is-before-drop-target'
-        : drop.zone === 'child'
-          ? 'is-list-drop-target'
-          : 'is-drop-target',
-    );
-  }
-
-  private dropAt(
-    x: number,
-    y: number,
-  ): {
-    zone: 'parent' | 'sibling' | 'child';
-    target?: TreeNode;
-    parentId: string | null;
-    peerId?: string;
-    after: boolean;
-    allowCardParent: boolean;
-  } | null {
-    const drop = this.dropTargetAt(x, y);
-    if (drop) return drop;
-    if (this.canDropAtRoot(x, y)) return { zone: 'sibling', parentId: null, after: false, allowCardParent: false };
-    return null;
-  }
-
-  private canDropAtRoot(x: number, y: number): boolean {
-    if (!this.dragged.length || !this.dragged.every(node => node.kind === 'folder') || !this.overHost(x, y))
-      return false;
-    if (this.options.allowCardNesting !== false) return true;
-    const row = document.elementFromPoint(x, y)?.closest('.tree-row[data-id]');
-    return !this.dragged.some(node => node.id === this.options.pinnedRootId) && !(row && this.host.contains(row));
-  }
-
-  private overHost(x: number, y: number): boolean {
-    const bounds = this.host.getBoundingClientRect();
-    return x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
-  }
-
-  private clearDropPaint(): void {
-    this.host.classList.remove('drop-root');
-    for (const row of Array.from(
-      this.layer.querySelectorAll<HTMLElement>('.is-drop-target,.is-before-drop-target,.is-list-drop-target'),
-    ))
-      row.classList.remove('is-drop-target', 'is-before-drop-target', 'is-list-drop-target');
   }
 }

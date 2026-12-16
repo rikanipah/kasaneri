@@ -4,6 +4,14 @@ import type { SyncPendingItem } from '../../core/model';
 import { CONTENT_BATCH_SIZE, isVersionId, type ContentVersion } from '../content-sync';
 import { CONTENT_ASSET_CHUNK, CONTENT_ASSET_PATH } from '../content-sync';
 
+export const CONTENT_CAPABILITIES = {
+  readingPoints: 1,
+  contentVersions: 1,
+  contentAssets: 1,
+  contentAnchorRanges: 1,
+  contentSeq: 1,
+  contentAck: 1,
+};
 export const CONTENT_IDS_PATH = '/sync/content/ids';
 export const CONTENT_READ_PATH = '/sync/content/read';
 
@@ -13,6 +21,7 @@ type ApplyReport = {
   applied: number;
   merged: number;
   conflicts: number;
+  structureConflicts?: number;
   pending: number;
   missingAssets: string[];
   waiting?: SyncPendingItem[];
@@ -22,7 +31,7 @@ type AssetChunk = { filename: string; mime: string; size: number; offset: number
 
 export async function pullAsset(
   id: string,
-  post: (path: string, payload: unknown) => Promise<any>,
+  post: <T = unknown>(path: string, payload: unknown) => Promise<T>,
   call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
 ): Promise<boolean> {
   let offset = 0;
@@ -33,7 +42,7 @@ export async function pullAsset(
   }
   const inflight = new Map<number, Promise<{ chunk: AssetChunk | null } | { error: unknown }>>();
   try {
-    const first = await post(CONTENT_ASSET_PATH, { id, offset });
+    const first = await post<{ chunk?: AssetChunk | null }>(CONTENT_ASSET_PATH, { id, offset });
     if (!first?.chunk) return false;
     const size = Number(first.chunk.size);
     const accepted = await call<{ nextOffset: number; done: boolean }>('syncContentAssetReceive', {
@@ -50,8 +59,8 @@ export async function pullAsset(
 
         inflight.set(
           at,
-          post(CONTENT_ASSET_PATH, { id, offset: at }).then(
-            (payload: { chunk: AssetChunk | null } | undefined) => ({ chunk: payload?.chunk ?? null }),
+          post<{ chunk: AssetChunk | null } | undefined>(CONTENT_ASSET_PATH, { id, offset: at }).then(
+            payload => ({ chunk: payload?.chunk ?? null }),
             (error: unknown) => ({ error }),
           ),
         );
@@ -77,13 +86,13 @@ export async function pullAsset(
 
 async function pullVersions(
   ids: string[],
-  post: (path: string, payload: unknown) => Promise<any>,
+  post: <T = unknown>(path: string, payload: unknown) => Promise<T>,
   call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
 ): Promise<number> {
   if (!ids.length) return 0;
   const missing = await call<string[]>('syncContentMissing', { ids });
   if (!missing.length) return 0;
-  const response = await post(CONTENT_READ_PATH, { ids: missing });
+  const response = await post<{ versions?: ContentVersion[] }>(CONTENT_READ_PATH, { ids: missing });
   const versions: ContentVersion[] | undefined = response?.versions;
   if (
     !Array.isArray(versions) ||
@@ -97,7 +106,7 @@ async function pullVersions(
 }
 
 export async function pullContentVersions(
-  post: (path: string, payload: unknown) => Promise<any>,
+  post: <T = unknown>(path: string, payload: unknown) => Promise<T>,
   call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
   supportsAssets = false,
   seqDeviceId?: string,
@@ -107,6 +116,7 @@ export async function pullContentVersions(
   applied: number;
   merged: number;
   conflicts: number;
+  structureConflicts?: number;
   pending: number;
   attachments: number;
   waiting: SyncPendingItem[];
@@ -115,13 +125,18 @@ export async function pullContentVersions(
   let indexId = '';
   let since = 0;
   if (seqDeviceId) {
-    const probe = await post(CONTENT_IDS_PATH, { since: Number.MAX_SAFE_INTEGER });
+    const probe = await post<{ indexId?: unknown }>(CONTENT_IDS_PATH, { since: Number.MAX_SAFE_INTEGER });
     indexId = typeof probe?.indexId === 'string' ? probe.indexId : '';
     if (indexId) since = await call<number>('syncContentPeerSeq', { deviceId: seqDeviceId, indexId });
   }
   if (indexId) {
     for (;;) {
-      const page = await post(CONTENT_IDS_PATH, { since });
+      const page = await post<{
+        indexId?: unknown;
+        entries?: Array<{ id: string; seq: number }>;
+        more?: unknown;
+        lastSeq?: unknown;
+      }>(CONTENT_IDS_PATH, { since });
       if (page?.indexId !== indexId) throw Error(t('对端的卡片版本索引已重建，请再同步一次。'));
       const entries: unknown = page?.entries;
       if (
@@ -155,7 +170,10 @@ export async function pullContentVersions(
   } else {
     let after: string | null = null;
     do {
-      const page = await post(CONTENT_IDS_PATH, { after });
+      const page: { ids?: string[]; nextAfter: string | null } = await post<{
+        ids?: string[];
+        nextAfter: string | null;
+      }>(CONTENT_IDS_PATH, { after });
       const ids: unknown = page?.ids;
       if (
         !Array.isArray(ids) ||
@@ -189,7 +207,11 @@ export async function pullContentVersions(
     merged += report.merged;
   }
   if (indexId && acknowledgeAsDeviceId && report.conflicts === 0) {
-    const receipt = await post('/sync/content/ack', { deviceId: acknowledgeAsDeviceId, indexId, seq: since });
+    const receipt = await post<{ ok?: unknown }>('/sync/content/ack', {
+      deviceId: acknowledgeAsDeviceId,
+      indexId,
+      seq: since,
+    });
     if (receipt?.ok !== true) throw Error('内容版本接收回执未被接受');
   }
   return {
@@ -198,6 +220,7 @@ export async function pullContentVersions(
     merged,
     attachments,
     conflicts: report.conflicts,
+    structureConflicts: report.structureConflicts,
     pending: report.pending,
     waiting: report.waiting ?? [],
   };

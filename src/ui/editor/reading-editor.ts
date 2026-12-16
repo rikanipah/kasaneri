@@ -7,6 +7,9 @@ import { Compartment, EditorState, Transaction, type StateField, type Extension 
 import { EditorView } from '@codemirror/view';
 import { unfoldAll } from '@codemirror/language';
 import { historyField } from '@codemirror/commands';
+import { t } from '../../core/i18n';
+import { tableLayoutScope } from './widgets/table-layout';
+import { pendingCells } from './widgets/table-dom';
 import { SyntaxController } from './syntax-controller';
 import {
   createBlockDecorationField,
@@ -21,15 +24,23 @@ import { attachmentField } from './attachments';
 import { foldedCallouts } from './quotes';
 import { type EditorDecorationInput, type BlockDecorationState } from './decorations';
 import { readLegacyDocument } from '../../core/attachment-document';
+import { readingPointExtension, listReadingPoints, type ReadingPointMark } from './reading-points';
+import {
+  addEditorReadingPoint,
+  clearEditorReadingPointFlash,
+  locateEditorReadingPoint,
+  removeEditorReadingPoint,
+  renameEditorReadingPoint,
+  syncEditorReadingPointVisibility,
+} from './reading-point-actions';
+import { collectAnchorHits, editorModeExtensions } from './editor-helpers';
 
 export type { AttachmentTarget, EditorMode, EditorOptions };
 
 /** 源码编辑器门面：组合语法/水合/锚点/交互四个控制器，暴露稳定对外 API。 */
 export class ReadingEditor {
   /** 底层 CodeMirror 视图（宿主层只读访问）。 */
-  get view(): EditorView {
-    return this.viewField;
-  }
+  get view(): EditorView { return this.viewField; }
   private readonly viewField: EditorView;
   private readonly syntax: SyntaxController;
   private readonly anchors: AnchorController;
@@ -46,6 +57,7 @@ export class ReadingEditor {
     const initialMode = this.syntax.initialMode();
     const decorationHost = {
       destroyed: false,
+      trackFormatAnchors: (tr: Transaction) => this.anchors.trackAnchorChanges(tr),
       decorationInput: (state: EditorState) => this.decorationInput(state),
       blockField: () => this.blockDecorationField,
       currentSyntaxMode: () => this.syntax.currentMode,
@@ -65,8 +77,11 @@ export class ReadingEditor {
       null,
     );
     const initial = options.document?.objects.length ? options.document : readLegacyDocument(options.value);
+    const editor = this;
     const hostBundle: InteractionHost = {
-      view: null as unknown as EditorView,
+      get view() {
+        return editor.viewField;
+      },
       destroyed: false,
       blockField: () => this.blockDecorationField,
       inlinePlugin: () => inlinePlugin,
@@ -80,6 +95,7 @@ export class ReadingEditor {
     };
     this.interaction = new InteractionController(options, hostBundle);
     const extensions: Extension[] = [
+      tableLayoutScope.of(options.tableLayoutScope ?? ''),
       this.blockDecorationField,
       inlinePlugin,
       this.editabilityCompartment.of(this.modeExtensions()),
@@ -87,6 +103,11 @@ export class ReadingEditor {
       ...this.syntax.configure(),
       this.syntaxCompartment.of(this.syntax.syntaxExtensions(initialMode)),
       attachmentField.init(() => initial.objects),
+      readingPointExtension({
+        points: options.readingPoints ?? [],
+        visible: options.highlights?.readingPoint !== false,
+        flashingId: null,
+      }, options.onReadingPointsChanged),
       escapedFormulaField,
       foldedCallouts,
       ...this.interaction.baseExtensions(),
@@ -94,7 +115,7 @@ export class ReadingEditor {
     let state: EditorState;
     try {
       state =
-        options.snapshot?.doc === initial.text
+        (options.snapshot as { doc?: string } | undefined)?.doc === initial.text
           ? EditorState.fromJSON(
               options.snapshot,
               { extensions },
@@ -133,43 +154,21 @@ export class ReadingEditor {
   }
 
   private anchorHits(target: EventTarget | null) {
-    const hits = new Map<string, { id: string; prerequisite: boolean }>();
-    for (
-      let element = target instanceof HTMLElement ? target : target instanceof Element ? target.parentElement : null;
-      element && element !== this.viewField.contentDOM;
-      element = element.parentElement
-    ) {
-      const { anchorNode, anchorNodes, prerequisiteNodes } = element.dataset;
-      for (const id of [anchorNode, ...(anchorNodes?.split(' ') ?? [])]) {
-        if (id) hits.set('anchor:' + id, { id, prerequisite: false });
-      }
-      for (const id of prerequisiteNodes?.split(' ') ?? []) {
-        if (id) hits.set('prerequisite:' + id, { id, prerequisite: true });
-      }
-    }
-    return [...hits.values()];
+    return collectAnchorHits(target, this.viewField.contentDOM);
   }
 
   private reconfigureSyntax(mode: 'full' | 'fast'): void {
-    if (mode === 'fast') {
-      this.syntax.downgrade(this.viewField);
-    } else {
-      this.syntax.restore(this.viewField);
-    }
+    if (mode === 'fast') this.syntax.downgrade(this.viewField);
+    else this.syntax.restore(this.viewField);
   }
 
   private modeExtensions(): Extension[] {
-    const mode = this.options.mode ?? 'live';
-    const readOnly = !!this.options.readOnly || mode === 'reading';
-    return [
-      EditorState.readOnly.of(readOnly),
-      EditorView.editable.of(!readOnly),
-      EditorView.editorAttributes.of({ 'data-editor-mode': mode }),
-    ];
+    return editorModeExtensions(this.options.mode, this.options.readOnly);
   }
 
   setMode(mode: EditorMode): void {
     if ((this.options.mode ?? 'live') === mode) return;
+    this.flushPendingChange();
     this.options.mode = mode;
     if (mode === 'source') unfoldAll(this.viewField);
     this.viewField.dispatch({
@@ -177,66 +176,69 @@ export class ReadingEditor {
     });
   }
 
-  focus(): void {
-    this.viewField.focus();
+  focus(): void { this.viewField.focus(); }
+  get hasPendingChange(): boolean { return this.interaction.hasPendingChange || !!pendingCells.get(this.viewField)?.changed(); }
+  flushPendingChange(): void {
+    const cell = pendingCells.get(this.viewField);
+    if (cell?.composing()) throw new Error(t('请先确认或取消表格中正在输入的文字，再重试。'));
+    if (cell?.changed()) cell.commit();
+    this.interaction.flushPendingChange();
   }
 
   snapshot() {
+    this.flushPendingChange();
     return this.viewField.state.toJSON({ history: historyField, attachments: attachmentField });
   }
 
-  setUndoPending(pending: boolean): void {
-    this.interaction.setUndoPending(pending);
+  setUndoPending(pending: boolean): void { this.interaction.setUndoPending(pending); }
+  canUndo(): boolean { return this.interaction.canUndo(); }
+  attachmentDocument(): AttachmentDocument { return this.anchors.attachmentDocument(); }
+
+  restoreDocument(document: AttachmentDocument, caret?: number, points?: readonly ReadingPointMark[]): void {
+    this.interaction.restoreDocument(document, caret, points);
   }
 
-  canUndo(): boolean {
-    return this.interaction.canUndo();
-  }
-
-  attachmentDocument(): AttachmentDocument {
-    return this.anchors.attachmentDocument();
-  }
-
-  restoreDocument(document: AttachmentDocument, caret?: number): void {
-    this.interaction.restoreDocument(document, caret);
-  }
-
-  selectedDocument(): AttachmentDocument {
-    return this.interaction.selectedDocument();
-  }
-
-  sourcePosition(at: number): number {
-    return this.anchors.sourcePosition(at);
-  }
-
-  editorPosition(at: number): number {
-    return this.anchors.editorPosition(at);
-  }
-
-  setMediaVisible(visible: boolean): void {
-    this.interaction.setMediaVisible(visible);
-  }
+  selectedDocument(): AttachmentDocument { return this.interaction.selectedDocument(); }
+  sourcePosition(at: number): number { return this.anchors.sourcePosition(at); }
+  editorPosition(at: number): number { return this.anchors.editorPosition(at); }
+  setMediaVisible(visible: boolean): void { this.interaction.setMediaVisible(visible); }
 
   setAnchors(anchors: Anchor[]): void {
     this.options.anchors = anchors;
     this.anchors.setAnchors(anchors);
   }
 
-  anchorRangesForSave(): AnchorRangeUpdate[] {
-    return this.anchors.anchorRangesForSave();
-  }
+  anchorRangesForSave(): AnchorRangeUpdate[] { return this.anchors.anchorRangesForSave(); }
 
   setHighlights(value: Partial<HighlightVisibility>): void {
-    this.options.highlights = value;
+    this.options.highlights = { ...(this.options.highlights ?? {}), ...value };
     this.anchors.setHighlights(value);
+    syncEditorReadingPointVisibility(this.viewField, value.readingPoint);
   }
 
-  selectSource(anchor: Anchor): boolean {
-    return this.anchors.selectSource(anchor);
+  /** 当前编辑区完整阅读点列表（隐藏正文高亮时仍完整可读）。 */
+  listReadingPoints(): readonly ReadingPointMark[] { return listReadingPoints(this.viewField.state); }
+
+  /** 显式新增阅读点：无参数取当前选区或光标所在段；传原文坐标区间时换算为编辑器坐标。 */
+  addReadingPointAt(anchor?: { sourceFrom: number; sourceTo: number }): ReadingPointMark | null {
+    const options = anchor
+      ? { from: this.anchors.editorPosition(anchor.sourceFrom), to: this.anchors.editorPosition(anchor.sourceTo) }
+      : {};
+    return addEditorReadingPoint(this.viewField, options);
   }
 
-  destroy(): void {
-    this.interaction.destroy();
-    destroyHydration(this.viewField);
+  renameReadingPoint(id: string, name: string): boolean {
+    return renameEditorReadingPoint(this.viewField, id, name);
   }
+
+  removeReadingPoint(id: string): boolean {
+    return removeEditorReadingPoint(this.viewField, id);
+  }
+
+  locateReadingPoint(id: string): ReadingPointMark | null { return locateEditorReadingPoint(this.viewField, id); }
+
+  clearReadingPointFlash(): boolean { return clearEditorReadingPointFlash(this.viewField); }
+
+  selectSource(anchor: Anchor): boolean { return this.anchors.selectSource(anchor); }
+  destroy(): void { this.interaction.destroy(); destroyHydration(this.viewField); }
 }

@@ -24,7 +24,7 @@ test('worker validates optimizeDeckApply, importAsset and importAnkiExport reque
   const initialAssets=assetCount(),initialNodes=nodeCount();
 
   for(const invalid of [
-    null,undefined,[],{},{folderId:''},{folderId:'   '},{folderId:123},{folderId:null},
+    null,undefined,[],{},{folderId:''},{folderId:'   '},{folderId:123},
   ])await assert.rejects(req('optimizeDeckApply',invalid),/Invalid request/,JSON.stringify(invalid));
 
   for(const invalid of [

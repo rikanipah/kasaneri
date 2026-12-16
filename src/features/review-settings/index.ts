@@ -2,7 +2,15 @@
 import { t } from '../../core/i18n';
 import type { DailyLimitKey, ReviewSettings, StudySettings } from '../../core/settings';
 import type { DeckConfiguration, OptimizeResult } from '../../core/model';
-import { preferenceHint } from '../../ui/preferences';
+import { renderWorkload } from './workload';
+import { renderMinimumRetention } from './minimum-retention';
+import { preferenceHint } from '../../ui/preference-hint';
+import { renderBatch, type BatchHost, type BatchView } from './optimize-batch';
+import {
+  optimizationStatusMessages,
+  resolveOptimizeAssessment,
+  trainingComparisonMessages,
+} from './training-comparison';
 
 export const manifest = {
   id: 'review-settings',
@@ -14,14 +22,18 @@ export const manifest = {
   listens: [],
 } as const;
 
-export type ReviewOptimizeState = {
+export type ReviewOptimizeState = BatchView & {
   result: OptimizeResult | null;
   note: string;
   pendingWeights: number[] | null;
-  busy: boolean;
+  modelDrafts?: Partial<Record<ReviewSettings['fsrsVersion'], string>>;
+  restoredWeights?: string;
+  compareTrainingSamples?: boolean;
+  comparisonRequestedForResult?: boolean;
 };
 
 export type ReviewSettingsHelpers = {
+  batchHost?: BatchHost;
   deck: DeckConfiguration | null;
   inherit: boolean;
   profile: ReviewSettings;
@@ -109,14 +121,11 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
     ['suspend', t('暂停卡片并添加 leech 标签')],
     ['tag', t('只加 leech 标签')],
   ]);
-  field(t('搁置新的关联卡片到次日'), 'buryNew', 'checkbox');
-  field(t('搁置待复习的关联卡片到次日'), 'buryReview', 'checkbox');
-  field(t('搁置跨日学习中的关联卡片到次日'), 'buryLearning', 'checkbox');
-  hint(
-    t(
-      '关联卡片＝关联树里与这张卡相连的父/子检测卡。有子卡被搁置时父卡会一起搁置，其它没被搁置的子卡不受影响；搁置只是挪到明天零点，不改记忆状态。',
-    ),
-  );
+  if (!deck) {
+    field(t('搁置新卡阶段的直接先修父卡至下一学习日'), 'buryNew', 'checkbox');
+    field(t('搁置复习阶段的直接先修父卡至下一学习日'), 'buryReview', 'checkbox');
+    field(t('搁置学习中的直接先修父卡至下一学习日'), 'buryLearning', 'checkbox');
+  }
   section(t('先修解锁'));
   field(t('记忆先修间隔（天）'), 'prerequisiteReviewDays', 'number', undefined, [1, 36500, 1]);
   if (!deck) {
@@ -147,10 +156,23 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   }
   const reviewGroup = section('FSRS');
   if (!deck) hint(t('牌组默认使用这里的参数。可右键文件夹单独调整。'));
-  field(t('FSRS 模型'), 'fsrsVersion', 'select', [
-    ['FSRS-6', t('FSRS-6（默认，与 Anki 一致）')],
-    ['FSRS-7', t('FSRS-7（实验性，默认权重未冻结）')],
-  ]);
+  const modelRow = document.createElement('label');
+  modelRow.className = 'setting-row';
+  const modelLabel = document.createElement('span');
+  modelLabel.textContent = t('FSRS 模型');
+  const model = document.createElement('select');
+  model.dataset.setting = 'fsrsVersion';
+  model.setAttribute('aria-label', modelLabel.textContent);
+  for (const version of ['FSRS-6', 'FSRS-7']) {
+    const item = document.createElement('option');
+    item.value = version;
+    item.textContent = version === 'FSRS-6' ? t('FSRS-6（默认，与 Anki 一致）') : t('FSRS-7（实验性，默认权重未冻结）');
+    model.append(item);
+  }
+  model.value = profile.fsrsVersion;
+  model.disabled = state.busy || (!!deck && inherit);
+  modelRow.append(modelLabel, model);
+  if (!deck || !inherit) container().append(modelRow);
   field(t('目标记忆率'), 'desiredRetention', 'number', undefined, [0.7, 0.99, 0.01]);
   field(t('最长复习间隔（天）'), 'maximumInterval', 'number', undefined, [1, 36500, 1]);
   field(t('启用短期学习步骤'), 'enableShortTerm', 'checkbox');
@@ -160,18 +182,16 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
       '默认启用：新卡按「初学间隔」按分钟再出现，走完才转成复习卡；关闭后新卡第一次回答就直接转成复习卡。关闭不会重置已有记忆状态。',
     ),
   );
-  field(t('更改参数后重新计算到期日'), 'rescheduleOnChange', 'checkbox');
-  hint(
-    t(
-      'Anki 的「更改时将卡片重新排程」。打开后，保存 FSRS 参数会按新参数重算复习卡的到期日（不改记忆状态）；默认关闭。',
-    ),
-  );
-  if (!deck) {
+  if (deck) {
+    hint(t('到期日重排由「默认复习」统一控制。需要重排时，保存前会先显示预览。'));
+  } else {
+    field(t('更改参数后重新计算到期日'), 'rescheduleOnChange', 'checkbox');
+    hint(t('默认关闭。开启后，保存影响排程的 FSRS 参数前会先预览到期日变化。取消会放弃本次修改。'));
     section(t('负载均衡'));
     field(t('启用负载均衡'), 'loadBalance', 'checkbox');
     hint(
       t(
-        '复习卡的下次到期日会在 fuzz 区间内按「到期量少」加权挑一天，把未来每天的到期量摊平；间隔超过 90 天的卡片不参与。这只影响下次到期日，不改变今天已到期的卡和今天的出卡顺序。',
+        '复习卡的下次到期日会在 fuzz 区间内按「到期量少」加权挑一天，把未来每天的到期量摊平；间隔超过 90 天的卡片也参与均衡。这只影响下次到期日，不改变今天已到期的卡和今天的出卡顺序。',
       ),
     );
   }
@@ -184,15 +204,34 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   weightsInput.dataset.memory = 'fsrsWeights';
   weightsInput.setAttribute('aria-label', t('FSRS 参数'));
   weightsInput.disabled = !!deck && inherit;
-  weightsInput.value = (profile.fsrsWeights || []).join(', ');
+  weightsInput.value = state.restoredWeights ?? (profile.fsrsWeights || []).join(', ');
+  state.restoredWeights = undefined;
   weightsInput.placeholder = t('留空使用所选模型的默认参数');
   if (state.pendingWeights) {
     weightsInput.value = state.pendingWeights.join(', ');
     state.pendingWeights = null;
   }
+  // 草稿随设置窗口销毁。收集前先换成目标模型的文本，避免将旧权重写入新模型。
+  model.onchange = () => {
+    const next = model.value;
+    if (next !== 'FSRS-6' && next !== 'FSRS-7') return;
+    if (next === profile.fsrsVersion || state.busy) return;
+    const drafts = (state.modelDrafts ??= {});
+    drafts[profile.fsrsVersion] = weightsInput.value;
+    const inherited = deck?.inherited?.fsrsVersion === next ? deck.inherited.fsrsWeights.join(', ') : '';
+    weightsInput.value = drafts[next] ?? inherited;
+    state.restoredWeights = weightsInput.value;
+    state.result = null;
+    state.pendingWeights = null;
+    state.note = '';
+    collect();
+    rerender();
+  };
   weightsRow.append(weightsText, weightsInput);
   container().append(weightsRow);
   hint(t('参数沿用导入值，也可手动粘贴。切换模型时，可清空参数以使用该模型默认值；修改设置不重置已学进度。'));
+  if (state.modelDrafts)
+    hint(t('已切换模型。当前窗口保留各模型草稿，只保存所选模型的参数。保存后建议在默认复习中执行「一键层级优化全部」。'));
 
   const optimizeRow = document.createElement('div');
   optimizeRow.className = 'preference-optimize';
@@ -212,6 +251,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
       if (state.busy) return;
       state.busy = true;
       state.result = null;
+      const compareTrainingSamples = state.compareTrainingSamples === true;
       let seconds = 0;
       let timer: ReturnType<typeof setInterval> | undefined;
       try {
@@ -237,7 +277,9 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
             enableShortTerm: profile.enableShortTerm,
             currentWeights: profile.fsrsWeights?.length ? profile.fsrsWeights : null,
             evaluate: false,
+            ...(compareTrainingSamples ? { compareTrainingSamples: true } : {}),
           });
+          state.comparisonRequestedForResult = compareTrainingSamples;
           state.note = t(
             '输入 {0} 张卡、{1} 条评价，生成 {2} 个训练样本。耗时 {3} 秒。点「填入优化参数」应用结果。',
             state.result.cardCount,
@@ -264,10 +306,17 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
         state.note = t('正在统计记忆保留率…');
         rerender();
         try {
-          const report = await window.reading.request<any>('retentionReport', {
+          type RetentionRow = { total: number; rate: number; pass: number };
+          const report = await window.reading.request<{
+            overall: RetentionRow;
+            byDifficulty: { hard: RetentionRow; easy: RetentionRow };
+            byInterval?: { young: RetentionRow; mature: RetentionRow };
+            periods: Array<RetentionRow & { label: string }>;
+            durationMs: number;
+          }>('retentionReport', {
             folderId: deck ? deck.folderId : null,
           });
-          const pct = (row: any) =>
+          const pct = (row: RetentionRow) =>
             row.total ? (row.rate * 100).toFixed(1) + '%（' + row.pass + '/' + row.total + '）' : '—';
           const lines = [t('总通过率：{0}', pct(report.overall))]
             .concat([
@@ -282,7 +331,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
                   ]
                 : [],
             )
-            .concat(report.periods.map((row: any) => row.label + '：' + pct(row)));
+            .concat(report.periods.map(row => row.label + '：' + pct(row)));
           state.note = t('记忆保留率（只计间隔≥1天的复习，{0} ms）——{1}', report.durationMs, lines.join('；'));
         } catch (reason) {
           state.note = reason instanceof Error ? reason.message : String(reason);
@@ -295,9 +344,19 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
 
   const optimizeButton = document.createElement('button');
   optimizeButton.type = 'button';
-  optimizeButton.textContent = deck ? t('一键优化本牌组参数') : t('一键优化参数（实验性）');
+  optimizeButton.textContent = deck ? t('一键优化本牌组参数') : t('优化全局默认参数');
   optimizeButton.disabled = state.busy;
   optimizeButton.onclick = () => runOptimize();
+
+  const comparisonOption = document.createElement('label');
+  const compareCheckbox = document.createElement('input');
+  compareCheckbox.type = 'checkbox';
+  compareCheckbox.checked = state.compareTrainingSamples === true;
+  compareCheckbox.disabled = state.busy;
+  compareCheckbox.onchange = () => {
+    state.compareTrainingSamples = compareCheckbox.checked;
+  };
+  comparisonOption.append(compareCheckbox, t('同时比较当前参数'));
 
   const evaluateButton = document.createElement('button');
   evaluateButton.type = 'button';
@@ -314,124 +373,16 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
         : t('根据全部牌组的复习历史训练全局默认参数（完整历史，本地计算）；保存后生效。留存度为即时统计。')),
   );
 
-  const simulate = document.createElement('button');
-  simulate.type = 'button';
-  simulate.textContent = t('模拟复习工作量');
-  simulate.disabled = state.busy;
-  simulate.onclick = async () => {
-    simulate.disabled = true;
-    optimizeStatus.textContent = t('正在模拟未来 30 天…');
-    try {
-      const report = await window.reading.request<{
-        cards: number;
-        days: number;
-        historyCount: number;
-        results: { retention: number; total: number; peak: number }[];
-      }>('simulateWorkload', { folderId: deck?.folderId });
-      const ratings = report.historyCount
-        ? t('按 {0} 条历史评价的比例抽样', report.historyCount)
-        : t('暂无历史，按每次答「良好」估算');
-      optimizeStatus.textContent = t(
-        '{0} 张卡 · {1}。沿用首次到期日，每天处理到期卡，忽略分钟步骤。{2}',
-        report.cards,
-        ratings,
-        report.results
-          .map(row =>
-            t(
-              '{0}% 平均 {1} 次/日，峰值 {2}',
-              Math.round(row.retention * 100),
-              (row.total / report.days).toFixed(1),
-              row.peak,
-            ),
-          )
-          .join(t('；')),
-      );
-    } catch (error) {
-      optimizeStatus.textContent = String(error);
-    } finally {
-      simulate.disabled = false;
-    }
-  };
-  optimizeRow.append(optimizeButton, evaluateButton, simulate, progress, optimizeStatus);
+  optimizeRow.append(optimizeButton, comparisonOption, evaluateButton, progress, optimizeStatus);
+  if (state.result) {
+    if (state.comparisonRequestedForResult)
+      optimizeRow.append(...trainingComparisonMessages(state.result.comparison).map(preferenceHint));
+    optimizeRow.append(...optimizationStatusMessages(state.result).map(preferenceHint));
+  }
 
   if (!deck) {
-    const globalRow = document.createElement('div');
-    globalRow.className = 'preference-optimize';
-    const globalButton = document.createElement('button');
-    globalButton.type = 'button';
-    globalButton.textContent = t('一键全局优化（逐个牌组）');
-    globalButton.disabled = state.busy;
-    globalButton.onclick = () =>
-      void (async () => {
-        if (state.busy) return;
-        if (
-          !window.confirm(
-            t('将对每个有复习记录的牌组分别训练并写入该牌组的参数（各牌组参数互不影响）。可能耗时数分钟，继续？'),
-          )
-        )
-          return;
-        state.busy = true;
-        state.note = t('正在读取牌组清单…');
-        rerender();
-        try {
-          const decks =
-            await window.reading.request<Array<{ folderId: string; title: string; count: number }>>('optimizeDeckList');
-          if (!decks.length) throw Error(t('没有复习记录达到训练要求的牌组。'));
-          const bar = document.querySelector('#preferences .progress') as HTMLElement | null;
-          const fill = bar?.querySelector('span') as HTMLElement | null;
-          if (bar && fill) {
-            bar.hidden = false;
-            bar.classList.remove('is-indeterminate');
-            fill.style.width = '0%';
-          }
-          const done: any[] = [];
-          const failed: any[] = [];
-          for (let index = 0; index < decks.length; index++) {
-            const item = decks[index];
-            state.note = t('正在优化 {0}/{1}：{2}（{3} 条）…', index + 1, decks.length, item.title, item.count);
-            const note = document.querySelector('#preferences .preference-optimize .preference-hint');
-            if (note) note.textContent = state.note;
-            try {
-              const result = await window.reading.request<OptimizeResult>('optimizeDeckApply', {
-                folderId: item.folderId,
-              });
-              done.push({ title: item.title, reviewCount: result.reviewCount, durationMs: result.durationMs });
-            } catch (reason) {
-              failed.push({ title: item.title, error: reason instanceof Error ? reason.message : String(reason) });
-            }
-            if (fill) fill.style.width = Math.round(((index + 1) / decks.length) * 100) + '%';
-          }
-          state.note =
-            t('全局优化完成：') +
-            done.length +
-            '/' +
-            decks.length +
-            t(' 个牌组已各自训练并写入') +
-            (failed.length
-              ? t('；失败 ') +
-                failed.length +
-                t(' 个：') +
-                failed.map(item => item.title + '（' + item.error + '）').join('、')
-              : '') +
-            '。' +
-            done
-              .map(item =>
-                t('{0}（{1} 条 / {2} 秒）', item.title, item.reviewCount, (item.durationMs / 1000).toFixed(1)),
-              )
-              .join('；');
-        } catch (reason) {
-          state.note = reason instanceof Error ? reason.message : String(reason);
-        } finally {
-          state.busy = false;
-          hideProgress();
-          rerender();
-        }
-      })();
-    const globalNote = preferenceHint(
-      t('按各牌组当前的 FSRS 模型分别训练并保存参数。每组使用本级卡片的全部可用复习记录。'),
-    );
-    globalRow.append(globalButton, globalNote);
-    optimizeRow.append(globalRow);
+    const reschedule = 'rescheduleOnChange' in profile && profile.rescheduleOnChange === true;
+    optimizeRow.append(renderBatch(state, reschedule, rerender, helpers.batchHost));
   }
   if (state.result) {
     const fillButton = document.createElement('button');
@@ -446,6 +397,29 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
         rerender();
         return;
       }
+      const assessment = resolveOptimizeAssessment(state.result, profile.fsrsVersion);
+      if (assessment.eligibility === 'blocked') {
+        state.note =
+          assessment.reason === 'comparison-unavailable'
+            ? t('尚未完成同一批有效训练样本的比较，不能写入候选参数。')
+            : assessment.reason === 'health-error'
+              ? t('健康检查运行失败，本次结果不能写入；请重新优化。')
+              : t('同一批有效训练样本上拟合未改善，不能写入候选参数。');
+        rerender();
+        return;
+      }
+      if (
+        assessment.eligibility === 'confirm-required' &&
+        !window.confirm(
+          t(
+            '时间切分健康检查未通过：候选参数在留出样本上的对数损失不优于当前基准。确定仍要手动填入优化参数？',
+          ),
+        )
+      ) {
+        state.note = t('已取消填入：健康检查未通过，参数草稿未改动。');
+        rerender();
+        return;
+      }
       if (deck && inherit) breakInherit();
       state.pendingWeights = state.result.weights;
       state.note = t('已填入优化参数，检查后点“保存设置”生效（保存前不影响现有复习排程）。');
@@ -453,5 +427,12 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
     };
     optimizeRow.append(fillButton);
   }
-  reviewGroup.append(optimizeRow);
+  const scope = deck?.folderId ?? null;
+  const version = profile.fsrsVersion;
+  const view = {
+    preferenceHint,
+    busy: () => state.busy,
+    current: () => profile.fsrsVersion === version && (helpers.batchHost?.current() ?? true),
+  };
+  reviewGroup.append(optimizeRow, renderMinimumRetention(scope, view), renderWorkload(scope, view));
 }

@@ -1,17 +1,21 @@
 /** 主进程 IPC 业务请求转发、附件导入、外部启动与选卡器桥接。 */
 import { ClipboardItem, clipboard, dialog, ipcMain, shell, type BrowserWindow, type WebContents } from 'electron';
+import { registerTableExport } from './table-file';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import sharp from 'sharp';
+import { workerErrorCounts } from '../core/action-contracts';
 import { t } from '../core/i18n';
 import type { Asset, CardPickOptions, CatalogPage, Material } from '../core/model';
 import type { HighlightMovePublication, ImageOcclusionPublication, TrashActions } from '../data/contracts';
 import { DIRECTORY_MOVE_ACTIONS, type DirectoryMoveActions } from '../data/directory-moves';
 import { importAttachments, readWebImage, type IncomingAttachment } from './assets';
 import { restoreSnapshot } from './snapshot';
+import { selectAnkiImport } from './import-parameters';
+import type { WindowHost } from './window-host';
 
 export interface MainRequestDeps {
   paths: {
@@ -52,35 +56,17 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
     ...groupedDeps.worker,
     pickDirectory: groupedDeps.pickDirectory,
   };
+  registerTableExport(deps);
   ipcMain.handle('reading:request', async (event, action, payload) => {
-    if (action === 'importAnkiBundle' && deps.windowOf(event.sender)) {
-      const bundle = await deps.pickDirectory(t('选择 Anki 导出包文件夹'));
-      if (!bundle) return null;
-      const media = await deps.pickDirectory(t('选择 Anki collection.media 文件夹'));
-      if (!media) return null;
-      const result = await deps.call('importAnkiExport', { bundle, media });
-      deps.notifyLocalChange('importAnkiExport');
-      deps.broadcastMain('reading:synced-content', true);
-      return result;
-    }
-    if (action === 'importAnkiPackage' && deps.windowOf(event.sender)) {
-      const owner = deps.windowOf(event.sender)!;
-      const chosen = await dialog.showOpenDialog(owner, {
-        title: t('选择 Anki 导出文件（.apkg / .colpkg）'),
-        properties: ['openFile'],
-        filters: [{ name: 'Anki', extensions: ['apkg', 'colpkg'] }],
-      });
-      if (chosen.canceled || !chosen.filePaths[0]) return null;
-      const result = await deps.call('importAnkiSource', { sourcePath: chosen.filePaths[0] });
-      deps.notifyLocalChange('importAnkiSource');
-      deps.broadcastMain('reading:synced-content', true);
-      return result;
-    }
-    if (action === 'importAnkiDirectory' && deps.windowOf(event.sender)) {
-      const sourcePath = await deps.pickDirectory(t('选择 Anki 配置目录（含 collection.anki2）'));
-      if (!sourcePath) return null;
-      const result = await deps.call('importAnkiSource', { sourcePath });
-      deps.notifyLocalChange('importAnkiSource');
+    if (action === 'importAnkiBundle' || action === 'importAnkiPackage' || action === 'importAnkiDirectory') {
+      const owner = deps.windowOf(event.sender);
+      if (!owner) throw Error(t('无效请求。'));
+      const target = deps.libraryDir();
+      const selected = await selectAnkiImport(owner, action, deps.pickDirectory);
+      if (!selected) return null;
+      if (target !== deps.libraryDir() || owner !== deps.windowOf(event.sender)) throw Error(t('资料库正在切换。'));
+      const result = await deps.call(selected.action, selected.input);
+      deps.notifyLocalChange(selected.action);
       deps.broadcastMain('reading:synced-content', true);
       return result;
     }
@@ -99,7 +85,7 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       return true;
     }
     if (action === 'openPath') {
-      const target = String((payload as any)?.path || '');
+      const target = String((payload as { path?: unknown } | null)?.path || '');
       if (target) await shell.openPath(target);
       return true;
     }
@@ -144,7 +130,14 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       return;
     }
 
-    const result = await deps.call(action, payload);
+    const result = await deps.call(action, payload).catch(error => {
+      if (action !== 'restoreStudyEnabledBatch' || !(error instanceof Error)) throw error;
+      // IPC 只依赖消息文本。清除张数已包含在总数中，旧版仅有清除张数时才回退。
+      const { conflictCount, clearedCount } = workerErrorCounts(error);
+      const count = conflictCount ?? clearedCount;
+      if (!count) throw error;
+      throw Error(error.message + ' ' + t('冲突卡片数：{0}', count));
+    });
     if (
       (action === 'assetTrashUnused' && Number((result as { moved: number }).moved) > 0) ||
       ((action === 'assetRestore' || action === 'assetPurge') && result === true)
@@ -155,13 +148,13 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       const input = payload as { id?: string; content?: string; answer?: string; documents?: unknown };
       deps.broadcastOthers(event.sender, 'reading:card-saved', {
         id: String(input?.id || ''),
-        revision: Number((result as any)?.revision) || 0,
+        revision: Number((result as { revision?: unknown } | null)?.revision) || 0,
         content: typeof input?.content === 'string' ? input.content : '',
         answer: typeof input?.answer === 'string' ? input.answer : '',
         documents: input?.documents,
       });
     }
-    if (action === 'changeKind') {
+    if (action === 'changeKind' || action === 'undoChangeKind') {
       const card = result as Material;
       deps.broadcastOthers(event.sender, 'reading:card-saved', {
         id: card.id,
@@ -200,15 +193,27 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       }
       return result;
     }
+    if (action === 'configPreview' || action === 'deckConfigPreview' || action === 'configPreviewCancel') return result;
+    if (action === 'optimizeBatchDraft' || action === 'optimizeBatch') {
+      const saved = (result as import('../core/optimization-batch').OptimizationBatchState).saved;
+      if (saved) {
+        deps.notifyLocalChange(saved);
+        deps.broadcastOthers(event.sender, 'reading:study-changed', saved === 'configSave', false, false);
+      }
+      return result;
+    }
+    // 确认成功才按原保存动作通知同步与其他窗口。
+    const savedAction =
+      action === 'configConfirm' ? 'configSave' : action === 'deckConfigConfirm' ? 'deckConfigSave' : action;
     if (action !== 'trashCleanup' || (result as TrashActions['trashCleanup']['output']).purged > 0)
-      deps.notifyLocalChange(action);
+      deps.notifyLocalChange(savedAction);
     const relationsChanged = deps.relationViewActions.has(action);
     const zonesChanged = deps.zoneViewActions.has(action);
-    if (deps.studyViewActions.has(action) || action === 'trashRestore' || relationsChanged || zonesChanged)
+    if (deps.studyViewActions.has(savedAction) || action === 'trashRestore' || relationsChanged || zonesChanged)
       deps.broadcastOthers(
         event.sender,
         'reading:study-changed',
-        action === 'configSave',
+        savedAction === 'configSave',
         relationsChanged,
         zonesChanged,
       );
@@ -250,7 +255,8 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       const { parentId, removedFromId } = result as TrashActions['undoCreation']['output'];
       deps.broadcastOthers(event.sender, 'reading:node-removed', removedFromId, parentId);
     }
-    if (action === 'trashRestore') deps.broadcastOthers(event.sender, 'reading:synced-content', true);
+    if (action === 'removeSelection' || action === 'trashRestore')
+      deps.broadcastOthers(event.sender, 'reading:synced-content', true);
     return result;
   });
 
@@ -359,15 +365,11 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
 
 export interface SnapshotIpcDeps {
   libraryDir: () => string;
-  windows: {
-    windowOf: (sender: WebContents) => BrowserWindow | null;
-    isWorkspaceWindow: (win: BrowserWindow) => boolean;
-  };
+  windows: Pick<WindowHost, 'windowOf' | 'isWorkspaceWindow' | 'prepareSnapshotRestore'>;
   snapshot: {
     withSnapshot: <T>(run: () => Promise<T>) => Promise<T>;
     exportSnapshot: (destination: string) => Promise<string>;
     isShuttingDown: () => boolean;
-    isLibrarySwitching: () => boolean;
     setLibrarySwitching: (value: boolean) => void;
   };
   host: {
@@ -401,42 +403,70 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps): void {
     return { ok: true, path: await deps.exportSnapshot(destination) };
   });
   ipcMain.handle('reading:snapshot:import', async (event, payload: unknown) => {
-    const owner = deps.windowOf(event.sender);
+    const sender = event.sender;
+    const owner = deps.windowOf(sender);
     if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
-    const source =
-      typeof payload === 'string' && payload
-        ? payload
-        : (
-            await dialog.showOpenDialog(owner, {
-              title: t('选择快照文件夹（含 manifest.json）'),
-              properties: ['openDirectory'],
-            })
-          ).filePaths[0];
-    if (!source) return { ok: false, cancelled: true };
-    return deps.withSnapshot(async () => {
-      try {
-        await restoreSnapshot(source, deps.libraryDir(), async () => {
-          deps.setLibrarySwitching(true);
-          await deps.closeDatabase();
-        });
-      } catch (error) {
-        if (
-          deps.isLibrarySwitching() &&
-          !deps.isShuttingDown() &&
-          existsSync(join(deps.libraryDir(), 'library.sqlite'))
-        ) {
-          try {
-            await deps.bootDatabase();
-            deps.setLibrarySwitching(false);
-          } catch (reason) {
-            deps.writeLog(t('重新打开原资料库'), reason);
-            throw Error(t('导入失败，原资料库已保留。请重启程序。'), { cause: error });
+    const target = deps.libraryDir();
+    let navigated = false;
+    const invalidate = () => {
+      navigated = true;
+    };
+    const assertTarget = () => {
+      if (navigated || deps.isShuttingDown() || deps.libraryDir() !== target) throw Error(t('资料库正在关闭或重启。'));
+    };
+    sender.on('did-start-loading', invalidate);
+    let cancel: (() => void) | undefined;
+    let restored = false;
+    try {
+      const source =
+        typeof payload === 'string' && payload
+          ? payload
+          : (
+              await dialog.showOpenDialog(owner, {
+                title: t('选择快照文件夹（含 manifest.json）'),
+                properties: ['openDirectory'],
+              })
+            ).filePaths[0];
+      if (!source) return { ok: false, cancelled: true };
+      assertTarget();
+      if (deps.windowOf(sender) !== owner) throw Error(t('无效请求。'));
+      // 不在快照队列内等窗口保存；窗口可能已有一个需要该队列的任务。
+      const lease = await deps.prepareSnapshotRestore(owner);
+      cancel = lease.cancel;
+      return await deps.withSnapshot(async () => {
+        assertTarget();
+        lease.assertValid();
+        let closing = false;
+        try {
+          await restoreSnapshot(source, target, async () => {
+            assertTarget();
+            lease.assertValid();
+            deps.setLibrarySwitching(true);
+            closing = true;
+            await deps.closeDatabase();
+            assertTarget();
+            lease.assertValid();
+          });
+          restored = true;
+        } catch (error) {
+          if (closing && !deps.isShuttingDown() && existsSync(join(target, 'library.sqlite'))) {
+            try {
+              await deps.bootDatabase();
+              deps.setLibrarySwitching(false);
+            } catch (reason) {
+              deps.writeLog(t('重新打开原资料库'), reason);
+              throw Error(t('导入失败，原资料库已保留。请重启程序。'), { cause: error });
+            }
           }
+          throw error;
         }
-        throw error;
-      }
-      if (!deps.isShuttingDown()) deps.relaunch();
-      return { ok: true };
-    });
+        // 成功后旧窗口仍冻结，直到正常重启；恢复不走切库的关闭副窗／重载路径。
+        if (!deps.isShuttingDown()) deps.relaunch();
+        return { ok: true };
+      });
+    } finally {
+      if (!restored) cancel?.();
+      sender.off('did-start-loading', invalidate);
+    }
   });
 }

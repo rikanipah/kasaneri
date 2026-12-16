@@ -3,12 +3,19 @@ export { createAskDialog, type AskFn } from './ask-dialog';
 export { cardChoiceKind, cardChoiceLabel, cardChoiceRow, type CardChoiceKind } from './card-choice';
 export {
   positionMenu,
+  canGradeTreeReading,
   registerContextMenuArranger,
   showBrowserTrashContext,
   showContextMenu,
   type CardFlags,
   type ContextMenuDeps,
 } from './context-menu';
+export {
+  chooseEnrollmentMemoryDialog,
+  resolveEnrollmentMemory,
+  type EnrollmentDecision,
+  type EnrollmentMemoryChoice,
+} from './enroll-choice';
 export {
   cardPresentation,
   isDirty,
@@ -24,5 +31,6 @@ export {
   createUndoStack,
   mergeTextAnchorEdits,
   type TextAnchorEdit,
+  type TextPointEdit,
   type UndoEntry,
 } from './undo-stack';

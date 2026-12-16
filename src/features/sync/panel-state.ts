@@ -1,4 +1,4 @@
-import type { SettingsConflict } from '../../settings/sync';
+import type { SettingsConflict } from '../../core/model';
 
 /** 同步页自己持有的状态：草稿、最近一次状态、口令与设备名、待处理冲突。 */
 export type SyncDraft = {
@@ -23,7 +23,7 @@ export class SyncPanelState {
       enabled: state.config.enabled,
       startEnabled: state.config.startEnabled,
       port: state.config.port,
-      peers: (state.config.peers || []).map((peer: any) =>
+      peers: (state.config.peers || []).map((peer: string | { name?: string; address: string }) =>
         typeof peer === 'string'
           ? { name: peer, address: peer }
           : { name: peer.name || peer.address, address: peer.address },

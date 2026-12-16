@@ -2,7 +2,7 @@
 import type { HighlightKey, NodeKind, TreeNode } from '../../core/model';
 import type { CommandId } from '../../core/settings';
 import type { Draft } from '../primitives';
-import { ReadingEditor, toggleWrap } from '../editor';
+import { ReadingEditor, toggleCellInline, toggleWrap } from '../editor';
 import type { Configuration, PreferenceTab } from '../preferences';
 import { installShortcuts, type ShortcutState } from '../preferences';
 import type { StudySession } from './session';
@@ -24,12 +24,13 @@ export type AppShortcutsDeps = {
     ignoreKeysOn: () => HTMLElement | null;
     focusedEditor: () => FocusedEditor | null;
     focusedTableCell: () => HTMLElement | null;
-    commitFocusedTableCell: () => void;
+    commitFocusedTableCell: () => boolean;
     session: StudySession;
   };
   services: {
     enqueue: (task: () => Promise<void>) => Promise<void>;
     undoLatest: () => void;
+    redoLatest: () => void;
     cancelReselection: () => void;
     hideStudyMenu: () => void;
     saveAndRefreshCounts: () => Promise<void>;
@@ -103,6 +104,7 @@ export function bindAppShortcuts(groupedDeps: AppShortcutsDeps): void {
     ignoreKeysOn: deps.ignoreKeysOn,
     actions: {
       undoLatest: deps.undoLatest,
+      redoLatest: deps.redoLatest,
       undoShortcut: () => deps.getConfiguration().shortcuts.undoReview,
       shortcutOf: (id: CommandId) => deps.getConfiguration().shortcuts[id],
       escape: () => {
@@ -181,7 +183,11 @@ export function bindAppShortcuts(groupedDeps: AppShortcutsDeps): void {
       grade: rating => {
         if (session.answerShown) session.grade({ rating });
       },
-      read: action => session.grade({ action }),
+      read: action => {
+        const id = deps.getCurrentDraft()?.note.id;
+        if (id && session.study?.item?.id === id) session.grade({ action });
+        else if (id && action !== 'soon' && !deps.getZone()) session.gradeTree(id, action);
+      },
       enroll: () => {
         if (session.study?.item) session.enroll(session.study.item.id);
       },
@@ -226,7 +232,7 @@ export function bindAppShortcuts(groupedDeps: AppShortcutsDeps): void {
       wrap: kind => {
         const cell = deps.focusedTableCell();
         if (cell) {
-          document.execCommand(kind);
+          toggleCellInline(cell, kind);
           return;
         }
         const view = deps.focusedEditor()?.editor.view;
@@ -238,7 +244,7 @@ export function bindAppShortcuts(groupedDeps: AppShortcutsDeps): void {
         deps.toggleCardTags();
       },
       save: () => {
-        deps.commitFocusedTableCell();
+        if (!deps.commitFocusedTableCell()) return;
         void deps.enqueue(deps.saveAndRefreshCounts);
       },
       rename: () => {
@@ -251,6 +257,11 @@ export function bindAppShortcuts(groupedDeps: AppShortcutsDeps): void {
         if (draft) void deps.removeNode(draft.note);
       },
       toggleHighlightAll: () => deps.toggleHighlightKey('all'),
+      addReadingPoint: () => {
+        const focused = deps.focusedEditor();
+        if (focused) focused.editor.addReadingPointAt();
+      },
+      toggleHighlightReadingPoint: () => deps.toggleHighlightKey('readingPoint'),
       preferences: tab => void deps.openPreferences(tab),
     },
   });

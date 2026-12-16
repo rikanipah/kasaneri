@@ -1,9 +1,17 @@
 /** 学习域唯一 SQL 读写仓储门面与持久化记录类型导出。 */
 export * from './deck-scope';
+export * from './sql-rows';
 export * from './analytics-sql';
+export * from './review-buckets-sql';
+export * from './card-replay-sql';
+export * from './clear-exchange-sql';
+export * from './quota-sql';
 export * from './lifecycle-sql';
+export * from './kind-origin-sql';
+export * from './kind-reading-points';
+export * from './review-chain-sql';
 export * from './queue-undo-sql';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import { loadNormalizedStudySettings, seedMissingStudyCards } from './bootstrap';
 import {
   clearBuriedOnGrade,
@@ -28,6 +36,7 @@ import {
   hasLeechTag,
   isNodePushReady,
   isNodeStudyReady,
+  isReadingDismissed,
   isReviewCardEnabled,
   nextReadingDueAt,
   queryCardLocation,
@@ -81,6 +90,10 @@ export class StudyStore {
 
   isNodePushReady(id: string): boolean {
     return isNodePushReady(this.repository, id);
+  }
+
+  isReadingDismissed(id: string): boolean {
+    return isReadingDismissed(this.repository, id);
   }
 
   hasLeechTag(id: string): boolean {

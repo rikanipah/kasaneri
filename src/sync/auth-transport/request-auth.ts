@@ -5,6 +5,13 @@ import { createNonceInserter } from '../store';
 
 export const SYNC_CLOCK_TOLERANCE_MS = 2 * 60 * 1000;
 export const SYNC_PROTOCOL_HEADER = 'x-sync-protocol';
+
+/** 配对响应绑定本次随机挑战和设备标识，不复用普通请求的签名格式。 */
+export function deviceProof(passphrase: string, challenge: string, deviceId: string): string {
+  return createHmac('sha256', passphrase)
+    .update(JSON.stringify(['kasaneri-device-v1', challenge, deviceId]))
+    .digest('hex');
+}
 const timeHeader = 'x-sync-time';
 const nonceHeader = 'x-sync-nonce';
 const tokenHeader = 'x-sync-token';
@@ -61,7 +68,7 @@ function matchesToken(value: unknown, expected: string): boolean {
 
 export function createSyncRequestVerifier(noncesPath: string, clock = Date.now) {
   const rememberNonce = createNonceInserter(noncesPath, SYNC_CLOCK_TOLERANCE_MS);
-  return (
+  const verify = (
     headers: IncomingHttpHeaders,
     passphrase: string,
     method: string,
@@ -89,4 +96,5 @@ export function createSyncRequestVerifier(noncesPath: string, clock = Date.now) 
     if (!Number.isSafeInteger(sentAt) || Math.abs(now - sentAt) > SYNC_CLOCK_TOLERANCE_MS) return 408;
     return rememberNonce(nonce, sentAt, now) ? 0 : 409;
   };
+  return Object.assign(verify, { close: rememberNonce.close });
 }

@@ -1,18 +1,12 @@
 /** 自动备份计时、保留策略和手动备份入口。 */
-import { t } from '../core/i18n';
-import type { IpcMain, WebContents } from 'electron';
-import { existsSync } from 'node:fs';
-import { mkdir, readdir, rm } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import { snapshotsToPrune } from '../core/snapshot-retention';
 
-interface BackupConfig {
-  enabled: boolean;
-  folder: string;
-  intervalHours: number;
-  lastAt: number;
-  keepLast: number;
-}
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { IpcMain, WebContents } from 'electron';
+import { t } from '../core/i18n';
+import type { BackupConfig, BackupState } from '../core/model';
+import { type BackupIdentity, backupPartition, openPartition, retainBackup } from './backup-retention';
+
 type BackupResult = { ok: true; path: string; pruned: number } | { ok: false; error: string };
 
 export const defaultBackupConfig: BackupConfig = {
@@ -25,119 +19,149 @@ export const defaultBackupConfig: BackupConfig = {
 
 interface BackupOptions {
   dataDir: string;
+  libraryRoot?: () => string | undefined;
+  libraryIdentity(): BackupIdentity | undefined;
   isOurWindow(sender: WebContents): boolean;
   call<T = unknown>(action: string, payload?: unknown): Promise<T>;
   chooseFolder(): Promise<string | undefined>;
   exportSnapshot(folder: string): Promise<string>;
 }
 
-async function pruneBackups(folder: string, keepLast: number): Promise<number> {
-  if (!(keepLast > 0)) return 0;
-  const root = resolve(folder);
-  let pruned = 0;
-  try {
-    const names = (await readdir(root, { withFileTypes: true }))
-      .filter(entry => entry.isDirectory() && existsSync(join(root, entry.name, 'manifest.json')))
-      .map(entry => entry.name);
-    for (const name of snapshotsToPrune(names, keepLast)) {
-      const target = resolve(root, name);
-      if (dirname(target) !== root) continue;
-      await rm(target, { recursive: true, force: true });
-      pruned++;
-    }
-  } catch {}
-  return pruned;
+interface BackupSession extends BackupState {
+  defaultFolder: string;
+  partition: string;
+  ready: boolean;
+  running?: Promise<BackupResult>;
 }
 
 export function createBackupService(options: BackupOptions) {
-  const defaultFolder = join(options.dataDir, 'backups');
-  let config: BackupConfig = { ...defaultBackupConfig, folder: defaultFolder };
-  let status: { at: number; error: string; path: string; pruned?: number } = { at: 0, error: '', path: '' };
-  let running: Promise<BackupResult> | null = null;
+  let active: BackupSession | undefined;
   let initialTimer: ReturnType<typeof setTimeout> | undefined;
   let intervalTimer: ReturnType<typeof setInterval> | undefined;
 
+  // 同一资料库关闭再打开也是新会话，不能只凭路径或登记编号判断异步回调归属。
+  function current(session = active) {
+    if (!session?.ready || session !== active) throw Error(t('资料库正在切换。'));
+    return session;
+  }
+
+  function stop() {
+    clearTimeout(initialTimer);
+    clearInterval(intervalTimer);
+    const running = active?.running;
+    active = undefined;
+    return running;
+  }
+
   async function loadSettings() {
+    stop();
+    const defaultFolder = join(options.libraryRoot?.() ?? options.dataDir, 'backups');
+    const session: BackupSession = {
+      defaultFolder,
+      partition: backupPartition(options.libraryIdentity()),
+      ready: false,
+      config: { ...defaultBackupConfig, folder: defaultFolder },
+      status: { at: 0, error: '', path: '' },
+    };
+    active = session;
     try {
       const saved = await options.call<Partial<BackupConfig> | null>('settingGet', { key: 'backupSettings' });
-      if (saved) config = { ...config, ...saved, folder: saved.folder || defaultFolder };
-      await mkdir(config.folder, { recursive: true }).catch(() => {});
-    } catch {}
+      if (active !== session) return;
+      if (saved) session.config = { ...session.config, ...saved, folder: saved.folder || defaultFolder };
+    } catch (error) {
+      // 未能读取已有策略时，不准按默认值清理或回写；显式重新配置后才能启用。
+      session.config = { ...defaultBackupConfig, enabled: false, keepLast: 0, folder: '' };
+      session.status.error = error instanceof Error ? error.message : String(error);
+    }
+    if (session === active && session.config.folder) {
+      try {
+        await mkdir(session.config.folder, { recursive: true });
+      } catch (error) {
+        session.status.error = error instanceof Error ? error.message : String(error);
+      }
+    }
+    session.ready = true;
   }
 
-  async function saveSettings() {
-    try {
-      await options.call('settingSet', { key: 'backupSettings', value: config });
-    } catch {}
+  async function saveSettings(session: BackupSession) {
+    const { config, defaultFolder } = current(session);
+    await options.call('settingSet', {
+      key: 'backupSettings',
+      value: { ...config, folder: config.folder === defaultFolder ? '' : config.folder },
+    });
   }
 
-  async function backup(): Promise<BackupResult> {
-    const { folder, keepLast } = config;
-    if (!folder) return { ok: false, error: t('请先选择备份文件夹。') };
+  async function backup(session: BackupSession): Promise<BackupResult> {
+    const config = session.config;
+    if (!config.folder) return { ok: false, error: t('请先选择备份文件夹。') };
     try {
-      const path = await options.exportSnapshot(folder);
-      const pruned = await pruneBackups(folder, keepLast);
-      const at = Date.now();
-      status = { at, error: '', path, pruned };
-      if (config.folder === folder) {
-        config = { ...config, lastAt: at };
-        await saveSettings();
+      const root = await openPartition(config.folder, session.partition);
+      current(session);
+      const path = await options.exportSnapshot(root);
+      const pruned = await retainBackup(
+        root,
+        path,
+        config.keepLast,
+        () => session === active && session.config === config,
+      );
+      if (active === session && session.config.folder === config.folder) {
+        const at = Date.now();
+        session.status = { at, error: '', path, pruned };
+        session.config = { ...session.config, lastAt: at };
+        await saveSettings(session);
       }
       return { ok: true, path, pruned };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      status = { ...status, error: message };
+      session.status = { ...session.status, error: message };
       return { ok: false, error: message };
     }
   }
 
-  function runBackup() {
-    return (running ??= backup().finally(() => {
-      running = null;
-    }));
-  }
-
-  function tick() {
-    if (!config.enabled || !config.folder) return;
-    const interval = Math.max(1, Number(config.intervalHours) || 24) * 3600 * 1000;
-    if (Date.now() - Number(config.lastAt || 0) >= interval) void runBackup();
+  function runBackup(session: BackupSession) {
+    session.running ??= backup(session).finally(() => {
+      session.running = undefined;
+    });
+    return session.running;
   }
 
   function registerIpc(ipc: IpcMain) {
-    const state = () => ({ config, status });
+    const state = (session: BackupSession) => {
+      const { config, status } = current(session);
+      return { config, status };
+    };
     const authorized = (sender: WebContents) => {
       if (!options.isOurWindow(sender)) throw Error(t('无效请求。'));
+      return current();
     };
-    ipc.handle('backup:status', event => {
-      authorized(event.sender);
-      return state();
-    });
+    ipc.handle('backup:status', event => state(authorized(event.sender)));
     ipc.handle('backup:configure', async (event, payload: unknown) => {
-      authorized(event.sender);
+      const session = authorized(event.sender);
       const input = (payload || {}) as Partial<BackupConfig>;
-      config = {
+      session.config = {
         enabled: !!input.enabled,
-        folder: String(input.folder || config.folder || ''),
+        folder: String(input.folder || session.config.folder || ''),
         intervalHours: Math.max(1, Math.min(720, Math.floor(Number(input.intervalHours) || 24))),
         keepLast: Math.max(0, Math.min(3650, Math.floor(Number(input.keepLast) || 0))),
-        lastAt: Number(config.lastAt || 0),
+        lastAt: Number(session.config.lastAt || 0),
       };
-      await saveSettings();
-      return state();
+      await saveSettings(session);
+      return state(session);
     });
     ipc.handle('backup:choose', async event => {
-      authorized(event.sender);
+      const session = authorized(event.sender);
       const folder = await options.chooseFolder();
       if (folder) {
-        config = { ...config, folder };
-        await saveSettings();
+        current(session);
+        session.config = { ...session.config, folder };
+        await saveSettings(session);
       }
-      return state();
+      return state(session);
     });
     ipc.handle('backup:now', async event => {
-      authorized(event.sender);
-      const result = await runBackup();
-      return { ...state(), result };
+      const session = authorized(event.sender);
+      const result = await runBackup(session);
+      return { ...state(session), result };
     });
   }
 
@@ -145,13 +169,18 @@ export function createBackupService(options: BackupOptions) {
     loadSettings,
     registerIpc,
     start() {
-      initialTimer = setTimeout(tick, config.lastAt ? 45000 : 5000);
-      intervalTimer = setInterval(tick, 15 * 60 * 1000);
-    },
-    stop() {
+      const session = current();
+      const tick = () => {
+        const { config } = session;
+        if (active !== session || !config.enabled || !config.folder) return;
+        const interval = Math.max(1, Number(config.intervalHours) || 24) * 3600 * 1000;
+        if (Date.now() - Number(config.lastAt || 0) >= interval) void runBackup(session);
+      };
       clearTimeout(initialTimer);
       clearInterval(intervalTimer);
-      return running;
+      initialTimer = setTimeout(tick, session.config.lastAt ? 45000 : 5000);
+      intervalTimer = setInterval(tick, 15 * 60 * 1000);
     },
+    stop,
   };
 }

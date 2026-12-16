@@ -1,7 +1,7 @@
 /** 渲染设置冲突列表并提交逐项选择。 */
 import { getLocale, t } from '../../core/i18n';
-import { preferenceHint } from '../../ui/preferences';
-import type { SettingsConflict } from '../../settings/sync';
+import { preferenceHint } from '../../ui/preference-hint';
+import type { SettingsConflict } from '../../core/model';
 import { formatSyncedSettingValue, SYNC_SETTING_LABELS } from './labels';
 import type { SyncPanelState } from './panel-state';
 import { errorText } from '../../core/errors';
@@ -16,6 +16,15 @@ export type ConflictList = {
   section: HTMLElement | null;
   render(items: SettingsConflict[]): void;
 };
+
+function formatChoice(item: SettingsConflict, value: unknown) {
+  if (!item.deckTitle) return formatSyncedSettingValue(value);
+  const entries = Object.entries(value ?? {});
+  if (!entries.length) return t('恢复继承');
+  return entries
+    .map(([key, field]) => t('{0} · {1}', t(SYNC_SETTING_LABELS[key] || key), formatSyncedSettingValue(field)))
+    .join(' / ');
+}
 
 export function createConflictList(deps: ConflictListDeps): ConflictList {
   const { state } = deps;
@@ -32,9 +41,9 @@ export function createConflictList(deps: ConflictListDeps): ConflictList {
       return;
     }
     const fragment = document.createDocumentFragment();
-    fragment.append(
-      preferenceHint(t('以下全局默认设置在两端同时被改成了不同值，请选择保留哪一端（选择后会同步给对端）：')),
-    );
+    const counts = new Map<string, number>();
+    for (const item of items) counts.set(item.key, (counts.get(item.key) ?? 0) + 1);
+    fragment.append(preferenceHint(t('同一设置有不同修改。请选择要保留的值，牌组覆盖按整组选取。')));
     for (const item of items) {
       const row = document.createElement('div');
       row.className = 'sync-setting-conflict';
@@ -42,10 +51,18 @@ export function createConflictList(deps: ConflictListDeps): ConflictList {
       const header = document.createElement('div');
       header.className = 'sync-setting-conflict-head';
       const title = document.createElement('strong');
-      title.textContent = t(SYNC_SETTING_LABELS[item.key] || item.key);
+      title.textContent = item.deckTitle
+        ? t('牌组覆盖 · {0}（{1}）', item.deckTitle, item.local.key.slice('deckOverrides:'.length))
+        : t(SYNC_SETTING_LABELS[item.key] || item.key);
       const meta = document.createElement('span');
       meta.className = 'preference-hint';
-      meta.textContent = item.peer ? t('来自 {0}', item.peer) : '';
+      const peers = counts.get(item.key) ?? 1;
+      meta.textContent = [
+        item.peer ? t('来自 {0}', item.peer) : '',
+        peers > 1 ? t('本项有 {0} 个对端版本。选择后将对所有版本采用所选值。', peers) : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
       header.append(title, meta);
       const values = document.createElement('div');
       values.className = 'sync-setting-conflict-values';
@@ -53,12 +70,12 @@ export function createConflictList(deps: ConflictListDeps): ConflictList {
       localLine.className = 'sync-setting-conflict-side';
       const localTime =
         item.local.updatedAt > 1 ? '（' + new Date(item.local.updatedAt).toLocaleString(getLocale()) + '）' : '';
-      localLine.textContent = t('本机：{0}{1}', formatSyncedSettingValue(item.local.value), localTime);
+      localLine.textContent = t('本机：{0}{1}', formatChoice(item, item.local.value), localTime);
       const remoteLine = document.createElement('div');
       remoteLine.className = 'sync-setting-conflict-side';
       const remoteTime =
         item.remote.updatedAt > 1 ? '（' + new Date(item.remote.updatedAt).toLocaleString(getLocale()) + '）' : '';
-      remoteLine.textContent = t('对端：{0}{1}', formatSyncedSettingValue(item.remote.value), remoteTime);
+      remoteLine.textContent = t('对端：{0}{1}', formatChoice(item, item.remote.value), remoteTime);
       values.append(localLine, remoteLine);
       const actions = document.createElement('div');
       actions.className = 'sync-setting-conflict-actions';
@@ -73,7 +90,7 @@ export function createConflictList(deps: ConflictListDeps): ConflictList {
         keepLocal.disabled = true;
         useRemote.disabled = true;
         try {
-          await deps.resolve(item.key, choice);
+          await deps.resolve(item.choiceKey ?? item.key, choice);
         } catch (reason) {
           const error = preferenceHint(errorText(reason));
           error.classList.add('error');

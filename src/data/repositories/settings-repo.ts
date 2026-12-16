@@ -1,13 +1,22 @@
 /** 管理设置元数据、版本链和跨设备设置冲突。 */
 import { t } from '../../core/i18n';
 import { randomBytes } from 'node:crypto';
+import { isRetiredSetting } from '../../settings/legacy';
 import { DEFAULT_SETTINGS, normalizeSettings, type StudySettings } from '../../settings';
 import {
   SETTINGS_CONFLICT_PREFIX,
+  appendSettingBranch,
+  presentSettingsGroup,
+  pendingSettingAction,
+  remainingSettingGroup,
+  selectedSettingBranch,
+  settingBranches,
+  type SettingGroup,
   SYNC_SETTING_KEYS,
   isCompatibleFsrsPair,
   isSyncSettingKey,
   mergeAncestors,
+  readStudySetting,
   settingVersionId,
   settingsHash,
   shouldTakeRemote,
@@ -17,9 +26,26 @@ import {
   type SettingsSnapshot,
 } from '../../settings/sync';
 import type { SqlCore } from '../connection';
+import type { DeckSettingsSync } from './deck-settings-sync';
+
+type SettingsMetaRow = {
+  key: string;
+  updated_at: number;
+  device_id: string;
+  value_hash: string;
+  ancestors: string;
+};
+
+type SettingsValueRow = {
+  key: string;
+  value: string;
+};
 
 export class SettingsRepository {
-  constructor(private readonly sql: SqlCore) {}
+  constructor(
+    private readonly sql: SqlCore,
+    private readonly decks: DeckSettingsSync,
+  ) {}
   localSettingsDeviceId(preferred?: string): string {
     const candidate = typeof preferred === 'string' ? preferred.trim().slice(0, 128) : '';
     const existing = String(this.sql.getSetting('settingsLocalDeviceId') || '').trim();
@@ -39,9 +65,10 @@ export class SettingsRepository {
   > {
     const rows = this.sql
       .query('SELECT key,updated_at,device_id,value_hash,ancestors FROM settings_meta')
-      .all() as Array<Record<string, any>>;
+      .all() as SettingsMetaRow[];
     const map = new Map<string, { updatedAt: number; deviceId: string; valueHash: string; ancestors: string[] }>();
     for (const row of rows) {
+      if (!isSyncSettingKey(row.key)) continue;
       let ancestors: string[] = [];
       try {
         const parsed = JSON.parse(String(row.ancestors || '[]'));
@@ -75,16 +102,15 @@ export class SettingsRepository {
   }
 
   private readCurrentStudySettings(): StudySettings {
-    const stored = this.sql.getSetting('studySettings') as Record<string, unknown> | null;
-    const raw = {
-      ...DEFAULT_SETTINGS,
-      ...(stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {}),
-    };
+    const stored = this.sql.getSetting('studySettings');
     const fontSize = this.sql.getSetting('fontSize'),
       theme = this.sql.getSetting('theme');
-    if (fontSize !== null && fontSize !== undefined) (raw as any).fontSize = fontSize;
-    if (theme !== null && theme !== undefined) (raw as any).theme = theme;
-    return normalizeSettings(raw);
+    return normalizeSettings({
+      ...DEFAULT_SETTINGS,
+      ...(stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {}),
+      ...(fontSize !== null && fontSize !== undefined ? { fontSize } : {}),
+      ...(theme !== null && theme !== undefined ? { theme } : {}),
+    });
   }
 
   recordSyncedSettingChanges(
@@ -96,21 +122,21 @@ export class SettingsRepository {
     const prevNorm = normalizeSettings(previous),
       nextNorm = normalizeSettings(next);
     const changedKeys = SYNC_SETTING_KEYS.filter(
-      key => settingsHash((prevNorm as any)[key]) !== settingsHash((nextNorm as any)[key]),
+      key => settingsHash(readStudySetting(prevNorm, key)) !== settingsHash(readStudySetting(nextNorm, key)),
     );
     if (!changedKeys.length) return [];
     const write = () => {
       const dev = this.localSettingsDeviceId(deviceId);
       const metaMap = this.readSettingsMetaMap();
       for (const key of changedKeys) {
-        const prevVal = (prevNorm as any)[key],
-          nextVal = (nextNorm as any)[key];
+        const prevVal = readStudySetting(prevNorm, key),
+          nextVal = readStudySetting(nextNorm, key);
         const prevHash = settingsHash(prevVal),
           nextHash = settingsHash(nextVal);
         const existing = metaMap.get(key);
         const ancestors = existing
           ? mergeAncestors([settingVersionId(existing)], existing.ancestors)
-          : prevHash !== settingsHash((DEFAULT_SETTINGS as any)[key])
+          : prevHash !== settingsHash(readStudySetting(DEFAULT_SETTINGS, key))
             ? mergeAncestors([settingVersionId({ updatedAt: 1, deviceId: dev, valueHash: prevHash })])
             : [];
         const updatedAt = Math.max(Math.floor(now), (existing?.updatedAt ?? 0) + 1);
@@ -123,18 +149,18 @@ export class SettingsRepository {
           ancestors,
         };
         const conflictKey = SETTINGS_CONFLICT_PREFIX + key;
-        const conflict = this.sql.getSetting(conflictKey) as SettingsConflict | null;
+        const conflict = this.sql.getSetting(conflictKey) as SettingGroup | null;
         if (conflict && conflict.remote) {
-          if (conflict.remote.valueHash === nextHash) {
-            nextSnap.ancestors = mergeAncestors(
-              nextSnap.ancestors,
-              [settingVersionId(conflict.remote)],
-              conflict.remote.ancestors,
-            );
-            this.sql.query('DELETE FROM settings WHERE key=?').run(conflictKey);
-          } else {
-            this.sql.setSetting(conflictKey, { ...conflict, local: nextSnap });
-          }
+          const prior = settingBranches(conflict);
+          const same = prior.filter(item => item.remote.valueHash === nextHash).map(item => item.remote);
+          nextSnap.ancestors = mergeAncestors(
+            same.map(settingVersionId),
+            nextSnap.ancestors,
+            ...same.map(v => v.ancestors),
+          );
+          const remaining = remainingSettingGroup(prior, nextSnap);
+          if (remaining) this.sql.setSetting(conflictKey, remaining);
+          else this.sql.query('DELETE FROM settings WHERE key=?').run(conflictKey);
         }
         this.writeSettingsMeta(nextSnap);
       }
@@ -152,7 +178,7 @@ export class SettingsRepository {
     const getDev = () => dev || (dev = this.localSettingsDeviceId(deviceId));
     const toPersist: SettingsSnapshot[] = [];
     for (const key of SYNC_SETTING_KEYS) {
-      const value = (current as any)[key];
+      const value = readStudySetting(current, key);
       const valueHash = settingsHash(value);
       const meta = metaMap.get(key);
       if (meta) {
@@ -166,7 +192,7 @@ export class SettingsRepository {
         };
         if (meta.valueHash !== valueHash || !meta.deviceId) toPersist.push(snap);
         snapshots.push(snap);
-      } else if (valueHash !== settingsHash((DEFAULT_SETTINGS as any)[key])) {
+      } else if (valueHash !== settingsHash(readStudySetting(DEFAULT_SETTINGS, key))) {
         const snap: SettingsSnapshot = { key, value, updatedAt: 1, deviceId: getDev(), valueHash, ancestors: [] };
         toPersist.push(snap);
         snapshots.push(snap);
@@ -187,6 +213,7 @@ export class SettingsRepository {
     let rejected = 0;
     for (const item of incoming) {
       try {
+        if (item && typeof item === 'object' && 'key' in item && isRetiredSetting(item.key)) continue;
         const snap = validateSettingsSnapshot(item);
         const prev = validByKey.get(snap.key);
         if (!prev || shouldTakeRemote(prev, snap)) validByKey.set(snap.key, snap);
@@ -201,26 +228,28 @@ export class SettingsRepository {
       const current = this.readCurrentStudySettings();
       const metaMap = this.readSettingsMetaMap();
       const dev = this.localSettingsDeviceId(deviceId);
-      const fastForward = new Map<string, SettingsSnapshot>();
+      const fastForward = new Map<keyof StudySettings, SettingsSnapshot>();
       const metaOnly = new Map<string, SettingsSnapshot>();
       const clearConflicts = new Set<string>();
-      const newConflicts = new Map<string, SettingsConflict>();
+      const newConflicts = new Map<string, SettingGroup>();
       const baselineToPersist: SettingsSnapshot[] = [];
       const now = Date.now();
 
       for (const remote of validByKey.values()) {
         const key = remote.key;
-        const localValue = (current as any)[key];
+        if (!isSyncSettingKey(key)) continue;
+        const localValue = readStudySetting(current, key);
         const localHash = settingsHash(localValue);
+        const prior = settingBranches(this.sql.getSetting(SETTINGS_CONFLICT_PREFIX + key) as SettingGroup | null);
         let meta = metaMap.get(key);
         if (!meta) {
-          if (localHash === remote.valueHash) {
+          if (!prior.length && localHash === remote.valueHash) {
             metaOnly.set(key, remote);
             clearConflicts.add(key);
             skipped++;
             continue;
           }
-          if (localHash === settingsHash((DEFAULT_SETTINGS as any)[key])) {
+          if (!prior.length && localHash === settingsHash(readStudySetting(DEFAULT_SETTINGS, key))) {
             fastForward.set(key, remote);
             clearConflicts.add(key);
             continue;
@@ -252,6 +281,18 @@ export class SettingsRepository {
         };
         const localId = settingVersionId(localSnap),
           remoteId = settingVersionId(remote);
+        const pending = pendingSettingAction(prior, localSnap, remote, peer, now);
+        if (pending !== 'normal') {
+          if (pending === 'skip') skipped++;
+          else if ('meta' in pending) {
+            metaOnly.set(key, pending.meta);
+            const remaining = remainingSettingGroup(prior, pending.meta);
+            if (remaining) this.sql.setSetting(SETTINGS_CONFLICT_PREFIX + key, remaining);
+            else clearConflicts.add(key);
+            skipped++;
+          } else newConflicts.set(key, pending.conflict);
+          continue;
+        }
         if (localId === remoteId) {
           clearConflicts.add(key);
           skipped++;
@@ -278,23 +319,16 @@ export class SettingsRepository {
           skipped++;
           continue;
         }
-        const existingConflict = this.sql.getSetting(SETTINGS_CONFLICT_PREFIX + key) as SettingsConflict | null;
-        const samePair =
-          existingConflict &&
-          settingVersionId(existingConflict.local) === localId &&
-          settingVersionId(existingConflict.remote) === remoteId;
-        newConflicts.set(key, {
-          key,
-          local: localSnap,
-          remote,
-          peer: peer || existingConflict?.peer || '',
-          detectedAt: samePair ? existingConflict.detectedAt : now,
-        });
+        newConflicts.set(key, appendSettingBranch(prior, localSnap, remote, peer, now));
       }
 
-      const candidate: StudySettings = { ...current };
-      for (const [key, snap] of fastForward) (candidate as any)[key] = snap.value;
-      if (!isCompatibleFsrsPair(candidate.fsrsVersion, candidate.fsrsWeights)) {
+      const candidateRaw = new Map<string, unknown>(Object.entries(current));
+      for (const [key, snap] of fastForward) candidateRaw.set(key, snap.value);
+      const rawVersion = candidateRaw.get('fsrsVersion');
+      const fsrsVersion = rawVersion === 'FSRS-6' || rawVersion === 'FSRS-7' ? rawVersion : current.fsrsVersion;
+      const rawWeights = candidateRaw.get('fsrsWeights');
+      const fsrsWeights = Array.isArray(rawWeights) ? rawWeights.map(Number) : current.fsrsWeights;
+      if (!isCompatibleFsrsPair(fsrsVersion, fsrsWeights)) {
         const hasVersion = fastForward.has('fsrsVersion'),
           hasWeights = fastForward.has('fsrsWeights');
         if (hasVersion && hasWeights) {
@@ -302,13 +336,13 @@ export class SettingsRepository {
           fastForward.delete('fsrsWeights');
           rejected += 2;
         } else {
-          for (const key of ['fsrsVersion', 'fsrsWeights']) {
+          for (const key of ['fsrsVersion', 'fsrsWeights'] as const) {
             const remote = fastForward.get(key);
             if (!remote) continue;
             fastForward.delete(key);
             clearConflicts.delete(key);
             const meta = metaMap.get(key);
-            const localValue = (current as any)[key],
+            const localValue = readStudySetting(current, key),
               localHash = settingsHash(localValue);
             const localSnap: SettingsSnapshot = {
               key,
@@ -323,13 +357,14 @@ export class SettingsRepository {
         }
       }
 
-      const finalSettings: StudySettings = { ...current };
-      for (const [key, snap] of fastForward) (finalSettings as any)[key] = snap.value;
-      const validated = normalizeSettings(finalSettings);
+      const finalRaw = new Map<string, unknown>(Object.entries(current));
+      for (const [key, snap] of fastForward) finalRaw.set(key, snap.value);
+      const validated = normalizeSettings(Object.fromEntries(finalRaw));
 
       for (const baseline of baselineToPersist) this.writeSettingsMeta(baseline);
       if (fastForward.size > 0) {
         this.sql.setSetting('studySettings', validated);
+        if (fastForward.has('fsrsVersion')) this.decks.assertCompatibleWeights();
         for (const [key, snap] of fastForward) {
           this.writeSettingsMeta(snap);
           applied.push(key);
@@ -340,7 +375,7 @@ export class SettingsRepository {
         this.sql.query('DELETE FROM settings WHERE key=?').run(SETTINGS_CONFLICT_PREFIX + key);
       for (const [key, conflict] of newConflicts) {
         this.sql.setSetting(SETTINGS_CONFLICT_PREFIX + key, conflict);
-        conflicts.push(conflict);
+        conflicts.push(...presentSettingsGroup(conflict, conflict.local));
       }
     });
     return { applied, conflicts, skipped, rejected };
@@ -349,20 +384,17 @@ export class SettingsRepository {
   listSettingsConflicts(): SettingsConflict[] {
     const rows = this.sql
       .query("SELECT key,value FROM settings WHERE key GLOB 'settingsSyncConflict:*' ORDER BY key")
-      .all() as Array<Record<string, any>>;
+      .all() as SettingsValueRow[];
     const current = this.readCurrentStudySettings();
     const metaMap = this.readSettingsMetaMap();
     const list: SettingsConflict[] = [];
     for (const row of rows) {
       try {
-        const item = JSON.parse(String(row.value)) as SettingsConflict;
+        const item = JSON.parse(String(row.value)) as SettingGroup;
         if (!item || !isSyncSettingKey(item.key) || !item.remote) continue;
-        const remote = validateSettingsSnapshot(item.remote);
-        const localValue = (current as any)[item.key],
+        const localValue = readStudySetting(current, item.key),
           localHash = settingsHash(localValue);
         const meta = metaMap.get(item.key);
-        if (localHash === remote.valueHash) continue;
-        if (meta && meta.ancestors.includes(settingVersionId(remote))) continue;
         const local: SettingsSnapshot = {
           key: item.key,
           value: localValue,
@@ -371,18 +403,12 @@ export class SettingsRepository {
           valueHash: localHash,
           ancestors: meta?.ancestors ?? item.local?.ancestors ?? [],
         };
-        list.push({
-          key: item.key,
-          local,
-          remote,
-          peer: String(item.peer || ''),
-          detectedAt: Number(item.detectedAt) || 0,
-        });
+        list.push(...presentSettingsGroup(item, local));
       } catch {
         // 单条损坏冲突设置跳过，保留其余冲突列表
       }
     }
-    return list;
+    return [...list, ...this.decks.list()];
   }
 
   resolveSettingsConflict(
@@ -390,17 +416,26 @@ export class SettingsRepository {
     choice: 'local' | 'remote',
     now = Date.now(),
     deviceId?: string,
+    selected?: SettingsSnapshot,
   ): SettingsSnapshot {
+    if (key.startsWith('deckChoice:')) return this.decks.resolve(key, choice, now, deviceId);
+    if (key.startsWith('settingChoice:')) {
+      return this.sql.transaction(() => {
+        const item = this.listSettingsConflicts().find(entry => entry.choiceKey === key);
+        if (!item) throw Error(t('设置冲突已变化，请核对新值后再选择。'));
+        return this.resolveSettingsConflict(item.key, choice, now, deviceId, item.remote);
+      });
+    }
     if (!isSyncSettingKey(key) || (choice !== 'local' && choice !== 'remote')) throw Error(t('无效的设置冲突选择。'));
     return this.sql.transaction(() => {
       const conflictKey = SETTINGS_CONFLICT_PREFIX + key;
-      const stored = this.sql.getSetting(conflictKey) as SettingsConflict | null;
+      const stored = this.sql.getSetting(conflictKey) as SettingGroup | null;
       if (!stored || !stored.remote) throw Error(t('设置冲突不存在或已解决。'));
-      const remote = validateSettingsSnapshot(stored.remote);
+      const { remote, versions } = selectedSettingBranch(stored, selected);
       const current = this.readCurrentStudySettings();
       const metaMap = this.readSettingsMetaMap();
       const dev = this.localSettingsDeviceId(deviceId);
-      const localValue = (current as any)[key],
+      const localValue = readStudySetting(current, key),
         localHash = settingsHash(localValue);
       const meta = metaMap.get(key);
       const localSnap: SettingsSnapshot = {
@@ -412,7 +447,7 @@ export class SettingsRepository {
         ancestors: meta?.ancestors ?? stored.local?.ancestors ?? [],
       };
       const chosenValue = choice === 'local' ? localValue : remote.value;
-      const next: StudySettings = { ...current, [key]: chosenValue };
+      const next: StudySettings = normalizeSettings({ ...current, [key]: chosenValue });
       let clearedWeights = false;
       if (!isCompatibleFsrsPair(next.fsrsVersion, next.fsrsWeights)) {
         if (key === 'fsrsVersion') {
@@ -423,8 +458,8 @@ export class SettingsRepository {
         }
       }
       const validated = normalizeSettings(next);
-      const finalValue = (validated as any)[key];
-      const resolvedAt = Math.max(Math.floor(now), localSnap.updatedAt + 1, remote.updatedAt + 1);
+      const finalValue = readStudySetting(validated, key);
+      const resolvedAt = Math.max(Math.floor(now), localSnap.updatedAt + 1, ...versions.map(v => v.updatedAt + 1));
       const resolved: SettingsSnapshot = {
         key,
         value: finalValue,
@@ -432,12 +467,13 @@ export class SettingsRepository {
         deviceId: dev,
         valueHash: settingsHash(finalValue),
         ancestors: mergeAncestors(
-          [settingVersionId(localSnap), settingVersionId(remote)],
+          [settingVersionId(localSnap), ...versions.map(settingVersionId)],
           localSnap.ancestors,
-          remote.ancestors,
+          ...versions.map(v => v.ancestors),
         ),
       };
       this.sql.setSetting('studySettings', validated);
+      if (key === 'fsrsVersion') this.decks.assertCompatibleWeights();
       this.writeSettingsMeta(resolved);
       this.sql.query('DELETE FROM settings WHERE key=?').run(conflictKey);
       if (clearedWeights) {

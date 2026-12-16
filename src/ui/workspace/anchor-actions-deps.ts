@@ -1,6 +1,7 @@
 /** 锚点交互控制器的依赖分组与公开接口定义。 */
 import type { Anchor } from '../../core/model';
 import type { Draft } from '../primitives';
+import type { WorkspaceEvent } from './events';
 
 export type AnchorActionsDeps = {
   services: {
@@ -14,7 +15,13 @@ export type AnchorActionsDeps = {
     current: () => Draft | null;
     editorFor: (
       section: 'question' | 'answer',
-    ) => { view: import('../editor').ReadingEditor['view']; sourcePosition: (offset: number) => number } | null;
+    ) =>
+      | {
+          view: import('../editor').ReadingEditor['view'];
+          sourcePosition: (offset: number) => number;
+          addReadingPointAt?: (anchor?: { sourceFrom: number; sourceTo: number }) => unknown;
+        }
+      | null;
     forgetDraft: (id: string) => void;
     isDirected: (id: string) => boolean;
   };
@@ -63,8 +70,7 @@ export type AnchorActionsDeps = {
   };
   refresh: {
     anchors: () => Promise<void>;
-    relations: () => Promise<void>;
-    counts: () => Promise<void>;
+    emit: (event: WorkspaceEvent) => Promise<void>;
     memory: () => Promise<void>;
   };
 };

@@ -1,0 +1,66 @@
+/** 待办优先度和连续评价排程的英文词条。 */
+export const todoEnglish = {
+  '先修与关联高亮位于不同来源，无法无损合并。请先调整高亮。':
+    'The prerequisite and related highlights have different sources. Adjust the highlights before merging.',
+  '阅读点超过保存限制，未覆盖上次保存的记录。请缩短名称或减少阅读点后再试。':
+    'Reading points exceed the storage limit. Previous records were kept. Shorten names or remove some points and try again.',
+  '待办算法间隔（天）': 'To-do algorithm interval (days)',
+  '周一': 'Monday',
+  '周二': 'Tuesday',
+  '周三': 'Wednesday',
+  '周四': 'Thursday',
+  '周五': 'Friday',
+  '周六': 'Saturday',
+  '周日': 'Sunday',
+  '正常': 'Normal',
+  '减少': 'Reduced',
+  '尽量少排': 'Minimal',
+  '复习轻松日': 'Review easy days',
+  '待办轻松日': 'To-do easy days',
+  '待办间隔抖动': 'To-do interval fuzz',
+  '待办与复习保持一致': 'Use the same easy days for to-dos and reviews',
+  '启用负载均衡后，在允许的日期范围内少排复习。':
+    'With load balancing enabled, fewer reviews are scheduled on easy days within the allowed date range.',
+  '开启抖动后，在允许的日期范围内避开轻松日并均衡待办量。已到期的卡片不变。':
+    'Fuzz spreads to-dos across eligible dates and avoids easy days. Cards already due stay unchanged.',
+  '共用默认复习的轻松日设置。取消勾选可单独设置待办。':
+    'Using the default review schedule for easy days. Uncheck to customize to-dos separately.',
+  '待办重置确认设置无效。': 'Invalid to-do reset confirmation settings.',
+  '重置单张卡片的待办数据前确认': 'Confirm before resetting to-do data for one card',
+  '批量重置待办数据前确认': 'Confirm before resetting to-do data for multiple cards',
+  '重置待办…': 'Reset to-do data…',
+  '将选中的 {0} 张卡片重置为新待办？保留优先度、历史记录与复习状态。':
+    'Reset {0} selected cards to new to-dos? Priority, history and review status will be preserved.',
+  '历史记录': 'History',
+  '总记录': 'All records',
+  '操作记录': 'Operations',
+  '类别': 'Category',
+  '批次': 'Batch',
+  '重试': 'Retry',
+  '制卡后待评价': 'Pending rating after card creation',
+  '修改优先度': 'Priority changed',
+  '难记卡待办暂停': 'Review paused for leech',
+  '未排程': 'Unscheduled',
+  '先修父卡锁定': 'Blocked by prerequisites',
+  '导出至资料库「{0}」': 'Export to library "{0}"',
+  '导出为资料库文件': 'Export as a library file',
+  '勾选后，目标库将采用本次导出的全局学习参数和导入牌组的设置。已有卡片不会重新排程。':
+    'If selected, the destination library will use the exported global study settings and imported deck settings. Existing cards will keep their schedules.',
+  '无论是否勾选，都会保留卡片的排程和学习历史。': 'Card schedules and study history are preserved either way.',
+  '一并导出待办参数、复习设置和 FSRS 参数': 'Include to-do, review and FSRS parameters',
+  '确认导出': 'Confirm export',
+  '是否采用导入包中的学习参数？': 'Use the study parameters in the import package?',
+  '采用时只导入包中提供的待办、复习和 FSRS 参数。跳过时保留本库设置，新库使用默认值。两种选择都不会重新排程。':
+    'Only the included to-do, review and FSRS parameters will be applied. Skipping keeps your current settings or uses defaults for a new library. Neither option reschedules cards.',
+  '跳过参数': 'Skip parameters',
+  '采用包内参数': 'Use package parameters',
+  '留存前的状态缺失或冲突，已保留原状。': 'The previous state is missing or inconsistent. The card remains on hold.',
+  '设置优先级（0–9，0 绝对优先、1 最高、9 最低）':
+    'Set priority (0–9, with 0 first, 1 highest regular priority, and 9 lowest)',
+  '优先级需为 0–9 的整数。': 'Priority must be a whole number from 0 to 9.',
+  '读完初始间隔（天）': 'Initial interval after reading (days)',
+  '稍后初始间隔（天）': 'Initial interval after deferring (days)',
+  '处理后待评价初始间隔（天）': 'Days until rating after processing',
+  '0 · 未设置': '0 · Unset',
+  '待办优先度（10 最高，0 未设置）': 'To-do priority (10 highest, 0 unset)',
+};

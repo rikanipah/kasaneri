@@ -1,6 +1,7 @@
 /** 学习域只读 SQL 查询集合，收拢卡片状态、位置、难点计数与筛选抽卡。 */
+import { createHash } from 'node:crypto';
 import { DEFAULT_REVIEW_DECK_ID, isReviewDeckId } from '../../core/model';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import { deckScopeOn, inReviewDeck } from './deck-scope';
 import {
   type CardLocationRecord,
@@ -46,17 +47,11 @@ export function isReviewCardEnabled(repository: Repository, id: string): boolean
 }
 
 export function isNodeStudyReady(repository: Repository, id: string): boolean {
-  const row = repository.query('SELECT study_ready AS ready FROM nodes WHERE id=?').get(id) as
-    | { ready?: number }
-    | undefined;
-  return Boolean(row?.ready);
+  return Boolean(repository.query("SELECT 1 FROM nodes WHERE id=? AND deleted_at IS NULL AND kind='cloze'").get(id));
 }
 
 export function isNodePushReady(repository: Repository, id: string): boolean {
-  const row = repository.query('SELECT push_ready AS ready FROM nodes WHERE id=?').get(id) as
-    | { ready?: number }
-    | undefined;
-  return Boolean(row?.ready);
+  return Boolean(repository.query("SELECT 1 FROM nodes WHERE id=? AND deleted_at IS NULL AND kind<>'folder'").get(id));
 }
 
 export function hasLeechTag(repository: Repository, id: string): boolean {
@@ -111,11 +106,101 @@ export function queryFilteredClozeIds(repository: Repository, filter: FilteredCl
   return rows.map(row => String(row.id));
 }
 
+export function inStudyTransaction(repository: Repository): boolean {
+  return repository.db.isTransaction;
+}
+
+// 同连接写入与其他连接提交分别由两个计数器反映。
+export function loadBalanceStamp(repository: Repository): string {
+  const row = repository
+    .query('SELECT total_changes() AS writes, data_version AS version FROM pragma_data_version')
+    .get()!;
+  return row.writes + ':' + row.version;
+}
+
+// 训练数据位于独立的历史库。只看主库无法发现其他连接提交的评分变化。
+export function optimizationStamp(repository: Repository): string {
+  return loadBalanceStamp(repository) + ':' + repository.query('PRAGMA hist.data_version').get()?.data_version;
+}
+
+// 持久计划跨进程复验。只覆盖影响训练、排程及关联负载的输入，排除本地断点自身。
+export function batchScheduleDigest(repository: Repository): string {
+  const hash = createHash('sha256');
+  for (const sql of [
+    "SELECT value FROM settings WHERE key='studySettings'",
+    'SELECT folder_id,overrides FROM deck_settings ORDER BY folder_id',
+    'SELECT id,parent_id,deleted_at FROM review_decks ORDER BY id',
+    'SELECT r.node_id,r.review_deck_id,r.enabled,r.eligible,r.stage,r.state,r.algorithm_version,r.due_at,n.kind,n.deleted_at FROM review_cards r LEFT JOIN nodes n ON n.id=r.node_id ORDER BY r.node_id',
+    'SELECT parent_id,child_id FROM card_relations ORDER BY parent_id,child_id',
+    'SELECT event_id,node_id,CAST(reviewed_at AS TEXT) AS at,rating,before_state,after_state,details,undone_at FROM review_log ORDER BY rowid',
+  ]) {
+    hash.update(sql);
+    for (const row of repository.query(sql).iterate()) hash.update(JSON.stringify(row)).update('\n');
+  }
+  return hash.digest('hex');
+}
+
+export function hasPrerequisiteDependents(repository: Repository, nodeId: string): boolean {
+  return Boolean(
+    repository.query('SELECT 1 FROM card_dependency_overrides WHERE prerequisite_id=? LIMIT 1').get(nodeId),
+  );
+}
+
+export function queryNextReviewBoundary(repository: Repository, now: number, horizon: number): number {
+  let next = Infinity;
+  const dueRow = repository
+    .query(
+      'SELECT r.due_at AS dueAt FROM review_cards r WHERE r.enabled=1 AND r.eligible=1 AND r.due_at>? ORDER BY r.due_at ASC LIMIT 1',
+    )
+    .get(now) as { dueAt?: number } | undefined;
+  if (dueRow?.dueAt !== undefined && Number(dueRow.dueAt) < next) next = Number(dueRow.dueAt);
+  const learnAhead = Math.max(0, horizon - now);
+  if (learnAhead > 0) {
+    const intraRow = repository
+      .query(
+        'SELECT r.due_at AS dueAt FROM review_cards r WHERE r.enabled=1 AND r.eligible=1 AND r.stage IN(1,3) AND COALESCE(r.day_learning,0)=0 AND r.due_at>? ORDER BY r.due_at ASC LIMIT 1',
+      )
+      .get(horizon) as { dueAt?: number } | undefined;
+    if (intraRow?.dueAt !== undefined) {
+      const boundary = Number(intraRow.dueAt) - learnAhead;
+      if (boundary < next) next = boundary;
+    }
+  }
+  if (repository.query("SELECT 1 FROM node_tags WHERE tag='buried' LIMIT 1").get()) {
+    const buriedRow = repository
+      .query(
+        "SELECT MIN(r.buried_until) AS dueAt FROM node_tags t JOIN review_cards r ON r.node_id=t.node_id WHERE t.tag='buried' AND r.enabled=1 AND r.eligible=1 AND COALESCE(r.buried_until,0)>?",
+      )
+      .get(now) as { dueAt?: number | null } | undefined;
+    if (buriedRow?.dueAt != null && Number(buriedRow.dueAt) < next) next = Number(buriedRow.dueAt);
+  }
+  return next;
+}
+
+export function queryNextReadingBoundary(repository: Repository, now: number): number {
+  let next = Infinity;
+  const dueRow = repository
+    .query(
+      'SELECT s.due_at AS dueAt FROM reading_state s WHERE s.enabled=1 AND s.eligible=1 AND s.due_at>? ORDER BY s.due_at ASC LIMIT 1',
+    )
+    .get(now) as { dueAt?: number } | undefined;
+  if (dueRow?.dueAt !== undefined && Number(dueRow.dueAt) < next) next = Number(dueRow.dueAt);
+  if (repository.query("SELECT 1 FROM node_tags WHERE tag='buried' LIMIT 1").get()) {
+    const buriedRow = repository
+      .query(
+        "SELECT MIN(s.buried_until) AS dueAt FROM node_tags t JOIN reading_state s ON s.node_id=t.node_id WHERE t.tag='buried' AND s.enabled=1 AND s.eligible=1 AND COALESCE(s.buried_until,0)>?",
+      )
+      .get(now) as { dueAt?: number | null } | undefined;
+    if (buriedRow?.dueAt != null && Number(buriedRow.dueAt) < next) next = Number(buriedRow.dueAt);
+  }
+  return next;
+}
+
 export function queryLoadBalanceCounts(
   repository: Repository,
   dayStart: number,
   endMs: number,
-): Array<{ deckId: string; dueAt: number; count: number }> {
+): Iterable<{ deckId: string; dueAt: number; count: number }> {
   return repository
     .query(
       `SELECT r.review_deck_id AS deckId,r.due_at AS dueAt,count(*) AS count
@@ -123,7 +208,46 @@ export function queryLoadBalanceCounts(
        WHERE r.enabled=1 AND r.eligible=1 AND r.stage=2 AND r.due_at>=? AND r.due_at<?
        GROUP BY r.review_deck_id,r.due_at`,
     )
-    .all(dayStart, endMs) as Array<{ deckId: string; dueAt: number; count: number }>;
+    .iterate(dayStart, endMs) as Iterable<{ deckId: string; dueAt: number; count: number }>;
+}
+
+/** 仅扫描已合并且互不相交的候选窗口，避免为每个远期间隔单独执行查询。 */
+export function* queryBatchLoadCounts(
+  repository: Repository,
+  ranges: readonly { from: number; to: number }[],
+) {
+  if (!ranges.length) return;
+  const rows = repository.query(`WITH windows(lo,hi) AS MATERIALIZED (
+      SELECT json_extract(value,'$.from'),json_extract(value,'$.to') FROM json_each(?)
+    )
+    SELECT r.review_deck_id AS deckId,r.due_at AS dueAt,count(*) AS count
+    FROM windows w CROSS JOIN review_cards r
+    WHERE r.enabled=1 AND r.eligible=1 AND r.stage=2 AND r.due_at>=w.lo AND r.due_at<w.hi
+    GROUP BY r.review_deck_id,r.due_at`);
+  yield* rows.iterate(JSON.stringify(ranges)) as Iterable<{ deckId: string; dueAt: number; count: number }>;
+}
+
+/** 按页双向取关联，UNION 与单卡查询一样按邻卡去重。先不按旧到期日过滤，本批新日期可能移入窗口。 */
+export function queryBatchRelated(repository: Repository, ids: string[]) {
+  const result = new Map<string, { id: string; dueAt: number }[]>();
+  if (!ids.length) return result;
+  const rows = repository.query(`WITH cards(id) AS MATERIALIZED (SELECT value FROM json_each(?)),
+    edges(owner,id) AS (
+      SELECT c.id,e.child_id FROM cards c CROSS JOIN card_relations e WHERE e.parent_id=c.id
+      UNION
+      SELECT c.id,e.parent_id FROM cards c CROSS JOIN card_relations e WHERE e.child_id=c.id
+    )
+    SELECT e.owner,r.node_id AS id,r.due_at AS dueAt
+    FROM edges e CROSS JOIN review_cards r
+    WHERE r.node_id=e.id AND r.enabled=1 AND r.eligible=1 AND r.stage=2`);
+  for (const { owner, id, dueAt } of rows.iterate(JSON.stringify(ids)) as Iterable<{
+    owner: string; id: string; dueAt: number;
+  }>) {
+    let group = result.get(owner);
+    if (!group) result.set(owner, (group = []));
+    group.push({ id, dueAt });
+  }
+  return result;
 }
 
 export function queryRelatedDueOffsets(
@@ -131,38 +255,75 @@ export function queryRelatedDueOffsets(
   nodeId: string,
   startMs: number,
   endMs: number,
+  pending?: ReadonlySet<string>,
+  planned?: ReadonlyMap<string, number>,
+  related?: readonly { id: string; dueAt: number }[],
 ): number[] {
-  const rows = repository
+  const rows = related ?? repository
     .query(
-      `SELECT r.due_at AS dueAt
+      `SELECT r.due_at AS dueAt,r.node_id AS id
        FROM review_cards r
-       WHERE r.enabled=1 AND r.eligible=1 AND r.stage=2 AND r.due_at>=? AND r.due_at<?
+       WHERE r.enabled=1 AND r.eligible=1 AND r.stage=2 ${planned ? '' : 'AND r.due_at>=? AND r.due_at<?'}
          AND r.node_id IN (
            SELECT child_id FROM card_relations WHERE parent_id=?
            UNION
            SELECT parent_id FROM card_relations WHERE child_id=?
          )`,
     )
-    .all(startMs, endMs, nodeId, nodeId) as Array<{ dueAt: number }>;
-  return rows.map(row => Number(row.dueAt));
+    .all(...(planned ? [] : [startMs, endMs]), nodeId, nodeId) as Array<{ dueAt: number; id: string }>;
+  // 已定关联卡可能从窗口外移入。只读计划须先覆盖旧日期，再按窗口筛选。
+  return rows
+    .filter(row => !pending?.has(row.id))
+    .map(row => planned?.get(row.id) ?? Number(row.dueAt))
+    .filter(due => due >= startMs && due < endMs);
 }
 
 export function nextReadingDueAt(repository: Repository, folderId: string | null): number | null {
   const readScope = deckScopeOn('s.folder_id', folderId);
+  // 普通项到期不早于全库最小搁置时间；旧库若有 NULL 则退到最小到期时间。
+  // likely 只提示计划器按时间范围找首项，不强制依赖某一索引。
   const minDue = repository
     .query(
       `SELECT s.due_at FROM reading_state s
-       WHERE s.enabled=1 AND s.eligible=1 AND COALESCE(s.buried_until,0)<=s.due_at ${readScope.filter}
+       WHERE likely(s.enabled=1) AND s.eligible=1
+         AND s.due_at>=COALESCE((SELECT buried_until FROM reading_state ORDER BY buried_until LIMIT 1),
+                               (SELECT MIN(due_at) FROM reading_state WHERE enabled=1))
+         AND COALESCE(s.buried_until,0)<=s.due_at ${readScope.filter}
        ORDER BY s.due_at ASC LIMIT 1`,
     )
-    .get(...readScope.args) as { due_at?: number } | undefined;
+    .get(...readScope.args) as { due_at: number } | undefined;
+  const d1 = minDue?.due_at ? Number(minDue.due_at) : null;
+
+  // 先截取有界索引前缀再筛选，避免停用项逐行回表。目录过滤更容易落空，给它稍大的窗口。
+  const probeSize = folderId ? 64 : 16;
+  const upper = d1 === null ? [] : [d1];
+  // 前缀满且无匹配时，按有效到期范围精确回退；不能漏掉前缀外与边界同毫秒的卡。
   const minBuried = repository
     .query(
-      `SELECT MIN(s.buried_until) AS due_at FROM reading_state s
-       WHERE s.enabled=1 AND s.eligible=1 AND COALESCE(s.buried_until,0)>s.due_at ${readScope.filter}`,
+      `WITH candidates AS (
+         SELECT s.enabled,s.eligible,s.due_at,s.buried_until,s.folder_id FROM reading_state s
+         WHERE s.buried_until>(SELECT MIN(due_at) FROM reading_state WHERE likely(enabled=1) AND eligible=1)
+           ${d1 === null ? '' : 'AND s.buried_until<?'}
+         ORDER BY s.buried_until LIMIT ${probeSize}
+       ), probe AS (
+         SELECT MIN(CASE WHEN s.enabled=1 AND s.eligible=1 AND s.buried_until>s.due_at ${readScope.filter}
+                         THEN s.buried_until END) AS hit,COUNT(*) AS examined
+         FROM candidates s
+       )
+       SELECT CASE WHEN hit IS NULL AND examined=${probeSize} THEN (
+         SELECT MIN(CASE WHEN s.buried_until>s.due_at THEN s.buried_until END)
+         FROM reading_state s WHERE likely(s.enabled=1) AND s.eligible=1 ${readScope.filter}
+           ${d1 === null ? '' : 'AND s.due_at<?'}
+       ) ELSE hit END AS due_at FROM probe`,
     )
-    .get(...readScope.args) as { due_at?: number } | undefined;
-  const d1 = minDue?.due_at ? Number(minDue.due_at) : null;
-  const d2 = minBuried?.due_at ? Number(minBuried.due_at) : null;
+    .get(...upper, ...readScope.args, ...readScope.args, ...upper) as { due_at: number | null };
+  const d2 = minBuried.due_at ? Number(minBuried.due_at) : null;
   return d1 !== null && d2 !== null ? Math.min(d1, d2) : (d1 ?? d2);
+}
+
+export function isReadingDismissed(repository: Repository, id: string): boolean {
+  const last = repository
+    .query('SELECT action FROM reading_log WHERE node_id=? AND undone_at IS NULL ORDER BY reviewed_at DESC,rowid DESC LIMIT 1')
+    .get(id) as { action?: unknown } | undefined;
+  return last?.action === 'dismiss';
 }

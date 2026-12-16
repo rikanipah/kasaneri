@@ -5,12 +5,13 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import type { WebContents } from 'electron';
 import type { BuildIdentity } from '../../core/build-identity';
-import type { SyncPendingItem } from '../../core/model';
-import type { SettingsConflict } from '../../settings/sync';
+import type { SettingsConflict, SyncPendingItem } from '../../core/model';
 import type { LanDiscovery, SyncFailureKind, SyncPeer } from '../auth-transport';
-import { createSyncHttpServer, createSyncRequestVerifier } from '../auth-transport';
-import { createConflictFiles } from '../conflicts';
+import { type createSyncHttpServer, createSyncRequestVerifier } from '../auth-transport';
+import type { createConflictFiles } from '../conflicts';
 import type { ChangePush } from '../op-reducers';
+import { createDeviceBook } from './device-pairing';
+import { createShareBook, type SharingHost } from './share-book';
 
 export const syncDefault = { enabled: true, startEnabled: true, port: 38641, peers: [] as SyncPeer[] };
 
@@ -22,10 +23,15 @@ export type SyncConfigState = {
 };
 
 export type SyncDependencies = {
+  sharing?: SharingHost;
   contentSync?: boolean;
+  requirePriorityScale?: boolean;
   call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
   waitForDatabase: () => Promise<void>;
   isDatabaseRunning: () => boolean;
+  libraryId?: () => string;
+  libraryRoot?: () => string | undefined;
+  isSyncWindow?: (sender: WebContents) => boolean;
   isLibrarySyncEnabled?: () => boolean;
   isMainWindow: (sender: WebContents) => boolean;
 
@@ -69,10 +75,14 @@ export type SyncStatus = {
   logs: SyncLogEntry[];
   conflicts: number;
   contentConflicts: number;
+  structureConflicts?: number;
   settingsConflicts: number;
   pendingItems: SyncPendingItem[];
   dirtyContent: number;
   stagedOps: number;
+  clearPending?: number;
+  clearDisputes?: number;
+  clearRatings?: number;
   contentPending: number;
   version: string;
   build?: BuildIdentity | null;
@@ -103,6 +113,11 @@ export type SyncVerifier = ReturnType<typeof createSyncRequestVerifier>;
 export type ConflictFiles = ReturnType<typeof createConflictFiles>;
 
 export type RuntimeState = {
+  shares: ReturnType<typeof createShareBook>;
+  sharedId?: string;
+  retryShares?: () => Promise<void>;
+  devices: ReturnType<typeof createDeviceBook>;
+  discoveryRequested?: boolean;
   deps: SyncDependencies;
   status: SyncStatus;
   config: SyncConfigState;
@@ -111,6 +126,8 @@ export type RuntimeState = {
   deviceId: string;
   verify: SyncVerifier;
   server: SyncServer | null;
+  bindServer?: () => Promise<void>;
+  requestRound?: () => void;
   discovery?: LanDiscovery;
   deviceIdByName: Map<string, string>;
   announcedDevices: Set<string>;
@@ -173,7 +190,17 @@ export function readDeviceId(stateDir: string, writeLog: SyncDependencies['write
   return id;
 }
 
-export function createRuntimeState(deps: SyncDependencies): RuntimeState {
+export function runtimeIdentity(deps: SyncDependencies, changed?: () => void) {
+  const deviceId = readDeviceId(deps.stateDir, deps.writeLog);
+  return {
+    deviceId,
+    shares: createShareBook(deps.stateDir, deviceId, changed),
+    devices: createDeviceBook(deps.stateDir, deviceId, changed),
+    verify: createSyncRequestVerifier(join(deps.stateDir, 'sync-requests.sqlite')),
+  };
+}
+
+export function createRuntimeState(deps: SyncDependencies, identity: ReturnType<typeof runtimeIdentity>): RuntimeState {
   return {
     deps,
     status: {
@@ -205,8 +232,9 @@ export function createRuntimeState(deps: SyncDependencies): RuntimeState {
     config: { ...syncDefault },
     passphrase: '',
     deviceName: hostname(),
-    deviceId: readDeviceId(deps.stateDir, deps.writeLog),
-    verify: createSyncRequestVerifier(join(deps.stateDir, 'sync-requests.sqlite')),
+    ...identity,
+    sharedId: deps.sharing?.registry().libraries.find(entry => entry.id === (deps.libraryId?.() ?? 'default'))
+      ?.sharedId,
     server: null,
     deviceIdByName: new Map(),
     announcedDevices: new Set(),
@@ -262,8 +290,18 @@ export async function refreshPendingCounts(state: RuntimeState): Promise<void> {
   const { call, isDatabaseRunning, writeLog } = state.deps;
   if (!isDatabaseRunning()) return;
   try {
-    const counts = await call<{ dirty: number; staged: number; pending: number }>('syncPendingCounts');
+    const counts = await call<{
+      clearPending?: number;
+      clearDisputes?: number;
+      clearRatings?: number;
+      dirty: number;
+      staged: number;
+      pending: number;
+    }>('syncPendingCounts');
     state.status.dirtyContent = Number(counts?.dirty) || 0;
+    state.status.clearPending = Number(counts?.clearPending) || 0;
+    state.status.clearDisputes = Number(counts?.clearDisputes) || 0;
+    state.status.clearRatings = Number(counts?.clearRatings) || 0;
     state.status.stagedOps = Number(counts?.staged) || 0;
     state.status.contentPending = Number(counts?.pending) || 0;
   } catch (error) {

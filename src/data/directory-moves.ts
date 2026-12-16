@@ -1,9 +1,10 @@
 /** 校验目录写入请求，并在事务内移动卡片及恢复顺序。 */
+import { assertHoldBatchAllowed } from '../core/hold-guard';
 import { t } from '../core/i18n';
 import type { Repository } from './database';
-import { readAnchorSet, type AnchorSetRequest } from './contracts';
+import { readAnchorSet, record, type AnchorSetRequest } from './contracts';
 import type { Anchor, RelationRole } from '../core/model';
-import { recordMemoryEvent, recordRelatedRelation, saveRelatedHighlight } from '../sync/op-reducers';
+import { relatedSlot, recordMemoryEvent, recordRelatedRelation, saveRelatedHighlight } from '../sync/op-reducers';
 
 type ParentId = string | null;
 type Move = { id: string; parentId: ParentId };
@@ -91,10 +92,6 @@ function invalid(): never {
 }
 function stale(): never {
   throw Error(t('卡片位置已变化，无法撤销这次移动。'));
-}
-function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) invalid();
-  return value as Record<string, unknown>;
 }
 function id(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) invalid();
@@ -190,7 +187,7 @@ function convertDirectAnchorOnDetach(
   } catch {
     return null;
   }
-  const [a, b] = [oldParentId, cardId].sort();
+  const { a, b } = relatedSlot(repository, oldParentId, cardId, 'child');
   const existing = repository
     .query(`SELECT source_id AS sourceId,anchor,related_role AS role FROM card_relations
     WHERE parent_id=? AND child_id=? AND kind='related'`)
@@ -216,7 +213,7 @@ function restoreConvertedAnchors(repository: Repository, converted: ConvertedAnc
     repository
       .query('UPDATE nodes SET source_id=?,anchor=?,updated_at=? WHERE id=?')
       .run(item.previousSourceId, item.previousAnchor, now, item.cardId);
-    const [a, b] = [item.oldParentId, item.cardId].sort();
+    const { a, b } = relatedSlot(repository, item.oldParentId, item.cardId, 'child');
     if (item.previousRelation.existed) {
       repository
         .query(`INSERT INTO card_relations(parent_id,child_id,kind,source_id,anchor,related_role)
@@ -229,12 +226,20 @@ function restoreConvertedAnchors(repository: Repository, converted: ConvertedAnc
         .query("DELETE FROM card_relations WHERE parent_id=? AND child_id=? AND kind='related'")
         .run(a, b).changes;
       if (removed)
-        recordMemoryEvent(repository, { scope: 'relation', a, b, state: 'off', payload: { kind: 'related' } });
+        recordMemoryEvent(repository, {
+          scope: 'relation',
+          a,
+          b,
+          state: 'off',
+          payload: { kind: 'related', ...(a > b ? { reverseSlot: true } : {}) },
+        });
     }
   }
 }
 
 function moveBatch(repository: Repository, input: BatchMove): BatchResult {
+  const { cardIds, holdIds } = repository.directory.listActiveCardHoldState(input.ids);
+  assertHoldBatchAllowed(cardIds, holdIds, 'move');
   const { parentId, peerId } = input,
     selection = new Set(input.ids);
   const moved = [...selection].flatMap(id => {

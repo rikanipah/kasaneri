@@ -24,7 +24,7 @@ function assertDefaultContainer(db,table,id,title){
 test('schema 34 initializes both default containers in a new library',t=>{
   const db=new Repository(temporaryLibrary(t));
   try{
-    assert.equal(db.info().schemaVersion,46);
+    assert.equal(db.info().schemaVersion,47);
     assertDefaultContainer(db,'review_decks','review-deck:default','默认牌组');
     assertDefaultContainer(db,'system_folders','system-folder:default','默认文件夹');
     assert.equal(db.query('SELECT count(*) AS count FROM system_cards').get().count,0);
@@ -58,6 +58,9 @@ test('schema 33 upgrade preserves directory and scheduling data and schema 34 ca
       DROP INDEX IF EXISTS idx_review_cards_stage_stream;
       DROP TRIGGER IF EXISTS review_cards_denorm_insert;
       DROP TRIGGER IF EXISTS review_cards_denorm_deck;
+      DROP TRIGGER IF EXISTS review_due_day_totals_insert;
+      DROP TRIGGER IF EXISTS review_due_day_totals_delete;
+      DROP TRIGGER IF EXISTS review_due_day_totals_update;
       DROP TRIGGER IF EXISTS review_cards_denorm_delete;
       ALTER TABLE review_cards DROP COLUMN review_deck_id;
       DROP TABLE review_decks;
@@ -85,7 +88,7 @@ test('schema 33 upgrade preserves directory and scheduling data and schema 34 ca
     const legacyEvents=db.query('SELECT * FROM memory_events').all();
 
     reopen();
-    assert.equal(db.info().schemaVersion,46);
+    assert.equal(db.info().schemaVersion,47);
     assert.deepEqual(directory(),legacyDirectory);
     const {review_deck_id,...schedule}=db.query('SELECT * FROM review_cards WHERE node_id=?').get(cloze.id);
     assert.equal(review_deck_id,'review-deck:default');
@@ -114,7 +117,7 @@ test('schema 33 upgrade preserves directory and scheduling data and schema 34 ca
     const settingsBeforeReplay=db.query('SELECT * FROM deck_settings ORDER BY folder_id').all();
     const eventsBeforeReplay=db.query('SELECT * FROM memory_events ORDER BY event_id').all();
     reopen();
-    assert.equal(db.info().schemaVersion,46);
+    assert.equal(db.info().schemaVersion,47);
     assert.deepEqual(db.query('SELECT * FROM review_cards ORDER BY node_id').all(),scheduleBeforeReplay);
     assert.deepEqual(db.query('SELECT * FROM system_cards').all(),membershipsBeforeReplay);
     assert.deepEqual(db.query('SELECT * FROM deck_settings ORDER BY folder_id').all(),settingsBeforeReplay);

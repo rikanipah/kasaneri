@@ -1,7 +1,5 @@
 /** IPC 动作名唯一清单与核心强类型请求契约。 */
 import type {
-  AgainChildCandidate,
-  AgainChildSelection,
   Anchor,
   Asset,
   CardRelation,
@@ -14,10 +12,8 @@ import type {
   ChildrenPage,
   ConvertHighlightInput,
   CreateInput,
-  DeckConfiguration,
   DirectedHighlightInput,
   DirectoryBranch,
-  FolderCounts,
   HighlightPasteInput,
   HighlightPasteResult,
   HighlightPasteUndo,
@@ -25,18 +21,14 @@ import type {
   MemoryBranch,
   MemoryTreeSnapshot,
   NodeKind,
-  OptimizeRequest,
-  OptimizeResult,
   PrerequisiteChange,
   PrerequisiteState,
   RelationRole,
   SaveInput,
-  StudySnapshot,
   TreeNode,
   ZoneContainerRemoval,
   ZoneKind,
 } from './model';
-import type { ReviewSettings, Shortcuts, StudySettings } from './settings';
 
 export interface WorkerRequestMessage {
   id: number;
@@ -44,7 +36,23 @@ export interface WorkerRequestMessage {
   payload?: unknown;
 }
 
-export interface WorkerReplyMessage {
+interface WorkerErrorCounts {
+  conflictCount?: number;
+  clearedCount?: number;
+}
+
+/** 错误只透传批量冲突数量，避免把其他附加字段带出数据库线程。 */
+export function workerErrorCounts(value: unknown): WorkerErrorCounts {
+  const counts: WorkerErrorCounts = {};
+  if (!value || typeof value !== 'object') return counts;
+  for (const key of ['conflictCount', 'clearedCount'] as const) {
+    const field = Object.getOwnPropertyDescriptor(value, key)?.value;
+    if (typeof field === 'number' && Number.isSafeInteger(field) && field > 0) counts[key] = field;
+  }
+  return counts;
+}
+
+export interface WorkerReplyMessage extends WorkerErrorCounts {
   ready?: true;
   fatal?: string;
   id?: number;
@@ -83,7 +91,9 @@ export const ACTION_NAMES = [
   'move',
   'restoreMove',
   'remove',
+  'removeSelection',
   'simulateWorkload',
+  'minimumRetention',
   'moveCards',
   'restoreMovedCards',
   'moveAsParent',
@@ -115,6 +125,7 @@ export const ACTION_NAMES = [
   'reviewAgainDependents',
   'recordForgotten',
   'resetMemory',
+  'resetTodoMemory',
   'clearMemoryHistory',
   'saveImageOcclusion',
   'undoImageOcclusion',
@@ -129,9 +140,15 @@ export const ACTION_NAMES = [
   'folders',
   'configGet',
   'configSave',
+  'configPreview',
+  'configConfirm',
+  'configPreviewCancel',
+  'deckConfigPreview',
+  'deckConfigConfirm',
   'folderCounts',
   'reviewDeckCounts',
   'nodeStudy',
+  'previewStudyEnrollment',
   'setPriority',
   'setStudyEnabled',
   'enrollReadingCard',
@@ -139,6 +156,7 @@ export const ACTION_NAMES = [
   'buryCard',
   'undoBuryCard',
   'setCardHold',
+  'setRetentionBatch',
   'pauseCard',
   'undoPauseCard',
   'reviewFocus',
@@ -146,6 +164,7 @@ export const ACTION_NAMES = [
   'reviewStop',
   'reviewRefresh',
   'reviewGrade',
+  'gradeTreeReading',
   'reviewUndo',
   'readingUnqueue',
   'catalog',
@@ -153,9 +172,11 @@ export const ACTION_NAMES = [
   'directoryPath',
   'deckConfig',
   'deckConfigSave',
+  'setTodoBuried',
   'setPushEnabled',
   'setReadingPosition',
   'changeKind',
+  'undoChangeKind',
   'cardInfo',
   'statistics',
   'readingStatistics',
@@ -167,6 +188,8 @@ export const ACTION_NAMES = [
   'assetPurge',
   'nodeMetadata',
   'optimizeDeck',
+  'optimizeBatchDraft',
+  'optimizeBatch',
   'optimizeDeckApply',
   'trashList',
   'trashRestore',
@@ -245,6 +268,7 @@ export interface NodeActionContracts {
   rename: { input: { id: string; title: string }; output: unknown };
   move: { input: { id: string; parentId: string | null; position?: number }; output: unknown };
   restoreMove: { input: unknown; output: unknown };
+  removeSelection: { input: { ids: string[]; roots: string[] }; output: string[] };
   remove: { input: { id: string; mode?: 'single' | 'branch' }; output: { destinationId: string | null } | unknown };
   moveCards: {
     input: { ids: string[]; parentId: string | null; position?: number };
@@ -268,6 +292,7 @@ export interface NodeActionContracts {
   search: { input: { query: string; kind?: 'cloze' | 'material' }; output: TreeNode[] };
   folders: { input: undefined; output: TreeNode[] };
   changeKind: { input: { id: string; kind: Exclude<NodeKind, 'folder'> }; output: unknown };
+  undoChangeKind: { input: unknown; output: unknown };
   nodeMetadata: { input: { id: string; metadata?: unknown }; output: unknown };
   catalog: { input: CatalogQuery | undefined; output: CatalogPage };
   catalogTree: {
@@ -291,113 +316,8 @@ export interface AnchorActionContracts {
   undoImageOcclusion: { input: unknown; output: unknown };
 }
 
-export interface StudyActionContracts {
-  systemFolderCounts: { input: undefined; output: Record<string, number> };
-  folderCounts: { input: undefined; output: Record<string, FolderCounts> };
-  reviewDeckCounts: { input: undefined; output: Record<string, FolderCounts> };
-  simulateWorkload: { input: unknown; output: unknown };
-  reviewAgainDependents: {
-    input: { sessionId: string; token: string; revision: number };
-    output: AgainChildCandidate[];
-  };
-  recordForgotten: { input: { id: string }; output: unknown };
-  resetMemory: { input: { id: string }; output: unknown };
-  clearMemoryHistory: { input: { id: string }; output: unknown };
-  configGet: {
-    input: undefined;
-    output: { settings: StudySettings; shortcuts: Shortcuts };
-  };
-  configSave: {
-    input: { settings: Partial<StudySettings>; shortcuts: Partial<Shortcuts> };
-    output: { settings: StudySettings; shortcuts: Shortcuts };
-  };
-  nodeStudy: { input: { id: string }; output: unknown };
-  setPriority: { input: { id: string; priority: number | null; reading?: boolean }; output: unknown };
-  setStudyEnabled: {
-    input: { id: string; enabled: boolean; memoryMode?: 'preserve' | 'new' };
-    output: unknown;
-  };
-  setStudyEnabledBatch: { input: { ids: string[]; enabled: boolean }; output: unknown[] };
-  restoreStudyEnabledBatch: { input: { changes: unknown[]; preserveBurial?: boolean }; output: unknown };
-  enrollReadingCard: {
-    input: {
-      sessionId: string;
-      token: string;
-      revision: number;
-      id: string;
-      memoryMode?: 'preserve' | 'new';
-    };
-    output: { snapshot: StudySnapshot | null; change?: unknown };
-  };
-  undoReadingEnrollment: {
-    input: { change: unknown; sessionId?: string; previousDeckId?: string };
-    output: StudySnapshot | null;
-  };
-  buryCard: {
-    input: { sessionId: string; token: string; revision: number };
-    output: { snapshot: StudySnapshot | null; change: unknown };
-  };
-  undoBuryCard: { input: { change: unknown; sessionId?: string }; output: StudySnapshot | null };
-  setCardHold: { input: { id: string; hold: boolean }; output: unknown };
-  pauseCard: {
-    input: { sessionId: string; token: string; revision: number };
-    output: { snapshot: StudySnapshot | null; change: unknown };
-  };
-  undoPauseCard: { input: { change: unknown; sessionId?: string }; output: StudySnapshot | null };
-  reviewFocus: { input: { id: string; mode?: 'cards' | 'reading' }; output: StudySnapshot | null };
-  reviewStart: {
-    input: { folderId?: string | null; mode?: 'cards' | 'reading' } | undefined;
-    output: StudySnapshot;
-  };
-  reviewStop: { input: { mode: 'cards' | 'reading' } | undefined; output: boolean };
-  reviewRefresh: {
-    input: { mode?: 'cards' | 'reading'; sessionId?: string } | undefined;
-    output: StudySnapshot | null;
-  };
-  reviewGrade: {
-    input: {
-      sessionId: string;
-      token: string;
-      revision: number;
-      rating?: 1 | 2 | 3 | 4;
-      action?: 'read' | 'later' | 'soon' | 'dismiss';
-      position?: number;
-      againChildren?: AgainChildSelection[];
-    };
-    output: StudySnapshot | null;
-  };
-  reviewUndo: { input: { sessionId?: string; eventId?: string }; output: StudySnapshot | null };
-  readingUnqueue: { input: { id: string }; output: unknown };
-  deckConfig: { input: { folderId: string }; output: DeckConfiguration };
-  deckConfigSave: {
-    input: { folderId: string; overrides: Partial<ReviewSettings> | null };
-    output: DeckConfiguration;
-  };
-  setPushEnabled: { input: { id: string; enabled: boolean }; output: unknown };
-  setReadingPosition: { input: { id: string; position: number }; output: unknown };
-  cardInfo: { input: { id: string }; output: unknown };
-  statistics: { input: { folderId?: string | null; range?: string; days?: number } | undefined; output: unknown };
-  readingStatistics: {
-    input: { folderId?: string | null; range?: string; days?: number } | undefined;
-    output: unknown;
-  };
-  optimizeDeck: { input: OptimizeRequest; output: OptimizeResult };
-  optimizeDeckApply: { input: { folderId: string }; output: OptimizeResult };
-  retentionReport: {
-    input: { folderId?: string | null; days?: number };
-    output: {
-      cards: number;
-      days: number;
-      historyCount: number;
-      results: Array<{ retention: number; total: number; peak: number }>;
-    };
-  };
-  optimizeDeckList: {
-    input: undefined;
-    output: Array<{ folderId: string; title: string; count: number }>;
-  };
-}
-
+import type { StudyActionContracts } from './action-contracts-study';
+export type { StudyActionContracts };
 export interface RelationActionContracts {
   createMemoryChild: { input: unknown; output: unknown };
   cardRelations: { input: { id: string }; output: CardRelation[] };

@@ -10,7 +10,7 @@ const names=(db,schema,type)=>
 
 test('历史大表迁入独立文件，热库只保留核心表',()=>{
  const db=repo();try{
-  assert.equal(db.info().schemaVersion,46);
+  assert.equal(db.info().schemaVersion,47);
   assert.ok(fs.existsSync(join(db.dataDir,'history.sqlite')),'同目录生成 history.sqlite');
   const main=names(db,'main','table'),hist=names(db,'hist','table');
   for(const table of ['review_log','reading_log','study_operations','anki_review_log','review_log_node_rollup','review_log_global_rollup'])
@@ -56,7 +56,7 @@ test('重开资料库后历史库内容与索引保持一致',async()=>{
 
  const reopened=new Repository(dir);
  try{
-  assert.equal(reopened.info().schemaVersion,46);
+  assert.equal(reopened.info().schemaVersion,47);
   assert.deepEqual(reopened.query('SELECT event_id,node_id,reviewed_at FROM review_log ORDER BY event_id').all(),before);
   const indexes=names(reopened,'hist','index');
   for(const name of ['review_log_card_time','review_log_time','idx_review_log_stats','reading_log_node_time','idx_reading_log_stats','study_session_operations','study_node_operations','anki_review_card_time'])

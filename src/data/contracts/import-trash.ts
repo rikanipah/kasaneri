@@ -3,9 +3,10 @@ import type { Asset } from '../../core/model';
 import { TRASH_RETENTION_RANGE } from '../../core/settings';
 import type { Repository } from '../database';
 import type { AnkiImportReport } from '../transfer';
-import { id, invalid, record } from './primitives';
+import { flag, id, invalid, record } from './primitives';
 
 export interface TrashActions {
+  removeSelection: { input: { ids: string[]; roots: string[] }; output: string[] };
   remove: {
     input: { id: string; mode?: Parameters<Repository['remove']>[1] };
     output: ReturnType<Repository['remove']>;
@@ -25,6 +26,15 @@ export type TrashRequest = <K extends keyof TrashActions>(
 
 export function readTrashId(input: unknown): string {
   return id(record(input).id);
+}
+
+export function readRemovalSelection(input: unknown) {
+  const { ids, roots } = record(input);
+  if (!Array.isArray(ids) || !ids.length || !Array.isArray(roots) || !roots.length) invalid();
+  const selected = ids.map(value => id(value));
+  const confirmed = roots.map(value => id(value));
+  if (new Set(selected).size !== selected.length || new Set(confirmed).size !== confirmed.length) invalid();
+  return { selected, confirmed };
 }
 
 export function readRemoval(input: unknown): TrashActions['remove']['input'] {
@@ -90,9 +100,26 @@ export interface ImportAssetInput {
   path: string;
 }
 
+export interface MergeLibraryInput {
+  sourceLibraryDir: string;
+  libraryName?: string;
+  adoptParameters?: boolean;
+}
+
+export function readMergeLibrary(input: unknown): MergeLibraryInput {
+  const value = record(input);
+  if (value.libraryName !== undefined && typeof value.libraryName !== 'string') invalid();
+  return {
+    sourceLibraryDir: filePath(value.sourceLibraryDir),
+    libraryName: value.libraryName,
+    adoptParameters: flag(value.adoptParameters),
+  };
+}
+
 export interface ImportAnkiExportInput {
   bundle: string;
   media: string;
+  adoptParameters?: boolean;
 }
 
 export interface ImportActions {
@@ -111,7 +138,12 @@ export function readImportAsset(input: unknown): ImportAssetInput {
 
 export function readImportAnkiExport(input: unknown): ImportAnkiExportInput {
   const value = record(input);
-  return { bundle: filePath(value.bundle), media: filePath(value.media) };
+  return { bundle: filePath(value.bundle), media: filePath(value.media), adoptParameters: flag(value.adoptParameters) };
+}
+
+export function readImportAnkiSource(input: unknown) {
+  const value = record(input);
+  return { sourcePath: filePath(value.sourcePath).trim(), adoptParameters: flag(value.adoptParameters) };
 }
 
 export function readImportSourcePath(input: unknown): { sourcePath: string } {

@@ -85,7 +85,7 @@ test('worker validates setting writes and keeps sync settings saves atomic', {ti
   assert.deepEqual(await req('settingGet',{key:'syncResolution:2026-12-02T10-00-00-000Z_0123456789abcdef0123.json'}),{choice:'local'});
 
   const validSync=()=>({
-    config:{enabled:true,startEnabled:false,port:38641,peers:[{address:'192.168.1.2:38641',name:'T14'},{address:'100.64.0.1:38641'}]},
+    config:{enabled:true,startEnabled:false,port:38641,peers:[{address:'192.168.1.2:38641',name:'Test-PC'},{address:'100.64.0.1:38641'}]},
     secret:{pass:'c2VjcmV0'},
     name:'DESKTOP-TEST',
   });
@@ -125,7 +125,7 @@ test('worker validates setting writes and keeps sync settings saves atomic', {ti
 
   await req('syncSaveSettings',validSync());
   assert.deepEqual(syncKeys(),[
-    {enabled:true,startEnabled:false,port:38641,peers:[{address:'192.168.1.2:38641',name:'T14'},{address:'100.64.0.1:38641',name:'100.64.0.1:38641'}]},
+    {enabled:true,startEnabled:false,port:38641,peers:[{address:'192.168.1.2:38641',name:'Test-PC'},{address:'100.64.0.1:38641',name:'100.64.0.1:38641'}]},
     {pass:'c2VjcmV0'},
     'DESKTOP-TEST',
   ]);

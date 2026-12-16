@@ -1,6 +1,7 @@
 /** Worker 节点、目录树、标签与元数据动作处理器。 */
 import { documentStamp } from '../../content/anchors';
 import { t } from '../../core/i18n';
+import type { NodeMetadata } from '../../core/model';
 import { splitTags } from '../../core/tags';
 import {
   invalidStudyRequest,
@@ -10,6 +11,7 @@ import {
   studyRecord,
   validStudyId,
 } from '../../data/contracts';
+import { writeDirectoryMove } from '../../data/directory-moves';
 import type { DirectoryProjection } from '../../folders/directory';
 import { asStr, type WorkerActionHandler } from '../context';
 
@@ -55,6 +57,8 @@ export const NODE_HANDLERS: { [key: string]: WorkerActionHandler } = {
       highlights: ctx.repository.getSetting('highlights:' + openId) ?? null,
       cardSplit: ctx.repository.getSetting('cardSplit:' + openId) ?? null,
       flags: ctx.study.nodeState(openId),
+      readingPoints: ctx.repository.getSetting('cardReadingPoints:' + openId) ?? null,
+      viewState: ctx.repository.getSetting('cardViewState:' + openId) ?? null,
     };
   },
   path: (ctx, _payload, body) => ctx.repository.path(asStr(body.id)),
@@ -90,12 +94,14 @@ export const NODE_HANDLERS: { [key: string]: WorkerActionHandler } = {
       ctx.repository.transaction(() => {
         for (const tag of tags) ctx.study.setCardTag(cardId, tag, true);
       });
+    if (tags.includes('hold')) ctx.directory.invalidate();
     return tags.length;
   },
   removeCardTag: (ctx, payload) => {
     if (!studyRecord(payload) || !validStudyId(payload.id) || typeof payload.tag !== 'string' || !payload.tag.trim())
       invalidStudyRequest();
     ctx.study.setCardTag(payload.id, payload.tag, false);
+    if (payload.tag.trim() === 'hold') ctx.directory.invalidate();
     return true;
   },
   nodeMetadata: (ctx, payload) => {
@@ -118,9 +124,14 @@ export const NODE_HANDLERS: { [key: string]: WorkerActionHandler } = {
       if (launch.cwd !== undefined && (typeof launch.cwd !== 'string' || launch.cwd.length > 1024))
         throw Error(t('工作目录无效。'));
     }
-    return ctx.repository.setNodeMetadata(payload.id, patch);
+    return ctx.repository.setNodeMetadata(payload.id, patch as NodeMetadata);
   },
-  folderCounts: ctx => ctx.study.folderCounts(),
+  folderCounts: (ctx, _payload, body) => {
+    const { readingFolderId } = body;
+    if (readingFolderId === undefined) return ctx.study.folderCounts();
+    if (readingFolderId !== null && !validStudyId(readingFolderId)) invalidStudyRequest();
+    return ctx.study.folderCountSummary(readingFolderId);
+  },
   reviewDeckCounts: ctx => ctx.study.reviewDeckCounts(),
 };
 
@@ -136,7 +147,24 @@ async function createNode(ctx: Parameters<WorkerActionHandler>[0], payload: unkn
     : undefined;
   const prerequisite = createInput?.prerequisite;
   const wrapId = createInput?.wrapId;
+  const readingSession = createInput?.readingSession;
+  let sourceScheduleChanged = false;
   const created = ctx.repository.transaction(() => {
+    const directSourceId = (() => {
+      if (memoryInput) return memoryInput.id;
+      if (!createInput || createInput.kind === 'folder') return null;
+      if (createInput.sourceId) return createInput.sourceId;
+      if (createInput.wrapId) return createInput.wrapId;
+      if (createInput.parentId) {
+        const parent = ctx.repository.getNode(createInput.parentId);
+        if (parent && parent.kind !== 'folder') return parent.id;
+      }
+      return null;
+    })();
+    if (readingSession) {
+      if (!directSourceId) throw Error(t('复习会话已改变。'));
+      ctx.study.verifyReading(directSourceId, readingSession);
+    }
     if (prerequisite !== undefined) {
       if (prerequisite !== 'child' && prerequisite !== 'parent') throw Error(t('先修设置无效。'));
       if (
@@ -169,24 +197,29 @@ async function createNode(ctx: Parameters<WorkerActionHandler>[0], payload: unkn
       ctx.repository.move(wrapId, created.node.id, undefined, undefined, true);
     }
     ctx.study.register(created.node.id);
+    if (directSourceId) {
+      ctx.study.register(directSourceId);
+      sourceScheduleChanged = ctx.study.recordDirectExcerpt(directSourceId, created.node.id);
+    }
     if (prerequisite && createInput?.sourceId)
       ctx.relations.addPrerequisite(createInput.sourceId, created.node.id, prerequisite);
     ctx.repository.setSetting('studySeededV3', true);
     return created;
   });
   ctx.directory.invalidate();
-  if (prerequisite) ctx.study.invalidate();
+  if (prerequisite || sourceScheduleChanged) ctx.study.invalidate(Boolean(prerequisite));
   if (wrapId || created.node.kind === 'folder') await ctx.study.hierarchyChanged();
   ctx.ops.scheduleFtsFlush();
-  return created;
+  const study = readingSession ? (ctx.study.refresh('reading') ?? undefined) : undefined;
+  return study ? { ...created, study } : created;
 }
 
 async function moveNode(
   ctx: Parameters<WorkerActionHandler>[0],
-  action: Parameters<Parameters<WorkerActionHandler>[0]['ops']['data']['writeDirectoryMove']>[0],
+  action: Parameters<typeof writeDirectoryMove>[1],
   payload: unknown,
 ) {
-  const change = ctx.ops.data.writeDirectoryMove(action, payload);
+  const change = writeDirectoryMove(ctx.repository, action, payload);
   if (change.affectedParents.length) {
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();

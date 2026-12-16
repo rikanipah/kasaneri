@@ -6,7 +6,7 @@ const {join}=require('node:path');
 const {syncIndicatorState,hasPeerBuildMismatch,createSyncHttpServer,createSyncRequestVerifier,syncPeerPost}=require('../dist/storage-test.cjs');
 
 const now=1_800_000_000_000;
-const peers=[{name:'T14',address:'100.96.45.83:38641'}];
+const peers=[{name:'Test-PC',address:'100.64.0.83:38641'}];
 const snapshot=(status,config={enabled:true,peers},extra={})=>({status,config,...extra});
 
 test('同步圆点：绿＝全部完成、黄＝正在同步/有冲突/未完全同步、红＝未连接/失败、灰＝停用',()=>{
@@ -14,7 +14,7 @@ test('同步圆点：绿＝全部完成、黄＝正在同步/有冲突/未完全
   assert.equal(syncIndicatorState(snapshot({lastOk:now-1000},{enabled:false,peers}),now).state,'off');
   assert.equal(syncIndicatorState(snapshot({lastOk:now-1000},{enabled:true,peers:[]}),now).state,'off');
   // 正在同步 / 有待推本地改动 → 黄
-  assert.equal(syncIndicatorState(snapshot({running:true,error:'T14：超时',lastOk:now-1000,okPeers:0}),now).state,'running');
+  assert.equal(syncIndicatorState(snapshot({running:true,error:'Test-PC：超时',lastOk:now-1000,okPeers:0}),now).state,'running');
   assert.equal(syncIndicatorState(snapshot({pendingPush:true,lastOk:now-1000,lastCheck:now-2000,okPeers:1}),now).state,'running');
   // 已连接且全部干净 → 绿
   assert.equal(syncIndicatorState(snapshot({lastOk:now-1000,lastCheck:now-2000,okPeers:1,failedPeers:0}),now).state,'ok');
@@ -29,15 +29,15 @@ test('同步圆点：绿＝全部完成、黄＝正在同步/有冲突/未完全
   assert.equal(waiting.state,'warning');
   assert.match(waiting.title,/1/);
   // 部分对端未连上 → 黄（未完全同步）
-  const partial=syncIndicatorState(snapshot({lastOk:now-1000,lastCheck:now-2000,okPeers:1,failedPeers:1,error:'T14 (局域网备用)：fetch failed'}),now);
+  const partial=syncIndicatorState(snapshot({lastOk:now-1000,lastCheck:now-2000,okPeers:1,failedPeers:1,error:'Test-PC (局域网备用)：fetch failed'}),now);
   assert.equal(partial.state,'warning');
   assert.match(partial.title,/1/);
   // 两端版本不一致 → 黄
-  assert.equal(syncIndicatorState(snapshot({lastOk:now-1000,lastCheck:now-2000,okPeers:1,version:'1.305.147',peerVersions:{'100.96.45.83:38641':'1.305.146'}}),now).state,'warning');
+  assert.equal(syncIndicatorState(snapshot({lastOk:now-1000,lastCheck:now-2000,okPeers:1,version:'0.9.0',peerVersions:{'100.64.0.83:38641':'0.8.1'}}),now).state,'warning');
   // 同步循环停了（很久没检查）→ 红
   assert.equal(syncIndicatorState(snapshot({lastOk:now-11*60*1000,lastCheck:now-11*60*1000,okPeers:1}),now).state,'error');
   // 全部失败 / 未连接 → 红
-  assert.equal(syncIndicatorState(snapshot({lastOk:now-1000,lastCheck:now-2000,okPeers:0,failedPeers:1,error:'T14：连接超时'}),now).state,'error');
+  assert.equal(syncIndicatorState(snapshot({lastOk:now-1000,lastCheck:now-2000,okPeers:0,failedPeers:1,error:'Test-PC：连接超时'}),now).state,'error');
   assert.equal(syncIndicatorState(snapshot({lastOk:0,okPeers:0}),now).state,'error');
 });
 
@@ -58,8 +58,8 @@ test('同步圆点：本机还有未送出的改动或待写回时不能是绿',
 });
 
 test('同步圆点：构建身份比对按 version + digest + schema，忽略纯文档提交导致的 commit 差异',()=>{
-  const peer='100.96.45.83:38641';
-  const clean={lastOk:now-1000,lastCheck:now-2000,okPeers:1,failedPeers:0,version:'1.305.191',peerVersions:{[peer]:'1.305.191'}};
+  const peer='100.64.0.83:38641';
+  const clean={lastOk:now-1000,lastCheck:now-2000,okPeers:1,failedPeers:0,version:'0.9.0',peerVersions:{[peer]:'0.9.0'}};
   const sameDigest={
     ...clean,
     build:{commit:'a'.repeat(40),digest:'0'.repeat(64),schema:38},
@@ -100,7 +100,7 @@ test('同步服务端：处理 /sync/content/ids、/sync/content/ack 与 /sync/p
       if(action==='syncApplyOps')return {applied:0,conflicts:[]};
       return {};
     },
-    getVersion:()=>'1.305.191',
+    getVersion:()=>'0.9.0',
     deviceId:'dev-server',
     promoteLegacyDecisions:async()=>{},
     writeConflicts:async()=>{},

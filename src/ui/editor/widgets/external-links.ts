@@ -13,11 +13,14 @@ export function externalUrl(value: string): string | null {
 
 /** 外部链接装饰：去除 href、改用 data-editor-link 并追加 ↗ 标记。 */
 export function decorateExternalLink(link: HTMLAnchorElement, url: string): void {
+  const original = link.getAttribute('href');
+  if (original) link.dataset.originalHref = original;
   link.removeAttribute('href');
   if (!link.title) link.title = url;
   link.dataset.editorLink = url;
   const marker = document.createElement('span');
   marker.className = 'external-link-mark';
+  marker.contentEditable = 'false';
   marker.textContent = '↗';
   marker.setAttribute('aria-hidden', 'true');
   link.append(marker);

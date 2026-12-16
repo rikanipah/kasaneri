@@ -45,7 +45,7 @@ function parseMarkdownFile(rawText: string, fallbackTitle: string): { title: str
   if (match?.index === 0) {
     body = text.slice(match[0].length);
     try {
-      const props = parse(match[1]) as Record<string, unknown> | null;
+      const props = parse(match[1]) as { title?: unknown; tags?: unknown } | null;
       if (props && typeof props === 'object') {
         if (typeof props.title === 'string' && props.title.trim()) title = props.title.trim();
         if (Array.isArray(props.tags)) {

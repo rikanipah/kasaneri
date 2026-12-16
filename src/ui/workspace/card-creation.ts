@@ -1,11 +1,15 @@
 /** 卡片摘录与新建父卡协调逻辑。 */
 import { t } from '../../core/i18n';
 import { projectDocument, type AttachmentDocument } from '../../core/attachment-document';
-import type { Material, TreeNode } from '../../core/model';
-import type { DirectoryMoveRequest } from '../../data/directory-moves';
-import type { TrashRequest } from '../../data/contracts';
+import type { DirectoryMoveRequest, Material, StudySnapshot, TrashRequest, TreeNode } from '../../core/model';
 import type { Draft } from '../primitives';
 import type { UndoEntry } from '../primitives';
+import {
+  adoptStudySnapshot,
+  applyUndoneSession,
+  type CreationSessionView,
+  withReadingSession,
+} from './creation-session';
 
 export interface CardCreationDeps {
   services: {
@@ -37,6 +41,7 @@ export interface CardCreationDeps {
     refreshRelations: () => Promise<void>;
     refreshCounts: () => Promise<void>;
   };
+  session: CreationSessionView;
 }
 
 export async function safeParentId(
@@ -57,6 +62,7 @@ export function createCardCreators(groupedDeps: CardCreationDeps) {
     ...groupedDeps.tree,
     ...groupedDeps.history,
     ...groupedDeps.refresh,
+    session: groupedDeps.session,
   };
   const resolveParent = (id: string | null | undefined) => safeParentId(deps.request, id);
 
@@ -101,9 +107,21 @@ export function createCardCreators(groupedDeps: CardCreationDeps) {
           ? { from, to, section, revision: draft.note.revision, sourceId: draft.note.id }
           : {}),
       };
-      const result = await deps.request<{ node: Material; undoable: boolean }>('create', payload);
+      const requestPayload = withReadingSession(deps.session.study, payload);
+      const inHandSession = Boolean(requestPayload.readingSession);
+      const result = await deps.request<{ node: Material; undoable: boolean; study?: StudySnapshot }>(
+        'create',
+        requestPayload,
+      );
       deps.recordCreation(result.node);
       await deps.refreshTree([parentId, focus?.parentId ?? null], parentId);
+      if (inHandSession) {
+        adoptStudySnapshot(deps.session, result.study);
+        void deps.refreshCounts().catch(error => deps.message(error instanceof Error ? error.message : String(error)));
+        deps.message(kind === 'cloze' ? t('已生成检测卡。') : t('已生成提取卡。'));
+        if (draft && deps.currentDraft() === draft) await deps.refreshAnchors();
+        return;
+      }
       await deps.open(result.node.id);
       deps.focusQuestionEditor();
       void deps.refreshCounts().catch(error => deps.message(error instanceof Error ? error.message : String(error)));
@@ -128,40 +146,44 @@ export function createCardCreators(groupedDeps: CardCreationDeps) {
       if ((section === 'answer' ? draft.answer : draft.content) !== source) return;
       const cardId = draft.note.id;
       const parentId = await resolveParent(draft.note.parentId);
-      const { node: created } = await deps.request<{ node: Material }>('create', {
+      const payload = {
         parentId,
         kind,
         content: selected,
         ...(kind === 'cloze' ? { answer: '' } : {}),
-      });
-      const moved = await deps.directoryMove('moveCards', {
-        ids: [cardId],
-        parentId: created.id,
-        allowCardParent: true,
-      });
+        wrapId: cardId,
+      };
+      const requestPayload = withReadingSession(deps.session.study, payload);
+      const inHandSession = Boolean(requestPayload.readingSession);
+      const { node: created, study } = await deps.request<{ node: Material; study?: StudySnapshot }>(
+        'create',
+        requestPayload,
+      );
       deps.recordUndo({
         run: async applied => {
           await deps.save();
-          await deps.directoryMove('restoreMovedCards', {
-            previous: moved.moved,
-            order: moved.order,
-            expectedParentId: created.id,
-            ...(moved.converted ? { converted: moved.converted } : {}),
-          });
-          await deps.trashRequest('undoCreation', { id: created.id });
+          await deps.directoryMove('restoreMove', { id: cardId, parentId, expectedParentId: created.id });
+          const undone = (await deps.trashRequest('undoCreation', { id: created.id })) as {
+            parentId: string | null;
+            study?: StudySnapshot;
+          };
           applied();
           deps.forgetDraft(created.id);
           await deps.refreshTree([parentId, cardId]);
+          await applyUndoneSession(deps.session, undone.study, deps.currentDraft()?.note.id ?? null, () =>
+            deps.request<StudySnapshot | undefined>('reviewRefresh', { mode: deps.session.study?.mode ?? 'reading' }),
+          );
           await deps.refreshRelations();
           await deps.refreshCounts();
         },
       });
       await deps.refreshTree([parentId, cardId, created.id], created.id);
-      await deps.revealTree(created.id);
+      if (!inHandSession) await deps.revealTree(created.id);
       await deps.refreshRelations();
       await deps.refreshCounts();
       await deps.save();
-      if (jumpToParent) await deps.open(created.id);
+      if (inHandSession) adoptStudySnapshot(deps.session, study);
+      else if (jumpToParent) await deps.open(created.id);
       deps.message(
         kind === 'cloze' ? t('已生成检测卡。') : kind === 'topic' ? t('已生成主题卡。') : t('已生成提取卡。'),
       );

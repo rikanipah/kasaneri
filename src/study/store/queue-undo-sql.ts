@@ -1,8 +1,17 @@
 /** 复习队列、先修依赖图、节点状态与撤销引擎存储 SQL。 */
 import type { AgainChildCandidate } from '../../core/model';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 
-type SqlRow = { [key: string]: unknown };
+import { queryMaterializedQueueCounts } from './due-totals-sql';
+import type {
+  DependencyMasteryRow,
+  QueueCandidateRow,
+  QueueCountByDeckRow,
+  ReviewCandidateDetailRow,
+  ScheduleTableRow,
+  StudyOperationRow,
+  UndoOperationSnapshot,
+} from './sql-rows';
 
 export function queryQueueCountsByDeck(
   repository: Repository,
@@ -10,7 +19,9 @@ export function queryQueueCountsByDeck(
   scope: { filter: string; args: unknown[] },
   now: number,
   horizon: number,
-): SqlRow[] {
+): QueueCountByDeckRow[] {
+  const fast = queryMaterializedQueueCounts(repository, lock, scope, now, horizon);
+  if (fast) return fast;
   return repository
     .query(`${lock.cte}SELECT r.review_deck_id AS id,
     SUM(CASE WHEN r.stage=0 AND r.due_at<=? THEN 1 ELSE 0 END) AS fresh,
@@ -18,7 +29,7 @@ export function queryQueueCountsByDeck(
     SUM(CASE WHEN r.stage IN(1,3) AND COALESCE(r.day_learning,0)=0 AND r.due_at<=? THEN 1 ELSE 0 END) AS intradayLearning,
     SUM(CASE WHEN r.stage IN(1,3) AND COALESCE(r.day_learning,0)=1 AND r.due_at<=? THEN 1 ELSE 0 END) AS dayLearning
     FROM review_cards r
-    WHERE r.enabled=1 AND r.eligible=1 AND r.due_at<=?
+    WHERE likely(r.enabled=1) AND r.eligible=1 AND r.due_at<=?
       AND COALESCE(r.buried_until,0)<=? AND ${lock.clause} ${scope.filter}
     GROUP BY r.review_deck_id`)
     .all(
@@ -30,95 +41,36 @@ export function queryQueueCountsByDeck(
       horizon,
       now,
       ...(scope.args as Array<string | number | null>),
-    ) as SqlRow[];
-}
-
-export function hasAbsolutePriorityNodes(repository: Repository): boolean {
-  return Boolean(repository.query('SELECT 1 FROM nodes WHERE priority=0 AND deleted_at IS NULL LIMIT 1').get());
-}
-
-export function iterateReadingQueueWithAbsPriority(
-  repository: Repository,
-  readingDue: string,
-  scope: { filter: string; args: unknown[] },
-  now: number,
-): Iterable<SqlRow> {
-  return repository
-    .query(`WITH RECURSIVE absolute_priority(id) AS (
-        SELECT id FROM nodes WHERE priority=0 AND deleted_at IS NULL
-        UNION ALL
-        SELECT child.id FROM nodes child JOIN absolute_priority parent ON parent.id=child.parent_id
-        WHERE child.priority IS NULL AND child.deleted_at IS NULL
-      )
-        SELECT n.id,n.parent_id,n.folder_id,n.priority,s.due_at,s.interval_ms FROM reading_state s JOIN nodes n ON n.id=s.node_id
-        LEFT JOIN review_cards r ON r.node_id=n.id
-        WHERE ${readingDue} ${scope.filter}
-        ORDER BY n.id IN(SELECT id FROM absolute_priority) DESC,s.due_at,n.position,n.id`)
-    .iterate(now, now, ...(scope.args as Array<string | number | null>)) as Iterable<SqlRow>;
-}
-
-export function iterateReadingQueueSimple(
-  repository: Repository,
-  scope: { filter: string; args: unknown[] },
-  now: number,
-): Iterable<SqlRow> {
-  return repository
-    .query(`SELECT s.node_id AS id,s.folder_id,s.due_at,s.interval_ms
-        FROM reading_state s
-        WHERE s.enabled=1 AND s.eligible=1 AND s.due_at<=? AND COALESCE(s.buried_until,0)<=? ${scope.filter}
-        ORDER BY s.due_at,s.node_id`)
-    .iterate(now, now, ...(scope.args as Array<string | number | null>)) as Iterable<SqlRow>;
-}
-
-export function queryNodeParentPriorityPositions(repository: Repository, ids: string[]): SqlRow[] {
-  return repository
-    .query('SELECT id,parent_id,priority,position FROM nodes WHERE id IN(SELECT value FROM json_each(?))')
-    .all(JSON.stringify(ids)) as SqlRow[];
+    ) as QueueCountByDeckRow[];
 }
 
 export function iterateReviewStageCandidates(
   repository: Repository,
   lock: { cte: string; clause: string; args: unknown[] },
   cardScope: { filter: string; args: unknown[] },
-  stagePred: string,
+  stages: readonly [1, 3] | readonly [2] | readonly [0],
   now: number,
-): Iterable<SqlRow> {
-  return repository
-    .query(`${lock.cte}SELECT r.node_id AS id,r.review_deck_id,r.stage,r.day_learning,r.due_at,r.scheduled_days,r.difficulty,r.last_review_at
+): Iterable<QueueCandidateRow> {
+  // 每个阶段单独按索引顺序读取。学习和重学合并时仍按到期时间、卡号交织，限额由上层统一扣减。
+  const stream = `SELECT r.node_id AS id,r.review_deck_id,r.stage,r.day_learning,r.due_at,r.scheduled_days,r.difficulty,r.last_review_at
       FROM review_cards r
-      WHERE r.enabled=1 AND r.eligible=1 AND ${stagePred} AND r.due_at<=? AND COALESCE(r.buried_until,0)<=?
-        AND ${lock.clause} ${cardScope.filter}
-      ORDER BY r.due_at,r.node_id`)
+      WHERE r.enabled=1 AND r.eligible=1 AND r.stage=? AND r.due_at<=? AND COALESCE(r.buried_until,0)<=?
+        AND ${lock.clause} ${cardScope.filter}`;
+  const sql = stages.map(() => stream).join(' UNION ALL ');
+  return repository
+    .query(`${lock.cte}${sql} ORDER BY due_at,id`)
     .iterate(
       ...(lock.args as Array<string | number | null>),
-      now,
-      now,
-      ...(cardScope.args as Array<string | number | null>),
-    ) as Iterable<SqlRow>;
+      ...stages.flatMap(stage => [stage, now, now, ...(cardScope.args as Array<string | number | null>)]),
+    ) as Iterable<QueueCandidateRow>;
 }
 
-export function queryReviewCandidateDetails(repository: Repository, ids: string[]): SqlRow[] {
+export function queryReviewCandidateDetails(repository: Repository, ids: string[]): ReviewCandidateDetailRow[] {
   return repository
     .query(`SELECT n.id,n.created_at,r.state,r.algorithm_version
           FROM nodes n JOIN review_cards r ON r.node_id=n.id
           WHERE n.id IN(SELECT value FROM json_each(?))`)
-    .all(JSON.stringify(ids)) as SqlRow[];
-}
-
-export function queryNodeAncestors(repository: Repository, ids: string[]): SqlRow[] {
-  return repository
-    .query(`WITH RECURSIVE anc(id,parent_id,priority) AS (
-      SELECT id,parent_id,priority FROM nodes WHERE id IN(SELECT value FROM json_each(?)) AND deleted_at IS NULL
-      UNION
-      SELECT p.id,p.parent_id,p.priority FROM nodes p JOIN anc c ON p.id=c.parent_id WHERE p.deleted_at IS NULL
-    ) SELECT id,parent_id,priority FROM anc`)
-    .all(JSON.stringify(ids)) as SqlRow[];
-}
-
-export function getNodeParentPriority(repository: Repository, id: string): SqlRow | undefined {
-  return repository.query('SELECT id,parent_id,priority FROM nodes WHERE id=? AND deleted_at IS NULL').get(id) as
-    | SqlRow
-    | undefined;
+    .all(JSON.stringify(ids)) as ReviewCandidateDetailRow[];
 }
 
 export function queryUrgentLearningClozeId(
@@ -182,16 +134,16 @@ export function queryNodeStateRows(
   repository: Repository,
   id: string,
 ): {
-  review: SqlRow | undefined;
-  push: SqlRow | undefined;
+  review: ScheduleTableRow | undefined;
+  push: ScheduleTableRow | undefined;
   hold: boolean;
   lastReadAction: unknown;
 } {
-  const review = repository.query('SELECT * FROM review_cards WHERE node_id=?').get(id) as SqlRow | undefined;
-  const push = repository.query('SELECT * FROM reading_state WHERE node_id=?').get(id) as SqlRow | undefined;
+  const review = repository.query('SELECT * FROM review_cards WHERE node_id=?').get(id) as ScheduleTableRow | undefined;
+  const push = repository.query('SELECT * FROM reading_state WHERE node_id=?').get(id) as ScheduleTableRow | undefined;
   const hold = Boolean(repository.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='hold'").get(id));
   const lastRead = repository
-    .query('SELECT action FROM reading_log WHERE node_id=? AND undone_at IS NULL ORDER BY reviewed_at DESC LIMIT 1')
+    .query('SELECT action FROM reading_log WHERE node_id=? AND undone_at IS NULL ORDER BY reviewed_at DESC,rowid DESC LIMIT 1')
     .get(id) as { action?: unknown } | undefined;
   return { review, push, hold, lastReadAction: lastRead?.action };
 }
@@ -303,7 +255,7 @@ export function queryAllRequiredDependencyEdges(
     .all() as Array<{ prerequisiteId: string; dependentId: string }>;
 }
 
-export function queryDependencyMasteryRows(repository: Repository, uniqueIds: string[]): SqlRow[] {
+export function queryDependencyMasteryRows(repository: Repository, uniqueIds: string[]): DependencyMasteryRow[] {
   return repository
     .query(`
       SELECT n.id AS id,n.kind AS kind,n.folder_id AS folderId,rc.review_deck_id AS reviewDeckId,
@@ -312,13 +264,15 @@ export function queryDependencyMasteryRows(repository: Repository, uniqueIds: st
         json_extract(rc.state,'$.finalIntervalDays') AS finalIntervalDays,
         json_extract(rc.state,'$.dueAt') AS stateDueAt,
         rc.scheduled_days AS scheduledDays,
-        rc.last_review_at AS lastReviewAt,rc.due_at AS dueAt,rc.stage AS stage
+        rc.last_review_at AS lastReviewAt,rc.due_at AS dueAt,rc.stage AS stage,
+        rc.buried_until AS buriedUntil,
+        EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=n.id AND ht.tag='hold') AS holdTag
       FROM nodes n
       LEFT JOIN reading_state rs ON rs.node_id=n.id
       LEFT JOIN review_cards rc ON rc.node_id=n.id
       WHERE n.deleted_at IS NULL AND n.id IN(SELECT value FROM json_each(?))
     `)
-    .all(JSON.stringify(uniqueIds)) as SqlRow[];
+    .all(JSON.stringify(uniqueIds)) as DependencyMasteryRow[];
 }
 
 export function queryEffectiveRatingsBatch(
@@ -353,30 +307,37 @@ export function queryEffectiveRatingsBatch(
     .all(JSON.stringify(activeIds)) as Array<{ id: string; rating: number }>;
 }
 
+export function readingEventSource(repository: Repository, eventId: string): 'tree' | 'push' {
+  const row = repository
+    .query("SELECT json_extract(after_state,'$.source') AS source FROM reading_log WHERE event_id=?")
+    .get(eventId);
+  return row?.source === 'tree' ? 'tree' : 'push';
+}
+
 export function getUndoableStudyOperation(
   repository: Repository,
   requestedId: string,
   againChildBatch: string,
-): SqlRow | undefined {
+): StudyOperationRow | undefined {
   const find = repository.query(
     "SELECT * FROM study_operations WHERE event_id=? AND undone_at IS NULL AND kind IN ('fsrs','reading')",
   );
-  let event = find.get(requestedId) as SqlRow | undefined;
+  let event = find.get(requestedId) as StudyOperationRow | undefined;
   if (event && String(event.session_id).startsWith(againChildBatch))
-    event = find.get(String(event.session_id).slice(againChildBatch.length)) as SqlRow | undefined;
+    event = find.get(String(event.session_id).slice(againChildBatch.length)) as StudyOperationRow | undefined;
   return event;
 }
 
-export function queryChildStudyOperations(repository: Repository, sessionId: string): SqlRow[] {
-  return repository.query('SELECT * FROM study_operations WHERE session_id=?').all(sessionId) as SqlRow[];
+export function queryChildStudyOperations(repository: Repository, sessionId: string): StudyOperationRow[] {
+  return repository.query('SELECT * FROM study_operations WHERE session_id=?').all(sessionId) as StudyOperationRow[];
 }
 
 export function getScheduleTableRow(
   repository: Repository,
   table: 'review_cards' | 'reading_state',
   nodeId: string,
-): SqlRow | undefined {
-  return repository.query(`SELECT * FROM ${table} WHERE node_id=?`).get(nodeId) as SqlRow | undefined;
+): ScheduleTableRow | undefined {
+  return repository.query(`SELECT * FROM ${table} WHERE node_id=?`).get(nodeId) as ScheduleTableRow | undefined;
 }
 
 export function restoreOperationRows(
@@ -394,12 +355,18 @@ export function restoreOperationRows(
       reps: number;
       last_read_at: number | null;
     };
-    before: SqlRow;
+    before: UndoOperationSnapshot;
   },
 ): number {
   const { fsrs, nodeId, eventId, now, clearLeech, restorePush, before } = input;
   if (clearLeech) repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='leech'").run(nodeId);
   if (restorePush) {
+    // 仅实际写入暂停来源的评分有此快照。旧记录和仅标注不改动待办参数。
+    if (before._pauseOrigin) {
+      const key = 'todoOrigin:' + nodeId;
+      if (before._pauseOrigin.before === null) repository.query('DELETE FROM settings WHERE key=?').run(key);
+      else repository.setSetting(key, before._pauseOrigin.before);
+    }
     repository
       .query(
         'UPDATE reading_state SET enabled=?,due_at=?,interval_ms=?,reps=?,last_read_at=?,revision=revision+1 WHERE node_id=?',
@@ -430,6 +397,7 @@ export function restoreOperationRows(
         nodeId,
       );
   } else {
+    if (before._pendingGrade) repository.setSetting('readingPendingGrade:' + nodeId, before._pendingGrade);
     repository
       .query(
         'UPDATE reading_state SET due_at=?,interval_ms=?,reps=?,last_read_at=?,enabled=?,revision=revision+1 WHERE node_id=?',
@@ -450,11 +418,27 @@ export function restoreOperationRows(
   );
 }
 
-export function getReviewDueAt(repository: Repository, id: string): number | undefined {
-  const row = repository.query('SELECT due_at FROM review_cards WHERE node_id=?').get(id) as
-    | { due_at?: unknown }
+export function listRequiredPrerequisitePairs(repository: Repository): Array<{ child: string; parent: string }> {
+  const rows = repository
+    .query("SELECT prerequisite_id AS child,dependent_id AS parent FROM card_dependency_overrides WHERE mode='require'")
+    .all() as Array<{ child?: unknown; parent?: unknown }>;
+  return rows.map(row => ({ child: String(row.child ?? ''), parent: String(row.parent ?? '') }));
+}
+
+export function getReviewBurialForUndo(repository: Repository, id: string) {
+  return repository.query('SELECT due_at,buried_until,revision FROM review_cards WHERE node_id=?').get(id) as
+    | Pick<ScheduleTableRow, 'due_at' | 'buried_until' | 'revision'>
     | undefined;
-  return row ? Number(row.due_at) : undefined;
+}
+
+export function unburyReviewCardKeepDueOnUndo(repository: Repository, id: string, now: number): void {
+  repository
+    .query('UPDATE review_cards SET buried_until=0,revision=revision+1,updated_at=? WHERE node_id=?')
+    .run(now, id);
+  repository
+    .query('UPDATE reading_state SET buried_until=0,revision=revision+1 WHERE node_id=?')
+    .run(id);
+  repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='buried'").run(id);
 }
 
 export function unburyReviewCardOnUndo(repository: Repository, id: string, dueAt: number, now: number): void {
@@ -473,7 +457,7 @@ export function queryAgainCandidates(repository: Repository, prereqIds: string[]
   return repository
     .query(`
     SELECT n.id,n.title,r.revision,r.due_at AS dueAt FROM nodes n JOIN review_cards r ON r.node_id=n.id
-    WHERE n.id IN(SELECT value FROM json_each(?)) AND n.study_ready=1 AND r.enabled=1
+    WHERE n.id IN(SELECT value FROM json_each(?)) AND n.kind='cloze' AND n.deleted_at IS NULL AND r.enabled=1
       AND r.last_review_at IS NOT NULL
     ORDER BY n.position,n.id
   `)

@@ -1,10 +1,11 @@
 /** 建立可筛选的目录投影，查询树分支及可见路径。 */
+import { assertHoldBatchAllowed } from '../core/hold-guard';
 import { t } from '../core/i18n';
 import type { ChildrenPage, DirectoryBranch, TreeNode } from '../core/model';
-import type { DomainRepository } from '../data/database';
+import type { DomainRepository } from '../core/model';
 export type DirectoryType = 'topic' | 'material' | 'cloze';
 
-const DIRECTORY_TYPES = ['topic', 'material', 'cloze'];
+const DIRECTORY_TYPES: DirectoryType[] = ['topic', 'material', 'cloze'];
 /** 单个文件夹局部卡片投影的常驻上限，超出后淘汰最久未用的文件夹。 */
 const MAX_CACHED_FOLDERS = 32;
 /** 祖先链单行缓存的容量上限，避免长时间会话无限累积。 */
@@ -22,6 +23,7 @@ interface NodeRow {
   folderId: string | null;
   kind: string;
   position: number;
+  hold: boolean;
 }
 
 /** 全库文件夹骨架，行数只与文件夹数量相关，与卡片总量无关。 */
@@ -65,12 +67,13 @@ export class DirectoryProjection {
     this.rows.clear();
   }
 
-  /** 三色全选或无筛选条件时返回 null，直接走仓储原生查询。 */
+  /** 三色全选或无筛选条件且无留存判断卡时返回 null，直接走仓储原生查询。 */
   private normalize(input: unknown): { key: string; types: DirectoryType[] } | null {
-    if (!Array.isArray(input)) return null;
+    const hasHold = this.repository.directory.hasAnyHoldCard();
+    if (!Array.isArray(input)) return hasHold ? { key: 'all-no-hold', types: [...DIRECTORY_TYPES] } : null;
     const types = [...new Set(input)] as DirectoryType[];
     if (types.some(type => !DIRECTORY_TYPES.includes(type))) throw Error(t('目录筛选无效。'));
-    if (types.length === 3) return null;
+    if (types.length === 3) return hasHold ? { key: 'all-no-hold', types: [...DIRECTORY_TYPES] } : null;
     types.sort();
     return { key: types.join(',') || 'none', types };
   }
@@ -141,7 +144,7 @@ export class DirectoryProjection {
       this.load([ancestorId]);
       const row = this.rows.get(ancestorId);
       if (!row) return null;
-      if (visible.has(row.kind)) return ancestorId;
+      if (visible.has(row.kind) && !row.hold) return ancestorId;
       ancestorId = row.parentId;
     }
     return null;
@@ -156,20 +159,22 @@ export class DirectoryProjection {
     for (const row of this.repository.directory.iterateFolderCards(folderId)) {
       const id = String(row.id);
       const kind = String(row.kind);
+      const hold = Boolean(row.hold);
       rows.set(id, {
         id,
         parentId: row.parentId === null ? null : String(row.parentId),
         folderId,
         kind,
         position: Number(row.position),
+        hold,
       });
-      if (visible.has(kind)) visibleSeen++;
+      if (visible.has(kind) && !hold) visibleSeen++;
       if (visibleSeen >= maxVisible! && rows.size >= rowBudget) break;
     }
     const byParent = new Map<string, ProjectedEntry[]>();
     const parentOf = new Map<string, string | null>();
     for (const [id, row] of rows) {
-      if (!visible.has(row.kind)) continue;
+      if (!visible.has(row.kind) || row.hold) continue;
       const parentId = this.cardParent(row, visible, rows) ?? folderId;
       parentOf.set(id, parentId);
       let list = byParent.get(parentId);
@@ -191,14 +196,14 @@ export class DirectoryProjection {
       seen.add(ancestorId);
       const ancestor = local.get(ancestorId);
       if (ancestor) {
-        if (visible.has(ancestor.kind)) return ancestorId;
+        if (visible.has(ancestor.kind) && !ancestor.hold) return ancestorId;
         ancestorId = ancestor.parentId;
         continue;
       }
       this.load([ancestorId]);
       const cached = this.rows.get(ancestorId);
       if (!cached) return null;
-      if (visible.has(cached.kind)) return ancestorId;
+      if (visible.has(cached.kind) && !cached.hold) return ancestorId;
       ancestorId = cached.parentId;
     }
     return null;
@@ -342,6 +347,8 @@ export class DirectoryProjection {
   }
 
   removalRoots(ids: string[]): { selected: number; roots: TreeNode[] } {
+    const { cardIds, holdIds } = this.repository.directory.listActiveCardHoldState(ids);
+    assertHoldBatchAllowed(cardIds, holdIds, 'delete');
     const rows = this.repository.directory.removalRoots(ids);
     return { selected: rows.length, roots: rows.flatMap(({ isRoot, ...node }) => (isRoot ? [node] : [])) };
   }

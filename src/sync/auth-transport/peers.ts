@@ -1,4 +1,5 @@
 /** 规范设备地址，构造签名同步请求并枚举本机地址。 */
+import { syncTraffic } from './traffic';
 import { networkInterfaces } from 'node:os';
 import { signedSyncHeaders, SYNC_PROTOCOL_HEADER, syncToken } from './request-auth';
 
@@ -7,11 +8,11 @@ export function normalizePeers(input: unknown): SyncPeer[] {
   if (!Array.isArray(input)) return [];
   return input
     .slice(0, 50)
-    .map((item: any) =>
-      typeof item === 'string'
-        ? { name: item, address: item }
-        : { name: String(item?.name || item?.address || ''), address: String(item?.address || '') },
-    )
+    .map((item: unknown) => {
+      if (typeof item === 'string') return { name: item, address: item };
+      const peer = item && typeof item === 'object' ? (item as { name?: unknown; address?: unknown }) : null;
+      return { name: String(peer?.name || peer?.address || ''), address: String(peer?.address || '') };
+    })
     .filter(peer => peer.address);
 }
 
@@ -28,9 +29,10 @@ export function localAddresses(): Array<{ address: string; kind: string }> {
   return result;
 }
 
-export function syncPeerPost(base: string, passphrase: string) {
+export function syncPeerPost(base: string, passphrase: string, peerId?: string) {
   const origin = /^https?:\/\//.test(base) ? base.replace(/\/+$/, '') : 'http://' + base.replace(/\/+$/, '');
   let protocol: 'current' | 'legacy' | undefined;
+  const record = syncTraffic.sender(peerId);
   return async (path: string, body: unknown, signal?: AbortSignal) => {
     const text = JSON.stringify(body);
 
@@ -60,6 +62,11 @@ export function syncPeerPost(base: string, passphrase: string) {
     }
     if (!response.ok)
       throw Object.assign(Error(path + ' → HTTP ' + response.status), { status: response.status, path });
-    return response.json();
+    const reply = await response.json();
+    if (path !== '/sync/health' && path !== '/sync/share') {
+      const length = response.headers.get('content-length');
+      record(length && /^\d+$/.test(length) ? Number(length) : null, Buffer.byteLength(text));
+    }
+    return reply;
   };
 }

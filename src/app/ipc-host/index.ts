@@ -1,5 +1,5 @@
 /** 主进程核心 IPC 宿主：管理 Worker 请求分发、编辑锁保护、本机状态与终端。 */
-import type { IpcMain } from 'electron';
+import type { IpcMain, WebContents } from 'electron';
 import { ACTION_NAMES } from '../../core/action-contracts';
 import { getLocale, parseLocale, t } from '../../core/i18n';
 import type { EditorSlot } from '../../core/model';
@@ -8,6 +8,7 @@ import type { LocalUiState } from '../local-state';
 import { registerMainRequests } from '../main-requests';
 import { registerTerminalHost } from '../terminal-host';
 import type { WindowHost } from '../window-host';
+import { createCardMoveSave, type CardMoveLease } from './card-move-save';
 
 const zoneViewActions = new Set([
   'zoneCreateContainer',
@@ -20,9 +21,11 @@ const zoneViewActions = new Set([
 
 const studyViewActions = new Set([
   'reviewGrade',
+  'gradeTreeReading',
   'reviewUndo',
   'recordForgotten',
   'resetMemory',
+  'resetTodoMemory',
   'clearMemoryHistory',
   'reviewAgainDependents',
   'pauseCard',
@@ -32,11 +35,13 @@ const studyViewActions = new Set([
   'restoreStudyEnabledBatch',
   'enrollReadingCard',
   'undoReadingEnrollment',
+  'setTodoBuried',
   'setPushEnabled',
   'readingUnqueue',
   'buryCard',
   'undoBuryCard',
   'setCardHold',
+  'setRetentionBatch',
   'setPriority',
   'setPrerequisite',
   'addMemoryPrerequisites',
@@ -79,6 +84,7 @@ export interface IpcHostOptions {
 export interface IpcHost {
   call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
   protectedCards: (except?: number) => Set<string>;
+  prepareCardMove: (owner: WebContents, cards: string[]) => Promise<CardMoveLease>;
   setNotifyLocalChange: (fn: (action: string) => void) => void;
   closeTerminals: () => void;
   registerIpc: (ipcMain: IpcMain) => void;
@@ -87,9 +93,23 @@ export interface IpcHost {
 export function createIpcHost(options: IpcHostOptions): IpcHost {
   const { windows, uiState, getPaths, activeDatabase, writeLog, isShuttingDown } = options;
   const editorCards = new Map<number, Map<EditorSlot, Set<string>>>();
+  const cardMoves = createCardMoveSave(ids => {
+    const targets = new Map<WebContents, string[]>();
+    for (const win of windows.allWindows()) {
+      if (win.isDestroyed()) continue;
+      const wc = win.webContents;
+      const slots = editorCards.get(wc.id);
+      if (!slots || wc.isDestroyed()) continue;
+      const matched = new Set<string>();
+      for (const cards of slots.values()) for (const id of cards) if (ids.has(id)) matched.add(id);
+      if (matched.size) targets.set(wc, [...matched]);
+    }
+    return targets;
+  });
   let contentRequestId = 0;
   let lastContentReport = 0;
   let waitingForEditors: string[] = [];
+  let waitingClient: DatabaseClient | undefined;
   let contentRetry: ReturnType<typeof setTimeout> | undefined;
   let notifyLocalChangeFn: (action: string) => void = () => {};
   let closeTerminalsFn = () => {};
@@ -106,24 +126,34 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
   }
 
   function retryAfterEditing(): void {
-    if (isShuttingDown() || contentRetry || !waitingForEditors.length) return;
+    const owner = waitingClient;
+    if (isShuttingDown() || contentRetry || !owner?.available || !waitingForEditors.length) return;
     const protectedIds = protectedCards();
     if (waitingForEditors.every(id => protectedIds.has(id))) return;
     contentRetry = setTimeout(() => {
       contentRetry = undefined;
-      if (!isShuttingDown()) void call('syncContentApply').catch(error => writeLog(t('同步写回重试'), error));
+      if (!isShuttingDown() && owner.available && owner === waitingClient)
+        void call('syncContentApply').catch(error => writeLog(t('同步写回重试'), error));
     }, 0);
   }
 
   async function call<T = unknown>(action: string, payload?: unknown): Promise<T> {
     const client = activeDatabase();
+    if (action === 'syncPointsReceive' || action === 'syncPointsExport') {
+      const result = await client.request<T>(action, { ...(payload as object), protectedIds: [...protectedCards()] });
+      if (action === 'syncPointsReceive' && client.available && (result as { applied: number }).applied)
+        windows.broadcastMain('reading:synced-content', true);
+      return result;
+    }
     if (action !== 'syncContentApply') {
       const result = await client.request<T>(action, payload);
+      if (!client.available) return result;
       if (
         [
           'syncApplyOps',
           'syncReplayPending',
           'syncApplyDecisions',
+          'syncHistoryExchange',
           'syncSettingsReceive',
           'syncSettingsResolve',
           'syncResolveConflict',
@@ -136,6 +166,7 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
         if (hasApplied || action === 'syncSettingsResolve' || action === 'syncResolveConflict')
           windows.broadcastMain('reading:study-changed', settings, false, hasApplied);
       }
+      if (action === 'syncChooseRatings' && result === true) windows.broadcastMain('reading:study-changed', false);
       if (action === 'syncResolveStructure' && (result as { status?: string } | null)?.status === 'applied') {
         const outcome = result as { removal?: { parentId: string | null; destinationId: string | null } };
         if (outcome.removal)
@@ -156,7 +187,13 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
     const result = await client.request<{ applied: number; conflicts: number; editingIds?: string[] }>(action, {
       protectedIds: [...protectedCards()],
     });
+    if (!client.available) return result as T;
     if (id > lastContentReport) {
+      if (waitingClient !== client) {
+        clearTimeout(contentRetry);
+        contentRetry = undefined;
+      }
+      waitingClient = client;
       lastContentReport = id;
       waitingForEditors = result.editingIds ?? [];
       retryAfterEditing();
@@ -170,11 +207,13 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
   }
 
   function registerIpc(ipcMain: IpcMain): void {
+    cardMoves.bind(ipcMain);
     ipcMain.handle('reading:editor-card', async (event, slot: unknown, id: unknown, light: unknown) => {
       if (!windows.isOurWindow(event.sender) || !editorSlot(slot) || typeof id !== 'string' || !id)
         throw Error(t('无效的卡片请求。'));
       await waitForDatabase();
       if (event.sender.isDestroyed()) return null;
+      if (cardMoves.has(id)) throw Error(t('移除导出') + ' · ' + t('正在处理…'));
       const sender = event.sender.id;
       let slots = editorCards.get(sender);
       if (!slots) {
@@ -259,6 +298,7 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
   return {
     call,
     protectedCards,
+    prepareCardMove: cardMoves.acquire,
     setNotifyLocalChange: fn => {
       notifyLocalChangeFn = fn;
     },

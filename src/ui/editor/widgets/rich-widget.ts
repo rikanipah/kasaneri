@@ -201,6 +201,12 @@ export class RichWidget extends WidgetType {
     const rows = dom.querySelector('table')?.rows;
     if (!rows?.length) return null;
     const first = pos === 0;
+    if (!first && this.editable) {
+      const grid = dom.querySelector('table')!.getBoundingClientRect();
+      const left = dom.getBoundingClientRect().left;
+      const top = grid.bottom + 6;
+      return { left, right: left, top, bottom: top + (parseFloat(getComputedStyle(dom).lineHeight) || 20) };
+    }
     const cells = rows[first ? 0 : rows.length - 1].cells;
     const cell = cells[first ? 0 : cells.length - 1];
     if (!cell) return null;

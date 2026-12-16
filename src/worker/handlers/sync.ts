@@ -1,6 +1,8 @@
 /** Worker 同步事件流、内容版本、附件分块与冲突裁决动作处理器。 */
 import { t } from '../../core/i18n';
+import { LEGACY_TODO_PRIORITY_SCALE, ASCENDING_TODO_PRIORITY_SCALE } from '../../core/priority-queue';
 import {
+  readClearRatingChoice,
   readSyncArchiveConflict,
   readSyncChooseContent,
   readSyncContentCursor,
@@ -11,12 +13,47 @@ import {
   readSyncSettingsResolve,
   readSyncSettingsSave,
 } from '../../data/contracts';
+import { hasLegacyPriorityLayout, hasAscendingPriorityLayout } from '../../data/migrations';
+import { reconcileAdjustments } from '../../sync/content-sync';
 import type { ContentAssets } from '../../sync/content-sync';
 import type { ContentJournal } from '../../sync/content-sync';
-import { conflictResolutionKey, isConflictFile } from '../../sync/conflicts';
+import {
+  applySyncDecisions,
+  archiveScheduleConflict,
+  collectSyncDecisions,
+  conflictResolutionKey,
+  isConflictFile,
+  isObsoleteConflict,
+  supersededPause,
+  rememberScheduleConflict,
+  resolveSyncConflict,
+  storedScheduleConflicts,
+  syncDecisionDispute,
+  syncDecisionFor,
+} from '../../sync/conflicts';
+import {
+  listClearRatings,
+  resolveClearRatings,
+  applySyncOps,
+  collectMemoryGarbage,
+  collectSyncOps,
+  maxSyncOpSeq,
+  readSyncOpCursor,
+  readSyncOpIndexId,
+  replayPendingSyncOps,
+  pendingDecisionOps,
+  includeEnrollmentFollowers,
+  syncOpIndexId,
+  syncOpWindow,
+  writeSyncOpCursor,
+} from '../../sync/op-reducers';
+import { READING_POINT_HANDLERS } from './reading-points';
+import { clearExchange } from './clear-exchange';
+import { replayClearedRatings } from '../../study/clear-replay';
 import type { WorkerActionHandler } from '../context';
 
 export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
+  ...READING_POINT_HANDLERS,
   syncSaveSettings: (ctx, payload) => {
     const input = readSyncSettingsSave(payload);
     ctx.repository.transaction(() => {
@@ -34,22 +71,29 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     if (body.digestOnly === true) return index.digest(studyChanges, eventReceipts, discardReceipts);
     return eventReceipts ? index.listing(studyChanges, discardReceipts) : index.ids(studyChanges);
   },
-  syncOps: (ctx, _payload, body) => ctx.ops.sync.collectSyncOps(Array.isArray(body.ids) ? (body.ids as string[]) : []),
-  syncOpIndex: ctx => ctx.ops.sync.syncOpIndexId(),
-  syncOpsStreamMax: ctx => ctx.ops.sync.maxSyncOpSeq(),
+  syncOps: (ctx, _payload, body) =>
+    collectSyncOps(ctx.repository, Array.isArray(body.ids) ? (body.ids as string[]) : []),
+  syncPriorityScale: ctx => {
+    const db = ctx.repository.db;
+    if (hasAscendingPriorityLayout(db)) return ASCENDING_TODO_PRIORITY_SCALE;
+    return hasLegacyPriorityLayout(db) ? LEGACY_TODO_PRIORITY_SCALE : null;
+  },
+  syncOpIndex: (ctx, _payload, body) =>
+    body.readOnly === true ? readSyncOpIndexId(ctx.repository) : syncOpIndexId(ctx.repository),
+  syncOpsStreamMax: ctx => maxSyncOpSeq(ctx.repository),
   syncOpsStream: (ctx, _payload, body) => {
     const sinceSeq = Number(body.sinceSeq);
     const limit = Number(body.limit);
     const indexId = String(body.indexId ?? '');
     if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || !Number.isSafeInteger(limit) || limit < 1)
       throw Error(t('同步游标无效。'));
-    const streamIndex = ctx.ops.sync.syncOpIndexId();
+    const streamIndex = syncOpIndexId(ctx.repository);
     if (indexId && indexId !== streamIndex)
       return { indexId: streamIndex, ops: [], nextSeq: 0, reset: true, more: false };
-    const window = ctx.ops.sync.syncOpWindow(sinceSeq, Math.min(limit, 5000), body.studyChanges === 1);
+    const window = syncOpWindow(ctx.repository, sinceSeq, Math.min(limit, 5000), body.studyChanges === 1);
     return {
       indexId: streamIndex,
-      ops: ctx.ops.sync.collectSyncOps(window.ids),
+      ops: collectSyncOps(ctx.repository, window.ids),
       nextSeq: window.nextSeq,
       more: window.more,
     };
@@ -58,14 +102,14 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     const deviceId = String(body.deviceId ?? '');
     const indexId = String(body.indexId ?? '');
     if (!deviceId || !indexId) throw Error(t('同步游标无效。'));
-    if (body.seq === undefined) return ctx.ops.sync.readSyncOpCursor(deviceId, indexId);
-    ctx.ops.sync.writeSyncOpCursor(deviceId, indexId, Number(body.seq));
+    if (body.seq === undefined) return readSyncOpCursor(ctx.repository, deviceId, indexId);
+    writeSyncOpCursor(ctx.repository, deviceId, indexId, Number(body.seq));
     return Number(body.seq);
   },
   syncApplyOps: async (ctx, _payload, body) => {
-    const applied = ctx.ops.sync.applySyncOps(
-      Array.isArray(body.ops) ? (body.ops as Parameters<typeof ctx.ops.sync.applySyncOps>[0]) : [],
-    );
+    const incoming = Array.isArray(body.ops) ? (body.ops as Parameters<typeof applySyncOps>[1]) : [];
+    const ops = includeEnrollmentFollowers(ctx.repository, incoming);
+    const applied = reconcileAdjustments(ctx.repository, () => applySyncOps(ctx.repository, ops), ops);
     if (applied.zonesChanged) {
       ctx.directory.invalidate();
       await ctx.study.hierarchyChanged();
@@ -73,7 +117,7 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     return applied;
   },
   syncReplayPending: async ctx => {
-    const replayed = ctx.ops.sync.replayPendingSyncOps();
+    const replayed = reconcileAdjustments(ctx.repository, () => replayPendingSyncOps(ctx.repository));
     if (replayed.zonesChanged) {
       ctx.directory.invalidate();
       await ctx.study.hierarchyChanged();
@@ -81,11 +125,15 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     return replayed;
   },
   syncSettingsExport: (ctx, _payload, body) =>
-    ctx.repository.exportSyncedSettings(body.deviceId ? String(body.deviceId) : undefined),
+    body.deckSettings === 1
+      ? ctx.repository.deckSync.snapshots(body.deviceId ? String(body.deviceId) : undefined)
+      : ctx.repository.exportSyncedSettings(body.deviceId ? String(body.deviceId) : undefined),
   syncSettingsReceive: async (ctx, _payload, body) =>
     ctx.study.applySyncedSettings(
       () =>
-        ctx.repository.receiveSyncedSettings(
+        (body.deckSettings === 1
+          ? ctx.repository.deckSync.receive.bind(ctx.repository.deckSync)
+          : ctx.repository.receiveSyncedSettings)(
           Array.isArray(body.snapshots) ? body.snapshots : [],
           String(body.peer || ''),
           body.deviceId ? String(body.deviceId) : undefined,
@@ -133,7 +181,8 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     const garbage = ctx.ops.contentJournal().collectGarbage(body as Parameters<ContentJournal['collectGarbage']>[0]);
     return {
       ...garbage,
-      memory: ctx.ops.sync.collectMemoryGarbage(
+      memory: collectMemoryGarbage(
+        ctx.repository,
         Date.now(),
         Number(body.olderThanMs) > 0 ? Number(body.olderThanMs) : undefined,
       ),
@@ -171,8 +220,8 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     return outcome;
   },
   syncDiscardContent: async (ctx, payload) => {
-    const { nodeId } = readSyncDiscardContent(payload);
-    const outcome = ctx.ops.contentJournal().discard(nodeId);
+    const { nodeId, heads } = readSyncDiscardContent(payload);
+    const outcome = ctx.ops.contentJournal().discard(nodeId, heads);
     if (outcome.status === 'applied') {
       ctx.directory.invalidate();
       await ctx.study.hierarchyChanged();
@@ -208,7 +257,11 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     }
     const missingAssets = new Set<string>();
     const editingIds: string[] = [];
+    // 等待详情只列前 200 条，结构冲突总数必须在截断前计算。
+    let structureConflicts = 0;
     for (const { nodeId, result: outcome } of outcomes) {
+      if (outcome.status === 'pending' && ['children', 'structure', 'cycle', 'restore'].includes(outcome.reason))
+        structureConflicts++;
       if (outcome.status === 'pending' && outcome.reason === 'attachment')
         for (const id of outcome.ids) missingAssets.add(id);
       if (outcome.status === 'pending' && outcome.reason === 'editing') editingIds.push(nodeId);
@@ -239,55 +292,88 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
       pending: outcomes.filter(item => item.result.status === 'pending').length,
       missingAssets: [...missingAssets],
       editingIds,
+      structureConflicts,
       waiting,
     };
   },
-  syncConflictRecords: (ctx, _payload, body) =>
-    ctx.ops.sync
-      .storedScheduleConflicts()
-      .filter(
-        record => Boolean(body.includeArchived) || !record.archived || ctx.ops.sync.syncDecisionDispute(record.detail),
-      ),
+  syncConflictRecords: (ctx, _payload, body) => {
+    const diskFiles = new Set(Array.isArray(body.diskFiles) ? body.diskFiles : []);
+    return storedScheduleConflicts(ctx.repository).flatMap(record => {
+      if (body.includeArchived || !record.archived || syncDecisionDispute(ctx.repository, record.detail))
+        return [record];
+      // 仅带回磁盘上仍有同名文件的历史，供列表核对身份，不重新打开已归档项。
+      return diskFiles.has(record.file) ? [{ ...record, referenceOnly: true }] : [];
+    });
+  },
   syncRememberConflict: (ctx, payload) => {
     const input = readSyncRememberConflict(payload);
-    ctx.ops.sync.rememberScheduleConflict(input.detail, input.peer, input.file);
+    rememberScheduleConflict(ctx.repository, input.detail, input.peer, input.file);
     return true;
   },
   syncArchiveConflict: (ctx, payload) => {
     const input = readSyncArchiveConflict(payload);
-    ctx.ops.sync.archiveScheduleConflict(input.file, input.reason);
+    archiveScheduleConflict(ctx.repository, input.file, input.reason);
     return true;
   },
   syncConflictObsolete: (ctx, _payload, body) =>
-    ctx.ops.sync.isObsoleteConflict(body.conflict as Parameters<typeof ctx.ops.sync.isObsoleteConflict>[0]),
+    isObsoleteConflict(ctx.repository, body.conflict as Parameters<typeof isObsoleteConflict>[1]),
   syncConflictResolutions: (ctx, _payload, body) => {
     const items = Array.isArray(body.items)
-      ? (body.items as Array<{ file: string; detail: Parameters<typeof ctx.ops.sync.syncDecisionFor>[0] }>)
+      ? (body.items as Array<{ file: string; detail: Parameters<typeof syncDecisionFor>[1] }>)
       : [];
+    const rows = items
+      .filter(item => isConflictFile(item.file))
+      .map(({ file, detail }) => ({
+        file,
+        detail,
+        resolution: syncDecisionFor(ctx.repository, detail) ?? ctx.repository.getSetting(conflictResolutionKey(file)),
+        dispute: syncDecisionDispute(ctx.repository, detail),
+      }));
+    // 一次请求核对多项过期状态。单项查询异常时保留原有的逐条补查路径。
+    const batch = body.checkObsolete === true && rows.filter(row => !row.resolution && !row.dispute).length > 1;
     return Object.fromEntries(
-      items
-        .filter(item => isConflictFile(item.file))
-        .map(item => [
-          item.file,
-          {
-            resolution:
-              ctx.ops.sync.syncDecisionFor(item.detail) ?? ctx.repository.getSetting(conflictResolutionKey(item.file)),
-            dispute: ctx.ops.sync.syncDecisionDispute(item.detail),
-          },
-        ]),
+      rows.map(({ file, detail, resolution, dispute }) => {
+        if (!resolution && !dispute && supersededPause(ctx.repository, detail))
+          return [file, { resolution, dispute, obsolete: true, superseded: true }];
+        if (batch && !resolution && !dispute) {
+          try {
+            return [file, { resolution, dispute, obsolete: isObsoleteConflict(ctx.repository, detail) }];
+          } catch {
+            // 不把未能核实的记录标成已过期。
+          }
+        }
+        return [file, { resolution, dispute }];
+      }),
     );
+  },
+  syncHistoryExchange: (ctx, payload) => {
+    const result = clearExchange(ctx.repository, payload);
+    if (result.applied) ctx.study.invalidate();
+    return result;
+  },
+  syncClearRatings: ctx =>
+    listClearRatings(ctx.repository).map(group => ({
+      ...group,
+      title: ctx.repository.getNode(group.cardId)?.title ?? '',
+    })),
+  syncChooseRatings: (ctx, payload) => {
+    resolveClearRatings(ctx.repository, readClearRatingChoice(payload), replayClearedRatings);
+    ctx.study.invalidate();
+    return true;
   },
   syncResolveConflict: (ctx, payload) => {
     const input = readSyncResolveConflict(payload);
-    const result = ctx.ops.sync.resolveSyncConflict(input.file, input.conflict, input.choice);
+    const result = resolveSyncConflict(ctx.repository, input.file, input.conflict, input.choice);
     ctx.study.invalidate();
     return result;
   },
-  syncDecisions: ctx => ctx.ops.sync.collectSyncDecisions(),
+  syncDecisions: ctx => collectSyncDecisions(ctx.repository),
   syncApplyDecisions: (ctx, _payload, body) => {
-    const result = ctx.ops.sync.applySyncDecisions(
-      body.decisions as Parameters<typeof ctx.ops.sync.applySyncDecisions>[0],
-    );
+    const result = applySyncDecisions(ctx.repository, body.decisions as Parameters<typeof applySyncDecisions>[1]);
+    if (result.applied) {
+      const ops = pendingDecisionOps(ctx.repository);
+      if (ops.length) reconcileAdjustments(ctx.repository, () => applySyncOps(ctx.repository, ops), ops);
+    }
     ctx.study.invalidate();
     return result;
   },

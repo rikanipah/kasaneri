@@ -82,7 +82,7 @@ test('双向唤醒与防乒乓：B 端多地址退避红灯后，A 端 ping 唤�
     isEditingElsewhere:()=>false,
     dataDir:dirB,
     stateDir:dirB,
-    getVersion:()=>'1.305.192',
+    getVersion:()=>'0.9.0',
     writeLog:()=>{},
   });
   serviceB.registerIpc(ipcB);
@@ -96,7 +96,7 @@ test('双向唤醒与防乒乓：B 端多地址退避红灯后，A 端 ping 唤�
     verify:verifyA,
     waitForDatabase:async()=>{},
     call:makeStubCall({config:{},passphrase:pass,deviceName:'A'}),
-    getVersion:()=>'1.305.192',
+    getVersion:()=>'0.9.0',
     deviceId:'dev-A',
     promoteLegacyDecisions:async()=>{},
     writeConflicts:async()=>{},

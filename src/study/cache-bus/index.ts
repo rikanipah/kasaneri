@@ -1,13 +1,23 @@
 /** 学习域失效总线、先修阻塞缓存与计数缓存中枢。 */
 import type { PrerequisiteChange, PrerequisiteState } from '../../core/model';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import type { DeckSchedulerPool } from '../deck-scheduler';
 import type { StudyStore } from '../store';
 import { CountsCache } from './counts-cache';
 import { DependencyCache } from './dependency-cache';
 import { type InvalidationTopic, StudyInvalidationBus } from './invalidation-bus';
 
-export { CountsCache, type ReviewCountsCacheEntry, type StatsCacheEntry } from './counts-cache';
+export {
+  CountsCache,
+  INCREMENTAL_ENABLE_THRESHOLD,
+  INCREMENTAL_RELEASE_THRESHOLD,
+  type QueueCountsCacheEntry,
+  type QueueDeckBuckets,
+  type ReadingRowContribution,
+  type ReviewCountsCacheEntry,
+  type ReviewRowContribution,
+  type StatsCacheEntry,
+} from './counts-cache';
 export { DependencyCache } from './dependency-cache';
 export { type InvalidationListener, type InvalidationTopic, StudyInvalidationBus } from './invalidation-bus';
 
@@ -20,8 +30,9 @@ export class StudyCacheHub<TReviewCounts = unknown> {
     repository: Repository,
     store: StudyStore,
     private readonly pool: DeckSchedulerPool,
+    now: () => number = () => Date.now(),
   ) {
-    this.dependencies = new DependencyCache(repository, store, pool, this.bus);
+    this.dependencies = new DependencyCache(repository, store, pool, this.bus, now);
     this.counts = new CountsCache<TReviewCounts>(this.bus);
     this.bus.subscribe(['hierarchy', 'schedule', 'settings'], () => {
       this.pool.invalidateLoadBalancer();
@@ -33,9 +44,13 @@ export class StudyCacheHub<TReviewCounts = unknown> {
   }
 
   invalidate(includeDependencies = true): void {
-    this.counts.invalidate();
-    if (includeDependencies) this.dependencies.invalidate();
+    this.invalidateCounts(includeDependencies);
     this.pool.invalidateLoadBalancer();
+  }
+
+  invalidateCounts(includeDependencies = true, preserve?: { queueCounts?: boolean; stats?: boolean }): void {
+    this.counts.invalidate(preserve);
+    if (includeDependencies) this.dependencies.invalidate();
   }
 
   blocked() {

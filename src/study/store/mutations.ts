@@ -1,7 +1,10 @@
 /** 学习域写入 SQL 集合，收拢优先级修改、操作日志记录及 FSRS 评分持久化。 */
+import type { TodoOrigin } from '../../core/todo-cycle';
 import type { ReviewSettings } from '../../core/settings';
-import type { Repository } from '../../data/database';
-import { appendSyncOp } from '../../sync/op-reducers';
+import type { Repository } from '../../core/model';
+import { appendSyncOp, decisionEnrollmentId } from '../../sync/op-reducers';
+import { localClearId, ratingObservation } from '../../sync/store';
+import { assertScheduleUndo, recordScheduleUndo } from '../../sync/op-reducers';
 import {
   readSchedule,
   recordStudyChange,
@@ -51,6 +54,8 @@ export interface WriteFsrsGradeInput {
   lapsesAfter: number;
   revlog: unknown;
   details: object;
+  pauseDueAt: number;
+  pauseOrigin: TodoOrigin;
 }
 
 export interface InsertStudyOperationInput {
@@ -77,7 +82,10 @@ export function saveDeckSettingsOverrides(
 }
 
 export function deleteDeckSettingsOverrides(repository: Repository, folderId: string): void {
-  repository.query('DELETE FROM deck_settings WHERE folder_id=?').run(folderId);
+  repository.transaction(() => {
+    const deletion = repository.query('DELETE FROM deck_settings WHERE folder_id=?').run(folderId);
+    if (repository.ascendingTodoPriority && deletion.changes) repository.setSetting('deckSyncReset:' + folderId, true);
+  });
 }
 
 export function updateNodePriority(repository: Repository, id: string, priority: number | null): boolean {
@@ -103,15 +111,17 @@ export function clearBuriedOnGrade(repository: Repository, nodeId: string, now: 
 export function undoPauseSchedule(
   repository: Repository,
   now: () => number,
-  change: { id: string; before: Schedule; after: Schedule },
+  change: { id: string; before: Schedule; after: Schedule; eventId?: string },
 ): boolean {
   let stale = false;
   repository.transaction(() => {
+    // 清除不可逆：只有产生于清除之后的暂停操作可以回退，旧请求不得把已清除的旧状态写回。
+    assertScheduleUndo(repository, change.id, change.eventId, change.before, change.after);
     const current = readSchedule(repository, change.id);
     if (!current) return;
     if (sameSchedule(current, change.after)) {
       writeSchedule(repository, change.id, change.before);
-      recordStudyChange(repository, change.id, now(), current, change.before);
+      recordScheduleUndo(repository, change.id, now(), current, change.before, change.eventId);
       return;
     }
     stale = true;
@@ -127,11 +137,13 @@ export function undoPauseSchedule(
 export function undoBurySchedule(
   repository: Repository,
   now: () => number,
-  change: { id: string; before: Schedule; after: Schedule },
+  change: { id: string; before: Schedule; after: Schedule; eventId?: string },
   errorMessage: string,
 ): void {
   repository.transaction(() => {
     const current = readSchedule(repository, change.id);
+    // 清除不可逆：只有产生于清除之后的搁置操作可以回退。
+    assertScheduleUndo(repository, change.id, change.eventId, change.before, change.after);
     if (
       !repository.getNode(change.id) ||
       !current ||
@@ -144,7 +156,7 @@ export function undoBurySchedule(
     writeSchedule(repository, change.id, change.before);
     repository.query('UPDATE review_cards SET buried_until=0 WHERE node_id=?').run(change.id);
     repository.query('UPDATE reading_state SET buried_until=0 WHERE node_id=?').run(change.id);
-    recordStudyChange(repository, change.id, now(), current, change.before);
+    recordScheduleUndo(repository, change.id, now(), current, change.before, change.eventId);
   });
 }
 
@@ -152,12 +164,16 @@ export function withOperationSnapshot(repository: Repository, nodeId: string, ro
   return {
     ...row,
     _leech: hasLeechTag(repository, nodeId),
+    ...('interval_ms' in row ? { _pendingGrade: repository.getSetting('readingPendingGrade:' + nodeId) ?? null } : {}),
     _push: getRawReadingStateRow(repository, nodeId) ?? null,
   };
 }
 
 export function insertStudyOperation(repository: Repository, input: InsertStudyOperationInput): void {
-  const afterSnapshot = withOperationSnapshot(repository, input.nodeId, input.after);
+  const afterSnapshot = {
+    ...withOperationSnapshot(repository, input.nodeId, input.after),
+    _localClear: localClearId(repository, input.nodeId),
+  };
   repository
     .query(
       'INSERT INTO study_operations(event_id,session_id,node_id,kind,reviewed_at,before_state,after_state) VALUES(?,?,?,?,?,?,?)',
@@ -174,10 +190,15 @@ export function insertStudyOperation(repository: Repository, input: InsertStudyO
   appendSyncOp(repository, 'study', input.eventId);
 }
 
+export interface PauseOriginChange {
+  before: unknown;
+  after: TodoOrigin;
+}
+
 export function writeFsrsGradeResult(
   repository: Repository,
   input: WriteFsrsGradeInput,
-): { reviewEnabled: number; leechEffect?: LeechEffectRecord } {
+): { reviewEnabled: number; leechEffect?: LeechEffectRecord; pauseChange?: PauseOriginChange } {
   repository
     .query(
       'UPDATE review_cards SET state=?,due_at=?,stage=?,day_learning=?,learning_step=?,revision=revision+1,algorithm_version=?,updated_at=? WHERE node_id=?',
@@ -196,6 +217,7 @@ export function writeFsrsGradeResult(
   const threshold = input.profile.leechThreshold;
   let leechEffect: LeechEffectRecord | undefined;
   let reviewEnabled = 1;
+  let pauseChange: PauseOriginChange | undefined;
   if (
     input.rating === 1 &&
     input.lapsesAfter > input.lapsesBefore &&
@@ -212,7 +234,12 @@ export function writeFsrsGradeResult(
         .query(
           'UPDATE reading_state SET enabled=1,due_at=?,interval_ms=0,reps=0,last_read_at=NULL,revision=revision+1 WHERE node_id=?',
         )
-        .run(input.now, input.nodeId);
+        .run(input.pauseDueAt, input.nodeId);
+      if (repository.ascendingTodoPriority) {
+        const key = 'todoOrigin:' + input.nodeId;
+        pauseChange = { before: repository.getSetting(key), after: input.pauseOrigin };
+        repository.setSetting(key, input.pauseOrigin);
+      }
     }
     const after = readSchedule(repository, input.nodeId)!;
     leechEffect = {
@@ -237,6 +264,9 @@ export function writeFsrsGradeResult(
     };
   }
 
+  const observation = repository.ascendingTodoPriority
+    ? ratingObservation(repository, input.nodeId, input.eventId)
+    : undefined;
   repository
     .query(
       'INSERT INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details) VALUES(?,?,?,?,?,?,?,?)',
@@ -254,9 +284,16 @@ export function writeFsrsGradeResult(
         settings: input.profile,
         deckId: input.reviewDeckId,
         ...input.details,
+        decisionEnrollmentId: decisionEnrollmentId(
+          repository,
+          input.nodeId,
+          input.beforeStateJson,
+          observation?.previous,
+        ),
+        clearObservation: observation,
         leechEffect,
       }),
     );
   appendSyncOp(repository, 'review', input.eventId);
-  return { reviewEnabled, leechEffect };
+  return { reviewEnabled, leechEffect, pauseChange };
 }

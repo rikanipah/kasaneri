@@ -1,9 +1,9 @@
 import { t } from '../core/i18n';
 import { isReviewDeckId, isSystemFolderId } from '../core/model';
 import type { CatalogCursor, CatalogPage, CatalogQuery, CatalogStatus, NodeKind } from '../core/model';
-import type { DomainRepository } from '../data/database';
+import type { DomainRepository } from '../core/model';
 import { boundedCount, listRows, materializedCount, type CatalogSort, type CountPlan } from './query';
-import { buildWhere, from, SORT_KEYS, STATUS_VALUES } from './where';
+import { buildWhere, stateExpr, from, SORT_KEYS, STATUS_VALUES } from './where';
 
 /**
  * 浏览卡片的查询入口：校验参数 → 拼 WHERE（where.ts）→ 取总数与行（query.ts）。
@@ -18,7 +18,9 @@ export class CardCatalog {
   private dayStartNow(): number {
     let hour = 4;
     try {
-      const stored = this.repository.getSetting('studySettings') as Record<string, unknown> | null;
+      const stored = this.repository.getSetting('studySettings') as {
+        dayStartHour?: unknown;
+      } | null;
       const value = Number(stored?.dayStartHour);
       if (Number.isFinite(value) && value >= 0 && value <= 23) hour = Math.round(value);
     } catch {}
@@ -57,8 +59,10 @@ export class CardCatalog {
       offset = Math.max(0, Math.floor(Number(input.offset) || 0));
     if (!Number.isSafeInteger(offset)) throw Error(t('页码无效。'));
     const conflictIds = Array.isArray(input.conflictIds) ? input.conflictIds.filter(id => typeof id === 'string') : [];
+    const now = this.now(),
+      blocked = this.repository.catalog.blockedJson?.() ?? '[]';
     let { where, args } = buildWhere(
-      { now: () => this.now(), dayStartNow: () => this.dayStartNow() },
+      { now: () => now, blockedJson: () => blocked, dayStartNow: () => this.dayStartNow() },
       { query, kinds, statuses, folderId: input.folderId, conflictIds },
     );
     if (input.nodeIds !== undefined) {
@@ -104,6 +108,8 @@ export class CardCatalog {
     return {
       where,
       args,
+      now,
+      blocked,
       sort,
       direction,
       limit,
@@ -133,8 +139,8 @@ export class CardCatalog {
     return { sortValue: value, id: input.id };
   }
   list(input: CatalogQuery = {}): CatalogPage {
-    if (input.query && String(input.query).trim()) this.repository.flushFtsDirty();
-    const { where, args, sort, direction, limit, offset, cursor, countPlan } = this.selection(input);
+    if (input.query && String(input.query).trim()) this.repository.flushFtsDirty(64);
+    const { where, args, sort, direction, limit, offset, cursor, countPlan, now, blocked } = this.selection(input);
     const wantTotal = input.countTotal !== false;
     const { items, nextCursor } = listRows(this.repository, {
       where,
@@ -144,28 +150,43 @@ export class CardCatalog {
       limit,
       offset,
       cursor,
-      now: this.now(),
+      now,
+      blocked,
     });
-    const page = { items, offset, limit, ...(nextCursor ? { nextCursor } : {}) };
+    const page = {
+      items,
+      offset,
+      limit,
+      ...(nextCursor ? { nextCursor } : {}),
+    };
     if (!wantTotal) return { ...page, total: -1 };
     if (!cursor && offset === 0 && items.length < limit) return { ...page, total: items.length };
     if (countPlan) return { ...page, total: materializedCount(this.repository, countPlan) };
     const counted = boundedCount(this.repository, { where, args });
-    return { ...page, total: counted.total, ...(counted.capped ? { totalCapped: true } : {}) };
+    return {
+      ...page,
+      total: counted.total,
+      ...(counted.capped ? { totalCapped: true } : {}),
+    };
   }
 
   tree(input: CatalogQuery = {}): import('../core/model').CatalogTreeBranch[] {
-    if (input.query && String(input.query).trim()) this.repository.flushFtsDirty();
-    const { where, args } = this.selection(input);
+    if (input.query && String(input.query).trim()) this.repository.flushFtsDirty(64);
+    const { where, args, now, blocked } = this.selection(input);
     const conflictIds =
       input.status === 'conflict' || input.statuses?.includes('conflict') ? input.conflictIds : undefined;
     const kindFilter = conflictIds?.length
       ? " AND (n.kind!='folder' OR n.id IN (SELECT value FROM json_each(?)))"
       : " AND n.kind!='folder'";
-    const rows = this.repository.catalog.treeRows(from, where, kindFilter, [
-      ...args,
-      ...(conflictIds?.length ? [JSON.stringify(conflictIds)] : []),
-    ]);
+    const treeLimit = Math.max(1, Math.min(20000, Math.floor(Number(input.limit) || 20000)));
+    const rows = this.repository.catalog.treeRows(
+      { sql: stateExpr, now, blocked },
+      from,
+      where,
+      kindFilter,
+      [...args, ...(conflictIds?.length ? [JSON.stringify(conflictIds)] : [])],
+      treeLimit,
+    );
     const all = new Map(rows.map(row => [row.id, row])),
       groups = new Map<string | null, import('../core/model').CatalogTreeNode[]>();
     const matched = new Set(rows.filter(row => row.matched).map(row => row.id));
@@ -180,6 +201,7 @@ export class CardCatalog {
       }
       if (parent === row.id) throw Error(t('目录包含循环关系。'));
       const { matched: _, ...node } = row;
+      node.hold = Boolean(row.hold);
       node.hasChildren = false;
       let branch = groups.get(parent);
       if (!branch) groups.set(parent, (branch = []));

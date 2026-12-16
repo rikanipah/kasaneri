@@ -97,3 +97,22 @@ test('snapshot restore rotates local index and invalidates old acknowledgements 
   assert.ok(newPage.entries.some(item=>remote.readVersions([item.id])[0].value?.title==='new after restore'));
  }finally{db.close();peer.close();}
 });
+
+test('排程历史仅透传库内已被最新选择取代的原因，忽略其他原因和磁盘自报',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'schedule-history-')),dataDir=join(root,'data'),stateDir=join(root,'state');
+ const dir=join(dataDir,'conflicts','resolved');mkdirSync(dir,{recursive:true});mkdirSync(stateDir);
+ const reason='已被最新选择取代';
+ for(const file of ['disk.json','both.json'])writeFileSync(join(dir,file),JSON.stringify({nodeId:'card',reason}));
+ const call=async(action,payload)=>{
+  assert.equal(action,'syncConflictRecords');assert.equal(payload.includeArchived,true);
+  return ['both.json','db.json','other.json'].map(file=>({file,archived:true,at:1,peer:'test',detail:{nodeId:'card'},reason:file==='other.json'?'其他内部原因':reason}));
+ };
+ const service=createSyncService({call,waitForDatabase:async()=>{},isDatabaseRunning:()=>true,
+  isMainWindow:()=>true,isEditingElsewhere:()=>false,dataDir,stateDir,getVersion:()=> 'test',writeLog:()=>{}});
+ try{
+  const handlers=new Map();service.registerIpc({handle:(name,handler)=>handlers.set(name,handler)});
+  const {schedule}=await handlers.get('sync:conflict-history')({sender:{}});
+  assert.equal(schedule.length,4);
+  assert.deepEqual(Object.fromEntries(schedule.map(row=>[row.file,row.reason])),{'disk.json':undefined,'both.json':reason,'db.json':reason,'other.json':undefined});
+ }finally{service.stopDiscovery();require('node:fs').rmSync(root,{recursive:true,force:true});}
+});

@@ -11,6 +11,8 @@ export function invalid(): never {
   throw Error(t('无效请求。'));
 }
 
+export type UnknownObject = { [key: string]: unknown };
+
 export function studyRecord(value: unknown): value is Record<string, unknown> {
   return (
     value !== null &&
@@ -91,12 +93,10 @@ export function attachmentDoc(value: unknown): AttachmentDocument {
 export function optCardDocuments(value: unknown): CardDocuments | undefined {
   if (value === undefined) return undefined;
   const input = record(value);
-  if (
-    !validAttachmentDocument(input.content as CardDocuments['content']) ||
-    !validAttachmentDocument(input.answer as CardDocuments['answer'])
-  )
-    invalid();
-  return input as unknown as CardDocuments;
+  return {
+    content: attachmentDoc(input.content),
+    answer: attachmentDoc(input.answer),
+  };
 }
 
 export function listOf<T>(value: unknown, parse: (item: unknown) => T): T[] {

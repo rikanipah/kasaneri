@@ -3,8 +3,9 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { CardCatalog } from '../catalog';
-import type { WorkerReplyMessage } from '../core/action-contracts';
+import { workerErrorCounts, type WorkerReplyMessage } from '../core/action-contracts';
 import { DEFAULT_LOCALE, parseLocale, setLocale, t } from '../core/i18n';
+import type { UnknownObject } from '../data/contracts';
 import { Repository } from '../data/database';
 import { CardRelations } from '../data/relations';
 import { seedDefaultLibrary } from '../data/seed-library';
@@ -14,7 +15,7 @@ import { StudyService } from '../study/study';
 import { ContentAssets } from '../sync/content-sync';
 import { ContentJournal } from '../sync/content-sync';
 import { createEventIndexReader } from '../sync/op-reducers';
-import { createWorkerOps, type WorkerRuntimeContext } from './context';
+import { type WorkerRuntimeContext } from './context';
 import { WORKER_ACTION_HANDLERS } from './handlers';
 import { isLowPriorityAction, WorkerTaskQueue } from './worker-queue';
 
@@ -85,20 +86,24 @@ function getContext(): WorkerRuntimeContext {
     catalog,
     directory,
     relations,
-    ops: createWorkerOps(repository, {
+    ops: {
       contentJournal,
       contentAssets,
       getEventIndex: () => (eventIndex ??= createEventIndexReader(repository)),
       scheduleFtsFlush,
       notify: postReply,
       close: closeWorker,
-    }),
+    },
   });
 }
 
 const ready = (async () => {
   const libraryDir = workerData.libraryDir || workerData.dataDir;
   repository = new Repository(libraryDir, String(workerData.trashDir || join(libraryDir, '..', 'trash')));
+  if (workerData.expectedSchema && repository.info().schemaVersion !== workerData.expectedSchema) {
+    repository.close();
+    throw Error(t('资料库完整性校验失败。'));
+  }
   repository.ensureDefaultFolder();
   if (!repository.getSetting('importComplete') && workerData.sourceVault && existsSync(workerData.sourceVault))
     importVault(repository, workerData.sourceVault);
@@ -130,8 +135,8 @@ const requiredRequestPayload = new Set([
   'preview',
 ]);
 
-function asRecord(value: unknown): { [key: string]: unknown } {
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as { [key: string]: unknown }) : {};
+function asRecord(value: unknown): UnknownObject {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as UnknownObject) : {};
 }
 
 function readWorkerMessage(message: unknown): { id: number | undefined; action: string; payload: unknown } {
@@ -164,6 +169,6 @@ async function handleMessage(message: unknown) {
     const result = await handler(getContext(), payload, body);
     postReply({ id, result });
   } catch (error) {
-    postReply({ id, error: error instanceof Error ? t(error.message) : String(error) });
+    postReply({ id, error: error instanceof Error ? t(error.message) : String(error), ...workerErrorCounts(error) });
   }
 }

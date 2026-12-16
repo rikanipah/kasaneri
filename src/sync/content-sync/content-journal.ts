@@ -1,24 +1,38 @@
 /** 记录内容版本、接收进度和回执，应用版本并回收孤儿历史。 */
+import { fromRow, watchedColumns, versionIdBatch } from './content-rows';
+import { captureAdjustment } from './content-adjustment';
+import { captureTodoStart, captureTransition, localClearId } from '../op-reducers';
 import { t } from '../../core/i18n';
 import { randomUUID } from 'node:crypto';
 import type {
+  Repository,
   Anchor,
   NodeKind,
   SyncConflictItem,
   SyncStructureConflict,
   SyncStructureResolutionInput,
 } from '../../core/model';
-import type { Repository } from '../../data/database';
 import { projectStoredDocuments, type StoredDocuments } from '../../content/document';
 import { localContentAsset } from './content-assets';
+import {
+  applyContentNode,
+  applyPendingContentNodes,
+  applyVersion,
+  collectJournalGarbage,
+  placement,
+  type ApplyContentResult,
+  type ContentJournalApplyHost,
+} from './content-journal-apply';
 import { buildStructureConflict } from './content-journal-conflicts';
 import {
   CONTENT_BATCH_SIZE,
+  assertConflictHeads,
+  capturePriorityForScale,
   contentVersionCandidates,
   inspectVersionGraph,
   isVersionId,
   makeContentVersion,
-  mergeContentVersions,
+  matchesCapturedContent,
   pickConflictHead,
   validateContentVersion,
   type CardContent,
@@ -27,15 +41,10 @@ import {
 } from './content-versions';
 import {
   deleteAllPeerSeq,
-  deleteContentDeletedSchedule,
-  deleteContentLocal,
-  deleteContentPending,
-  deleteContentVersions,
   deleteDirtyNode,
   deletePendingNode,
   enqueueUntrackedDirty,
   findMissingVersionIds,
-  findOrphanNodes,
   hasAnyDirtyNode,
   hasContentVersion,
   hasPendingNode,
@@ -43,14 +52,10 @@ import {
   insertPendingNode,
   isDirtyNode,
   isPurgedNode,
-  nodeExists,
   publishConfirmedVersions,
   queueAllActiveDirty,
   readAckReceipts,
-  readDeletedSchedule,
   readDirtyNodeIds,
-  readLiveChildIds,
-  readLocalVersionIds,
   readLocalVersionRow,
   readMaxContentSeq,
   readNodeContentRow,
@@ -60,14 +65,11 @@ import {
   readVersionIdsAfter,
   readVersionsByIds,
   readVersionsSince,
-  setReadingEnabled,
-  setReviewEnabled,
   updateAppliedVersion,
   writeLocalVersion,
   writePeerSeq,
 } from '../store';
 
-type StoredVersion = { version_id: string; node_id: string; parents: string; value: string; created_at: number };
 type ContentRow = StoredDocuments & {
   kind: NodeKind;
   parent_id: string | null;
@@ -78,43 +80,6 @@ type ContentRow = StoredDocuments & {
   priority: number | null;
   deleted_at: string | null;
 };
-type ApplyContentResult =
-  | { status: 'empty' }
-  | { status: 'applied' | 'current'; versionId: string; merged?: boolean }
-  | { status: 'conflict'; versionIds: string[] }
-  | { status: 'pending'; reason: 'history' | 'attachment' | 'parent' | 'source' | 'children' | 'cycle'; ids: string[] }
-  | { status: 'pending'; reason: 'structure' | 'deletion' | 'restore' | 'invalid-text' | 'editing' };
-
-function fromRow(row: StoredVersion): ContentVersion {
-  return {
-    id: row.version_id,
-    nodeId: row.node_id,
-    parents: JSON.parse(row.parents),
-    value: JSON.parse(row.value),
-    createdAt: Number(row.created_at) || undefined,
-  };
-}
-
-const watchedColumns = [
-  'kind',
-  'parent_id',
-  'source_id',
-  'title',
-  'content',
-  'answer',
-  'content_objects',
-  'answer_objects',
-  'anchor',
-  'position',
-  'priority',
-  'deleted_at',
-];
-function versionIdBatch(ids: readonly string[]): string {
-  if (!Array.isArray(ids) || ids.length > CONTENT_BATCH_SIZE || !ids.every(isVersionId)) {
-    throw Error(t('卡片版本编号批次无效。'));
-  }
-  return JSON.stringify([...new Set(ids)]);
-}
 
 export class ContentJournal {
   constructor(private repository: Repository) {
@@ -132,12 +97,16 @@ export class ContentJournal {
       if (hasContentVersion(this.repository, version.id)) return false;
       const seq = Number(this.repository.getSetting('syncContentSequence')) + 1;
       if (!Number.isSafeInteger(seq) || seq <= 0) throw Error('内容版本序号超出范围');
+      const value =
+        version.value?.todoStart && localClearId(this.repository, version.nodeId)
+          ? { ...version.value, todoStart: undefined }
+          : version.value;
       insertContentVersion(
         this.repository,
         version.id,
         version.nodeId,
         JSON.stringify(version.parents),
-        JSON.stringify(version.value),
+        JSON.stringify(value),
         version.createdAt ?? Date.now(),
         seq,
       );
@@ -153,11 +122,6 @@ export class ContentJournal {
   private localVersion(nodeId: string): ContentVersion | null {
     const row = readLocalVersionRow(this.repository, nodeId);
     return row ? fromRow(row) : null;
-  }
-
-  private isDirty(nodeId: string): boolean {
-    const row = readLocalVersionIds(this.repository, nodeId);
-    return Boolean(row && row.applied_version_id !== row.version_id);
   }
 
   private setLocalVersion(version: ContentVersion, applied: boolean) {
@@ -182,13 +146,15 @@ export class ContentJournal {
             ...projectStoredDocuments(row),
             anchor: row.anchor ? (JSON.parse(row.anchor) as Anchor) : null,
             position: row.position,
-            priority: row.priority,
+            ...capturePriorityForScale(row.priority, db.ascendingTodoPriority),
+            ...captureAdjustment(db, nodeId, row.priority),
+            ...(row.kind === 'folder' ? {} : captureTodoStart(db, nodeId)),
+            ...captureTransition(db, nodeId, row.kind),
           }
         : null;
     const before = this.localVersion(nodeId);
-    if (before && contentVersionCandidates(nodeId, before.parents, value).includes(before.id)) {
+    if (before && matchesCapturedContent(nodeId, before, value)) {
       deleteDirtyNode(db, nodeId);
-
       if (published) updateAppliedVersion(db, nodeId, before.id);
       return null;
     }
@@ -213,47 +179,12 @@ export class ContentJournal {
     return { queued, captured, peerCursors };
   }
 
-  collectGarbage({
-    olderThanMs = 90 * 24 * 60 * 60 * 1000,
-    limit = 500,
-    requiredPeerIds = [],
-  }: {
-    olderThanMs?: number;
-    limit?: number;
-    requiredPeerIds?: string[];
-  } = {}): {
+  collectGarbage(options: { olderThanMs?: number; limit?: number; requiredPeerIds?: string[] } = {}): {
     nodes: number;
     versions: number;
     skipped: string;
   } {
-    const peers = [...new Set(requiredPeerIds)];
-    if (!peers.length || peers.some(id => !id))
-      return { nodes: 0, versions: 0, skipped: '设备身份未齐全，尚无可用确认水位' };
-    const receipts = peers.map(
-      id => this.repository.getSetting('syncContentAck:' + id) as { indexId?: string; seq?: number } | null,
-    );
-    const indexId = this.indexId();
-    if (
-      receipts.some(
-        value => !value || value.indexId !== indexId || !Number.isSafeInteger(value.seq) || Number(value.seq) < 0,
-      )
-    )
-      return { nodes: 0, versions: 0, skipped: '仍有设备未确认本机当前代次水位' };
-    const confirmed = Math.min(...receipts.map(value => Number(value!.seq)));
-    const before = Date.now() - Math.max(0, olderThanMs);
-    const orphans = findOrphanNodes(this.repository, before, confirmed, limit);
-    if (!orphans.length) return { nodes: 0, versions: 0, skipped: '' };
-    let versions = 0;
-    this.repository.transaction(() => {
-      for (const { nodeId } of orphans) {
-        deleteContentLocal(this.repository, nodeId);
-        deleteContentPending(this.repository, nodeId);
-        deleteDirtyNode(this.repository, nodeId);
-        deleteContentDeletedSchedule(this.repository, nodeId);
-        versions += deleteContentVersions(this.repository, nodeId);
-      }
-    });
-    return { nodes: orphans.length, versions, skipped: '' };
+    return collectJournalGarbage(this.applyHost(), options);
   }
 
   captureDirty(limit = 500): ContentVersion[] {
@@ -407,8 +338,8 @@ export class ContentJournal {
     return buildStructureConflict(
       {
         repository: this.repository,
-        wasPurged: nodeId => this.wasPurged(nodeId),
-        placement: (nodeId, value, storedKind) => this.placement(nodeId, value, storedKind),
+        wasPurged: nodeId => isPurgedNode(this.repository, nodeId),
+        placement: (nodeId, value, storedKind) => placement(this.applyHost(), nodeId, value, storedKind),
       },
       head,
     );
@@ -462,6 +393,8 @@ export class ContentJournal {
   }
 
   choose(nodeId: string, expectedHeads: readonly string[], choice: string) {
+    // 预览后刚保存的编辑独立落成版本，拒绝过期选择后刷新仍能看到它。
+    this.repository.transaction(() => this.captureIfDirty(nodeId));
     return this.repository.transaction(() => {
       this.captureIfDirty(nodeId);
       const { missing, heads } = this.inspect(nodeId);
@@ -473,10 +406,12 @@ export class ContentJournal {
     });
   }
 
-  discard(nodeId: string): ApplyContentResult {
+  discard(nodeId: string, expectedHeads?: readonly string[]): ApplyContentResult {
+    if (expectedHeads) this.repository.transaction(() => this.captureIfDirty(nodeId));
     return this.repository.transaction(() => {
       this.captureIfDirty(nodeId);
       const { heads, missing } = this.inspect(nodeId);
+      if (expectedHeads || heads.length > 1) assertConflictHeads(heads, missing, expectedHeads ?? []);
       if (missing.length) return { status: 'pending', reason: 'history', ids: missing };
       if (!heads.length) return { status: 'empty' };
       const current = this.repository.getNode(nodeId);
@@ -505,156 +440,24 @@ export class ContentJournal {
     return [...ids].filter(id => !localContentAsset(this.repository, id)).sort();
   }
 
+  private applyHost(): ContentJournalApplyHost {
+    return {
+      repository: this.repository,
+      indexId: () => this.indexId(),
+      captureIfDirty: nodeId => this.captureIfDirty(nodeId),
+      inspect: nodeId => this.inspect(nodeId),
+      localVersion: nodeId => this.localVersion(nodeId),
+      setLocalVersion: (version, confirmed = false) => this.setLocalVersion(version, confirmed),
+      missingAttachments: (content, answer) => this.missingAttachments(content, answer),
+    };
+  }
+
   apply(nodeId: string, editing = false): ApplyContentResult {
-    return this.repository.transaction(() => {
-      const result = this.applyVersion(nodeId, editing);
-      if (result.status === 'applied' || result.status === 'current' || result.status === 'empty') {
-        deletePendingNode(this.repository, nodeId);
-      }
-      return result;
-    });
+    return applyContentNode(this.applyHost(), nodeId, editing);
   }
 
   applyPending(protectedIds: ReadonlySet<string> = new Set()): Array<{ nodeId: string; result: ApplyContentResult }> {
-    const queue = readPendingNodeIds(this.repository).map(row => String(row.node_id));
-    const results = new Map<string, ApplyContentResult>();
-    const waiting = new Map<string, Set<string>>();
-    const queued = new Set(queue);
-    for (let index = 0; index < queue.length; index++) {
-      const nodeId = queue[index];
-      queued.delete(nodeId);
-      const result = this.apply(nodeId, protectedIds.has(nodeId));
-      results.set(nodeId, result);
-
-      if (
-        result.status === 'pending' &&
-        (result.reason === 'parent' ||
-          result.reason === 'source' ||
-          result.reason === 'children' ||
-          result.reason === 'cycle')
-      ) {
-        for (const id of result.ids) {
-          const dependents = waiting.get(id) ?? new Set<string>();
-          dependents.add(nodeId);
-          waiting.set(id, dependents);
-        }
-      } else if (result.status === 'applied') {
-        for (const dependent of waiting.get(nodeId) ?? []) {
-          if (queued.has(dependent)) continue;
-          queued.add(dependent);
-          queue.push(dependent);
-        }
-        waiting.delete(nodeId);
-      }
-    }
-
-    const deferrable = new Set(
-      [...results.entries()]
-        .filter(
-          ([, res]) =>
-            res.status === 'pending' &&
-            (res.reason === 'parent' || res.reason === 'source' || res.reason === 'children' || res.reason === 'cycle'),
-        )
-        .map(([id]) => id),
-    );
-    const hasDeferredCycle = [...results.entries()].some(
-      ([, res]) =>
-        res.status === 'pending' &&
-        res.reason === 'source' &&
-        res.ids.length > 0 &&
-        res.ids.every(id => deferrable.has(id)),
-    );
-    if (hasDeferredCycle) {
-      const rollbackSentinel = Symbol('deferred-source-rollback');
-      try {
-        this.repository.transaction(() => {
-          const subQueue = [...deferrable];
-          const subQueued = new Set(subQueue);
-          const subWaiting = new Map<string, Set<string>>();
-          const deferredSources = new Set<string>();
-          const subResults = new Map<string, ApplyContentResult>();
-          for (let index = 0; index < subQueue.length; index++) {
-            const nodeId = subQueue[index];
-            subQueued.delete(nodeId);
-            const result = this.applyVersion(nodeId, protectedIds.has(nodeId), deferrable, deferredSources);
-            if (result.status === 'applied' || result.status === 'current' || result.status === 'empty') {
-              deletePendingNode(this.repository, nodeId);
-            }
-            subResults.set(nodeId, result);
-            if (
-              result.status === 'pending' &&
-              (result.reason === 'parent' ||
-                result.reason === 'source' ||
-                result.reason === 'children' ||
-                result.reason === 'cycle')
-            ) {
-              for (const id of result.ids) {
-                const dependents = subWaiting.get(id) ?? new Set<string>();
-                dependents.add(nodeId);
-                subWaiting.set(id, dependents);
-              }
-            } else if (result.status === 'applied') {
-              for (const dependent of subWaiting.get(nodeId) ?? []) {
-                if (subQueued.has(dependent)) continue;
-                subQueued.add(dependent);
-                subQueue.push(dependent);
-              }
-              subWaiting.delete(nodeId);
-            }
-          }
-          for (const sourceId of deferredSources) {
-            if (!nodeExists(this.repository, sourceId)) {
-              throw rollbackSentinel;
-            }
-          }
-          for (const [nodeId, result] of subResults) results.set(nodeId, result);
-        });
-      } catch (error) {
-        if (error !== rollbackSentinel) throw error;
-      }
-    }
-    return [...results].map(([nodeId, result]) => ({ nodeId, result }));
-  }
-
-  private placement(
-    nodeId: string,
-    value: CardContent,
-    storedKind?: NodeKind,
-  ): { folderId: string | null } | Extract<ApplyContentResult, { status: 'pending' }> {
-    const { kind, parentId, sourceId, position, priority } = value;
-    if (
-      !['folder', 'topic', 'material', 'cloze'].includes(kind) ||
-      (storedKind && (storedKind === 'folder') !== (kind === 'folder')) ||
-      !Number.isSafeInteger(position) ||
-      (priority !== null && (!Number.isInteger(priority) || priority < 0 || priority > 9)) ||
-      (parentId !== null && (typeof parentId !== 'string' || !parentId)) ||
-      (sourceId !== null && (typeof sourceId !== 'string' || !sourceId || sourceId === nodeId))
-    ) {
-      return { status: 'pending', reason: 'structure' };
-    }
-    let folderId: string | null = null;
-    if (parentId !== null) {
-      const path = this.repository.path(parentId);
-      if (path.some(node => node.id === nodeId)) return { status: 'pending', reason: 'cycle', ids: [parentId] };
-      if (!path.length) return { status: 'pending', reason: 'parent', ids: [parentId] };
-      const missingParent = path[0].parentId;
-      if (missingParent !== null) return { status: 'pending', reason: 'parent', ids: [missingParent] };
-      if (kind === 'folder' && path.at(-1)?.kind !== 'folder') return { status: 'pending', reason: 'structure' };
-      if (kind !== 'folder') folderId = path.reverse().find(node => node.kind === 'folder')?.id ?? null;
-    }
-    if (kind !== 'folder' && !folderId) return { status: 'pending', reason: 'structure' };
-    return { folderId };
-  }
-
-  private wasPurged(nodeId: string): boolean {
-    return isPurgedNode(this.repository, nodeId);
-  }
-
-  private isDeadSource(sourceId: string): boolean {
-    const { heads, missing } = this.inspect(sourceId);
-    if (missing.length) return false;
-    if (heads.length === 1 && heads[0].value === null) return true;
-    return !heads.length && this.wasPurged(sourceId);
+    return applyPendingContentNodes(this.applyHost(), protectedIds);
   }
 
   private applyVersion(
@@ -664,82 +467,6 @@ export class ContentJournal {
     deferredSources?: Set<string>,
     allowPurged = false,
   ): ApplyContentResult {
-    this.captureIfDirty(nodeId);
-
-    const localDirty = this.isDirty(nodeId);
-    const { heads, missing } = this.inspect(nodeId);
-    if (missing.length) return { status: 'pending', reason: 'history', ids: missing };
-    if (!heads.length) return { status: 'empty' };
-
-    let head = heads[0];
-    let merged = false;
-    if (heads.length > 1) {
-      if (localDirty) return { status: 'conflict', versionIds: heads.map(version => version.id) };
-      head = mergeContentVersions(nodeId, heads);
-      merged = true;
-    }
-    const previous = this.localVersion(nodeId);
-    if (head.id === previous?.id) {
-      this.setLocalVersion(head, true);
-      return { status: 'current', versionId: head.id };
-    }
-    if (editing) return { status: 'pending', reason: 'editing' };
-    const value = head.value;
-    const current = this.repository.getNode(nodeId);
-    if (!value) {
-      if (nodeId === 'folder:unfiled') return { status: 'pending', reason: 'deletion' };
-      if (current?.hasChildren) {
-        const ids = readLiveChildIds(this.repository, nodeId).map(row => String(row.id));
-        return { status: 'pending', reason: 'children', ids };
-      }
-      if (current) this.repository.removeSyncedNode(current);
-      if (merged) this.insert(head);
-      this.setLocalVersion(head, true);
-      return { status: 'applied', versionId: head.id, ...(merged ? { merged: true } : {}) };
-    }
-    const stored = current ?? this.repository.getNode(nodeId, true);
-    const restoring = !current && !!stored;
-    const purged = !stored && this.wasPurged(nodeId);
-    if (!purged && previous && contentVersionCandidates(nodeId, head.parents, previous.value).includes(head.id)) {
-      if (merged) this.insert(head);
-      this.setLocalVersion(head, true);
-      return { status: 'applied', versionId: head.id, ...(merged ? { merged: true } : {}) };
-    }
-    const { kind, sourceId, title, content, answer } = value;
-    if (
-      typeof title !== 'string' ||
-      typeof content !== 'string' ||
-      typeof answer !== 'string' ||
-      (title !== current?.title && !title.trim())
-    )
-      return { status: 'pending', reason: 'invalid-text' };
-    const placement = this.placement(nodeId, value, stored?.kind);
-    if ('status' in placement) return placement;
-    const { folderId } = placement;
-    let effectiveSourceId = sourceId;
-    if (sourceId !== null && !nodeExists(this.repository, sourceId)) {
-      if (deferrableSources?.has(sourceId)) {
-        deferredSources?.add(sourceId);
-      } else if (this.isDeadSource(sourceId)) {
-        effectiveSourceId = null;
-      } else {
-        return { status: 'pending', reason: 'source', ids: [sourceId] };
-      }
-    }
-    const attachments = this.missingAttachments(content, answer);
-    if (attachments.length) return { status: 'pending', reason: 'attachment', ids: attachments };
-    if (purged && !allowPurged) return { status: 'pending', reason: 'restore' };
-
-    const schedule = restoring && stored.kind === kind ? readDeletedSchedule(this.repository, nodeId) : null;
-    if (merged) this.insert(head);
-    this.repository.writeSyncedNode({ id: nodeId, ...value, sourceId: effectiveSourceId, folderId }, stored, restoring);
-    if (typeof schedule?.review === 'number') {
-      setReviewEnabled(this.repository, nodeId, schedule.review);
-    }
-    if (typeof schedule?.reading === 'number') {
-      setReadingEnabled(this.repository, nodeId, schedule.reading);
-    }
-    this.setLocalVersion(head, true);
-    return { status: 'applied', versionId: head.id, ...(merged ? { merged: true } : {}) };
+    return applyVersion(this.applyHost(), nodeId, editing, deferrableSources, deferredSources, allowPurged);
   }
 }

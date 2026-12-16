@@ -1,9 +1,11 @@
 /** 提交阅读动作的状态、阅读日志和标签变化。 */
 import type { Material } from '../core/model';
 import { t } from '../core/i18n';
+import { offsetStudyDayStart } from '../core/study-day';
+import { pendingDays, type TodoOrigin } from '../core/todo-cycle';
 import { pushSchedule, type PushContext } from './push';
 
-type Row = Record<string, unknown>;
+type Row = { due_at: number; interval_ms: number; reps: number };
 export type ReadingAction = 'read' | 'later' | 'soon' | 'dismiss';
 
 export interface ReadingActionInput {
@@ -13,10 +15,28 @@ export interface ReadingActionInput {
   action: ReadingAction;
   eventId: string;
   now: number;
+  source?: 'push' | 'tree';
+}
+
+export function applyDirectExcerpt(
+  repository: PushContext['repository'],
+  settings: PushContext['settings'],
+  input: { sourceId: string; childId: string; now: number },
+): boolean {
+  const origin = repository.getSetting('todoOrigin:' + input.sourceId) as TodoOrigin | null;
+  const days = pendingDays(origin?.pending);
+  const dueAt = offsetStudyDayStart(input.now, settings.dayStartHour, days);
+  return repository.reading.applyDirectExcerptPendingGrade({
+    sourceId: input.sourceId,
+    childId: input.childId,
+    dueAt,
+    intervalMs: days * 86400000,
+    now: input.now,
+  });
 }
 
 export function applyReadingAction(context: PushContext, input: ReadingActionInput): void {
-  const { node, before, action, eventId, now } = input;
+  const { node, before, action, eventId, now, source } = input;
   if (!['read', 'later', 'soon', 'dismiss'].includes(action)) throw Error(t('阅读操作无效。'));
   if (action === 'soon') return;
   const repository = context.repository;
@@ -32,13 +52,18 @@ export function applyReadingAction(context: PushContext, input: ReadingActionInp
     now,
     enabled: action === 'dismiss' ? 0 : 1,
   });
+  repository.reading.clearPendingExcerptGrade(node.id);
   repository.reading.insertReadingLog({
     eventId,
     nodeId: node.id,
     now,
     action,
     beforeJson: JSON.stringify(before),
-    afterJson: JSON.stringify(after),
+    afterJson: JSON.stringify({
+      ...after,
+      ...('todo' in schedule ? { todo: schedule.todo } : {}),
+      source: source ?? 'push',
+    }),
   });
   context.sync?.appendReadingOp(eventId);
   const tagsBefore = context.sync?.readSchedule(node.id) ?? null;

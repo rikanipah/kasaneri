@@ -1,5 +1,5 @@
 /** 编辑器语法模式装配：GFM/LaTeX/高亮扩展与大型文档迟滞降级。 */
-import { Compartment, EditorState } from '@codemirror/state';
+import { Compartment, EditorState, Prec } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { codeFolding, indentUnit, syntaxHighlighting } from '@codemirror/language';
@@ -16,6 +16,8 @@ import {
 import { adjacentMarkup, latexMarkdownExtension } from './markdown-ext';
 import { hasGiantPipeTable, shouldUseFastSyntaxMode } from './decorations';
 import { indentationWidth } from './widgets';
+import { exitEmptyQuote } from './quotes';
+import { indentList } from './list-indent';
 import { moveTableCell } from './widgets/table';
 import { readLegacyDocument } from '../../core/attachment-document';
 
@@ -110,12 +112,13 @@ export class SyntaxController {
     return [
       EditorState.tabSize.of(indentationWidth),
       indentUnit.of(' '.repeat(indentationWidth)),
+      Prec.highest(keymap.of([{ key: 'Enter', run: exitEmptyQuote }])),
       keymap.of([
         { key: 'Enter', run: continueIndentedParagraph },
         {
           key: 'Tab',
-          run: view => moveTableCell(view, 1) || changeIndentation(view),
-          shift: view => moveTableCell(view, -1) || changeIndentation(view, true),
+          run: view => moveTableCell(view, 1) || indentList(view) || changeIndentation(view),
+          shift: view => moveTableCell(view, -1) || indentList(view, true) || changeIndentation(view, true),
         },
         ...defaultKeymap,
       ]),

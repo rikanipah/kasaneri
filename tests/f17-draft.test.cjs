@@ -1,0 +1,226 @@
+'use strict';
+const { Worker, isMainThread, workerData } = require('node:worker_threads');
+const path = require('node:path');
+if (!isMainThread) {
+  // 只计数，绑定的训练、比较、SQLite 读写与消息派发均走真实 Worker。
+  const Module = require('node:module');
+  const create = Module.createRequire;
+  Module.createRequire = file => {
+    const load = create(file);
+    return new Proxy(load, {
+      apply(target, self, args) {
+        const native = Reflect.apply(target, self, args);
+        if (args[0] !== '@open-spaced-repetition/binding') return native;
+        return {
+          ...native,
+          computeParameters(...input) {
+            Atomics.add(workerData.trained, 0, 1);
+            return native.computeParameters(...input);
+          },
+        };
+      },
+    });
+  };
+  require('../dist/worker.cjs');
+} else {
+  const assert = require('node:assert/strict');
+  const { test } = require('node:test');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const { Repository, StudyService, DatabaseClient } = require('../dist/storage-test.cjs');
+
+  const { DatabaseSync } = require('node:sqlite');
+
+  async function seedDraft(dir) {
+    const db = new Repository(dir);
+    try {
+      const parentId = db.ensureDefaultFolder();
+      const first = db.zones.createContainer('review','Parent');
+      const decks = [first, db.zones.createContainer('review','Child',first), db.zones.createContainer('review','Peer')];
+      const service = await StudyService.create(db);
+      const {settings,shortcuts} = service.config();
+      await service.saveConfig({settings:{...settings, rescheduleOnChange:true, fsrsVersion:'FSRS-6', fsrsWeights:[], dayStartHour:4},shortcuts});
+      await service.saveDeckConfig({folderId:decks[1],overrides:{desiredRetention:.91}});
+      const log = db.query(`INSERT INTO review_log
+        (event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details)
+        VALUES(?,?,?,?,'fixture',?,'{}','{}')`);
+      db.transaction(()=>{
+        for(let i=0;i<30;i++){
+          const id=db.create({kind:'cloze',parentId,title:'Card'+i,content:'Q',answer:'A'}).node.id;
+          service.register(id);
+          service.setEnabled(id,true);
+          db.zones.moveCards('review',[id],decks[Math.floor(i/10)]);
+          for(let j=0;j<10;j++)
+            log.run('audit-'+i+'-'+j,id,Date.UTC(2025,0,2+j*j,12,i),j?1+(i+j)%4:3,JSON.stringify({state:j?2:1}));
+        }
+        // 另放一张历史连续的成熟卡，误触发重排时能观察到实际到期变动。
+        const id=db.create({kind:'cloze',parentId,title:'Mature',content:'Q',answer:'A'}).node.id;
+        service.register(id);
+        service.setEnabled(id,true);
+        db.zones.moveCards('review',[id],decks[1]);
+        const prior=JSON.parse(db.query('SELECT state FROM review_cards WHERE node_id=?').get(id).state);
+        const due=Date.UTC(2030,4,1);
+        const state={...prior,state:2,reps:2,difficulty:5,stability:20,lastReviewAt:new Date(Date.UTC(2025,5,2)),dueAt:new Date(due)};
+        db.query('UPDATE review_cards SET state=?,stage=2,due_at=? WHERE node_id=?').run(JSON.stringify(state),due,id);
+        require('./seed-review-history.cjs')(db,id,state);
+      });
+      return decks;
+    } finally {db.close();}
+  }
+
+  function inspect(dir) {
+    const db = new DatabaseSync(path.join(dir,'library.sqlite'),{readOnly:true});
+    try {
+      const setting=key=>db.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value;
+      return {
+        draft:setting('optimizationDraftV1'),
+        active:{
+          progress:setting('optimizationBatchV1'),
+          settings:setting('studySettings'),
+          overrides:db.prepare('SELECT * FROM deck_settings ORDER BY folder_id').all(),
+          schedule:db.prepare('SELECT * FROM review_cards ORDER BY node_id').all(),
+        },
+      };
+    } finally {db.close();}
+  }
+
+  async function restart(dir,run) {
+    const trained=new Int32Array(new SharedArrayBuffer(4));
+    const client=new DatabaseClient(new Worker(__filename,{
+      workerData:{libraryDir:dir,trashDir:dir+'-trash',locale:'en',trained},
+    }),()=>{});
+    try {
+      await client.ready;
+      const call=(action,token)=>client.request('optimizeBatchDraft',action==='status'?{action}:{action,token});
+      await run(call,()=>Atomics.load(trained,0),(action,payload)=>client.request(action,payload));
+    } finally {await client.close();}
+  }
+
+  test('开启重排的层级候选可跨 Worker 暂存与复核，完成、拒旧及放弃均不应用参数或排程',async t=>{
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),'kn-draft-'));
+    t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:3}));
+    const dir=path.join(root,'library'),decks=await seedDraft(dir);
+    const effective=async request=>[
+      await request('configGet'),
+      ...await Promise.all(decks.map(folderId=>request('deckConfig',{folderId}))),
+    ];
+    let before,settings,paused,ready,discarded,staged;
+    const candidates=()=>JSON.parse(inspect(dir).draft).items.map(item=>item.prior?.candidate);
+    const unchanged=async request=>{
+      assert.deepEqual(inspect(dir).active,before);
+      assert.deepEqual(await effective(request),settings);
+    };
+    await restart(dir,async (call,calls,request)=>{
+      before=inspect(dir).active;
+      settings=await effective(request);
+      assert.equal(settings[0].settings.rescheduleOnChange,true);
+      const initial=await call('status');
+      assert.equal(initial.phase,'idle');
+      assert.equal(initial.enabled,true);
+      assert.equal((await request('optimizeBatch',{action:'status'})).enabled,false);
+      const initialTask=await call('start',initial.token);
+      assert.equal(initialTask.total,4);
+      assert.equal(initialTask.phase,'running');
+      assert.equal(calls(),0);
+      const global=await call('step',initialTask.token);
+      assert.equal(global.results[0].folderId,null);
+      assert.equal(global.results[0].status,'staged');
+      assert.equal(global.saved,undefined);
+      staged=candidates()[0];
+      assert.equal(staged.fsrsVersion,'FSRS-6');
+      assert.equal(staged.fsrsWeights.length,21);
+      assert.ok(staged.fsrsWeights.every(Number.isFinite));
+      assert.equal(calls(),1);
+      await unchanged(request);
+      paused=await call('step',global.token);
+      assert.equal(calls(),2);
+      assert.deepEqual(paused.results.map(row=>row.folderId),[null,decks[0]]);
+      assert.ok(paused.results.every(row=>['staged','skipped'].includes(row.status)));
+      const checkpoint=inspect(dir).draft;
+      assert.ok(checkpoint);
+      await assert.rejects(call('step',global.token));
+      await assert.rejects(call('discard',global.token));
+      assert.equal(inspect(dir).draft,checkpoint);
+      await unchanged(request);
+    });
+    await restart(dir,async (call,calls,request)=>{
+      assert.deepEqual(await call('status'),paused);
+      const resumed=await call('resume',paused.token);
+      assert.deepEqual(resumed.results,paused.results);
+      assert.deepEqual(candidates()[0],staged);
+      assert.notEqual(resumed.token,paused.token);
+      assert.equal(calls(),0);
+      await assert.rejects(call('step',paused.token));
+      let state=resumed;
+      for(const expected of [decks[1],decks[2]]){
+        state=await call('step',state.token);
+        assert.equal(state.saved,undefined);
+        assert.equal(state.results.at(-1).folderId,expected);
+        assert.ok(['staged','skipped'].includes(state.results.at(-1).status));
+        await unchanged(request);
+      }
+      assert.equal(calls(),2);
+      assert.equal(state.phase,'ready');
+      assert.deepEqual(state.results.slice(0,2),paused.results);
+      assert.deepEqual(state.results.map(row=>row.folderId),[null,...decks]);
+      assert.deepEqual(candidates().map(Boolean),state.results.map(row=>row.status==='staged'));
+      ready=state;
+    });
+    await restart(dir,async (call,calls,request)=>{
+      assert.deepEqual(await call('status'),ready);
+      const snapshot=inspect(dir).draft;
+      await assert.rejects(call('step',ready.token));
+      assert.equal(inspect(dir).draft,snapshot);
+      const refreshed=await call('resume',ready.token);
+      assert.equal(refreshed.phase,'ready');
+      assert.deepEqual(refreshed.results,ready.results);
+      assert.deepEqual(candidates()[0],staged);
+      discarded=await call('discard',refreshed.token);
+      assert.deepEqual(candidates(),[]);
+      assert.equal(discarded.phase,'idle');
+      assert.deepEqual(discarded.results,[]);
+      await assert.rejects(call('step',ready.token));
+      await assert.rejects(call('discard',ready.token));
+      assert.equal(calls(),0);
+      await unchanged(request);
+    });
+    await restart(dir,async(call,calls,request)=>{
+      assert.deepEqual(await call('status'),discarded);
+      const task=await call('start',discarded.token);
+      const first=await call('step',task.token);
+      assert.equal(calls(),1);
+      assert.equal((await call('discard',first.token)).phase,'idle');
+      await unchanged(request);
+    });
+  });
+
+  test('关闭改参重排时旧批量仍可逐组提交，候选入口不能运行或消费旧批次令牌',async t=>{
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),'kn-draft-off-'));
+    t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:3}));
+    const dir=path.join(root,'library');
+    await seedDraft(dir);
+    await restart(dir,async (draft,calls,request)=>{
+      const config=await request('configGet');
+      await request('configSave',{settings:{...config.settings,rescheduleOnChange:false},shortcuts:config.shortcuts});
+      const disabled=await draft('status');
+      assert.equal(disabled.enabled,false);
+      const before=inspect(dir);
+      await assert.rejects(draft('start',disabled.token));
+      assert.deepEqual(inspect(dir),before);
+      const live=await request('optimizeBatch',{action:'status'});
+      assert.equal(live.enabled,true);
+      const running=await request('optimizeBatch',{action:'start',token:live.token});
+      await assert.rejects(draft('step',running.token));
+      assert.equal(calls(),0);
+      const applied=await request('optimizeBatch',{action:'step',token:running.token});
+      assert.equal(calls(),1);
+      assert.equal(applied.results[0].status,'applied');
+      assert.equal(applied.saved,'configSave');
+      assert.ok((await request('configGet')).settings.fsrsWeights.length>0);
+      const after=inspect(dir);
+      assert.equal(after.draft,before.draft);
+      assert.notEqual(after.active.progress,before.active.progress);
+      assert.deepEqual(after.active.schedule,before.active.schedule);
+    });
+  });
+}

@@ -15,7 +15,7 @@ import {
   validPrerequisiteMode,
   validStudyId,
 } from '../../data/contracts';
-import type { CardRelations } from '../../data/relations';
+import { listRequiredPrerequisitesForIds, type CardRelations } from '../../data/relations';
 import { asStr, type WorkerActionHandler, type WorkerRuntimeContext } from '../context';
 
 function addPrerequisiteParent(ctx: WorkerRuntimeContext, parentId: string, childId: string): boolean {
@@ -148,7 +148,7 @@ export const RELATION_HANDLERS: { [key: string]: WorkerActionHandler } = {
   removeCurrentCardRelations: (ctx, payload) => {
     const ids = readRelationSelection(payload);
     const result = ctx.repository.transaction(() => {
-      const prerequisites = ctx.ops.data.listRequiredPrerequisitesForIds(ids);
+      const prerequisites = listRequiredPrerequisitesForIds(ctx.repository, ids);
       for (const edge of prerequisites) ctx.study.setPrerequisite({ ...edge, mode: 'ignore', expected: 'require' });
       const removed = ids.flatMap(id => ctx.relations.removeCurrent(id).removed);
       return { removed, promoted: [], prerequisites };
