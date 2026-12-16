@@ -1,3 +1,4 @@
+/** 回放所有有效评价，只保留当前显示范围内的曲线。 */
 import type { CardCurvePoint } from '../../core/model';
 import { learnedDates, missingFastTrack, validLearnedMemory, memoryTime } from '../../core/memory-gap';
 import { studyDayInterval, studyHistoryCutoff } from '../../core/study-day';

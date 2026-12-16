@@ -149,7 +149,7 @@ export function normalizeIncomingSetting(key: string, value: unknown): unknown {
 }
 export function validateSettingsSnapshot(input: unknown): SettingsSnapshot {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('Invalid setting snapshot');
-  const item = input as Record<string, unknown>;
+  const item: Partial<Record<keyof SettingsSnapshot, unknown>> = input;
   if (
     typeof item.key !== 'string' ||
     !settingsKeySet.has(item.key) ||
@@ -178,7 +178,7 @@ export function validateSettingsSnapshot(input: unknown): SettingsSnapshot {
     updatedAt: Number(item.updatedAt),
     deviceId: item.deviceId,
     valueHash: item.valueHash,
-    ancestors: mergeAncestors(item.ancestors as string[] | undefined),
+    ancestors: mergeAncestors(item.ancestors),
   };
 }
 export function shouldTakeRemote(

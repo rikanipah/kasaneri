@@ -461,5 +461,5 @@ export function queryAgainCandidates(repository: Repository, prereqIds: string[]
       AND r.last_review_at IS NOT NULL
     ORDER BY n.position,n.id
   `)
-    .all(JSON.stringify(prereqIds)) as unknown as AgainChildCandidate[];
+    .all(JSON.stringify(prereqIds)) as Array<{ id: string; title: string; revision: number; dueAt: number }>;
 }

@@ -43,10 +43,14 @@ export type ReadingAncestorRow = {
   position?: number;
 };
 
-export type HoldEvidence = {
-  status: 'review' | 'todo' | 'completed' | 'disabled' | 'stop' | 'conflict' | 'missing' | 'invalid';
-  event?: string;
-};
+/** 旧完成记录可仅由阅读日志证明，缺失及冲突也可能在找到排程事件前判定。 */
+export type HoldEvidence =
+  | { status: 'review' | 'todo' | 'disabled' | 'stop' | 'invalid'; event: string }
+  | { status: 'completed' | 'conflict' | 'missing'; event?: string };
+
+/** 命中与留存标签由 SQLite 返回，子项存在性由过滤树组装时确定。 */
+export type CatalogTreeRow = Omit<CatalogTreeNode, 'hold' | 'hasChildren'> & { hold: 0 | 1; matched: 0 | 1 };
+
 export interface Repository {
   readonly ascendingTodoPriority: boolean;
   readonly dataDir: string;
@@ -178,7 +182,7 @@ export interface Repository {
       kindFilter: string,
       args: unknown[],
       limit?: number,
-    ): Array<CatalogTreeNode & { matched: number }>;
+    ): CatalogTreeRow[];
   };
   readonly directory: {
     listDeckOverrides(): Array<{ folderId: string; rawOverrides: string }>;

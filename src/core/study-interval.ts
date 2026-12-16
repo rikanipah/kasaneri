@@ -88,19 +88,30 @@ export function resolveThreeLayerInterval(input: ResolveThreeLayerIntervalInput)
 }
 
 /** 入队/出卡门槛只看实际到期日。 */
-export function isVisibleByActualDue(now: number, interval: ThreeLayerInterval): boolean {
+export function isVisibleByActualDue(
+  now: number,
+  interval: { readonly actual: Pick<ActualIntervalLayer, 'actualDueAt'> },
+): boolean {
   return now >= interval.actual.actualDueAt;
 }
 
 /** 逾期学习日数只看算法到期日；实际到期日被延后时，超出算法到期日的天数同样计入逾期。 */
-export function algorithmOverdueDays(now: number, interval: ThreeLayerInterval, dayStartHour: number): number {
+export function algorithmOverdueDays(
+  now: number,
+  interval: { readonly algorithm: Pick<AlgorithmIntervalLayer, 'algorithmDueAt'> },
+  dayStartHour: number,
+): number {
   const algorithmDueAt = interval.algorithm.algorithmDueAt;
   if (!Number.isFinite(algorithmDueAt) || !Number.isFinite(now)) return 0;
   return Math.max(0, studyDayInterval(algorithmDueAt, now, dayStartHour));
 }
 
 /** 相对逾期率 = 已逾期学习日数 ÷ 算法间隔整数学习日数；未超过算法到期日为 0。 */
-export function relativeOverdueRate(now: number, interval: ThreeLayerInterval, dayStartHour: number): number {
+export function relativeOverdueRate(
+  now: number,
+  interval: { readonly algorithm: Pick<AlgorithmIntervalLayer, 'algorithmDueAt' | 'algorithmDays'> },
+  dayStartHour: number,
+): number {
   const denominator = interval.algorithm.algorithmDays;
   if (!(denominator > 0)) return 0;
   return algorithmOverdueDays(now, interval, dayStartHour) / denominator;

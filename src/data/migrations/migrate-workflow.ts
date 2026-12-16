@@ -1,6 +1,14 @@
 /** 迁移阅读推送、搁置和工作流程相关字段。 */
 import type { Repository } from '../database';
 import { inHistory } from './schema-location';
+
+type LegacyId = string | number;
+type LegacyDeckConfig = { id: LegacyId; lapse?: { leechFails?: number; leechAction?: number } };
+type LegacyAnkiSource = {
+  objects?: { deckConfigs: LegacyDeckConfig[]; decks?: { id: LegacyId; conf?: LegacyId }[] };
+};
+type LegacyOverrides = { enableShortTerm?: unknown; leechThreshold?: number; leechAction?: 'tag' | 'suspend' };
+
 export function migrateWorkflow(repository: Repository) {
   const db = repository.db,
     now = Date.now(),
@@ -21,21 +29,21 @@ export function migrateWorkflow(repository: Repository) {
  FROM nodes n JOIN review_cards r ON r.node_id=n.id WHERE n.kind='cloze' AND n.deleted_at IS NULL;
  PRAGMA user_version=6;`);
 
-  const settings = repository.getSetting('studySettings') as any;
-  if (settings && 'enableShortTerm' in settings) {
+  const settings = repository.getSetting('studySettings');
+  if (settings && typeof settings === 'object' && 'enableShortTerm' in settings) {
     const next = { ...settings };
     delete next.enableShortTerm;
     repository.setSetting('studySettings', next);
   }
-  const imported = new Map<string, any>();
+  const imported = new Map<string, LegacyDeckConfig | undefined>();
   for (const source of repository.query('SELECT details FROM anki_sources').all()) {
-    const objects = JSON.parse(String(source.details)).objects;
+    const { objects }: LegacyAnkiSource = JSON.parse(String(source.details));
     if (!objects) continue;
-    const configs = new Map(objects.deckConfigs.map((config: any) => [String(config.id), config]));
+    const configs = new Map(objects.deckConfigs.map(config => [String(config.id), config]));
     for (const deck of objects.decks || []) imported.set('810' + deck.id, configs.get(String(deck.conf)));
   }
   for (const row of repository.query('SELECT folder_id,overrides FROM deck_settings').all()) {
-    const config = JSON.parse(String(row.overrides)),
+    const config: LegacyOverrides = JSON.parse(String(row.overrides)),
       anki = imported.get(String(row.folder_id));
     delete config.enableShortTerm;
     if (anki) {

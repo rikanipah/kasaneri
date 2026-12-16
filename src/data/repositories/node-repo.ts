@@ -18,6 +18,7 @@ import {
   getNodeOp,
   hasUnindexedFtsOp,
   importDataOp,
+  diaryChildId,
   infoOp,
   listFoldersOp,
   material,
@@ -385,6 +386,10 @@ export class NodeRepository {
     return this.getNode(id)!;
   }
 
+  diaryChild(parentId: string | null, title: string): Material | null {
+    const id = diaryChildId(this.sql, parentId, title);
+    return id ? this.getNode(id) : null;
+  }
   uniqueCardTitle(base: string, excludeId?: string): string {
     const exists = excludeId
       ? this.sql.query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND id<>? AND title=? LIMIT 1")

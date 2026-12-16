@@ -1,4 +1,5 @@
 /** 单对端同步协议：握手、内容版本拉取、事件索引差分、排程决策与设置同步。 */
+import type { SyncOpRequest } from '../../core/action-contracts';
 import { parseBuildIdentity } from '../../core/build-identity';
 import { t } from '../../core/i18n';
 import type { ShareRoute } from '../../core/model';
@@ -87,9 +88,10 @@ async function streamSync(
 ): Promise<{ pulled: number; pushed: number }> {
   let pulled = 0,
     pushed = 0;
-  const page = { limit: 2000, ...(options.studyChanges ? { studyChanges: 1 } : {}) };
+  const stream: { call: SyncOpRequest } = ctx.state;
+  const page = { limit: 2000, ...(options.studyChanges ? { studyChanges: 1 as const } : {}) };
 
-  let cursor = await ctx.state.call<number>('syncOpCursor', {
+  let cursor = await stream.call('syncOpCursor', {
     deviceId: options.peerDevice,
     indexId: options.peerIndex,
   });
@@ -113,14 +115,14 @@ async function streamSync(
     if (!Number.isSafeInteger(next) || next < cursor) throw Error(t('同步游标异常。'));
     if (next === cursor) break;
     cursor = next;
-    await ctx.state.call('syncOpCursor', { deviceId: options.peerDevice, indexId: options.peerIndex, seq: cursor });
+    await stream.call('syncOpCursor', { deviceId: options.peerDevice, indexId: options.peerIndex, seq: cursor });
     if (reply?.more !== true) break;
   }
 
   let send = options.peerCursor;
   if (!Number.isSafeInteger(send) || send < 0 || send > options.ownMaxSeq) send = 0;
   for (;;) {
-    const window = await ctx.state.call<{ ops: unknown[]; nextSeq: number; more: boolean }>('syncOpsStream', {
+    const window = await stream.call('syncOpsStream', {
       ...page,
       sinceSeq: send,
       indexId: options.ownIndex,
@@ -177,7 +179,8 @@ export async function runSyncWithPeer(
   };
 
   if (expectedId) await verifyDevice(base, expectedId, ctx.identity.passphrase, signal, share);
-  const knownOpIndex = await ctx.state.call<string | null>('syncOpIndex', { readOnly: true });
+  const stream: { call: SyncOpRequest } = ctx.state;
+  const knownOpIndex = await stream.call('syncOpIndex', { readOnly: true });
   const ping = await post('/sync/ping', {
     deviceId: ctx.identity.deviceId,
     name: ctx.identity.deviceName,
@@ -231,7 +234,7 @@ export async function runSyncWithPeer(
     }
   }
 
-  const opIndex = knownOpIndex ?? (await ctx.state.call<string>('syncOpIndex'));
+  const opIndex = knownOpIndex ?? (await stream.call('syncOpIndex'));
   if (ctx.contentSync && ctx.identity.passphrase && ping.contentVersions === 1 && ping.contentAnchorRanges !== 1) {
     if (ctx.state.reportedPeerVersions.get(base) !== peerVersion + '!anchorRanges') {
       ctx.state.reportedPeerVersions.set(base, peerVersion + '!anchorRanges');
@@ -377,7 +380,7 @@ export async function runSyncWithPeer(
       peerSeq: Number(ping.opSeq ?? 0),
       peerCursor: Number(ping.opCursor ?? 0),
       ownIndex: opIndex,
-      ownMaxSeq: await ctx.state.call<number>('syncOpsStreamMax'),
+      ownMaxSeq: await stream.call('syncOpsStreamMax'),
       studyChanges: Boolean(studyChanges),
     });
     pulled += outcome.pulled;

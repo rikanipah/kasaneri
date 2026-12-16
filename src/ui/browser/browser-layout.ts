@@ -37,7 +37,7 @@ export interface BrowserFooterHost {
   readonly hasExportCards: boolean;
   element(id: string): HTMLElement;
   selectedCards(): BrowserCard[];
-  enabled(node: BrowserCard): boolean;
+  enabled(node: BrowserCard): BrowserCard['reviewEnabled'];
   refresh(): void;
   reload(): Promise<void>;
   setRetention(ids: string[], hold: boolean): Promise<void>;
@@ -141,7 +141,7 @@ export interface BrowserLayoutHost {
   readonly hasExportCards: boolean;
   element(id: string): HTMLElement;
   selectedCards(): BrowserCard[];
-  enabled(node: BrowserCard): boolean;
+  enabled(node: BrowserCard): BrowserCard['reviewEnabled'];
   finishSelection(confirm: boolean): Promise<void>;
   runAction(task: () => Promise<void>): void;
 }

@@ -19,6 +19,14 @@ export const SETTINGS_HANDLERS: { [key: string]: WorkerActionHandler } = {
   settingSet: (ctx, payload, body) => {
     const input = readSettingWrite(payload);
     if (/^(syncPointHistoryV1|kindPointMove):/.test(input.key)) invalidStudyRequest();
+    if (input.key === 'diaryFolder') {
+      const { value } = input;
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !('folderId' in value)) invalidStudyRequest();
+      const { folderId } = value;
+      if (typeof folderId !== 'string' || (folderId && ctx.repository.getNode(folderId)?.kind !== 'folder'))
+        invalidStudyRequest();
+      return ctx.repository.setSetting(input.key, { folderId });
+    }
     if (input.key.startsWith('cardReadingPoints:')) {
       const id = input.key.slice('cardReadingPoints:'.length);
       return withReadingPointSave(ctx.repository, id, () => undefined, {

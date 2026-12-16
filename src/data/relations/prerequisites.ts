@@ -84,7 +84,7 @@ export function searchRelationCandidates(
         WHERE id<>? AND kind<>'folder' AND (NOT ? OR kind='cloze')${filter}${scopeClause} AND lower(path) LIKE ? ESCAPE '\\'
         ORDER BY position DESC,id DESC LIMIT 40`,
       )
-      .all(id, onlyTests ? 1 : 0, ...args, ...scopeArgs, pathPattern) as unknown as CardRelationCandidate[];
+      .all(id, onlyTests ? 1 : 0, ...args, ...scopeArgs, pathPattern) as CardRelationCandidate[];
   }
 
   const { clauses, args } = prefixClauses(parsed, 'nodes');
@@ -106,13 +106,7 @@ export function searchRelationCandidates(
       WHERE paths.parent_id IS NULL
       ORDER BY candidates.position DESC,candidates.id DESC`,
     )
-    .all(
-      id,
-      onlyTests ? 1 : 0,
-      ...args,
-      ...scopeArgs,
-      ...(keyword ? [keyword] : []),
-    ) as unknown as CardRelationCandidate[];
+    .all(id, onlyTests ? 1 : 0, ...args, ...scopeArgs, ...(keyword ? [keyword] : [])) as CardRelationCandidate[];
 }
 
 export function listRequiredPrerequisitesForIds(

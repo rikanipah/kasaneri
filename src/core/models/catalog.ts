@@ -61,19 +61,14 @@ export interface CatalogRow {
   createdAt: string;
   updatedAt: string;
   hold?: boolean;
-  reviewEnabled: boolean;
-  pushEnabled: boolean;
-  reviewReady: boolean;
+  // 列表直接透传 SQLite 的开关列。
+  reviewEnabled: 0 | 1;
+  pushEnabled: 0 | 1;
+  reviewReady: 0 | 1;
 }
 
-export interface CatalogTreeNode extends TreeNode {
-  state: CatalogState;
-  deletedAt: string | null;
-  hold?: boolean;
-  reviewEnabled: boolean;
-  pushEnabled: boolean;
-  reviewReady: boolean;
-}
+export type CatalogTreeNode = TreeNode &
+  Pick<CatalogRow, 'state' | 'deletedAt' | 'hold' | 'reviewEnabled' | 'pushEnabled' | 'reviewReady'>;
 
 export interface CatalogTreeBranch {
   parentId: string | null;

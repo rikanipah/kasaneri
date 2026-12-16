@@ -329,7 +329,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   };
   fullSyncOk.onclick = () => {
     fullSyncConfirm.hidden = true;
-    runFullSync();
+    void runFullSync();
   };
 
   // 5. 连接配置

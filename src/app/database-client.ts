@@ -1,7 +1,13 @@
 /** 管理数据库 worker 的请求配对、就绪、失败和关闭。 */
 import { t } from '../core/i18n';
 import type { Worker } from 'node:worker_threads';
-import { workerErrorCounts, type CoreActionContracts, type WorkerReplyMessage, type WorkerRequestMessage } from '../core/action-contracts';
+import {
+  workerErrorCounts,
+  type CoreActionContracts,
+  type SyncOpAction,
+  type WorkerReplyMessage,
+  type WorkerRequestMessage,
+} from '../core/action-contracts';
 
 type Reply = WorkerReplyMessage;
 type PendingRequest = {
@@ -43,13 +49,14 @@ export class DatabaseClient {
     return !this.closing && !this.failure;
   }
 
+  request(action: 'syncOpIndex', payload?: { readOnly?: false }): Promise<string>;
   request<K extends keyof CoreActionContracts>(
     action: K,
     ...args: undefined extends CoreActionContracts[K]['input']
       ? [payload?: CoreActionContracts[K]['input']]
       : [payload: CoreActionContracts[K]['input']]
   ): Promise<CoreActionContracts[K]['output']>;
-  request<T = unknown>(action: string, payload?: unknown): Promise<T>;
+  request<K extends string, T>(action: Exclude<K, SyncOpAction>, payload?: unknown): Promise<T>;
   async request<T = unknown>(action: string, payload?: unknown): Promise<T> {
     await this.ready;
     if (this.closing) throw Error(t('资料库正在关闭。'));

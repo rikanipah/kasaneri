@@ -2,7 +2,7 @@
 import { countColumn, type Range as DecorationRange } from '@codemirror/state';
 import { Decoration, type DecorationSet } from '@codemirror/view';
 import { attachmentCharacter, type AttachmentObject } from '../../../core/attachment-document';
-import { inlineStyles } from '../text-styles';
+import { inlineStyleMatcher } from '../text-styles';
 import { CodeBlockCopy, RichWidget, TaskCheckbox, lastIndentGuideColumn } from '../widgets';
 import { formulaMatches } from '../markdown-ext';
 import { headingFoldControl } from '../headings';
@@ -46,7 +46,7 @@ export function buildViewportDecorations(
     const renderedMath: Array<[number, number]> = [];
     const listMarkerLines = new Set<number>();
     const quoteDepths = new Map<number, number>();
-    const styles: { from: number; to: number; close: string; className: string }[] = [];
+    const matchStyle = inlineStyleMatcher(state);
 
     blockDecos.between(winFrom, winTo, (f, t, value) => {
       if (value.spec.widget || value === hiddenCalloutBody) {
@@ -162,17 +162,12 @@ export function buildViewportDecorations(
           }
           if (sourceMode) return;
           if (node.name === 'HTMLTag' && !replaced.overlaps(node.from, node.to)) {
-            const tag = state.sliceDoc(node.from, node.to);
-            const style = inlineStyles.find(s => s.open === tag);
-            if (style) styles.push({ ...style, from: node.from, to: node.to });
-            else if (styles.at(-1)?.close === tag) {
-              const open = styles.pop()!;
-              if (open.to < node.from && state.doc.lineAt(open.from).number === state.doc.lineAt(node.to).number) {
-                result.push(Decoration.mark({ class: open.className }).range(open.to, node.from));
-                for (const marker of [open, node]) {
-                  if (!inside(marker.from, marker.to) && !touches(marker.from, marker.to))
-                    result.push(hiddenMarkdownMarker.range(marker.from, marker.to));
-                }
+            const open = matchStyle(node);
+            if (open) {
+              result.push(Decoration.mark({ class: open.className }).range(open.to, node.from));
+              for (const marker of [open, node]) {
+                if (!inside(marker.from, marker.to) && !touches(marker.from, marker.to))
+                  result.push(hiddenMarkdownMarker.range(marker.from, marker.to));
               }
             }
           }

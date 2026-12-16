@@ -140,13 +140,16 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
   async function call<T = unknown>(action: string, payload?: unknown): Promise<T> {
     const client = activeDatabase();
     if (action === 'syncPointsReceive' || action === 'syncPointsExport') {
-      const result = await client.request<T>(action, { ...(payload as object), protectedIds: [...protectedCards()] });
+      const result = await client.request<typeof action, T>(action, {
+        ...(payload as object),
+        protectedIds: [...protectedCards()],
+      });
       if (action === 'syncPointsReceive' && client.available && (result as { applied: number }).applied)
         windows.broadcastMain('reading:synced-content', true);
       return result;
     }
     if (action !== 'syncContentApply') {
-      const result = await client.request<T>(action, payload);
+      const result = await client.request<typeof action, T>(action, payload);
       if (!client.available) return result;
       if (
         [
@@ -184,9 +187,10 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
       return result;
     }
     const id = ++contentRequestId;
-    const result = await client.request<{ applied: number; conflicts: number; editingIds?: string[] }>(action, {
-      protectedIds: [...protectedCards()],
-    });
+    const result = await client.request<typeof action, { applied: number; conflicts: number; editingIds?: string[] }>(
+      action,
+      { protectedIds: [...protectedCards()] },
+    );
     if (!client.available) return result as T;
     if (id > lastContentReport) {
       if (waitingClient !== client) {

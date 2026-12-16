@@ -1,7 +1,7 @@
 /** 学习生命周期存储：承接卡片登记、启停、搁置、留存、重排与类型转换 SQL。 */
 import { retireCardHistory } from '../../sync/store';
 import { t } from '../../core/i18n';
-import type { Repository } from '../../core/model';
+import type { HoldEvidence, Repository } from '../../core/model';
 
 export type RelatedReviewCardToBuryRow = {
   id: string;
@@ -104,37 +104,49 @@ export function clearCardBuriedUntil(repository: Repository, id: string): void {
   repository.query('UPDATE reading_state SET buried_until=0 WHERE node_id=?').run(id);
 }
 
-export type PreHoldRestoreState = { reviewEnabled: boolean; pushEnabled: boolean };
+export type PreHoldRestoreState =
+  | { readonly reviewEnabled: true; readonly pushEnabled: false }
+  | { readonly reviewEnabled: false; readonly pushEnabled: boolean };
+
+const restoreQueues = {
+  review: { reviewEnabled: true, pushEnabled: false },
+  todo: { reviewEnabled: false, pushEnabled: true },
+  stop: { reviewEnabled: false, pushEnabled: true },
+  completed: { reviewEnabled: false, pushEnabled: false },
+  disabled: { reviewEnabled: false, pushEnabled: false },
+  missing: null,
+  invalid: null,
+  conflict: null,
+} satisfies Record<HoldEvidence['status'], PreHoldRestoreState | null>;
 
 /** 本库最近一次有效留存切换。写入顺序不受本机回拨影响，不代表跨端因果。 */
 export function currentHoldEntry(repository: Repository, id: string) {
   const source = repository.reading.holdEvidence(id, true);
-  return source.event && ['review', 'todo', 'completed', 'disabled', 'stop'].includes(source.status)
+  return source.event && Object.hasOwn(restoreQueues, source.status) && restoreQueues[source.status]
     ? { event_id: source.event }
     : undefined;
 }
 
 export function queryPreHoldRestoreState(repository: Repository, id: string): PreHoldRestoreState {
   const { status } = repository.reading.holdEvidence(id, true);
-  if (status === 'missing' || status === 'invalid' || status === 'conflict')
-    throw Error(t('留存前的状态缺失或冲突，已保留原状。'));
-  return { reviewEnabled: status === 'review', pushEnabled: status === 'todo' || status === 'stop' };
+  const restore = Object.hasOwn(restoreQueues, status) && restoreQueues[status];
+  if (!restore) throw Error(t('留存前的状态缺失或冲突，已保留原状。'));
+  return { ...restore };
 }
 
 export function setCardHoldRows(
   repository: Repository,
   id: string,
-  hold: boolean,
-  restore?: PreHoldRestoreState,
+  change: 'hold' | PreHoldRestoreState,
 ): void {
-  if (hold) {
+  if (change === 'hold') {
     repository.query("INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,'hold')").run(id);
     repository.query('UPDATE review_cards SET enabled=0,revision=revision+1 WHERE node_id=? AND enabled<>0').run(id);
     repository.query('UPDATE reading_state SET enabled=0,revision=revision+1 WHERE node_id=? AND enabled<>0').run(id);
   } else {
     repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='hold'").run(id);
-    const reviewEnabled = restore?.reviewEnabled ? 1 : 0;
-    const pushEnabled = restore?.reviewEnabled ? 0 : restore?.pushEnabled ? 1 : 0;
+    const reviewEnabled = change.reviewEnabled ? 1 : 0;
+    const pushEnabled = change.reviewEnabled ? 0 : change.pushEnabled ? 1 : 0;
     repository
       .query('UPDATE review_cards SET enabled=?,revision=revision+1 WHERE node_id=? AND enabled<>?')
       .run(reviewEnabled, id, reviewEnabled);

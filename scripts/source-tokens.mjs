@@ -8,7 +8,8 @@ export function sourceTokens(text, templates = false) {
     if (tokens.length > text.length + 1) throw Error('扫描器未前进，位置 ' + scanner.getTokenStart());
     if (
       scanner.getTokenText() === '/' &&
-      ['(', '=', '[', ',', ':', 'return', '=>', '!', '&&', '||', '?'].includes(tokens.at(-1)?.text)
+      (['(', '=', '[', ',', ':', 'return', '=>', '!', '&&', '||', '?'].includes(tokens.at(-1)?.text) ||
+        [SyntaxKind.TemplateHead, SyntaxKind.TemplateMiddle].includes(tokens.at(-1)?.kind))
     )
       scanner.reScanSlashToken();
     if (templates) {

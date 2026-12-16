@@ -1,6 +1,6 @@
 /** 浏览目录仓储：承接卡片分页、游标定位、计数及树形过滤查询。 */
 import type { StatementSync } from 'node:sqlite';
-import type { CatalogTreeNode } from '../../core/model';
+import type { CatalogTreeRow } from '../../core/model';
 
 export class CatalogRepository {
   blockedJson?: () => string;
@@ -97,7 +97,7 @@ export class CatalogRepository {
     kindFilter: string,
     args: unknown[],
     limit?: number,
-  ): Array<CatalogTreeNode & { matched: number }> {
+  ): CatalogTreeRow[] {
     const cap = typeof limit === 'number' && limit > 0 ? Math.floor(limit) : 20000;
     return this.query(`WITH RECURSIVE hits(id) AS (
       SELECT n.id ${fromSql} ${where}${kindFilter} ORDER BY n.position,n.id LIMIT ?
@@ -116,6 +116,6 @@ export class CatalogRepository {
       cap,
       state.now,
       state.blocked,
-    ) as unknown as Array<CatalogTreeNode & { matched: number }>;
+    ) as CatalogTreeRow[];
   }
 }

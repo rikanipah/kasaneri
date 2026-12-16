@@ -1,3 +1,4 @@
+import type { SyncOpRequest } from '../../core/action-contracts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { syncTraffic } from './traffic';
 import { gzipSync } from 'node:zlib';
@@ -68,11 +69,7 @@ function syncJson(req: IncomingMessage, res: ServerResponse, payload: unknown) {
 }
 
 /** 能力探测失败时按旧索引协议应答，保证与未升级的对端和测试替身都能互通。 */
-async function opStreamCapability(
-  call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
-  peerDeviceId: string,
-  peerOpIndex: string,
-) {
+async function opStreamCapability(call: SyncOpRequest, peerDeviceId: string, peerOpIndex: string) {
   try {
     const indexId = await call('syncOpIndex', { readOnly: true });
     if (typeof indexId !== 'string' || !indexId) return null;
@@ -250,6 +247,7 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         if (!permitted()) throw Error(t('共享状态已改变，请刷新。'));
         return result;
       };
+      const opsCall: SyncOpRequest = call;
       await waitForDatabase();
       if (!permitted()) {
         res.writeHead(403).end();
@@ -445,7 +443,7 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         syncJson(
           req,
           res,
-          await call('syncOpsStream', {
+          await opsCall('syncOpsStream', {
             sinceSeq,
             indexId,
             limit: limit ?? 2000,
@@ -473,7 +471,7 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         const senderIndex = typeof payload.opIndex === 'string' ? payload.opIndex.trim() : '';
         const senderSeq = Number(payload.opSeq);
         if (sender && senderIndex && Number.isSafeInteger(senderSeq) && senderSeq > 0)
-          await call('syncOpCursor', {
+          await opsCall('syncOpCursor', {
             deviceId: sender,
             indexId: senderIndex,
             seq: senderSeq,

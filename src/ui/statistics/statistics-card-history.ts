@@ -1,3 +1,4 @@
+/** 卡片历史按类别分页，切换筛选或关闭卡片时作废此前发出的在途请求。 */
 import { t } from '../../core/i18n';
 import type { CardInfoPayload } from '../../core/model';
 import type { CardInfoHost } from './statistics-card';

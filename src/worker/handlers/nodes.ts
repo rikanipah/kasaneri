@@ -62,6 +62,36 @@ export const NODE_HANDLERS: { [key: string]: WorkerActionHandler } = {
     };
   },
   path: (ctx, _payload, body) => ctx.repository.path(asStr(body.id)),
+  openDiary: async (ctx, payload) => {
+    if (payload !== undefined) invalidStudyRequest();
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const title = [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join('-');
+    const repo = ctx.repository;
+    const result = repo.transaction(() => {
+      const saved = repo.getSetting('diaryFolder');
+      const id = saved && typeof saved === 'object' && 'folderId' in saved ? saved.folderId : null;
+      const chosen = typeof id === 'string' && id ? repo.getNode(id) : null;
+      let folder = chosen?.kind === 'folder' ? chosen : repo.nodes.diaryChild(null, '日记');
+      const folderCreated = !folder;
+      if (!folder) {
+        folder = repo.create({ kind: 'folder', parentId: null, title: '日记' }).node;
+        ctx.study.register(folder.id);
+      }
+      const existing = repo.nodes.diaryChild(folder.id, title);
+      if (existing) return { node: existing, created: false, folderCreated };
+      const { node } = repo.create({ kind: 'topic', parentId: folder.id, title });
+      ctx.study.register(node.id);
+      repo.setSetting('studySeededV3', true);
+      return { node, created: true, folderCreated };
+    });
+    if (result.created) {
+      ctx.directory.invalidate();
+      if (result.folderCreated) await ctx.study.hierarchyChanged();
+      ctx.ops.scheduleFtsFlush();
+    }
+    return result;
+  },
   create: async (ctx, payload) => createNode(ctx, payload, false),
   createMemoryChild: async (ctx, payload) => createNode(ctx, payload, true),
   rename: async (ctx, payload) => {

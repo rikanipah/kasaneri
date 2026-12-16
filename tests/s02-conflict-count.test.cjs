@@ -329,3 +329,32 @@ test('verifyScheduleSource 读取原件遇到 EIO 时拒绝操作', t => {
   assert.throws(() => isolated.exports.verifyScheduleSource(files.conflictsDir, row));
   assert.equal(fs.readFileSync(path, 'utf8'), JSON.stringify(row.detail));
 });
+
+test('冲突目录被普通文件占用时允许从库恢复，目录正常或不可读时保持拦截', t => {
+  const { files } = fixture(t);
+  const row = record(1);
+  const dir = files.conflictsDir;
+  const path = join(dir, row.file);
+  const verify = codeName => {
+    const io = {
+      ...fs,
+      readFileSync(file, ...args) {
+        if (file === path) throw Object.assign(Error('Read failed'), { code: codeName });
+        return fs.readFileSync(file, ...args);
+      },
+    };
+    const isolated = { exports: {} };
+    new Function('module', 'exports', 'require', code)(isolated, isolated.exports, id => id === 'node:fs' ? io : require(id));
+    isolated.exports.verifyScheduleSource(dir, row);
+  };
+  fs.writeFileSync(dir, 'occupied');
+  assert.doesNotThrow(() => verify('ENOTDIR'));
+  assert.throws(() => verify('EACCES'));
+  assert.throws(() => verify('EIO'));
+  assert.equal(fs.readFileSync(dir, 'utf8'), 'occupied');
+  fs.unlinkSync(dir);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path, JSON.stringify(row.detail));
+  assert.throws(() => verify('ENOTDIR'));
+  assert.equal(fs.readFileSync(path, 'utf8'), JSON.stringify(row.detail));
+});

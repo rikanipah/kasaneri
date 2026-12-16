@@ -5,7 +5,7 @@ import { syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
 import type { EditorView } from '@codemirror/view';
 import { positionMenu } from '../primitives';
 import { toggleWrap } from './toggle-wrap';
-import { inlineStyles } from './text-styles';
+import { inlineStyleMatcher, inlineStyles } from './text-styles';
 import { intersectsProtectedInline, toggleCellInline } from './widgets/table-cell-edit';
 
 const pairs = [{ open: '**', close: '**' }, { open: '*', close: '*' }, { open: '~~', close: '~~' }, ...inlineStyles];
@@ -13,7 +13,7 @@ function styleRemovals(view: EditorView) {
   const { state } = view;
   const { from, to } = state.selection.main;
   const edits: { from: number; to: number }[] = [];
-  const stack: { end: string; from: number; to: number }[] = [];
+  const matchStyle = inlineStyleMatcher(state);
   const line = state.doc.lineAt(from);
   const removePair = (open: { from: number; to: number }, close: { from: number; to: number }) => {
     if (from > open.to || to < close.from) return;
@@ -23,7 +23,6 @@ function styleRemovals(view: EditorView) {
     from: line.from,
     to: state.doc.lineAt(to).to,
     enter: node => {
-      if (node.node.parent?.name === 'Document') stack.length = 0;
       if (node.name === 'Link' && line.number !== state.doc.lineAt(to).number) return false;
       if (
         [
@@ -46,10 +45,8 @@ function styleRemovals(view: EditorView) {
           removePair(first, last);
       }
       if (node.name !== 'HTMLTag') return;
-      const tag = state.sliceDoc(node.from, node.to);
-      const style = inlineStyles.find(s => s.open === tag);
-      if (style) stack.push({ end: style.close, from: node.from, to: node.to });
-      else if (stack.at(-1)?.end === tag) removePair(stack.pop()!, node);
+      const open = matchStyle(node);
+      if (open) removePair(open, node);
     },
   });
   return edits.sort((a, b) => a.from - b.from);

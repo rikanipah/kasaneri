@@ -67,8 +67,26 @@ export const trainingHistory = `l.undone_at IS NULL AND ${activeReviewHistory}
       OR json_extract(l.before_state,'$.state') IN (0,1,2,3,'New','Learning','Review','Relearning'))
     ELSE 0 END`;
 
+// 只授予当前统计所需的查询形状与读取方式，训练样本仅允许流式读取。
+type ReportReader<Sql extends string, Method extends 'all' | 'iterate' = 'all'> = {
+  readonly query: (sql: Sql) => Pick<ReturnType<Repository['query']>, Method>;
+};
+
+export type OptimizationDeckReader = ReportReader<
+  | 'PRAGMA table_info(review_decks)'
+  | `SELECT d.id AS folderId,d.title,count(*) AS count${string}ORDER BY count DESC,d.id`
+  | `WITH RECURSIVE
+    subtree(ancestor_id,deck_id) AS (${string}SELECT d.id AS folderId,d.title,counts.count${string}ORDER BY tree.path`
+>;
+export type OptimizationCountReader = ReportReader<`SELECT count(*) AS count ${string}`>;
+export type TrainingReader = ReportReader<
+  `SELECT l.node_id,l.reviewed_at,l.rating,l.before_state,l.details${string}ORDER BY l.reviewed_at DESC,l.event_id DESC LIMIT ?`,
+  'iterate'
+>;
+export type RetentionReader = ReportReader<`SELECT l.reviewed_at AS at,l.rating AS rating,${string}`>;
+
 export function queryOptimizationDecks(
-  repository: Repository,
+  repository: OptimizationDeckReader,
   reviewHistoryFrom: string,
   trainingHistory: string,
   minReviews: number,
@@ -119,7 +137,7 @@ export function queryOptimizationDecks(
 }
 
 export function queryOptimizationGlobalCount(
-  repository: Repository,
+  repository: OptimizationCountReader,
   reviewHistoryFrom: string,
   trainingHistory: string,
   cutoff = 0,
@@ -133,7 +151,7 @@ export function queryOptimizationGlobalCount(
 }
 
 export function queryOptimizationRows(
-  repository: Repository,
+  repository: TrainingReader,
   reviewHistoryFrom: string,
   conditions: string[],
   args: Array<string | number>,
@@ -147,7 +165,7 @@ export function queryOptimizationRows(
 }
 
 export function queryRetentionReportRows(
-  repository: Repository,
+  repository: RetentionReader,
   reviewHistoryFrom: string,
   conditions: string[],
   args: Array<string | number>,

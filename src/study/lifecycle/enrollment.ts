@@ -388,10 +388,10 @@ export function setCardHold(ctx: LifecycleEnv, id: string, hold: boolean, groupI
         clearTodoExtras(db, id);
         db.setSetting('todoOrigin:' + id, todoOrigin(settings));
       }
-      setCardHoldRows(db, id, false);
+      setCardHoldRows(db, id, { reviewEnabled: false, pushEnabled: false });
       resetReadingStateForPause(db, id, newReadingDueAt(ctx.now(), settings));
     } else {
-      setCardHoldRows(ctx.store.repository, id, hold, restore);
+      setCardHoldRows(db, id, restore ?? 'hold');
     }
     const after = readSchedule(ctx.store.repository, id)!;
     if (undoId) recordScheduleUndo(ctx.store.repository, id, ctx.now(), before, after, undoId);

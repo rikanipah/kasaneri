@@ -139,6 +139,7 @@ export function renderGeneralTab(ctx: {
     ['graduation-cap', t('进入复习区 · 打开独立复习窗口管理牌组与 FSRS 复习')],
     ['play', t('开始复习 · 在复习区启动或退出当前牌组 FSRS 复习')],
     ['book-open', t('待办 · 按优先级阅读主题与提取')],
+    ['calendar-days', t('日记 · 打开或新建今天的主题卡')],
     ['layers', t('进入体系区 · 打开独立体系窗口整理提取卡')],
     ['corner-up-left', t('返回待办区 · 回到主窗口并聚焦当前卡片')],
     ['panels-top-left', t('浏览卡片 · 打开当前分区对应的浏览窗口（待办 / 复习 / 体系）')],
@@ -239,53 +240,74 @@ export function renderFilesTab(container: () => HTMLElement, hint: (text: string
       '用快捷键 Alt+A 新建主题、且没有选中卡片时，会直接创建在下面选定的「默认文件夹」里；选「跟随当前选中」则用待办树里选中的文件夹。',
     ),
   );
-  const select = document.createElement('select');
-  select.setAttribute('aria-label', t('默认文件夹'));
-  const none = document.createElement('option');
-  none.value = '';
-  none.textContent = t('跟随当前选中');
-  select.append(none);
-  const row = document.createElement('label');
-  row.className = 'setting-row';
-  const label = document.createElement('span');
-  label.textContent = t('新建主题的默认文件夹');
-  row.append(label, select);
-  container().append(row);
-  void (async () => {
-    const raw = await window.reading.request<Array<{ id: string; title: string; parentId: string | null }>>('folders');
-    const byId = new Map(raw.map(folder => [folder.id, folder]));
-    const pathOf = (start: { id: string; title: string; parentId: string | null }) => {
-      const parts: string[] = [];
-      const seen = new Set<string>();
-      let cursor: { id: string; title: string; parentId: string | null } | undefined = start;
-      while (cursor && !seen.has(cursor.id)) {
-        seen.add(cursor.id);
-        parts.unshift(cursor.title);
-        cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
-      }
-      return parts.join('/');
+  const folders = folderOptions();
+  const picker = (key: 'defaultTopicFolder' | 'diaryFolder', title: string, fallback: string, ariaLabel = title) => {
+    const row = document.createElement('label');
+    row.className = 'setting-row';
+    const label = document.createElement('span');
+    label.textContent = title;
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', ariaLabel);
+    select.add(new Option(fallback, ''));
+    select.disabled = true;
+    const error = preferenceHint('');
+    error.setAttribute('role', 'alert');
+    error.hidden = true;
+    row.append(label, select);
+    container().append(row, error);
+    let previous = '';
+    const showError = (reason: unknown) => {
+      error.textContent = reason instanceof Error ? reason.message : String(reason);
+      error.hidden = false;
     };
-    for (const folder of raw.slice().sort((a, b) => pathOf(a).localeCompare(pathOf(b)))) {
-      const option = document.createElement('option');
-      option.value = folder.id;
-      option.textContent = pathOf(folder);
-      select.append(option);
-    }
-    try {
-      const saved = await window.reading.request<{ folderId?: string } | null>('settingGet', {
-        key: 'defaultTopicFolder',
-      });
-      select.value = saved?.folderId || '';
-    } catch {}
-  })();
-  select.onchange = () =>
-    void window.reading.request('settingSet', {
-      key: 'defaultTopicFolder',
-      value: select.value ? { folderId: select.value } : null,
-    });
+    void Promise.all([folders, window.reading.request<{ folderId?: string } | null>('settingGet', { key })])
+      .then(([options, saved]) => {
+        for (const { id, path } of options) select.add(new Option(path, id));
+        if (saved?.folderId && options.some(option => option.id === saved.folderId)) previous = saved.folderId;
+        select.value = previous;
+        select.disabled = false;
+      })
+      .catch(showError);
+    select.onchange = async () => {
+      const folderId = select.value;
+      select.disabled = true;
+      error.hidden = true;
+      try {
+        const value = key === 'defaultTopicFolder' && !folderId ? null : { folderId };
+        await window.reading.request('settingSet', { key, value });
+        previous = folderId;
+      } catch (reason) {
+        select.value = previous;
+        showError(reason);
+      } finally {
+        select.disabled = false;
+      }
+    };
+  };
+  picker('defaultTopicFolder', t('新建主题的默认文件夹'), t('跟随当前选中'), t('默认文件夹'));
+  hint(t('点击功能栏的「日记」，在所选文件夹打开或新建以本地日期命名的主题卡。更换文件夹不会移动已有日记。'));
+  picker('diaryFolder', t('日记文件夹'), t('默认（根目录下的「日记」）'));
   hint(
     t(
       '「移至…」：右键任意卡片/文件夹 →「移至…」，输入或用 ↑↓ 选父级目录（输入框里可用 / 逐级定位，例如 Anime/1），回车即移动，之后待办树会自动展开并选中这张卡片。',
     ),
   );
+}
+
+async function folderOptions() {
+  type Folder = { id: string; title: string; parentId: string | null };
+  const raw = await window.reading.request<Folder[]>('folders');
+  const byId = new Map(raw.map(folder => [folder.id, folder]));
+  const options = raw.map(folder => {
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    let cursor: Folder | undefined = folder;
+    while (cursor && !seen.has(cursor.id)) {
+      seen.add(cursor.id);
+      parts.unshift(cursor.title);
+      cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+    }
+    return { id: folder.id, path: parts.join('/') };
+  });
+  return options.sort((a, b) => a.path.localeCompare(b.path));
 }
