@@ -1,6 +1,6 @@
 /** 先修依赖与阻塞集合缓存，订阅总线事件自动失效。 */
 import type { PrerequisiteChange, PrerequisiteState } from '../../core/model';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import { CardDependencies } from '../prerequisites';
 import type { DeckSchedulerPool } from '../deck-scheduler';
 import type { StudyStore } from '../store';
@@ -15,18 +15,23 @@ export class DependencyCache {
     store: StudyStore,
     pool: DeckSchedulerPool,
     private readonly bus: StudyInvalidationBus,
+    now: () => number = () => Date.now(),
   ) {
-    this.dependencies = new CardDependencies(repository, (id, location) => {
-      const row = location ?? store.queryCardLocation(id);
-      const settings = pool.getSettings();
-      const review = pool.resolveDeck(row?.reviewDeckId ? String(row.reviewDeckId) : null);
-      const reading = pool.resolveDeck(row?.folderId ? String(row.folderId) : null);
-      return {
-        reviewDays: review.prerequisiteReviewDays,
-        readingDays: reading.prerequisiteReadingDays,
-        dayStartHour: settings.dayStartHour,
-      };
-    });
+    this.dependencies = new CardDependencies(
+      repository,
+      (id, location) => {
+        const row = location ?? store.queryCardLocation(id);
+        const settings = pool.getSettings();
+        const review = pool.resolveDeck(row?.reviewDeckId ? String(row.reviewDeckId) : null);
+        return {
+          reviewDays: review.prerequisiteReviewDays,
+          dayStartHour: settings.dayStartHour,
+        };
+      },
+      now,
+    );
+    // 浏览与统计查询共用当前库的先修缓存，避免重复计算依赖图。
+    repository.catalog.blockedJson = () => this.blockedJson();
     this.bus.subscribe(['dependencies', 'schedule', 'hierarchy', 'settings'], () => {
       this.cache = null;
     });
@@ -54,6 +59,10 @@ export class DependencyCache {
 
   rawPrerequisites(id: string) {
     return this.dependencies.prerequisites(id);
+  }
+
+  mastered(id: string): boolean {
+    return this.dependencies.mastered(id);
   }
 
   prerequisites(id: string): PrerequisiteState {

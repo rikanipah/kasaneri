@@ -70,7 +70,7 @@ body.browser-resizing {cursor:col-resize;user-select:none;}
 .browser-kind.kind-cloze {color:#9abfff;}
 .browser-kind.kind-material {color:#a9dbc2;}
 .browser-state.state-new {color:#7eafff;}.browser-state.state-learning {color:#ed8f92;}.browser-state.state-review {color:#86c7a1;}
-.browser-state.state-empty,.browser-state.state-suspended,.browser-state.state-stopped {color:var(--text-faint);}
+.browser-state.state-suspended,.browser-state.state-stopped {color:var(--text-faint);}
 .browser-conflict-badge {padding:1px 5px;border:1px solid var(--border);border-radius:5px;font-size:.85em;color:var(--text-normal);background:var(--background-secondary);}
 .browser-conflict-dialog {width:min(780px,90vw);height:min(720px,84vh);overflow:hidden;position:relative;}
 .browser-conflict-dialog.has-structure-compare {width:min(920px,92vw);}
@@ -111,7 +111,8 @@ body.browser-resizing {cursor:col-resize;user-select:none;}
 .sync-structure-preview {margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);}
 .sync-structure-preview-title {font-size:12px;font-weight:600;color:var(--text-muted);margin:0 0 6px;}
 #browser-table .browser-empty {padding:25px 15px;text-align:center;color:var(--text-muted);}
-.browser-footer {display:flex;align-items:center;gap:8px;flex:none;padding:6px 16px;color:var(--text-muted);font-size:12px;background:var(--browser-chrome);border-top:1px solid var(--browser-line);}
+#browser-retention-alert {padding:6px 16px;color:var(--text);background:var(--browser-chrome);font-size:13px;line-height:1.5;}
+.browser-footer {display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:none;padding:6px 16px;color:var(--text-muted);font-size:12px;background:var(--browser-chrome);border-top:1px solid var(--browser-line);}
 .browser-footer button {padding:4px 8px;}
 #browser-page {min-width:105px;font-variant-numeric:tabular-nums;}
 #browser-enabled {margin-left:4px;}
@@ -222,6 +223,13 @@ button:disabled {cursor:default;opacity:.55;}
 .sync-key-controls {display:flex;align-items:center;gap:8px;}
 
 .preference-optimize {display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 0 2px;}
+.workload-chart {font-size:12px;margin:6px 0 12px;}
+.workload-chart summary {cursor:pointer;color:var(--text-muted);}
+.workload-chart > div {overflow-x:auto;}
+.workload-chart table {width:100%;font-variant-numeric:tabular-nums;text-align:center;}
+.workload-chart th,.workload-chart td {padding:3px;min-width:20px;}
+.workload-chart td {vertical-align:bottom;}
+.workload-chart td span {display:block;background:currentColor;opacity:.65;border-radius:2px 2px 0 0;margin-top:3px;}
 .preference-optimize button {padding:6px 12px;font-size:12px;}
 .preference-optimize .preference-hint {flex-basis:100%;margin:2px 0 0;}
 

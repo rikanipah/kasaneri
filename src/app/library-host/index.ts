@@ -1,9 +1,10 @@
 /** 资料库生命周期宿主：管理 Worker 启停、切换、快照、备份与同步服务。 */
-import { app, dialog, type IpcMain } from 'electron';
-import { existsSync, readFileSync } from 'node:fs';
+
+import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { app, dialog, type IpcMain } from 'electron';
 import { parseBuildIdentity } from '../../core/build-identity';
 import { getLocale, t } from '../../core/i18n';
 import type { TrashActions } from '../../data/contracts';
@@ -11,22 +12,27 @@ import { createSyncService } from '../../sync/runtime';
 import { createBackupService, defaultBackupConfig } from '../backup';
 import { DatabaseClient } from '../database-client';
 import {
+  checkedLibraryPaths,
   createLibraryEntry,
   isLibrarySyncEnabled,
+  previewLibraryMigration,
   readLibraryRegistry,
   registerLibraryAtPath,
   removeLibraryEntry,
   renameLibraryEntry,
-  resolveLibraryPaths,
   setActiveLibrary,
   setLibrarySyncEnabled,
 } from '../libraries';
+import { requireLibraryName } from '../library-identity';
 import { registerSnapshotIpc } from '../main-requests';
-import { existingLibrary, readStartupConfiguration, saveStartupConfiguration, showOnboarding } from '../onboarding';
-import { migrateLibraryFolder, migrateStateFiles } from '../paths';
+import { readStartupConfiguration, saveStartupConfiguration, showOnboarding } from '../onboarding';
+import { prepareLibraryStartup } from '../startup-library';
+import { prepareLibraryV48 } from '../open-library-v48';
 import { writeSnapshot } from '../snapshot';
 import type { WindowHost } from '../window-host';
-import { registerLibraryTransferIpc } from './transfer-ipc';
+import { createSharingHost } from './sharing';
+import { registerSyncStorage } from './sync-storage';
+import { registerLibraryTransferIpc, type TransferIpcContext } from './transfer-ipc';
 
 export interface LibraryHostOptions {
   baseDir: string;
@@ -51,11 +57,7 @@ export interface LibraryHost {
       setNotifyLocalChange: (fn: (action: string) => void) => void;
     },
   ) => Promise<boolean>;
-  registerIpc: (
-    ipcMain: IpcMain,
-    windows: WindowHost,
-    call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
-  ) => void;
+  registerIpc: (ipcMain: IpcMain, windows: WindowHost, ipc: TransferIpcContext['services']) => void;
   shutdown: () => Promise<void>;
 }
 
@@ -67,6 +69,9 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   let database: DatabaseClient | undefined;
   let shuttingDown = false;
   let librarySwitching = false;
+  let namedRoot: string | undefined;
+  // 新库加载服务时已允许访问数据库，但切换尚未完成，仍需防止再次切库。
+  let switchInProgress = false;
   let backupService: ReturnType<typeof createBackupService> | undefined;
   let syncService: ReturnType<typeof createSyncService> | undefined;
   let snapshotQueue = Promise.resolve();
@@ -87,10 +92,12 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   async function bootDatabase(): Promise<void> {
     await mkdir(dataDir, { recursive: true });
     await mkdir(libraryDir, { recursive: true });
+    await prepareLibraryV48(libraryDir, join(stateDir, 'upgrade-snapshots'), trashDir);
     const worker = new Worker(join(baseDir, 'worker.cjs'), {
       workerData: {
         libraryDir,
         trashDir,
+        expectedSchema: 48,
         contentSync: true,
         locale: getLocale(),
         sourceVault: process.env.READING_SOURCE_VAULT,
@@ -111,7 +118,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
 
   function withSnapshot<T>(run: () => Promise<T>): Promise<T> {
     const work = snapshotQueue.then(async () => {
-      if (shuttingDown || librarySwitching) throw Error(t('资料库正在关闭或重启。'));
+      if (shuttingDown || librarySwitching || switchInProgress) throw Error(t('资料库正在关闭或重启。'));
       await activeDatabase().ready;
       return run();
     });
@@ -127,23 +134,29 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   function registerIpc(
     ipcMain: IpcMain,
     windows: WindowHost,
-    call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
+    { call, prepareCardMove }: TransferIpcContext['services'],
   ): void {
     broadcastMainFn = windows.broadcastMain;
+    registerSyncStorage(ipcMain, windows, () => ({
+      owner: activeDatabase(),
+      path: libraryDir,
+      libraryId: readLibraryRegistry(stateDir).activeId,
+    }));
 
     ipcMain.handle('reading:libraries-list', event => {
-      if (!windows.isOurWindow(event.sender)) throw Error(t('无效请求。'));
+      if (!windows.isOurWindow(event.sender) && !windows.isSyncWindow(event.sender)) throw Error(t('无效请求。'));
       return readLibraryRegistry(stateDir);
     });
 
     ipcMain.handle('reading:libraries-create', async (event, name: unknown, customPath: unknown) => {
       const owner = windows.windowOf(event.sender);
       if (!owner || typeof name !== 'string') throw Error(t('无效请求。'));
+      requireLibraryName(name);
       let targetPath: string | undefined;
       if (customPath === '__pick__') {
         const picked = await dialog.showOpenDialog(owner, {
-          title: t('选择新资料库的存储文件夹'),
-          defaultPath: dataDir,
+          title: t('选择存放新库的父文件夹'),
+          defaultPath: namedRoot ? dirname(namedRoot) : dirname(dataDir),
           properties: ['openDirectory', 'createDirectory'],
         });
         if (picked.canceled || !picked.filePaths[0]) {
@@ -173,60 +186,108 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       return { ok: true, ...result };
     });
 
-    ipcMain.handle('reading:libraries-rename', (event, id: unknown, name: unknown) => {
+    ipcMain.handle('reading:libraries-preview', async (event, id: unknown, name: unknown) => {
+      const owner = windows.windowOf(event.sender);
+      if (!owner || !windows.isWorkspaceWindow(owner) || typeof id !== 'string' || typeof name !== 'string')
+        throw Error(t('无效请求。'));
+      const plan = previewLibraryMigration(stateDir, dataDir, id, name);
+      await dialog.showMessageBox(owner, {
+        type: 'info',
+        message: t('旧库迁移预览'),
+        detail: t('原目录：{0}\n目标目录：{1}\n只预览，不会搬动或修改旧库。', plan.source.libraryDir, plan.target),
+      });
+    });
+
+    ipcMain.handle('reading:libraries-rename', async (event, id: unknown, name: unknown) => {
       if (!windows.isOurWindow(event.sender) || typeof id !== 'string' || typeof name !== 'string')
         throw Error(t('无效请求。'));
-      return renameLibraryEntry(stateDir, id, name);
+      requireLibraryName(name);
+      if (readLibraryRegistry(stateDir).activeId !== id) throw Error(t('无效请求。'));
+      const registry = await changeLibrary(id, name);
+      const entry = registry.libraries.find(item => item.id === id);
+      return { registry, entry };
     });
 
     ipcMain.handle('reading:libraries-set-sync', async (event, id: unknown, enabled: unknown) => {
-      if (!windows.isOurWindow(event.sender) || typeof id !== 'string' || typeof enabled !== 'boolean') {
+      if (
+        (!windows.isOurWindow(event.sender) && !windows.isSyncWindow(event.sender)) ||
+        typeof id !== 'string' ||
+        typeof enabled !== 'boolean'
+      ) {
         throw Error(t('无效请求。'));
       }
       const result = setLibrarySyncEnabled(stateDir, id, enabled);
-      if (result.registry.activeId === id) {
-        await syncService?.refreshLibrarySyncState();
-      }
+      await syncService?.refreshLibrarySyncState(id);
       return result;
     });
 
     ipcMain.handle('reading:libraries-remove', (event, id: unknown) => {
       if (!windows.isOurWindow(event.sender) || typeof id !== 'string') throw Error(t('无效请求。'));
-      return removeLibraryEntry(stateDir, dataDir, id);
+      return withTarget(id, async () => removeLibraryEntry(stateDir, dataDir, id));
     });
 
     ipcMain.handle('reading:libraries-switch', async (event, id: unknown) => {
       if (!windows.isOurWindow(event.sender) || typeof id !== 'string') throw Error(t('无效请求。'));
+      return changeLibrary(id);
+    });
+
+    async function changeLibrary(id: string, renameTo?: string) {
+      if (shuttingDown || librarySwitching || switchInProgress) throw Error(t('资料库正在切换。'));
       const current = readLibraryRegistry(stateDir);
-      if (current.activeId === id) return current;
+      if (current.activeId === id && !renameTo) return current;
       const targetEntry = current.libraries.find(entry => entry.id === id);
       if (!targetEntry) throw Error(t('资料库不存在。'));
-      if (shuttingDown || librarySwitching) throw Error(t('资料库正在切换。'));
 
+      checkedLibraryPaths(dataDir, current, id);
+      if (renameTo && targetEntry.layout !== 'named') throw Error(t('旧库迁移预览'));
+      const previousDataDir = dataDir;
+      const previousRoot = namedRoot;
+      let renamed = false;
       const previousId = current.activeId;
       const previousLibraryDir = libraryDir;
       const previousTrashDir = trashDir;
-      librarySwitching = true;
+      switchInProgress = true;
+      let finish: ((committed: boolean) => void) | undefined;
+      let committed = false;
       try {
-        windows.closeExtraWindowsForSwitch();
         await snapshotQueue;
+        if (shuttingDown || librarySwitching) throw Error(t('资料库正在关闭或重启。'));
+        finish = await windows.prepareLibrarySwitch();
+        librarySwitching = true;
         await backupService?.stop();
+        await syncService?.suspend(id);
         await closeDatabase();
-        const nextPaths = resolveLibraryPaths(dataDir, targetEntry);
+        const next = renameTo
+          ? renameLibraryEntry(stateDir, id, renameTo, dataDir).registry
+          : setActiveLibrary(stateDir, id);
+        renamed = Boolean(renameTo);
+        const nextPaths = checkedLibraryPaths(dataDir, next, id);
+        const active = next.libraries.find(item => item.id === id);
+        namedRoot = active?.layout === 'named' ? active.path : undefined;
+        if (renamed && id === 'default' && namedRoot) {
+          dataDir = namedRoot;
+          saveStartupConfiguration(startupFile, { dataDir });
+        }
         libraryDir = nextPaths.libraryDir;
         trashDir = nextPaths.trashDir;
-        const next = setActiveLibrary(stateDir, id);
         await bootDatabase();
         librarySwitching = false;
         await syncService?.loadSettings();
         await backupService?.loadSettings();
         backupService?.start();
-        setTimeout(() => {
-          const win = windows.getMainWindow();
-          if (win && !win.isDestroyed()) win.webContents.reloadIgnoringCache();
-        }, 30);
+        committed = true;
         return next;
       } catch (error) {
+        if (!finish) throw error;
+        librarySwitching = true;
+        await syncService?.suspend(previousId).catch(problem => writeLog(t('同步'), problem));
+        await closeDatabase().catch(problem => writeLog(t('资料库进程'), problem));
+        if (renamed) renameLibraryEntry(stateDir, id, targetEntry.name, dataDir);
+        if (dataDir !== previousDataDir) {
+          dataDir = previousDataDir;
+          saveStartupConfiguration(startupFile, { dataDir });
+        }
+        namedRoot = previousRoot;
         libraryDir = previousLibraryDir;
         trashDir = previousTrashDir;
         try {
@@ -240,15 +301,22 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
           librarySwitching = false;
         }
         throw error;
+      } finally {
+        switchInProgress = false;
+        finish?.(committed);
       }
-    });
+    }
+
+    function withTarget<T>(id: string, run: () => Promise<T>) {
+      return withSnapshot(() => (syncService ? syncService.withExclusiveLibrary(id, run) : run()));
+    }
 
     registerLibraryTransferIpc(ipcMain, {
       stateDir,
       getPaths: () => ({ dataDir, libraryDir }),
       windows,
-      withSnapshot,
-      call,
+      locks: { snapshot: withSnapshot, target: withTarget },
+      services: { call, prepareCardMove },
       notifyLocalChange: action => syncService?.notifyLocalChange(action),
     });
 
@@ -257,12 +325,12 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       windows: {
         windowOf: windows.windowOf,
         isWorkspaceWindow: windows.isWorkspaceWindow,
+        prepareSnapshotRestore: windows.prepareSnapshotRestore,
       },
       snapshot: {
         withSnapshot,
         exportSnapshot,
         isShuttingDown: () => shuttingDown,
-        isLibrarySwitching: () => librarySwitching,
         setLibrarySwitching: value => {
           librarySwitching = value;
         },
@@ -291,33 +359,19 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     },
   ): Promise<boolean> {
     const managedStartup = process.platform === 'win32' && !dataDirectoryOverride;
-    let startup = managedStartup ? readStartupConfiguration(startupFile) : null;
-    if (startup) {
-      dataDir = startup.dataDir;
-      libraryDir = join(dataDir, 'library');
-      trashDir = join(dataDir, 'trash');
-      migrateStateFiles(dataDir, stateDir);
-    }
-    migrateLibraryFolder(dataDir, join(dataDir, 'library'));
-    let initialRegistry = readLibraryRegistry(stateDir);
-    let activeEntry =
-      initialRegistry.libraries.find(item => item.id === initialRegistry.activeId) ?? initialRegistry.libraries[0];
-    let activePaths = resolveLibraryPaths(dataDir, activeEntry ?? 'default');
-    const activeHasDb = existsSync(join(activePaths.libraryDir, 'library.sqlite'));
-    if (managedStartup && !activeHasDb && !startup?.initialOptions) {
-      startup = await showOnboarding(defaultDataDir);
-      if (!startup) return false;
-      saveStartupConfiguration(startupFile, startup);
-      if (!existingLibrary(dataDir)) {
-        dataDir = startup.dataDir;
-        migrateStateFiles(dataDir, stateDir);
-        migrateLibraryFolder(dataDir, join(dataDir, 'library'));
-      }
-      const registered = registerLibraryAtPath(stateDir, dataDir, startup.dataDir);
-      initialRegistry = setActiveLibrary(stateDir, registered.entry.id);
-      activeEntry = registered.entry;
-      activePaths = resolveLibraryPaths(dataDir, activeEntry);
-    }
+    const saved = managedStartup ? readStartupConfiguration(startupFile) : null;
+    const prepared = await prepareLibraryStartup(
+      stateDir,
+      dataDir,
+      saved,
+      managedStartup ? () => showOnboarding(defaultDataDir, stateDir) : undefined,
+    );
+    if (!prepared) return false;
+    const { chosen, entry: activeEntry, paths: activePaths } = prepared;
+    dataDir = prepared.dataDir;
+    const startup = chosen ?? saved;
+    if (chosen) saveStartupConfiguration(startupFile, chosen);
+    namedRoot = activeEntry?.layout === 'named' ? activeEntry.path : undefined;
     libraryDir = activePaths.libraryDir;
     trashDir = activePaths.trashDir;
     await bootDatabase();
@@ -325,7 +379,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       const { backup, sync } = startup.initialOptions;
       await ipc.call('settingSet', {
         key: 'backupSettings',
-        value: { ...defaultBackupConfig, enabled: backup, folder: join(dataDir, 'backups') },
+        value: { ...defaultBackupConfig, enabled: backup },
       });
       await ipc.call('settingSet', {
         key: 'syncSettings',
@@ -341,7 +395,15 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       }
     })();
     const createdSyncService = createSyncService({
+      sharing: createSharingHost({
+        stateDir,
+        dataDir: () => dataDir,
+        baseDir,
+        pick: () => windows.pickDirectory(t('选择存放新库的父文件夹'), true),
+        isBusy: () => shuttingDown || librarySwitching || switchInProgress,
+      }),
       contentSync: true,
+      requirePriorityScale: true,
       call: ipc.call,
       waitForDatabase: async () => activeDatabase().ready,
       dataDir,
@@ -350,6 +412,9 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       getVersion: () => app.getVersion(),
       getBuild: () => buildIdentity,
       isDatabaseRunning: () => Boolean(database?.available) && !librarySwitching,
+      libraryRoot: () => namedRoot,
+      libraryId: () => readLibraryRegistry(stateDir).activeId,
+      isSyncWindow: windows.isSyncWindow,
       isLibrarySyncEnabled: () => isLibrarySyncEnabled(readLibraryRegistry(stateDir)),
       isMainWindow: sender => {
         const owner = windows.windowOf(sender);
@@ -364,7 +429,12 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     await createdSyncService.loadSettings();
 
     backupService = createBackupService({
+      libraryIdentity: () => {
+        const registry = readLibraryRegistry(stateDir);
+        return registry.libraries.find(item => item.id === registry.activeId);
+      },
       dataDir,
+      libraryRoot: () => namedRoot,
       call: ipc.call,
       isOurWindow: windows.isOurWindow,
       exportSnapshot,
@@ -388,13 +458,14 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   }
 
   async function shutdown(): Promise<void> {
+    await syncService?.suspend().catch(error => writeLog(t('同步'), error));
     await backupService?.stop();
     await snapshotQueue;
     await closeDatabase().catch(error => writeLog(t('资料库进程'), error));
   }
 
   return {
-    getPaths: () => ({ dataDir, libraryDir, trashDir }),
+    getPaths: () => ({ dataDir: namedRoot ?? dataDir, libraryDir, trashDir }),
     isShuttingDown: () => shuttingDown,
     setShuttingDown: value => {
       shuttingDown = value;

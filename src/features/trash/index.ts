@@ -2,8 +2,8 @@
 import { getLocale, t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
 import { TRASH_RETENTION_RANGE, type StudySettings } from '../../core/settings';
-import { preferenceHint } from '../../ui/preferences';
-import type { TrashRequest, AssetTrashRequest } from '../../data/contracts';
+import type { AssetTrashRequest, TrashRequest } from '../../core/model';
+import { preferenceHint } from '../../ui/preference-hint';
 
 export const manifest = {
   id: 'trash',
@@ -237,7 +237,7 @@ export function renderTrash(helpers: TrashHelpers): void {
   cleanButton.textContent = t('立即清理');
   const refreshTrash = async () => {
     try {
-      const items = await window.reading.request<any[]>('trashList', { limit: 300 });
+      const items = await window.reading.request<Array<{ deletedAt: number }>>('trashList', { limit: 300 });
       trashNote.textContent = items.length
         ? t('共 ') +
           items.length +

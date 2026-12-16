@@ -1,7 +1,7 @@
 /** 内容同步结构冲突判定与预览构建。 */
 import { t } from '../../core/i18n';
 import type { NodeKind, SyncStructureConflict, SyncStructureNodeRef, SyncStructurePreview } from '../../core/model';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import type { CardContent, ContentVersion } from './content-versions';
 
 type PlacementResult =

@@ -1,30 +1,28 @@
 /** 双区会话路由与跨模式生命周期协调器。 */
+import { randomUUID } from 'node:crypto';
+import { holdUndoEvents } from './store';
+import { bindClearReplayPool } from './clear-replay';
+import { assertHoldBatchAllowed } from '../core/hold-guard';
 import { t } from '../core/i18n';
 import { isReviewDeckId, type StudySnapshot } from '../core/model';
 import type { StudySettings } from '../core/settings';
-import type { Repository } from '../data/database';
+import type { Repository } from '../core/model';
 import { pushPriority } from '../reading/push';
-import { ReadingSessionMachine } from '../reading/session';
-import type { Schedule } from '../sync/op-reducers';
+import { type ReadingRow, ReadingSessionMachine, type ReadonlyReadingSessionView } from '../reading/session';
+import { appendSyncOp, readSchedule, recordTagChange, recordPriorityHistory, type Schedule } from '../sync/op-reducers';
 import { computeReviewDeckCounts, StudyAnalytics } from './analytics';
 import { StudyCacheHub } from './cache-bus';
 import { DeckSchedulerPool } from './deck-scheduler';
 import { type BuryChange, StudyLifecycle } from './lifecycle';
-import { StudyStore } from './store';
+import { StudyStore, hasHoldTag, inStudyTransaction, loadBalanceStamp } from './store';
 import { buildNodeState, ReviewSessionMachine, type ReviewSubmission, runSetCardTag } from './review-session';
 
 export type StudyMode = 'cards' | 'reading';
 
 export interface ReadingMachinePort {
-  getSession(): {
-    id: string;
-    mode: 'reading';
-    folderId: string | null;
-    queue: string[];
-    current: string | null;
-    history: string[];
-  } | null;
+  getSession(): ReadonlyReadingSessionView | null;
   clearQueue(): void;
+  evictCard(id: string, autoRefresh: boolean): void;
   dropIfOrphan(): void;
   stop(): boolean;
   start(folderId: string | null): StudySnapshot;
@@ -34,10 +32,10 @@ export interface ReadingMachinePort {
   snapshot(): StudySnapshot;
   buryActive(input: ReviewSubmission): { change: BuryChange; study: StudySnapshot };
   pauseActive(input: ReviewSubmission): {
-    change: { id: string; before: Schedule; after: Schedule } | null;
+    change: { id: string; before: Schedule; after: Schedule; eventId?: string } | null;
     study: StudySnapshot;
   };
-  undoPause(change: { id: string; before: Schedule; after: Schedule } | null): StudySnapshot | null;
+  undoPause(change: { id: string; before: Schedule; after: Schedule; eventId?: string } | null): StudySnapshot | null;
   undoBury(change: BuryChange): StudySnapshot | null;
   submitAction(input: {
     sessionId: string;
@@ -46,8 +44,8 @@ export interface ReadingMachinePort {
     action?: 'read' | 'later' | 'soon' | 'dismiss';
     position?: number;
   }): StudySnapshot;
-  unqueue(id: string): StudySnapshot;
-  applyUndo(eventId: string, nodeId: string, eventSessionId: string, restore: () => void): StudySnapshot | null;
+  unqueue(id: string, sessionId?: string): StudySnapshot;
+  applyUndo: ReadingSessionMachine['applyUndo'];
 }
 
 export interface CoordinatorEnv {
@@ -88,6 +86,16 @@ export class StudyCoordinator {
     return machine;
   }
 
+  focus(id: string, mode?: StudyMode): StudySnapshot {
+    const machine = this.activeMachine(mode);
+    // 树和浏览窗口可能仍持有旧选中项。不得让过期的聚焦请求将留存卡重新放回会话。
+    if (hasHoldTag(this.env.store.repository, id)) {
+      machine.evictCard(id, true);
+      return machine.snapshot();
+    }
+    return machine.focus(id);
+  }
+
   machineById(id: string, required = false) {
     const m =
       this.env.review.getSession()?.id === id
@@ -123,24 +131,58 @@ export class StudyCoordinator {
     });
   }
 
+  setHold(id: string, hold: boolean, undoGroup?: string) {
+    const group = randomUUID();
+    this.env.store.repository.transaction(() => {
+      const undo = undoGroup ? holdUndoEvents(this.env.store.repository, [id], undoGroup, hold) : null;
+      this.env.lifecycle.setHold(id, hold, group, undo?.get(id));
+    });
+    this.clearQueues();
+    if (hold) {
+      for (const m of [this.env.review, this.env.reading]) {
+        m.evictCard(id, true);
+      }
+    }
+    this.env.cacheHub.invalidate();
+    return group;
+  }
+
+  setHoldBatch(ids: string[], hold: boolean, undoGroup?: string) {
+    const group = randomUUID();
+    const uniqueIds = [...new Set(ids)];
+    if (!uniqueIds.length) return;
+    this.env.store.repository.transaction(() => {
+      const { cardIds, holdIds } = this.env.store.repository.directory.listActiveCardHoldState(uniqueIds);
+      const kind = assertHoldBatchAllowed(cardIds, holdIds, hold ? 'hold' : 'unhold');
+      if (cardIds.length !== uniqueIds.length || (hold ? kind !== 'normal' : kind !== 'hold'))
+        throw Error(t('卡片状态已变化，请重新确认。'));
+      const undo = undoGroup ? holdUndoEvents(this.env.store.repository, uniqueIds, undoGroup, hold) : null;
+      for (const id of uniqueIds) this.env.lifecycle.setHold(id, hold, group, undo?.get(id), uniqueIds.length);
+    });
+    this.clearQueues();
+    if (hold) {
+      for (const id of uniqueIds) {
+        for (const m of [this.env.review, this.env.reading]) {
+          m.evictCard(id, true);
+        }
+      }
+    }
+    this.env.cacheHub.invalidate();
+    return group;
+  }
+
   bury(id: string, mode?: StudyMode): BuryChange {
     const change = this.env.lifecycle.buryCard(id);
     if (!mode) this.clearQueues();
     for (const m of [this.env.review, this.env.reading]) {
-      const s = m.getSession();
-      if (!s) continue;
-      s.queue = s.queue.filter(q => q !== id);
-      if (s.current === id) {
-        s.current = null;
-        if (!mode) m.refresh();
-      }
+      m.evictCard(id, !mode);
     }
     this.env.cacheHub.invalidate();
     return change;
   }
 
   undoPause(
-    change: { id: string; before: Schedule; after: Schedule } | null,
+    change: { id: string; before: Schedule; after: Schedule; eventId?: string } | null,
     sessionId?: string,
   ): StudySnapshot | null {
     const m = sessionId ? this.machineById(sessionId) : this.selectedMachine();
@@ -164,7 +206,7 @@ export class StudyCoordinator {
     runSetCardTag(
       this.env.store.repository,
       {
-        setHold: (c, f) => this.env.lifecycle.setHold(c, f),
+        setHold: (c, f) => this.setHold(c, f),
         bury: c => {
           this.bury(c);
         },
@@ -188,7 +230,7 @@ export class StudyCoordinator {
     );
   }
 
-  start(folderId?: string | null, mode?: StudySettings['studyMode']): StudySnapshot {
+  start(folderId?: string | null, mode?: 'mixed' | 'reading' | 'cards'): StudySnapshot {
     if (mode && !['mixed', 'reading', 'cards'].includes(mode)) throw Error(t('复习模式无效。'));
     const activeMode: StudyMode = mode === 'reading' ? 'reading' : 'cards';
     if (folderId && isReviewDeckId(folderId)) return this.startDeck(folderId, activeMode);
@@ -226,30 +268,108 @@ export class StudyCoordinator {
       : this.env.reading.submitAction(input);
   }
 
-  unqueue(id: string): StudySnapshot {
+  unqueue(id: string, sessionId?: string): StudySnapshot {
     if (!this.env.reading.getSession()) throw Error(t('当前没有进入复习。'));
-    return this.env.reading.unqueue(id);
+    if (hasHoldTag(this.env.store.repository, id)) throw Error(t('处于留存判断的卡片不提供此操作。'));
+    return this.env.reading.unqueue(id, sessionId);
   }
+}
+
+function computeLearnAheadMs(settings: StudySettings): number {
+  const minutes = Number(settings.learnAheadMinutes ?? 20);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60000 : 0;
 }
 
 export function createStudySubsystems(repository: Repository, settings: StudySettings, now: () => number) {
   const store = new StudyStore(repository);
   const pool = new DeckSchedulerPool(repository, settings, now);
-  const cacheHub = new StudyCacheHub<ReturnType<typeof computeReviewDeckCounts>>(repository, store, pool);
-  let coord!: StudyCoordinator;
-  const lifecycle = new StudyLifecycle({ store, pool, cacheHub, now, clearQueues: () => coord.clearQueues() });
+  bindClearReplayPool(repository, pool);
+  const cacheHub = new StudyCacheHub<ReturnType<typeof computeReviewDeckCounts>>(repository, store, pool, now);
+  const lifecycle = new StudyLifecycle({ store, pool, cacheHub, now });
   const analytics = new StudyAnalytics({
     store,
     pool,
     cacheHub,
     lifecycle,
     now,
-    learnAheadMs: () => reviewSession.learnAheadMs(),
+    learnAheadMs: () => computeLearnAheadMs(pool.getSettings()),
   });
   const env = { store, pool, cacheHub, lifecycle, analytics, now };
   const reviewSession = new ReviewSessionMachine(env);
-  const readingSession = new ReadingSessionMachine(env);
-  coord = new StudyCoordinator({ ...env, review: reviewSession, reading: readingSession });
-  cacheHub.bus.subscribe(['dependencies', 'hierarchy', 'settings'], () => coord.clearQueues());
+  const readingSession = new ReadingSessionMachine({
+    settings: () => pool.getSettings(),
+    now,
+    folders: {
+      has: folderId => pool.getProfiles().folders.has(folderId),
+      title: folderId => pool.getProfiles().folders.get(folderId)?.title ?? t('牌组'),
+      inSubtree: (nodeFolderId, sessionFolderId) => {
+        const folders = pool.getProfiles().folders;
+        for (let id = nodeFolderId; id; id = folders.get(id)?.parentId ?? null) {
+          if (id === sessionFolderId) return folders.has(id);
+        }
+        return false;
+      },
+    },
+    store: {
+      repository: store.repository,
+      isReviewCardEnabled: id => store.isReviewCardEnabled(id),
+      isNodePushReady: id => store.isNodePushReady(id),
+      isReadingDismissed: id => store.isReadingDismissed(id),
+      getRawReadingStateRow: id => store.getRawReadingStateRow(id) as ReadingRow | undefined,
+      getReviewDeckId: id => store.getReviewDeckId(id),
+      nextReadingDueAt: folderId => store.nextReadingDueAt(folderId),
+      updateReadingPosition: (id, position) => store.updateReadingPosition(id, position),
+      updateNodePriority: (id, priority) => store.updateNodePriority(id, priority),
+      withOperationSnapshot: (id, before) => store.withOperationSnapshot(id, before),
+      insertStudyOperation: input => store.insertStudyOperation(input),
+      appendReadingOp: eventId => appendSyncOp(store.repository, 'reading', eventId),
+      recordPriorityHistory: (id, at, eventId, undo) => recordPriorityHistory(store.repository, id, at, eventId, undo),
+      readSchedule: id => readSchedule(store.repository, id),
+      recordTagChange: (id, at, before, after) => recordTagChange(store.repository, id, at, before, after),
+      undoPauseSchedule: change => store.undoPauseSchedule(now, change),
+      undoBurySchedule: (change, message) => store.undoBurySchedule(now, change, message),
+    },
+    queue: {
+      candidates: (folderId, deferred) => analytics.readingCandidates(folderId, deferred),
+      sessionCounts: folderId => analytics.readingSessionCounts(folderId),
+      hasReadingQuota: (session, folderId, dueAt) =>
+        analytics.hasQuotaFor({ mode: 'reading', folderId: session.folderId }, folderId, 1, dueAt, 0),
+      shouldCleanupBuried: (at, dayStartHour) => cacheHub.counts.shouldCleanupBuried(at, dayStartHour),
+      invalidate: () => cacheHub.invalidate(),
+      beginReadingMutation: () => (inStudyTransaction(store.repository) ? null : loadBalanceStamp(store.repository)),
+      finishReadingMutation: ({ preStamp, now: at, dayStart, folderId, before, after }) => {
+        if (!preStamp || inStudyTransaction(store.repository)) return false;
+        const folders = pool.getProfiles().folders;
+        const folderChain: string[] = [];
+        const seen = new Set<string>();
+        for (let id = folderId; id && !seen.has(id); id = folders.get(id)?.parentId ?? null) {
+          seen.add(id);
+          folderChain.push(id);
+        }
+        const applied = cacheHub.counts.applyReadingDelta({
+          preStamp,
+          postStamp: loadBalanceStamp(store.repository),
+          now: at,
+          dayStart,
+          folderChain,
+          folderId,
+          before,
+          after,
+        });
+        if (applied) cacheHub.invalidateCounts(false, { stats: true });
+        return applied;
+      },
+      subscribeInvalidation: listener =>
+        cacheHub.bus.subscribe(['queue', 'dependencies', 'hierarchy', 'settings'], listener),
+    },
+    lifecycle: {
+      register: id => lifecycle.register(id),
+      buryCard: id => lifecycle.buryCard(id),
+      setEnabled: (id, on, mode) => lifecycle.setEnabled(id, on, mode),
+      restoreEnabledBatch: (changes, undo) => lifecycle.restoreEnabledBatch(changes, undo),
+      cleanupExpiredBuriedTags: at => lifecycle.cleanupExpiredBuriedTags(at),
+    },
+  });
+  const coord = new StudyCoordinator({ ...env, review: reviewSession, reading: readingSession });
   return { store, pool, cacheHub, lifecycle, analytics, reviewSession, readingSession, coord };
 }

@@ -1,11 +1,23 @@
 /** 学习统计、每日额度、工作负载模拟与 FSRS 参数优化子包。 */
-import type { FolderCounts } from '../../core/model';
+import type { ReadingFolderCounts, StudyActionContracts } from '../../core/action-contracts-study';
+import { t } from '../../core/i18n';
+import { isReviewDeckId } from '../../core/model';
+import type { CardInfoInput, FolderCounts } from '../../core/model';
 import { dayStartMs } from '../../core/study-day';
-import type { StudyCacheHub } from '../cache-bus';
-import { DeckSchedulerPool, parseReviewCardState } from '../deck-scheduler';
+import { buildReadingQueue } from '../../reading/queue';
+import { INCREMENTAL_ENABLE_THRESHOLD, type StudyCacheHub } from '../cache-bus';
+import { DeckSchedulerPool } from '../deck-scheduler';
 import type { StudyLifecycle } from '../lifecycle';
-import type { StudyStore } from '../store';
-import { buildQueue, dailySlots, hasDailyQuota, type QueueContext, type QuotaContext } from '../queue';
+import {
+  hasActiveReviewDeck,
+  inStudyTransaction,
+  loadBalanceStamp,
+  queryNextReadingBoundary,
+  queryNextReviewBoundary,
+  type StudyStore,
+} from '../store';
+import { dailySlots, hasDailyQuota, type QuotaContext } from '../queue';
+import { estimateMinimumRetention } from './minimum-retention';
 import {
   availableByFolder,
   cardInfo,
@@ -21,6 +33,8 @@ export {
   computeMinimumRecommendedRetention,
   listOptimizationDecks,
   MIN_OPTIMIZATION_REVIEWS,
+  optimizationGlobalSummary,
+  optimizationFingerprint,
   type OptimizeResult,
   optimizeParameters,
   retentionReport,
@@ -84,26 +98,50 @@ export class StudyAnalytics {
       this.env.lifecycle.cleanupExpiredBuriedTags(now);
     }
     const dayStart = dayStartMs(now, dayStartHour);
-    const cached = this.env.cacheHub.counts.getStats(now, dayStart);
+    const repo = this.env.store.repository;
+    const standalone = !inStudyTransaction(repo);
+    const blockedJson = this.env.cacheHub.blockedJson();
+    const stamp = standalone ? loadBalanceStamp(repo) : undefined;
+    const cached = this.env.cacheHub.counts.getStats(now, dayStart, stamp, blockedJson);
     if (cached) return cached.value;
     const computed = computeCounts(this.statsContext());
-    this.env.cacheHub.counts.setStats({ at: now, dayStart, ...computed });
+    if (standalone && computed.total.readingDue >= INCREMENTAL_ENABLE_THRESHOLD) {
+      const readBoundary = queryNextReadingBoundary(repo, now);
+      const revBoundary =
+        computed.total.fsrsDue > 0 ? queryNextReviewBoundary(repo, now, now + this.env.learnAheadMs()) : Infinity;
+      this.env.cacheHub.counts.setStats({
+        at: now,
+        dayStart,
+        ...computed,
+        incremental: true,
+        stamp: loadBalanceStamp(repo),
+        nextBoundaryAt: Math.min(readBoundary, revBoundary),
+        blockedJson,
+      });
+    } else {
+      this.env.cacheHub.counts.setStats({ at: now, dayStart, ...computed });
+    }
     return computed.value;
   }
 
-  folderCounts(getActive: () => { mode: 'cards' | 'reading'; folderId: string | null }): Record<string, FolderCounts> {
+  folderCountSummary(
+    getActive: () => { mode: 'cards' | 'reading'; folderId: string | null },
+    readingFolderId: string | null,
+  ): ReadingFolderCounts {
     const counts = this.counts();
     const available = availableByFolder(
       this.statsContext(),
       dailySlots(this.quotaContext(getActive), 'all'),
       this.env.cacheHub.counts.getLastStats()!.direct,
     );
-    return Object.fromEntries(
+    const folders = Object.fromEntries(
       Object.entries(counts).map(([id, count]) => {
         const limit = available.get(id);
         return [id, limit ? { ...count, new: limit.new, review: limit.review, readingDue: limit.reading } : count];
       }),
     );
+    // 父目录已含子目录，全部待办还受当天总额度约束，不能从树上累加。
+    return { folders, readingDue: available.get(readingFolderId)?.reading ?? 0 };
   }
 
   reviewDeckCounts(getActive: () => { mode: 'cards' | 'reading'; folderId: string | null }) {
@@ -120,7 +158,7 @@ export class StudyAnalytics {
     return value;
   }
 
-  cardInfo(input: { id: string; offset?: number; horizon?: number }) {
+  cardInfo(input: CardInfoInput) {
     return cardInfo(this.statsContext(), input);
   }
 
@@ -148,6 +186,20 @@ export class StudyAnalytics {
 
   simulateWorkload(folderId: string | null) {
     return simulateWorkload(this.statsContext(), folderId);
+  }
+
+  /** 只读当前生效值。牌组不存在时禁止将请求降级为全局默认估算。 */
+  async minimumRetention(folderId: string | null): Promise<StudyActionContracts['minimumRetention']['output']> {
+    const profiles = this.env.pool.getProfiles();
+    if (
+      folderId !== null &&
+      (typeof folderId !== 'string' ||
+        !isReviewDeckId(folderId) ||
+        !profiles.folders.has(folderId) ||
+        !hasActiveReviewDeck(this.env.store.repository, folderId))
+    )
+      throw Error(t('牌组不存在或已删除。'));
+    return estimateMinimumRetention(structuredClone(profiles.resolve(folderId)));
   }
 
   quotaContext(getActive: () => { mode: 'cards' | 'reading'; folderId: string | null }): QuotaContext {
@@ -196,18 +248,20 @@ export class StudyAnalytics {
     };
   }
 
-  readingCandidates(folderId: string | null): string[] {
-    const { store, pool, cacheHub, now } = this.env;
-    const queueContext: QueueContext = {
-      repository: store.repository,
-      settings: pool.getSettings(),
-      profiles: pool.getProfiles(),
-      now: () => now(),
-      active: () => ({ mode: 'reading', folderId }),
-      blockedJson: () => cacheHub.blockedJson(),
-      card: row => parseReviewCardState(String(row.algorithm_version), String(row.state)),
-      deckScheduler: id => pool.schedulerForDeck(id),
-    };
-    return buildQueue(queueContext);
+  readingCandidates(folderId: string | null, deferred?: ReadonlySet<string>): string[] {
+    const { store, pool, now } = this.env;
+    const settings = pool.getSettings();
+    const quotaContext = this.quotaContext(() => ({ mode: 'reading', folderId }));
+    const slots = dailySlots(quotaContext);
+    return buildReadingQueue(
+      {
+        repository: store.repository,
+        settings,
+        now: now(),
+        hasDailyQuota: targetFolderId => hasDailyQuota(quotaContext, String(targetFolderId), 1, slots),
+      },
+      folderId,
+      deferred,
+    );
   }
 }

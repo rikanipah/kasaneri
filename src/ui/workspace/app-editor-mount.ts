@@ -9,7 +9,10 @@ import type {
   OpenedCard,
   TreeNode,
 } from '../../core/model';
+import { effectiveHighlightVisibility, toggleHighlightVisibility } from '../../core/settings';
 import type { EditorMode } from '../editor';
+import { normalizeStoredReadingPoints } from '../editor';
+import { normalizeCardViewState, resolveOpenViewPosition } from './view-state';
 import type { WorkspaceEditor } from './workspace-editor';
 import type { StudySession, CardFlags } from './session';
 import type { Configuration } from '../preferences';
@@ -88,10 +91,19 @@ export function createEditorMounter(groupedDeps: EditorMountDeps) {
   const editorModeButton = $<HTMLButtonElement>('editor-mode');
   let editorMode: EditorMode = 'live';
   const focusedTableCell = () => $('workspace').querySelector<HTMLElement>('.md-cell-input:focus');
-  const commitFocusedTableCell = () => focusedTableCell()?.blur();
+  const commitFocusedTableCell = () => {
+    const cell = focusedTableCell();
+    // 先于 blur 和窗口冻结检查，否则浏览器会直接提交候选拼音。
+    if (cell?.hasAttribute('data-composing')) {
+      deps.message(t('请先确认或取消表格中正在输入的文字，再重试。'));
+      return false;
+    }
+    cell?.blur();
+    return true;
+  };
 
   function setEditorMode(mode: EditorMode) {
-    commitFocusedTableCell();
+    if (!commitFocusedTableCell()) return;
     editorMode = mode;
     editorModeButton.textContent = t(editorModes[mode].label);
     workspaceEditor.editors?.question.setMode(mode);
@@ -145,23 +157,12 @@ export function createEditorMounter(groupedDeps: EditorMountDeps) {
   }
 
   function effectiveHighlights(raw: HighlightVisibility): HighlightVisibility {
-    if (deps.mode === 'system') {
-      return { extract: false, cloze: false, topic: false, prerequisite: false, related: Boolean(raw.related) };
-    }
-    return raw;
+    return effectiveHighlightVisibility(raw, deps.mode === 'system');
   }
 
   function toggleHighlightKey(key: 'all' | HighlightKey): void {
     if (!workspaceEditor.current) return;
-    let next = deps.getHighlights();
-    if (deps.mode === 'system') {
-      next = { ...next, related: !next.related };
-    } else if (key === 'all') {
-      const value = !Object.values(next).every(Boolean);
-      next = { extract: value, cloze: value, topic: value, related: value, prerequisite: value };
-    } else {
-      next = { ...next, [key]: !next[key] };
-    }
+    const next = toggleHighlightVisibility(deps.getHighlights(), deps.mode === 'system', key);
     deps.setHighlights(next);
     const visible = effectiveHighlights(next);
     workspaceEditor.editors?.question.setHighlights(visible);
@@ -174,22 +175,34 @@ export function createEditorMounter(groupedDeps: EditorMountDeps) {
     opened: OpenedCard,
     source: Anchor | undefined,
     treeScroll: 'center' | 'preserve' | 'selected',
+    reopenPosition = 0,
   ): Promise<void> {
     const note = opened.note;
     const { id } = note;
     const previousId = workspaceEditor.current?.note.id;
+    const storedPoints = normalizeStoredReadingPoints(opened.readingPoints);
     const { anchors, highlights: nextHighlights } = workspaceEditor.mount(opened, {
       mode: editorMode,
       audioAutoplay: !!deps.getConfiguration().settings.audioAutoplay,
       presentation: draft => session.presentationFor(draft),
       effectiveHighlights,
+      readingPoints: storedPoints,
     });
     outline.refresh();
     deps.cancelReselection();
     navHistory.record(id, previousId);
     const tree = deps.tree();
     if (treeScroll !== 'selected' || tree.selectedNode()?.id === id) deps.setActiveFolderId(note.folderId);
-    deps.setOpenedReadingPosition({ id, position: Number(opened.flags?.readingPosition || 0) });
+    const legacyPosition = Number(opened.flags?.readingPosition || 0);
+    const restorePosition = source
+      ? 0
+      : reopenPosition > 0
+        ? reopenPosition
+        : resolveOpenViewPosition({
+            stored: normalizeCardViewState(opened.viewState),
+            legacyReadingPosition: legacyPosition,
+          });
+    deps.setOpenedReadingPosition({ id, position: restorePosition });
     if (session.editing && session.study?.item?.id !== id) session.editing = false;
     if (opened.flags) deps.cardFlags.set(id, opened.flags as CardFlags);
     deps.anchorCache.set(id, anchors);
@@ -204,6 +217,7 @@ export function createEditorMounter(groupedDeps: EditorMountDeps) {
     session.applyPresentation();
     deps.message('');
     if (source) deps.selectSource(source);
+    else if (restorePosition > 0) scrollEditorTo(restorePosition);
     deps.cardTags().refreshIfOpen();
   }
 
@@ -216,6 +230,8 @@ export function createEditorMounter(groupedDeps: EditorMountDeps) {
     treeScroll: 'center' | 'preserve' | 'selected' = 'center',
   ): Promise<void> {
     if (returnCardId && id === returnCardId) setReturnCard(null);
+    const previousId = workspaceEditor.current?.note.id;
+    const reopenPosition = previousId === id ? workspaceEditor.readingPosition() : 0;
     const tree = deps.tree();
     if (workspaceEditor.current?.note.id === id && !force) {
       await deps.save();
@@ -234,7 +250,7 @@ export function createEditorMounter(groupedDeps: EditorMountDeps) {
     try {
       await deps.save();
       const opened = await window.reading.readEditorCard('workspace', id);
-      if (opened?.note && opened.note.kind !== 'folder') await mountEditor(opened, source, treeScroll);
+      if (opened?.note && opened.note.kind !== 'folder') await mountEditor(opened, source, treeScroll, reopenPosition);
     } catch (error) {
       if (treeScroll === 'selected' && workspaceEditor.current && tree.selectedNode()?.id === id) {
         tree.selectNode(workspaceEditor.current.note.id);
@@ -255,15 +271,7 @@ export function createEditorMounter(groupedDeps: EditorMountDeps) {
   }
 
   function currentReadingPosition(): number {
-    const editor = workspaceEditor.editors?.question;
-    if (!editor) return 0;
-    const view = editor.view;
-    if (view.hasFocus) return editor.sourcePosition(view.state.selection.main.head);
-    try {
-      const block = view.lineBlockAtHeight(0);
-      if (block.from > 0) return editor.sourcePosition(block.from);
-    } catch {}
-    return 0;
+    return workspaceEditor.readingPosition();
   }
 
   function scrollEditorTo(position: number) {

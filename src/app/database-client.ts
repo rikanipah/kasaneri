@@ -1,7 +1,7 @@
 /** 管理数据库 worker 的请求配对、就绪、失败和关闭。 */
 import { t } from '../core/i18n';
 import type { Worker } from 'node:worker_threads';
-import type { CoreActionContracts, WorkerReplyMessage, WorkerRequestMessage } from '../core/action-contracts';
+import { workerErrorCounts, type CoreActionContracts, type WorkerReplyMessage, type WorkerRequestMessage } from '../core/action-contracts';
 
 type Reply = WorkerReplyMessage;
 type PendingRequest = {
@@ -112,7 +112,7 @@ export class DatabaseClient {
     if (!request) return;
     this.pending.delete(reply.id);
     clearTimeout(request.timer);
-    if (reply.error !== undefined) request.reject(Error(reply.error));
+    if (reply.error !== undefined) request.reject(Object.assign(Error(reply.error), workerErrorCounts(reply)));
     else request.resolve(reply.result);
   }
 

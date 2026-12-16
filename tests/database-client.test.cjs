@@ -331,7 +331,7 @@ test('the worker trains from eligible review snapshots with the saved cutoff and
   await client.ready;
   const list=await client.request('optimizeDeckList');
   assert.deepEqual(list.filter(item=>[parent.id,child.id,previewOnly.id].includes(item.folderId)),
-    [{folderId:parent.id,title:parent.title,count:52},{folderId:child.id,title:child.title,count:52}].sort((a,b)=>a.folderId.localeCompare(b.folderId)));
+    [{folderId:parent.id,title:parent.title,count:104},{folderId:child.id,title:child.title,count:52}]);
   const config=await client.request('configGet');
   const saveCutoff=dayStartHour=>client.request('configSave',{settings:{...config.settings,dayStartHour,fsrsVersion:modelVersion,
     fsrsWeights:[],rescheduleOnChange:false},shortcuts:config.shortcuts});
@@ -346,9 +346,11 @@ test('the worker trains from eligible review snapshots with the saved cutoff and
   assert.equal(byFive.trainingItemCount,samples(eligible.flat(),5));
   assert.notEqual(byFour.trainingItemCount,byFive.trainingItemCount);
   const direct=await client.request('optimizeDeckApply',{folderId:parent.id});
-  assert.equal(direct.reviewCount,52);
-  assert.equal(direct.trainingItemCount,samples(eligible[0],5));
-  assert.deepEqual((await client.request('deckConfig',{folderId:parent.id})).effective.fsrsWeights,direct.weights);
+  assert.equal(direct.reviewCount,104);
+  assert.equal(direct.trainingItemCount,samples(eligible.flat(),5));
+  assert.equal(direct.applied,false);
+  assert.equal(direct.assessment?.reason,'comparison-unavailable');
+  assert.deepEqual((await client.request('deckConfig',{folderId:parent.id})).effective.fsrsWeights,[]);
   const limitedInput={...input,includeDescendants:false,maxRows:52};
   const limited=await client.request('optimizeDeck',limitedInput);
   assert.equal(limited.reviewCount,52);
@@ -667,4 +669,67 @@ test('worker validates attachment bin mutations and returns committed summaries'
   assert.equal(await request('assetPurge',{id:asset.id}),true);
   assert.deepEqual(await request('assetTrashList'),[]);
  }finally{await client.close();rmSync(root,{recursive:true,force:true});}
+});
+test('database errors preserve only positive safe conflict counts and the original text', async () => {
+  const worker = new Worker([
+    "const { parentPort } = require('node:worker_threads');",
+    "parentPort.on('message', ({id, action, payload}) => parentPort.postMessage(",
+    "  action === 'close' ? {id} : { id, error: 'conflict', ...payload }));",
+    "parentPort.postMessage({ready:true});"
+  ].join('\n'), {eval:true});
+  const client = new DatabaseClient(worker, () => {});
+  try {
+    for (const payload of [
+      { conflictCount: 3 }, { clearedCount: 3 }, { conflictCount: 5, clearedCount: 2 }, {}
+    ]) {
+      await assert.rejects(client.request('restoreStudyEnabledBatch', payload), error => {
+        assert.equal(error.message, 'conflict');
+        assert.deepEqual({...error}, payload);
+        return true;
+      });
+    }
+    for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '3', true, {}, null]) {
+      await assert.rejects(client.request('restoreStudyEnabledBatch', {
+        conflictCount: value, clearedCount: value, unrelated: 'private'
+      }), error => {
+        assert.equal(error.message, 'conflict');
+        assert.deepEqual({...error}, {});
+        return true;
+      });
+    }
+  } finally {
+    await client.close();
+  }
+});
+test('batch undo IPC presents the distinct total in both languages without adding its cleared subset', async () => {
+  const handlers = new Map();
+  const code = require('esbuild').buildSync({
+    stdin: { contents: "export {registerMainRequests} from './src/app/main-requests'; export {setLocale} from './src/core/i18n';", resolveDir:process.cwd() },
+    bundle:true, platform:'node', format:'cjs', packages:'external', write:false
+  }).outputFiles[0].text;
+  const compiled = {exports:{}};
+  new Function('module','exports','require',code)(compiled,compiled.exports,name =>
+    name==='electron' ? {ipcMain:{handle:(channel,fn)=>handlers.set(channel,fn)}} : name==='sharp' ? {} : require(name));
+  const batch = 'restoreStudyEnabledBatch';
+  let reason;
+  compiled.exports.registerMainRequests({
+    actions:{allowed:new Set([batch,'info'])}, windows:{isOurWindow:()=>true},
+    worker:{call:async()=>{throw reason}}
+  });
+  const invoke = action => handlers.get('reading:request')({sender:{}},action,{});
+  for (const [locale,text,suffix] of [
+    ['zh-CN','卡片已清除算法数据，旧请求已失效。','冲突卡片数：3'],
+    ['en','The card schedule has changed and cannot be undone.','Cards in conflict: 3']
+  ]) {
+    compiled.exports.setLocale(locale);
+    for (const counts of [{conflictCount:3,clearedCount:2},{conflictCount:3},{clearedCount:3}]) {
+      reason = Object.assign(Error(text),counts);
+      await assert.rejects(invoke(batch),e=>e.message===text+' '+suffix);
+      await assert.rejects(invoke('info'),e=>e===reason);
+    }
+    for (const counts of [{},{conflictCount:0},{clearedCount:1.5}]) {
+      reason = Object.assign(Error(text),counts);
+      await assert.rejects(invoke(batch),e=>e===reason);
+    }
+  }
 });

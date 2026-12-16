@@ -9,6 +9,7 @@ import { tagFromLabel } from './tags';
  * 只认开头的连续前缀，例如 `@J 质量分数`；`@J质量分数` 也行，但 `@Jane` 不算（后面紧跟英文字母）。
  */
 const PREFIX_KINDS: Record<string, NodeKind> = { z: 'topic', j: 'cloze', t: 'material' };
+const RESERVED_TAGS = new Set(['hold', 'buried', 'leech']);
 
 export interface CardSearchQuery {
   kinds: NodeKind[] | null;
@@ -28,8 +29,10 @@ export function parseCardSearch(query: string): CardSearchQuery {
     const letter = match[1].toLowerCase();
     text = text.slice(match[0].length).trim();
     if (letter === 'b') {
-      const [first, ...rest] = text.split(/\s+/u);
-      tag = first ? tagFromLabel(first) : '';
+      // 英文界面的留存标签由两个单词组成。
+      const [first, ...rest] = text.replace(/^on\s+hold(?=\s|$)/iu, 'hold').split(/\s+/u);
+      const value = tagFromLabel(first);
+      tag = typeof value === 'string' ? value : first;
       text = rest.join(' ');
       continue;
     }
@@ -51,20 +54,24 @@ export function tagPattern(tag: string | null): string | null {
 
 export interface SearchClauses {
   clauses: string[];
-  args: any[];
+  args: Array<string | number | null>;
 }
 
 export function prefixClauses(parsed: CardSearchQuery, alias: string): SearchClauses {
   const clauses: string[] = [],
-    args: any[] = [];
+    args: Array<string | number | null> = [];
   if (parsed.kinds) {
     clauses.push(`${alias}.kind IN (${parsed.kinds.map(() => '?').join(',')})`);
     args.push(...parsed.kinds);
   }
-  const like = tagPattern(parsed.tag);
-  if (like !== null) {
+  const reserved = parsed.tag?.toLowerCase();
+  if (reserved && RESERVED_TAGS.has(reserved)) {
+    // 系统状态只认规范值，避免 threshold 等普通标签误命中 hold。
+    clauses.push(`EXISTS(SELECT 1 FROM node_tags tg WHERE tg.node_id=${alias}.id AND tg.tag=?)`);
+    args.push(reserved);
+  } else if (parsed.tag !== null) {
     clauses.push(`EXISTS(SELECT 1 FROM node_tags tg WHERE tg.node_id=${alias}.id AND tg.tag LIKE ? ESCAPE '\\')`);
-    args.push(like);
+    args.push(tagPattern(parsed.tag));
   }
   return { clauses, args };
 }

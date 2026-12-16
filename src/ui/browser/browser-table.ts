@@ -1,47 +1,21 @@
 /** 复习浏览的平铺表格，保留旧列设置并只渲染可视行。 */
-import { getLocale, t } from '../../core/i18n';
-import type { CatalogQuery, CatalogRow } from '../../core/model';
+import { t } from '../../core/i18n';
+import type { CatalogRow } from '../../core/model';
 import { TreeSelection } from '../trees';
 import { mountHScroll } from '../trees';
 
-const columns = [
-  { key: 'title', label: '标题', sort: 'title', direction: 'asc', width: 260 },
-  { key: 'kind', label: '类型', sort: 'kind', direction: 'desc', width: 70 },
-  { key: 'folder', label: '文件夹', sort: 'folder', direction: 'asc', width: 130 },
-  { key: 'state', label: '状态', sort: 'state', direction: 'desc', width: 92 },
-  { key: 'due', label: '到期', sort: 'due', direction: 'asc', width: 150 },
-  { key: 'reps', label: '次数', sort: 'reps', direction: 'desc', width: 60 },
-  { key: 'createdAt', label: '添加日期', sort: 'created', direction: 'desc', width: 102 },
-  { key: 'updatedAt', label: '修改日期', sort: 'updated', direction: 'desc', width: 102 },
-] as const;
-type Column = (typeof columns)[number];
-type ColumnKey = Column['key'];
-type Sort = NonNullable<CatalogQuery['sort']>;
-type Direction = NonNullable<CatalogQuery['direction']>;
-const byKey = new Map<string, Column>(columns.map(column => [column.key, column]));
-const kinds = { folder: '文件夹', topic: '主题', material: '提取', cloze: '检测卡' };
-const states = {
-  new: '新卡',
-  learning: '学习中',
-  review: '复习',
-  hold: '留存判定',
-  buried: '已搁置',
-  suspended: '待办暂停',
-  empty: '未完成',
-  push: '待办中',
-  leech: '难记',
-};
-const rowHeight = 30;
-const maxTableScrollPx = 16_000_000;
-
-interface Actions {
-  select(ids: string[], active: string | null): void;
-  open(row: CatalogRow): void;
-  context(row: CatalogRow, event: MouseEvent): void;
-  sort(): void;
-  hasConflict(id: string): boolean;
-}
-
+import {
+  byKey,
+  columns,
+  formatCellValue,
+  maxTableScrollPx,
+  rowHeight,
+  type Actions,
+  type Column,
+  type ColumnKey,
+  type Direction,
+  type Sort,
+} from './browser-table-columns';
 export class ReviewBrowserTable {
   sortKey: Sort = 'created';
   direction: Direction = 'desc';
@@ -53,6 +27,8 @@ export class ReviewBrowserTable {
   private hidden = new Set<string>();
   private widths: Partial<Record<ColumnKey, number>> = {};
   private dragging: Column | null = null;
+  private loadMore: (() => Promise<void>) | null = null;
+  private loadingMore = false;
   private readonly scroll: HTMLElement;
   private readonly table: HTMLTableElement;
   private readonly head: HTMLTableRowElement;
@@ -187,14 +163,30 @@ export class ReviewBrowserTable {
     this.renderHead();
   }
 
+  setLoader(loader: (() => Promise<void>) | null): void {
+    this.loadMore = loader;
+    this.loadingMore = false;
+  }
+
+  appendRows(more: CatalogRow[]): void {
+    if (!more.length) return;
+    for (const row of more) {
+      this.positions.set(row.id, this.items.length);
+      this.items.push(row);
+    }
+    this.renderRows();
+  }
+
   setRows(items: CatalogRow[], id: string | null): void {
     this.items = items;
-    this.positions = new Map(items.map((row, index) => [row.id, index]));
+    this.positions.clear();
+    for (let index = 0; index < items.length; index++) this.positions.set(items[index].id, index);
     this.active = id;
     this.selection.select(id);
     this.scroll.scrollTop = 0;
-    if (id) this.reveal(id);
+    // 先建立新结果的滚动高度，否则从短列表跳到末页会被旧高度截回首屏。
     this.renderRows();
+    if (id && id !== items[0]?.id) this.reveal(id);
   }
 
   focus(id: string): void {
@@ -204,17 +196,17 @@ export class ReviewBrowserTable {
   }
 
   private select(id: string, event?: MouseEvent | KeyboardEvent): void {
-    if (
-      event?.shiftKey &&
-      this.selection.extend(
-        this.items.map(row => row.id),
-        id,
-      )
-    )
-      this.active = id;
-    else if (event?.ctrlKey || event?.metaKey) {
+    if (event?.ctrlKey || event?.metaKey) {
       this.selection.toggle(id);
       this.active = this.selection.anchor;
+    } else if (
+      event?.shiftKey &&
+      this.selection.extend(
+        this.items.map(r => r.id),
+        id,
+      )
+    ) {
+      this.active = id;
     } else {
       this.selection.select(id);
       this.active = id;
@@ -322,17 +314,18 @@ export class ReviewBrowserTable {
           resize.onpointerup = finish;
           resize.onpointercancel = finish;
         };
+        const drag = (e: DragEvent) => {
+          if (this.dragging && this.dragging !== column) e.preventDefault();
+        };
         cell.draggable = true;
-        cell.ondragstart = event => {
+        cell.ondragstart = e => {
           this.dragging = column;
-          event.dataTransfer?.setData('text/plain', column.key);
+          e.dataTransfer?.setData('text/plain', column.key);
         };
         cell.ondragend = () => {
           this.dragging = null;
         };
-        cell.ondragover = event => {
-          if (this.dragging && this.dragging !== column) event.preventDefault();
-        };
+        cell.ondragover = drag;
         cell.ondrop = event => {
           const from = this.dragging;
           if (!from || from === column) return;
@@ -406,30 +399,6 @@ export class ReviewBrowserTable {
     menu.style.top = Math.max(4, Math.min(event.clientY, innerHeight - menu.offsetHeight - 4)) + 'px';
   }
 
-  private cellValue(row: CatalogRow, key: ColumnKey): string {
-    const editable = !row.deletedAt && row.kind !== 'folder';
-    switch (key) {
-      case 'title':
-        return row.title;
-      case 'kind':
-        return t(kinds[row.kind]);
-      case 'folder':
-        return row.folderTitle || '—';
-      case 'state':
-        return t(states[row.state]);
-      case 'due':
-        return editable && row.dueAt
-          ? new Date(row.dueAt).toLocaleString(getLocale(), { dateStyle: 'short', timeStyle: 'short' })
-          : '—';
-      case 'reps':
-        return editable ? String(row.reps) : '—';
-      case 'createdAt':
-        return row.createdAt ? new Date(row.createdAt).toLocaleDateString(getLocale()) : '—';
-      case 'updatedAt':
-        return row.updatedAt ? new Date(row.updatedAt).toLocaleDateString(getLocale()) : '—';
-    }
-  }
-
   private markSelection(): void {
     for (const row of this.body.querySelectorAll<HTMLTableRowElement>('tr[data-id]')) {
       const selected = this.selection.includes(row.dataset.id!);
@@ -449,8 +418,7 @@ export class ReviewBrowserTable {
       cell.className = 'browser-empty';
       cell.textContent = t('没有匹配的卡片');
       this.body.replaceChildren(row);
-      this.syncVertical();
-      return;
+      return this.syncVertical();
     }
     const scale = this.scrollScale();
     const virtualTop = this.scroll.scrollTop * scale;
@@ -481,7 +449,7 @@ export class ReviewBrowserTable {
       element.classList.toggle('is-alternate', index % 2 === 1);
       for (const column of visible) {
         const cell = element.insertCell();
-        cell.textContent = this.cellValue(row, column.key);
+        cell.textContent = formatCellValue(row, column.key);
         if (column.key === 'title' && this.actions.hasConflict(row.id)) {
           const badge = document.createElement('span');
           badge.className = 'browser-conflict-badge';
@@ -489,7 +457,10 @@ export class ReviewBrowserTable {
           cell.append(' ', badge);
         }
         if (column.key === 'kind') cell.className = 'browser-kind kind-' + row.kind;
-        if (column.key === 'state') cell.className = 'browser-state state-' + row.state;
+        if (column.key === 'state') {
+          cell.className = 'browser-state state-' + row.state;
+          cell.title = cell.textContent;
+        }
       }
       fragment.append(element);
     }
@@ -497,5 +468,12 @@ export class ReviewBrowserTable {
     this.body.replaceChildren(fragment);
     this.markSelection();
     this.syncVertical();
+    if (this.loadMore && !this.loadingMore && end >= count - 200) {
+      const loader = this.loadMore;
+      this.loadingMore = true;
+      void loader().finally(() => {
+        if (this.loadMore === loader) this.loadingMore = false;
+      });
+    }
   }
 }

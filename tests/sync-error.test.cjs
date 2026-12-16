@@ -9,11 +9,11 @@ test('fetch failed 会带出底层原因（中继断开/拒连/不可达/解析�
   assert.match(reset,/中途断开/);
   assert.match(reset,/code=ECONNRESET/);
 
-  const refused=syncErrorMessage(fetchFailed({code:'ECONNREFUSED',address:'100.96.45.83',port:38641}));
+  const refused=syncErrorMessage(fetchFailed({code:'ECONNREFUSED',address:'100.64.0.83',port:38641}));
   assert.match(refused,/连接被拒绝/);
-  assert.match(refused,/addr=100\.96\.45\.83:38641/);
+  assert.match(refused,/addr=100\.64\.0\.83:38641/);
 
-  const unreachable=syncErrorMessage(fetchFailed({code:'EHOSTUNREACH',address:'192.168.142.187',port:38641}));
+  const unreachable=syncErrorMessage(fetchFailed({code:'EHOSTUNREACH',address:'192.168.77.23',port:38641}));
   assert.match(unreachable,/不可达/);
 
   const dns=syncErrorMessage(fetchFailed({code:'ENOTFOUND'}));

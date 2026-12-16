@@ -200,10 +200,6 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
       engine.setOptions({ showRelated: v }, true);
       updateCounts();
     }),
-    makeCheck(t('记忆父子连线'), true, v => {
-      engine.setOptions({ showMemory: v }, true);
-      updateCounts();
-    }),
     makeCheck(t('按体系目录着色'), true, v => {
       engine.setOptions({ colorByFolder: v }, false);
     }),
@@ -240,7 +236,9 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
   };
 
   let foldersPopulated = false;
+  let requestId = 0;
   const reload = async () => {
+    const current = ++requestId;
     syncControls();
     const data = await deps.request<GraphPayload>('graphData', {
       scope,
@@ -249,6 +247,7 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
       folderId: scope === 'global' ? folderId : null,
       packed: true,
     });
+    if (current !== requestId) return;
     if (!foldersPopulated) {
       foldersPopulated = true;
       folderSelect.innerHTML = '';
@@ -264,9 +263,7 @@ export async function mountGraphWindow(workspace: HTMLElement, deps: GraphWindow
         folderSelect.append(opt);
       }
     }
-    if (scope === 'local' && !data.centerId && data.nodes.length > 0) {
-      centerId = data.nodes[0].id;
-    }
+    if (scope === 'local') centerId = data.centerId;
     engine.setData(data.nodes, data.edges, data.centerId, data.packedEdges);
     if (searchInput.value.trim()) engine.setSearch(searchInput.value);
     updateCounts();

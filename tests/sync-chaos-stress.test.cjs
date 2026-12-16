@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const { join } = require('node:path');
 const {
+  READING_POINT_HANDLERS,
   ContentJournal,
   Repository,
   StudyService,
@@ -66,6 +67,9 @@ function makeDispatcher(db, study, journal) {
         return applySyncOps(db, Array.isArray(payload.ops) ? payload.ops : []);
       case 'syncReplayPending':
         return replayPendingSyncOps(db);
+      case 'syncPointsReceive':
+      case 'syncPointsExport':
+        return READING_POINT_HANDLERS[action]({ repository: db }, payload, payload);
       case 'syncContentList': {
         const since = payload.since;
         if (since !== undefined) {
@@ -143,7 +147,7 @@ async function createChaosPeer(name, existingDir) {
     verify: createSyncRequestVerifier(':memory:'),
     waitForDatabase: async () => {},
     call,
-    getVersion: () => '1.305.239',
+    getVersion: () => '0.9.0',
     deviceId: 'dev-' + name,
     async promoteLegacyDecisions() {},
     async writeConflicts() {},
@@ -160,7 +164,7 @@ async function createChaosPeer(name, existingDir) {
     pushed: 0,
     peerBuilds: {},
     peerVersions: {},
-    version: '1.305.239',
+    version: '0.9.0',
   };
   let lastLogSignature = '';
   const ctx = {
@@ -170,7 +174,7 @@ async function createChaosPeer(name, existingDir) {
       deviceName: 'Peer ' + name,
       passphrase: SECRET,
       port,
-      getVersion: () => '1.305.239',
+      getVersion: () => '0.9.0',
     },
     status: syncStatus,
     state: {

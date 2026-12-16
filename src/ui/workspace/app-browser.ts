@@ -1,11 +1,9 @@
 /** 卡片浏览器装配与批量移动/删除/上下文菜单回调。 */
 import { t } from '../../core/i18n';
-import type { ActionName, Material, NodeKind, TreeNode } from '../../core/model';
-import type { TrashRequest } from '../../data/contracts';
-import type { StudyRequest } from '../../study/contracts';
+import type { ActionName, Anchor, Material, NodeKind, StudyRequest, TrashRequest, TreeNode } from '../../core/model';
 import type { AskFn } from '../primitives';
 import { CardBrowser } from '../browser';
-import { positionMenu, showContextMenu, type ContextMenuDeps } from '../primitives';
+import { positionMenu, resolveEnrollmentMemory, showContextMenu, type ContextMenuDeps } from '../primitives';
 import { chooseMoveFolder, type MovePickerDeps } from '../browser';
 import type { StudySession } from './session';
 import type { DirectoryTree } from '../trees';
@@ -19,7 +17,7 @@ export interface AppBrowserDeps {
   };
   services: {
     el: <T extends HTMLElement>(id: string) => T;
-    request: <T = unknown>(action: ActionName, payload?: any) => Promise<T>;
+    request: <T = unknown>(action: ActionName, payload?: unknown) => Promise<T>;
     studyRequest: StudyRequest;
     trashRequest: TrashRequest;
     enqueue: (action: () => Promise<void>) => Promise<void>;
@@ -51,7 +49,12 @@ export interface AppBrowserDeps {
       afterPeer?: boolean,
     ) => Promise<void>;
     moveAsParent: (nodes: TreeNode[], target: TreeNode) => void;
-    open: (id: string, source?: any, force?: boolean, treeScroll?: 'center' | 'preserve' | 'selected') => Promise<void>;
+    open: (
+      id: string,
+      source?: Anchor,
+      force?: boolean,
+      treeScroll?: 'center' | 'preserve' | 'selected',
+    ) => Promise<void>;
     emptyWorkspace: (text: string) => void;
   };
   refresh: {
@@ -75,6 +78,20 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
     applyDirectory: groupedDeps.refresh.applyDirectory,
   };
   let browserOrigin: string | null = null;
+
+  const recordBatchUndo = (ids: string[], changes: unknown[]) => {
+    if (!changes.length) return;
+    deps.recordUndo({
+      cardIds: [...ids],
+      run: async applied => {
+        await deps.save();
+        await deps.studyRequest('restoreStudyEnabledBatch', { changes });
+        applied();
+        await deps.refreshCounts();
+        if (browser.visible) void browser.refresh();
+      },
+    });
+  };
 
   const moveBrowserCards = async (ids: string[]) => {
     if (deps.browserZone === 'main')
@@ -125,21 +142,63 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
       return deps.memoryTreeHost;
     },
     openWindow: id => void deps.request('cardWindow', { id }).catch(() => {}),
+    setRetention: async (ids, hold) => {
+      const apply = async (next: boolean, undoGroup?: string) => {
+        await deps.save();
+        return deps.studyRequest('setRetentionBatch', { ids, hold: next, undoGroup });
+      };
+      const refresh = async () => {
+        await deps.refreshCounts();
+        await deps.tree.refreshOpenBranches();
+        if (deps.session.study) {
+          await deps.session.refreshSnapshot();
+          await deps.session.present();
+        }
+      };
+      const group = await apply(hold);
+      deps.recordUndo({
+        cardIds: ids,
+        run: async applied => {
+          await apply(!hold, group);
+          applied();
+          await refresh();
+          if (browser.visible) await browser.refresh();
+        },
+      });
+      await refresh();
+    },
     setEnabled: async (ids, enabled) => {
       if (!ids.length) return;
       await deps.save();
-      const changes = await deps.studyRequest('setStudyEnabledBatch', { ids, enabled });
-      if (changes.length)
-        deps.recordUndo({
-          run: async applied => {
-            await deps.save();
-            await deps.studyRequest('restoreStudyEnabledBatch', { changes });
-            applied();
-            await deps.refreshCounts();
-            if (browser.visible) void browser.refresh();
-          },
-        });
+      let decisions: Record<string, 'preserve' | 'new'> | undefined;
+      if (enabled) {
+        const plan = await resolveEnrollmentMemory(deps.studyRequest, ids);
+        if (plan.cancel) return false;
+        if (Object.keys(plan.decisions).length) decisions = plan.decisions;
+      }
+      const changes = await deps.studyRequest('setStudyEnabledBatch', {
+        ids,
+        enabled,
+        ...(decisions ? { decisions } : {}),
+      });
+      recordBatchUndo(ids, changes);
       await deps.refreshCounts();
+    },
+    resetTodo: async ids => {
+      if (ids.length < 2) return false;
+      const remember = await deps.contextMenuDeps.services.confirmTodoReset(
+        true,
+        t('将选中的 {0} 张卡片重置为新待办？保留优先度、历史记录与复习状态。', ids.length),
+      );
+      if (!remember) return false;
+      await deps.save();
+      const changes = await deps.studyRequest('resetTodoMemory', { ids });
+      if (!changes.length) return false;
+      recordBatchUndo(ids, changes);
+      await deps.refreshCounts();
+      await remember();
+      deps.message(t('已重置待办进度，可按 Ctrl+Z 撤销。'));
+      return true;
     },
     moveTree: (nodes, parentId, peerId, allowCardParent, afterPeer) => {
       if (deps.browserZone === 'main')
@@ -199,7 +258,7 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
           if (confirmed === null) return;
         }
         try {
-          await deps.save();
+          if (mode === 'keep') await deps.save();
           const res = await window.reading.librariesExportCards({
             ids,
             mode,
@@ -271,8 +330,10 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
       await deps.save();
       const { selected, roots } = await deps.request<{ selected: number; roots: TreeNode[] }>('removalRoots', { ids });
       if (!roots.length) return;
-      const discards = new Set(
-        roots.filter(note => browser.hasConflict(note.id) && !note.hasChildren).map(note => note.id),
+      const discards = new Map(
+        roots
+          .filter(note => browser.hasConflict(note.id) && !note.hasChildren)
+          .map(note => [note.id, browser.conflictHeads(note.id)] as const),
       );
       const confirmed = await deps.ask(
         t('删除卡片'),
@@ -286,20 +347,35 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
             : t('？删除后可 Ctrl+Z 撤销。')),
       );
       if (!confirmed) return;
+      if (ids.length > 1 && discards.size) {
+        const current = await deps.request<{ roots: TreeNode[] }>('removalRoots', { ids });
+        const expected = new Set(roots.map(node => node.id));
+        if (current.roots.length !== expected.size || current.roots.some(node => !expected.has(node.id)))
+          throw Error(t('卡片状态已变化，请重新确认。'));
+      }
       const removed = new Set<string>(),
         trashed: string[] = [];
-      for (const note of roots) {
-        try {
-          if (discards.has(note.id)) {
-            if ((await window.reading.syncDiscardContent(note.id)).status !== 'applied') continue;
-          } else {
-            await deps.trashRequest('remove', { id: note.id });
-            trashed.push(note.id);
-          }
-          deps.workspaceEditor.forgetDraft(note.id);
-          removed.add(note.id);
-        } catch {}
-      }
+      if (ids.length > 1 && !discards.size) {
+        const deleted = await deps.trashRequest('removeSelection', { ids, roots: roots.map(node => node.id) });
+        for (const id of deleted) {
+          deps.workspaceEditor.forgetDraft(id);
+          trashed.push(id);
+          removed.add(id);
+        }
+      } else
+        for (const note of roots) {
+          try {
+            if (discards.has(note.id)) {
+              if ((await window.reading.syncDiscardContent(note.id, discards.get(note.id))).status !== 'applied')
+                continue;
+            } else {
+              await deps.trashRequest('remove', { id: note.id });
+              trashed.push(note.id);
+            }
+            deps.workspaceEditor.forgetDraft(note.id);
+            removed.add(note.id);
+          } catch {}
+        }
       if (!removed.size) return;
       const parents = roots.filter(node => removed.has(node.id)).map(node => node.parentId);
       if (trashed.length)

@@ -4,6 +4,34 @@ import { syntaxTree } from '@codemirror/language';
 import { Decoration, EditorView, WidgetType } from '@codemirror/view';
 import { t } from '../../core/i18n';
 
+// 退出时保留段落分隔，防止 Markdown 把下一行惰性续接到原来的引用深度。
+export function exitEmptyQuote(view: EditorView): boolean {
+  const { state } = view,
+    { main } = state.selection;
+  if (state.readOnly || view.composing || !main.empty || state.selection.ranges.length !== 1) return false;
+  const line = state.doc.lineAt(main.head);
+  if (main.head !== line.to || !/^ {0,3}(?:>[ \t]*)+$/.test(line.text)) return false;
+  const at = line.from + line.text.lastIndexOf('>');
+  let quoted = false;
+  for (let node = syntaxTree(state).resolveInner(at, 1); node; ) {
+    if (node.name === 'FencedCode' || node.name === 'HTMLBlock') return false;
+    if (node.name === 'Blockquote') quoted = true;
+    if (!node.parent) break;
+    node = node.parent;
+  }
+  if (!quoted) return false;
+  const before = state.sliceDoc(line.from, at).trimEnd();
+  const separator = line.number > 1 && state.doc.line(line.number - 1).text.trim() ? '\n' : '';
+  const insert = separator + (before ? before + ' ' : '');
+  view.dispatch({
+    changes: { from: line.from, to: line.to, insert },
+    selection: { anchor: line.from + insert.length },
+    scrollIntoView: true,
+    userEvent: 'input.quote',
+  });
+  return true;
+}
+
 type Callout = {
   from: number;
   markerTo: number;

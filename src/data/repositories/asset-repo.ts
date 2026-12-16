@@ -131,7 +131,7 @@ export class AssetRepository {
   getAsset(id: string): Asset | null {
     return this.sql
       .query('SELECT id,filename,mime,size,relative_path AS relativePath FROM assets WHERE id=?')
-      .get(id) as unknown as Asset | null;
+      .get(id) as Asset | null;
   }
 
   private get trashFolder() {
@@ -287,7 +287,7 @@ export class AssetRepository {
       .query(`SELECT a.id,a.filename,a.mime,a.size,a.relative_path AS relativePath FROM assets a
       WHERE NOT EXISTS(SELECT 1 FROM node_assets na WHERE na.asset_id=a.id)
       ORDER BY a.size DESC,a.filename LIMIT ?`)
-      .all(limit) as unknown as Asset[];
+      .all(limit) as Asset[];
     const trashedItems = this.trashedAssets();
     return {
       count: Number(summary.total_count),
@@ -304,7 +304,7 @@ export class AssetRepository {
       .query(`SELECT a.id,a.filename,a.mime,a.size,a.relative_path AS relativePath FROM assets a
       WHERE NOT EXISTS(SELECT 1 FROM node_assets na WHERE na.asset_id=a.id)
       ORDER BY a.size DESC,a.filename LIMIT ?`)
-      .all(limit) as unknown as Asset[];
+      .all(limit) as Asset[];
     const summary = this.sql
       .query(`SELECT total_count-ref_count AS unused_count,total_bytes-ref_bytes AS unused_bytes
       FROM asset_totals WHERE id=1`)

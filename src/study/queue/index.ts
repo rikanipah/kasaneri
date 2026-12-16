@@ -1,24 +1,23 @@
-/** 收集候选卡，应用额度、分组、排序与队列混排。 */
-import { t } from '../../core/i18n';
-import { assembleFsrsPushQueue, assembleReadingPushQueue } from '../../vendor/foliole/unifiedPushQueueAssembler';
-import { resolveInheritedPushQueuePriority } from '../../vendor/foliole/unifiedPushQueueRules';
+/** 收集 FSRS 复习候选卡，应用额度、分组、排序与队列混排。 */
+import { assembleReviewPriorityQueue } from '../../core/priority-queue';
 import { isReviewDeckId } from '../../core/model';
-import { dailySlots, hasDailyQuota, type QuotaContext, quotaChain } from './quota';
+import type { ExtendedSchedulerCard } from '../deck-scheduler';
+import { dailySlots, type QuotaContext, quotaChain } from './quota';
 import type { DailySlots } from '../../core/model';
 import { scheduledIntervalDays } from '../../core/study-day';
 import {
-  deckScope,
+  relativeOverdueRate,
+  reviewStateInterval,
+  type ReviewIntervalStateLike,
+  type ThreeLayerInterval,
+} from '../../core/study-interval';
+import {
   deckScopeOn,
-  getNodeParentPriority,
-  hasAbsolutePriorityNodes,
-  iterateReadingQueueSimple,
-  iterateReadingQueueWithAbsPriority,
   iterateReviewStageCandidates,
-  queryNodeAncestors,
-  queryNodeParentPriorityPositions,
+  listRequiredPrerequisitePairs,
   queryQueueCountsByDeck,
   queryReviewCandidateDetails,
-  readingDue,
+  type QueueCandidateRow,
   reviewDeckScope,
   unlockedFilter,
 } from '../store';
@@ -48,16 +47,54 @@ export {
   type QuotaContext,
 } from './quota';
 
-type Row = { [key: string]: unknown };
+type Row = QueueCandidateRow;
+
+/** 同日先修子卡优先于直接先修父卡：在保持原有排序稳定的前提下把 prerequisite 调到 dependent 之前。 */
+function prioritizePrerequisites(repository: QueueContext['repository'], ids: string[]): string[] {
+  if (ids.length < 2) return ids;
+  const present = new Set(ids);
+  const edges = listRequiredPrerequisitePairs(repository);
+  const indegree = new Map<string, number>(ids.map(id => [id, 0]));
+  const dependents = new Map<string, string[]>();
+  let constrained = false;
+  for (const edge of edges) {
+    const { child, parent } = edge;
+    if (child === parent || !present.has(child) || !present.has(parent)) continue;
+    const list = dependents.get(child) ?? [];
+    list.push(parent);
+    dependents.set(child, list);
+    indegree.set(parent, (indegree.get(parent) ?? 0) + 1);
+    constrained = true;
+  }
+  if (!constrained) return ids;
+  const remaining = new Set(ids);
+  const ordered: string[] = [];
+  while (remaining.size) {
+    let chosen: string | null = null;
+    for (const id of ids)
+      if (remaining.has(id) && indegree.get(id) === 0) {
+        chosen = id;
+        break;
+      }
+    if (chosen === null) {
+      for (const id of ids) if (remaining.has(id)) ordered.push(id);
+      break;
+    }
+    remaining.delete(chosen);
+    ordered.push(chosen);
+    for (const parent of dependents.get(chosen) ?? []) indegree.set(parent, (indegree.get(parent) ?? 1) - 1);
+  }
+  return ordered;
+}
 
 export interface QueueContext extends QuotaContext {
   blockedJson(): string;
 
-  card(row: Row): any;
+  card(row: Row): ExtendedSchedulerCard;
 
   deckScheduler(folderId: string): {
     chrono: { difference(a: Date, b: Date): number };
-    model: { forgettingCurve(card: any, elapsed: number): number };
+    model: { forgettingCurve(card: ExtendedSchedulerCard, elapsed: number): number };
   };
 }
 
@@ -72,15 +109,18 @@ export function reviewQueueCounts(context: QuotaContext, blocked: string, learnA
   const rows = queryQueueCountsByDeck(context.repository, lock, scope, now, horizon);
   const direct = new Map<string, DailySlots>();
   const dayLearningByDeck = new Map<string, number>();
+  const intradayLearningByDeck = new Map<string, number>();
   let intradayLearning = 0;
   for (const row of rows) {
     const id = String(row.id);
     direct.set(id, { new: Number(row.fresh), review: Number(row.review), reading: 0 });
-    intradayLearning += Number(row.intradayLearning);
+    const il = Number(row.intradayLearning);
+    intradayLearning += il;
+    if (il > 0) intradayLearningByDeck.set(id, il);
     const dl = Number(row.dayLearning);
     if (dl > 0) dayLearningByDeck.set(id, dl);
   }
-  return { direct, intradayLearning, dayLearningByDeck };
+  return { direct, intradayLearning, intradayLearningByDeck, dayLearningByDeck };
 }
 
 export function interleave<T>(review: T[], fresh: T[]): T[] {
@@ -112,177 +152,78 @@ export function buildQueue(context: QueueContext): string[] {
     at = new Date(now),
     blocked = context.blockedJson();
   const slots = dailySlots(context);
-  const reads: Row[] = [];
-  if (session.mode !== 'cards') {
-    const hasAbsPriority = hasAbsolutePriorityNodes(repository);
-    if (hasAbsPriority) {
-      const scope = deckScope(session.folderId);
-      const readingRows = iterateReadingQueueWithAbsPriority(repository, readingDue, scope, now);
-      for (const row of readingRows) {
-        if (!hasDailyQuota(context, String(row.folder_id), 1, slots)) continue;
-        reads.push(row);
-        if (reads.length === 500) break;
-      }
-    } else {
-      const scope = deckScopeOn('s.folder_id', session.folderId);
-      const readingRows = iterateReadingQueueSimple(repository, scope, now);
-      for (const row of readingRows) {
-        if (!hasDailyQuota(context, String(row.folder_id), 1, slots)) continue;
-        reads.push({ ...row });
-        if (reads.length === 500) break;
-      }
-      if (reads.length) {
-        const nodeInfo = new Map<string, Row>(
-          queryNodeParentPriorityPositions(
-            repository,
-            reads.map(r => String(r.id)),
-          ).map(r => [String(r.id), r]),
-        );
-        for (const row of reads) {
-          const info = nodeInfo.get(String(row.id));
-          if (info) {
-            row.parent_id = info.parent_id;
-            row.priority = info.priority;
-            row.position = info.position;
-          }
-        }
-        reads.sort(
-          (a, b) =>
-            Number(a.due_at) - Number(b.due_at) ||
-            Number(a.position || 0) - Number(b.position || 0) ||
-            (String(a.id) < String(b.id) ? -1 : 1),
-        );
-      }
-    }
-  }
   const limited: Row[] = [];
-  if (session.mode === 'cards') {
-    const lock = unlockedFilter(blocked, 'r.node_id');
-    const cardScope =
-      !session.folderId || isReviewDeckId(session.folderId)
-        ? reviewDeckScope(session.folderId)
-        : deckScopeOn('r.folder_id', session.folderId);
-    const stageStreams = ['r.stage IN(1,3)', 'r.stage=2', 'r.stage=0'];
-    outer: for (const stagePred of stageStreams) {
-      const iter = iterateReviewStageCandidates(repository, lock, cardScope, stagePred, now);
-      for (const row of iter) {
-        if (row.stage === 0 || row.stage === 2 || Number(row.day_learning) === 1) {
-          const kind = row.stage === 0 ? 'new' : 'review';
-          const chain = quotaChain(context, String(row.review_deck_id), slots);
-          if (chain.some(remaining => remaining[kind] <= 0)) continue;
-          for (const remaining of chain) {
-            remaining[kind]--;
-            if (kind === 'review' && !settings.newCardsIgnoreReviewLimit) {
-              remaining.new = Math.min(remaining.new, remaining.review);
-            }
-          }
-        }
-        limited.push({ ...row });
-        if (limited.length === 500) break outer;
-      }
-    }
-    if (limited.length) {
-      const detailMap = new Map<string, Row>(
-        queryReviewCandidateDetails(
-          repository,
-          limited.map(r => String(r.id)),
-        ).map(r => [String(r.id), r]),
-      );
-      for (const row of limited) {
-        const detail = detailMap.get(String(row.id));
-        if (detail) {
-          row.created_at = detail.created_at;
-          row.state = detail.state;
-          row.algorithm_version = detail.algorithm_version;
-          if (typeof detail.state === 'string') {
-            try {
-              const parsed = JSON.parse(detail.state);
-              row.final_interval_days = parsed?.finalIntervalDays ?? null;
-              row.state_due_at = parsed?.dueAt ?? null;
-            } catch {}
+  const lock = unlockedFilter(blocked, 'r.node_id');
+  const cardScope =
+    !session.folderId || isReviewDeckId(session.folderId)
+      ? reviewDeckScope(session.folderId)
+      : deckScopeOn('r.folder_id', session.folderId);
+  const stageStreams = [[1, 3], [2], [0]] as const;
+  outer: for (const stages of stageStreams) {
+    const iter = iterateReviewStageCandidates(repository, lock, cardScope, stages, now);
+    for (const row of iter) {
+      if (row.stage === 0 || row.stage === 2 || Number(row.day_learning) === 1) {
+        const kind = row.stage === 0 ? 'new' : 'review';
+        const chain = quotaChain(context, String(row.review_deck_id), slots);
+        if (chain.some(remaining => remaining[kind] <= 0)) continue;
+        for (const remaining of chain) {
+          remaining[kind]--;
+          if (kind === 'review' && !settings.newCardsIgnoreReviewLimit) {
+            remaining.new = Math.min(remaining.new, remaining.review);
           }
         }
       }
+      limited.push({ ...row });
+      if (limited.length === 500) break outer;
     }
   }
-  const metadata = new Map<string, Row>(reads.map(row => [String(row.id), row]));
-
-  const missingParents = [
-    ...new Set(
-      reads
-        .map(row => (row.parent_id ? String(row.parent_id) : null))
-        .filter((id): id is string => !!id && !metadata.has(id)),
-    ),
-  ];
-  if (missingParents.length) {
-    const ancestors = queryNodeAncestors(repository, missingParents);
-    for (const row of ancestors) if (!metadata.has(String(row.id))) metadata.set(String(row.id), row);
-  }
-  const pathFrom = (id: string) => {
-    const chain: Row[] = [],
-      seen = new Set<string>();
-    let current: string | null = id;
-    while (current) {
-      if (seen.has(current)) throw Error(t('目录包含循环关系。'));
-      seen.add(current);
-      let node = metadata.get(current);
-      if (!node) {
-        node = getNodeParentPriority(repository, current);
-        if (node) metadata.set(current, node);
+  const parsedStates = new Map<string, ReviewIntervalStateLike>();
+  if (limited.length) {
+    const detailMap = new Map<string, Row>(
+      queryReviewCandidateDetails(
+        repository,
+        limited.map(r => String(r.id)),
+      ).map(r => [String(r.id), r]),
+    );
+    for (const row of limited) {
+      const detail = detailMap.get(String(row.id));
+      if (detail) {
+        row.created_at = detail.created_at;
+        row.state = detail.state;
+        row.algorithm_version = detail.algorithm_version;
+        if (typeof detail.state === 'string') {
+          try {
+            const parsed = JSON.parse(detail.state);
+            row.final_interval_days = parsed?.finalIntervalDays ?? null;
+            row.state_due_at = parsed?.dueAt ?? null;
+            if (parsed && typeof parsed === 'object')
+              parsedStates.set(String(row.id), parsed as ReviewIntervalStateLike);
+          } catch {}
+        }
       }
-      if (!node) break;
-      chain.push(node);
-      current = node.parent_id ? String(node.parent_id) : null;
     }
-    return chain;
-  };
-  if (session.mode === 'reading') {
-    const reading = reads.map(row => {
-      const id = String(row.id),
-        path = pathFrom(id),
-        dueAt = new Date(Number(row.due_at)).toISOString();
-      const priority = resolveInheritedPushQueuePriority(
-        path.map(node => node.priority),
-        settings.defaultPriority as any,
-      );
-      return {
-        id,
-        priority,
-        pathNodeIds: path.reverse().map(node => String(node.id)),
-        nextAt: dueAt,
-        dueAt,
-        intervalDurationMs: Number(row.interval_ms),
-      };
-    });
-    return assembleReadingPushQueue(reading, {
-      priorityRatio: settings.priorityRatio,
-      materialDispersion:
-        settings.directoryDispersion === false
-          ? undefined
-          : { now: at.toISOString(), readingInitialIntervalMs: settings.readingInitialDays * 86400000 },
-    }).map(row => row.id);
   }
   const retrievabilityOf = new Map<string, number>();
   const lastReviewOf = new Map<string, number>();
-  const ordered = assembleFsrsPushQueue(
+  const ordered = assembleReviewPriorityQueue(
     limited.map(row => {
       const id = String(row.id),
         deckId = String(row.review_deck_id);
-      const pathNodeIds: string[] = [];
+      const pathIds: string[] = [];
       for (let current: string | null = deckId; current; current = profiles.folders.get(current)?.parentId ?? null)
-        pathNodeIds.unshift(current);
-      pathNodeIds.push(id);
-      if (row.stage === 0) return { id, pathNodeIds, priority: 5 as const, retrievability: 1 };
-      if (row.stage === 1 || row.stage === 3) return { id, pathNodeIds, priority: 5 as const, retrievability: -1 };
+        pathIds.unshift(current);
+      pathIds.push(id);
+      if (row.stage === 0) return { id, pathIds, priority: 5 as const, retrievability: 1 };
+      if (row.stage === 1 || row.stage === 3) return { id, pathIds, priority: 5 as const, retrievability: -1 };
       const scheduler = context.deckScheduler(deckId),
         card = context.card(row);
       if (card.lastReviewAt) lastReviewOf.set(id, card.lastReviewAt.getTime());
       const elapsed = card.lastReviewAt ? scheduler.chrono.difference(card.lastReviewAt, at) : 0;
       const retrievability = scheduler.model.forgettingCurve(card, elapsed);
       retrievabilityOf.set(id, retrievability);
-      return { id, pathNodeIds, priority: 5 as const, retrievability };
+      return { id, pathIds, priority: 5 as const, retrievability };
     }),
-    { priorityRatio: 1, materialDispersion: settings.directoryDispersion === false ? undefined : {} },
+    { disperse: settings.directoryDispersion !== false },
   ).map(row => row.id);
 
   const stages = new Map(limited.map(row => [String(row.id), Number(row.stage)]));
@@ -370,7 +311,25 @@ export function buildQueue(context: QueueContext): string[] {
       ];
     }),
   );
+  const reviewIntervals = new Map<string, ThreeLayerInterval>();
+  for (const row of limited) {
+    if (Number(row.stage) !== 2) continue;
+    const id = String(row.id);
+    const profile = profiles.resolve(String(row.review_deck_id ?? ''));
+    const maximumDays = Math.max(1, Math.round(Number(profile.maximumInterval) || 36500));
+    const interval = reviewStateInterval(
+      parsedStates.get(id),
+      Number(row.due_at),
+      settings.dayStartHour,
+      maximumDays,
+      lastReviewOf.get(id),
+    );
+    if (interval) reviewIntervals.set(id, interval);
+  }
+  // 出队门槛已由 SQL 按实际 due_at 判定；相对逾期率改按算法到期日与算法整数间隔计算。
   const relativeOverdue = (id: string) => {
+    const layers = reviewIntervals.get(id);
+    if (layers) return relativeOverdueRate(now, layers, settings.dayStartHour);
     const days = intervalDays.get(id) || 0;
     if (days <= 0) return Number.POSITIVE_INFINITY;
     const last = lastReviewOf.get(id);
@@ -436,7 +395,11 @@ export function buildQueue(context: QueueContext): string[] {
     else groups.review = interleave(reviews, interdayIds);
   }
   const order = settings.newReviewOrder || 'mixed';
-  if (order === 'newFirst') return [...groups.learning, ...groups.fresh, ...groups.review];
-  if (order === 'reviewFirst') return [...groups.learning, ...groups.review, ...groups.fresh];
-  return [...groups.learning, ...interleave(groups.review, groups.fresh)];
+  const arranged =
+    order === 'newFirst'
+      ? [...groups.learning, ...groups.fresh, ...groups.review]
+      : order === 'reviewFirst'
+        ? [...groups.learning, ...groups.review, ...groups.fresh]
+        : [...groups.learning, ...interleave(groups.review, groups.fresh)];
+  return prioritizePrerequisites(repository, arranged);
 }

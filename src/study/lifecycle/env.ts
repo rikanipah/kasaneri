@@ -8,5 +8,4 @@ export interface LifecycleEnv {
   pool: DeckSchedulerPool;
   cacheHub: StudyCacheHub;
   now: () => number;
-  clearQueues: () => void;
 }

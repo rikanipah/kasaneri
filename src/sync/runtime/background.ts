@@ -1,0 +1,333 @@
+/** 多库调度只保留活跃授权的轻量索引，开库和出站回合均经过同一租约池。 */
+import { t } from '../../core/i18n';
+import type { LibraryEntry, LibrarySyncRow, ShareRoute } from '../../core/model';
+import type { SyncTarget } from '../auth-transport';
+import { createLibraryListener } from './library-listener';
+import { sharedPeers, validGrant } from './library-sharing';
+import { backoffDelay, runSyncCycle, scheduleSync } from './round-scheduler';
+import { serverOptions } from './server-discovery';
+import type { BackgroundHost } from './share-book';
+import type { RuntimeState, runtimeIdentity, SyncDependencies } from './state-store';
+import { countConflicts, createWorkerPool, type Job, syncRow } from './worker-pool';
+
+export type ManageCommand = { action: 'pause' | 'resume' | 'rescan'; libraryId?: string };
+
+export function createBackgroundSync(
+  deps: SyncDependencies,
+  identity: ReturnType<typeof runtimeIdentity>,
+  host: BackgroundHost,
+) {
+  const jobs = new Map<string, Job>();
+  const pausedLibraries = new Set<string>();
+  const reserved = new Set<string>();
+  const switching = new Set<string>();
+  const summaries = new Map<string, LibrarySyncRow>();
+  const interval = host.intervalMs ?? 60_000;
+  let entries: LibraryEntry[] = [];
+  let foreground: RuntimeState | undefined;
+  let globalPause = false;
+  let stopped = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let wakeAt = Infinity;
+  const paused = (id: string) => globalPause || pausedLibraries.has(id);
+  const live = (job: Job) => !stopped && jobs.get(job.entry.sharedId) === job;
+  const pool = createWorkerPool(deps, identity, host, {
+    live,
+    wake: () => wake(Date.now()),
+    request: job => {
+      job.due = Math.min(job.due, Date.now() + 1000);
+      wake(job.due);
+    },
+  });
+  const listener = createLibraryListener(deps, identity.verify, {
+    port: () => {
+      for (const job of jobs.values()) if (job.secret) return job.port;
+    },
+    target,
+  });
+  const report = (error: unknown) => deps.writeLog('sync:background', error);
+
+  function target(route: ShareRoute): SyncTarget | undefined {
+    const job = jobs.get(route.sharedId);
+    if (!job?.secret || !validGrant(identity, job.entry.sharedId, route)) return;
+    const secret = job.secret;
+    return {
+      secret,
+      open: async () => {
+        if (!live(job) || !validGrant(identity, job.entry.sharedId, route)) return;
+        try {
+          const lease = await pool.incoming(job);
+          if (!lease) return;
+          if (!live(job) || !lease.state.config.enabled || lease.state.passphrase !== secret) {
+            lease.release();
+            return;
+          }
+          return { deps: serverOptions(lease.state), release: lease.release };
+        } catch (error) {
+          failed(job, error);
+          return;
+        }
+      },
+    };
+  }
+
+  function wake(at: number) {
+    if (stopped || at >= wakeAt) return;
+    clearTimeout(timer);
+    wakeAt = at;
+    timer = setTimeout(pump, Math.max(0, at - Date.now())).unref();
+  }
+
+  function failed(job: Job, error: unknown) {
+    if (!live(job)) return;
+    job.last = {
+      ...syncRow(job.entry),
+      phase: 'failed',
+      error: error instanceof Error ? error.message : String(error),
+    };
+    report(error);
+  }
+
+  function pump() {
+    wakeAt = Infinity;
+    if (stopped) return;
+    const now = Date.now();
+    let next = Infinity;
+    for (const job of jobs.values()) {
+      if (job.running) continue;
+      if (job.due > now) {
+        next = Math.min(next, job.due);
+        continue;
+      }
+      let pending: ReturnType<typeof pool.borrow>;
+      try {
+        pending = pool.borrow(job);
+      } catch (error) {
+        failed(job, error);
+        job.due = now + interval;
+        next = Math.min(next, job.due);
+        continue;
+      }
+      // 饱和时由租约释放唤醒，避免忙轮询。
+      if (!pending) break;
+      job.running = true;
+      job.due = Infinity;
+      void round(job, pending);
+    }
+    wake(next);
+  }
+
+  async function round(job: Job, pending: NonNullable<ReturnType<typeof pool.borrow>>) {
+    let delay = interval;
+    try {
+      const { state, release } = await pending;
+      try {
+        if (!live(job)) return;
+        if (!state.config.enabled || !state.passphrase) {
+          delay = Infinity;
+          job.last = syncRow(job.entry, state);
+          return;
+        }
+        if (!foreground?.passphrase || !foreground.config.enabled || !foreground.deps.isLibrarySyncEnabled?.())
+          await listener.refresh();
+        if (!live(job)) return;
+        state.config.port = listener.port() || state.config.port;
+        await runSyncCycle(state);
+        if (!live(job)) return;
+        job.last = syncRow(job.entry, state);
+        if (state.status.failedPeers) {
+          job.failures = (job.failures ?? 0) + 1;
+          delay = Math.max(interval, backoffDelay(job.failures));
+        } else job.failures = 0;
+      } finally {
+        release();
+      }
+    } catch (error) {
+      failed(job, error);
+    } finally {
+      job.running = false;
+      if (live(job)) {
+        job.due = Math.min(job.due, Date.now() + delay);
+        wake(job.due);
+      }
+    }
+  }
+
+  function reconcile(listen = true) {
+    if (stopped) return Promise.resolve();
+    const registry = deps.sharing!.registry();
+    entries = registry.libraries;
+    const known = new Set(entries.map(entry => entry.sharedId));
+    for (const key of summaries.keys()) if (!known.has(key)) summaries.delete(key);
+    const next = new Set<string>();
+    const devices = new Map(identity.devices.list().map(device => [device.deviceId, device]));
+    const pending: Promise<void>[] = [];
+    for (const entry of entries) {
+      const { sharedId, id } = entry;
+      if (
+        entry.syncEnabled === false ||
+        id === registry.activeId ||
+        paused(id) ||
+        reserved.has(id) ||
+        switching.has(id)
+      )
+        continue;
+      const grants = identity.shares.byLibrary(sharedId).flatMap(share => {
+        const device = devices.get(share.deviceId);
+        if (!device || device.paused || share.status !== 'accepted' || share.queued) return [];
+        return [[share.inviteId, device.deviceId, device.name, device.addresses]];
+      });
+      if (!grants.length) continue;
+      next.add(sharedId);
+      const fingerprint = JSON.stringify([id, entry.path, entry.layout, grants]);
+      const prior = jobs.get(sharedId);
+      if (prior?.fingerprint === fingerprint) continue;
+      if (prior) pending.push(retire(prior));
+      jobs.set(sharedId, { entry, fingerprint, due: Date.now() + 500 });
+    }
+    for (const job of jobs.values()) if (!next.has(job.entry.sharedId)) pending.push(retire(job));
+    if (jobs.size) wake(Date.now() + 500);
+    if (listen) pending.push(listener.refresh());
+    return Promise.all(pending).then(() => {});
+  }
+
+  function retire(job: Job) {
+    if (job.last) summaries.set(job.entry.sharedId, job.last);
+    jobs.delete(job.entry.sharedId);
+    job.secret = undefined;
+    return pool.retire(job.entry.id);
+  }
+
+  function changed() {
+    try {
+      void reconcile().catch(report);
+    } catch (error) {
+      for (const job of jobs.values()) void retire(job).catch(report);
+      report(error);
+    }
+  }
+
+  function rows(): LibrarySyncRow[] {
+    return entries.map(entry => {
+      const state = entry.sharedId === foreground?.sharedId ? foreground : pool.state(entry.id);
+      const job = jobs.get(entry.sharedId);
+      const cached = job?.last ?? summaries.get(entry.sharedId);
+      const row =
+        state && (state.status.running || !cached || state === foreground || state.status.lastCheck)
+          ? syncRow(entry, state)
+          : { ...(cached ?? syncRow(entry)) };
+      if (entry.syncEnabled === false) row.phase = 'disabled';
+      else if (paused(entry.id)) row.phase = 'paused';
+      else if (!state && (!job || !job.last)) {
+        row.phase = 'pending';
+        row.error = undefined;
+      } else if (job?.running) row.phase = 'syncing';
+      if (job && job.entry.id === entry.id && row.libraryId === entry.id && row.sharedId === entry.sharedId) {
+        const counts = state?.status ?? job.conflictCounts;
+        if (counts) row.conflicts = countConflicts(counts);
+        row.clearPending = job.clearCounts?.clearPending;
+        row.clearDisputes = job.clearCounts?.clearDisputes;
+        row.clearRatings = job.clearCounts?.clearRatings;
+        row.clearCountsUnknown = row.clearPending === undefined;
+      }
+      row.paused = pausedLibraries.has(entry.id);
+      row.canRescan =
+        row.phase !== 'disabled' &&
+        !paused(entry.id) &&
+        (state === foreground && foreground
+          ? foreground.config.enabled && !!foreground.passphrase && sharedPeers(foreground).length > 0
+          : !!job);
+      row.running = row.phase === 'syncing';
+      return row;
+    });
+  }
+
+  async function manage(command: ManageCommand) {
+    const id = command?.libraryId;
+    if (id && !entries.some(entry => entry.id === id)) await reconcile(false);
+    if (
+      !command ||
+      !['pause', 'resume', 'rescan'].includes(command.action) ||
+      (id !== undefined && !entries.some(entry => entry.id === id))
+    )
+      throw Error(t('无效请求。'));
+    const owner = foreground;
+    const affectsFront = owner && (!id || id === owner.deps.libraryId?.());
+    if (command.action === 'rescan') {
+      for (const job of jobs.values())
+        if (!id || job.entry.id === id) {
+          job.due = Date.now();
+          job.failures = 0;
+          pool.state(job.entry.id)?.peerBackoff.clear();
+        }
+      wake(Date.now());
+      if (affectsFront && owner.config.enabled && owner.deps.isLibrarySyncEnabled?.()) {
+        owner.peerBackoff.clear();
+        scheduleSync(owner);
+      }
+    } else {
+      const pause = command.action === 'pause';
+      if (id) {
+        if (pause) pausedLibraries.add(id);
+        else pausedLibraries.delete(id);
+      } else globalPause = pause;
+      if (affectsFront && paused(owner.deps.libraryId?.() ?? 'default')) owner.cycleController?.abort();
+      await reconcile();
+    }
+  }
+
+  async function exclusive<T>(id: string, run: () => Promise<T>) {
+    if (reserved.has(id) || switching.has(id) || foreground?.deps.libraryId?.() === id)
+      throw Error(t('资料库正在切换。'));
+    reserved.add(id);
+    try {
+      await reconcile();
+      await pool.retire(id);
+      return await run();
+    } finally {
+      reserved.delete(id);
+      changed();
+    }
+  }
+
+  async function suspend(nextId?: string) {
+    if (foreground) {
+      const old = entries.find(entry => entry.sharedId === foreground?.sharedId);
+      if (old) {
+        summaries.set(old.sharedId, syncRow(old, foreground));
+        switching.add(old.id);
+      }
+    }
+    foreground = undefined;
+    listener.detach();
+    if (nextId) {
+      switching.add(nextId);
+      await reconcile(false);
+      await pool.retire(nextId);
+      return;
+    }
+    stopped = true;
+    clearTimeout(timer);
+    wakeAt = Infinity;
+    jobs.clear();
+    await Promise.all([pool.stop(), listener.stop()]);
+  }
+
+  return {
+    changed,
+    reconcile,
+    rows,
+    paused,
+    manage,
+    exclusive,
+    suspend,
+    globalPaused: () => globalPause,
+    async attach(state: RuntimeState) {
+      stopped = false;
+      switching.clear();
+      foreground = state;
+      listener.attach(state);
+      await reconcile(false);
+    },
+  };
+}

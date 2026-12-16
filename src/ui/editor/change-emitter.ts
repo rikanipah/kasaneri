@@ -5,10 +5,11 @@ import { attachmentField } from './attachments';
 import { paintMathSelection } from './widgets';
 import type { AttachmentDocument } from '../../core/attachment-document';
 import { projectDocument } from '../../core/attachment-document';
-import { mergeTextAnchorEdits, type TextAnchorEdit } from '../primitives';
+import { listReadingPoints } from './reading-points';
+import { mergeTextAnchorEdits, type TextAnchorEdit, type TextPointEdit } from '../primitives';
 
 export interface ChangeEmitHost {
-  readonly view: import('@codemirror/view').EditorView;
+  readonly beforeChange?: () => void;
   readonly currentSyntaxMode: () => 'full' | 'no-table' | 'fast';
   readonly reconfigureSyntax: (mode: 'full' | 'fast') => void;
   readonly anchorEditsFor: (tr: import('@codemirror/state').Transaction) => TextAnchorEdit[];
@@ -18,12 +19,40 @@ export interface ChangeEmitHost {
     documentFull: AttachmentDocument,
     compositionId: string | undefined,
     anchors: TextAnchorEdit[],
+    points?: TextPointEdit,
   ) => void;
   readonly onStructureChange?: () => void;
 }
 
-/** 挂到 EditorView.updateListener 的变更处理（防抖/即时派发）。 */
-export function handleViewUpdate(update: ViewUpdate, host: ChangeEmitHost): void {
+/** 长文纯输入在一个有限时间窗内合并；保存屏障可以先取走这条通知。 */
+export class ChangeDelivery {
+  private pending?: () => void;
+  private timer?: number;
+
+  get waiting(): boolean {
+    return this.pending !== undefined;
+  }
+
+  defer(emit: () => void): void {
+    this.pending = emit;
+    this.timer ??= window.setTimeout(() => this.flush(), 120);
+  }
+
+  flush(): void {
+    const emit = this.pending;
+    this.cancel();
+    emit?.();
+  }
+
+  cancel(): void {
+    if (this.timer !== undefined) window.clearTimeout(this.timer);
+    this.timer = undefined;
+    this.pending = undefined;
+  }
+}
+
+/** 挂到 EditorView.updateListener 的变更处理（合并/即时派发）。 */
+export function handleViewUpdate(update: ViewUpdate, host: ChangeEmitHost, delivery: ChangeDelivery): void {
   if (update.selectionSet || update.docChanged) {
     for (const formula of update.view.contentDOM.querySelectorAll<HTMLElement>('.reading-rich-math[data-math-from]')) {
       paintMathSelection(formula, update.state, update.view);
@@ -49,25 +78,25 @@ export function handleViewUpdate(update: ViewUpdate, host: ChangeEmitHost): void
   if (update.transactions.some(tr => tr.isUserEvent('undo.workspace'))) return;
   const objects = update.state.field(attachmentField);
   if (update.docChanged || objects !== update.startState.field(attachmentField)) {
+    host.beforeChange?.();
     const typing = update.transactions.every(tr => tr.isUserEvent('input.type'));
     const composing = update.view.composing || update.transactions.some(tr => tr.isUserEvent('input.type.compose'));
     const anchors = mergeTextAnchorEdits(update.transactions.flatMap(tr => host.anchorEditsFor(tr)));
+    const doc = update.state.doc;
+    const before = listReadingPoints(update.startState),
+      after = listReadingPoints(update.state);
+    const points = before.length || after.length ? { before, after } : undefined;
+    const compositionId = composing ? crypto.randomUUID() : undefined;
     const emit = () => {
-      const document = { text: host.view.state.doc.toString(), objects: host.view.state.field(attachmentField) };
-      host.onChange(projectDocument(document), typing, document, composing ? compositionId : undefined, anchors);
+      // 使用该事务的不可变文档；后续附件、撤销或重挂载不能篡改待派发内容。
+      const document = { text: doc.toString(), objects };
+      host.onChange(projectDocument(document), typing, document, compositionId, anchors, points);
     };
-    let compositionId: string | undefined;
-    if (composing) compositionId = crypto.randomUUID();
-    if (update.state.doc.length > 200_000 && typing && !objects.length && !composing && !anchors.length) {
-      window.setTimeout(emit, 120);
+    if (doc.length > 200_000 && typing && !objects.length && !composing && !anchors.length && !points) {
+      delivery.defer(emit);
     } else {
-      host.onChange(
-        projectDocument({ text: update.state.doc.toString(), objects }),
-        typing,
-        { text: update.state.doc.toString(), objects },
-        composing ? compositionId : undefined,
-        anchors,
-      );
+      delivery.flush();
+      emit();
     }
   }
 }

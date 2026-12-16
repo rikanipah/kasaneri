@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { extname, join } from 'node:path';
 import type { Asset } from '../../core/model';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import { isVersionId } from './content-versions';
 
 export const CONTENT_ASSET_PATH = '/sync/content/asset';

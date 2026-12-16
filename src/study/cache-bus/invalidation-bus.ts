@@ -1,6 +1,6 @@
 /** 轻量同步失效发布订阅总线，按事件域自动通知各缓存与会话队列。 */
 
-export type InvalidationTopic = 'hierarchy' | 'schedule' | 'dependencies' | 'settings';
+export type InvalidationTopic = 'hierarchy' | 'schedule' | 'dependencies' | 'settings' | 'queue';
 
 export type InvalidationListener = (topic: InvalidationTopic) => void;
 

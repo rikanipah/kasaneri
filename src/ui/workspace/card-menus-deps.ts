@@ -50,7 +50,12 @@ export type CardMenusDeps = {
 };
 
 export interface CardMenus {
-  showEditorInsertMenu(event: MouseEvent, attachment: () => void, fileLink: () => void): void;
+  showEditorInsertMenu(
+    event: MouseEvent,
+    attachment: () => void,
+    fileLink: () => void,
+    addReadingPoint?: () => void,
+  ): void;
   showAttachmentMenu(event: MouseEvent, attachment: AttachmentTarget, occlude?: () => Promise<void>): void;
   showWorkspaceAttachmentMenu(
     draft: Draft,

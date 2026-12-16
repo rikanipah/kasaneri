@@ -1,14 +1,19 @@
 /** 桌面窗口宿主：管理工作区、子窗口、三区窗口及窗口控制 IPC。 */
-import { BrowserWindow, dialog, type IpcMain, shell, type WebContents } from 'electron';
+
 import { join } from 'node:path';
+import { BrowserWindow, dialog, type IpcMain, shell, type WebContents } from 'electron';
 import { getLocale, t } from '../../core/i18n';
 import type { ZoneActivation } from '../../core/model';
+import type { UnknownObject } from '../../data/contracts';
+import { createSwitchBarrier } from './switch-barrier';
+import { createSyncManagerWindow } from './sync-window';
 
 export interface WindowHost {
   windowOf: (sender: WebContents) => BrowserWindow | null;
   mainWindows: () => BrowserWindow[];
   liveWindow: () => BrowserWindow | undefined;
   isOurWindow: (sender: WebContents) => boolean;
+  isSyncWindow: (sender: WebContents) => boolean;
   isWorkspaceWindow: (win: BrowserWindow) => boolean;
   allWindows: () => BrowserWindow[];
   getMainWindow: () => BrowserWindow | undefined;
@@ -24,12 +29,13 @@ export interface WindowHost {
   createWorkspaceWindow: (load?: boolean) => BrowserWindow;
   loadWorkspace: (win: BrowserWindow, query?: { [key: string]: string }) => Promise<void>;
   setMainWindow: (win: BrowserWindow) => void;
-  closeExtraWindowsForSwitch: () => void;
+  prepareLibrarySwitch: () => Promise<(committed: boolean) => void>;
+  prepareSnapshotRestore: (owner: BrowserWindow) => Promise<{ assertValid: () => void; cancel: () => void }>;
   registerIpc: (ipcMain: IpcMain) => void;
 }
 
-function asObj(value: unknown): { [key: string]: unknown } {
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as { [key: string]: unknown }) : {};
+function asObj(value: unknown): UnknownObject {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as UnknownObject) : {};
 }
 
 function optionalZoneTarget(value: unknown): string | undefined {
@@ -40,7 +46,6 @@ function optionalZoneTarget(value: unknown): string | undefined {
 
 export function createWindowHost(baseDir: string): WindowHost {
   const cardWindows = new Set<BrowserWindow>();
-  const approvedCardClosures = new WeakSet<BrowserWindow>();
   const workspaceWindows = new Set<BrowserWindow>();
   const workspaceLoads = new WeakMap<BrowserWindow, Promise<void>>();
   const approvedWindowClosures = new WeakSet<BrowserWindow>();
@@ -50,8 +55,14 @@ export function createWindowHost(baseDir: string): WindowHost {
   let mainWin: BrowserWindow | undefined;
   let reviewWindow: BrowserWindow | null = null;
   let systemWindow: BrowserWindow | null = null;
+  let syncWindow: BrowserWindow | undefined;
+  let syncOpening: Promise<BrowserWindow> | undefined;
+  let syncOwner: BrowserWindow | undefined;
+  const isSyncWindow = (sender: WebContents) => syncWindow?.webContents === sender;
+  const switching = createSwitchBarrier(allWindows, () => mainWin, closeExtraWindowsForSwitch);
 
   function windowOf(sender: WebContents): BrowserWindow | null {
+    if (switching.sealed()) return null;
     const owner = BrowserWindow.fromWebContents(sender);
     if (!owner || owner.isDestroyed()) return null;
     return workspaceWindows.has(owner) || cardWindows.has(owner) ? owner : null;
@@ -71,7 +82,9 @@ export function createWindowHost(baseDir: string): WindowHost {
 
   const isOurWindow = (sender: WebContents) => Boolean(windowOf(sender));
   const isWorkspaceWindow = (win: BrowserWindow) => workspaceWindows.has(win);
-  const allWindows = () => [...workspaceWindows, ...cardWindows];
+  function allWindows() {
+    return [...workspaceWindows, ...cardWindows];
+  }
 
   async function pickDirectory(title: string, createDirectory = false): Promise<string | undefined> {
     const parent = liveWindow();
@@ -102,6 +115,7 @@ export function createWindowHost(baseDir: string): WindowHost {
     query: { [key: string]: string },
     size: { width: number; height: number; minWidth: number; minHeight: number },
   ) {
+    if (switching.busy()) throw Error(t('资料库正在切换。'));
     for (const child of cardWindows) {
       if (child.isDestroyed()) cardWindows.delete(child);
     }
@@ -140,9 +154,9 @@ export function createWindowHost(baseDir: string): WindowHost {
       if (!child.isDestroyed()) child.show();
     });
     child.on('close', event => {
-      if (approvedCardClosures.has(child) || child.webContents.isCrashed()) return;
+      if (approvedWindowClosures.has(child) || child.webContents.isCrashed()) return;
       event.preventDefault();
-      child.webContents.send('reading:close-requested');
+      if (!switching.busy()) child.webContents.send('reading:close-requested');
     });
     child.on('closed', () => {
       cardWindows.delete(child);
@@ -185,6 +199,7 @@ export function createWindowHost(baseDir: string): WindowHost {
   }
 
   function createWorkspaceWindow(load = true): BrowserWindow {
+    if (switching.busy()) throw Error(t('资料库正在切换。'));
     const win = new BrowserWindow({
       width: 1440,
       height: 920,
@@ -209,6 +224,7 @@ export function createWindowHost(baseDir: string): WindowHost {
     win.on('close', event => {
       if (approvedWindowClosures.has(win)) return;
       event.preventDefault();
+      if (switching.busy()) return;
       if (
         (win === reviewWindow || win === systemWindow) &&
         mainWindows().some(other => other !== reviewWindow && other !== systemWindow)
@@ -220,6 +236,7 @@ export function createWindowHost(baseDir: string): WindowHost {
     });
     win.on('closed', () => {
       workspaceWindows.delete(win);
+      if (!mainWindows().length) syncWindow?.close();
       if (win === mainWin) {
         const survivor = mainWindows()[0];
         if (survivor) mainWin = survivor;
@@ -252,6 +269,7 @@ export function createWindowHost(baseDir: string): WindowHost {
   }
 
   async function showZone(mode: 'review' | 'system', target: ZoneActivation): Promise<boolean> {
+    if (switching.busy()) return false;
     let win = mode === 'review' ? reviewWindow : systemWindow;
     if (!win || win.isDestroyed()) {
       const created = createWorkspaceWindow(false);
@@ -268,7 +286,7 @@ export function createWindowHost(baseDir: string): WindowHost {
       win = created;
     }
     await workspaceLoads.get(win);
-    if (win.isDestroyed()) return false;
+    if (switching.busy() || win.isDestroyed()) return false;
     hideOnClose.delete(win);
     pendingCloseRequests.delete(win);
     activateWorkspace(win);
@@ -277,19 +295,19 @@ export function createWindowHost(baseDir: string): WindowHost {
   }
 
   function closeExtraWindowsForSwitch(): void {
-    for (const cardWin of [...cardWindows]) {
-      if (!cardWin.isDestroyed()) {
-        approvedCardClosures.add(cardWin);
-        cardWin.close();
+    syncWindow?.close();
+    for (const win of allWindows()) {
+      if (win !== mainWin && !win.isDestroyed()) {
+        approvedWindowClosures.add(win);
+        win.close();
       }
-    }
-    for (const extraWin of [...workspaceWindows]) {
-      if (extraWin !== mainWin && !extraWin.isDestroyed()) extraWin.close();
     }
   }
 
   function registerIpc(ipcMain: IpcMain): void {
+    switching.bind(ipcMain);
     ipcMain.on('reading:window', (event, action) => {
+      if (switching.busy()) return;
       const target = windowOf(event.sender);
       if (!target) return;
       if (action === 'new') {
@@ -299,6 +317,44 @@ export function createWindowHost(baseDir: string): WindowHost {
       if (action === 'minimize' && process.platform !== 'linux') target.minimize();
       if (action === 'maximize') target.isMaximized() ? target.unmaximize() : target.maximize();
       if (action === 'close') target.close();
+    });
+    ipcMain.handle('reading:sync-window', async event => {
+      if (switching.busy()) throw Error(t('资料库正在切换。'));
+      const owner = windowOf(event.sender);
+      if (!owner || !isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
+      syncOwner = owner;
+      if (syncWindow && !syncWindow.isDestroyed()) {
+        activateWorkspace(syncWindow);
+        return;
+      }
+      if (syncOpening) {
+        await syncOpening.catch(() => {});
+        if (syncWindow && !syncWindow.isDestroyed()) activateWorkspace(syncWindow);
+        return;
+      }
+      syncOpening = createSyncManagerWindow(owner, baseDir, activateWorkspace, closed => {
+        if (syncWindow === closed) {
+          syncWindow = undefined;
+          syncOwner = undefined;
+        }
+      });
+      try {
+        syncWindow = await syncOpening;
+      } finally {
+        syncOpening = undefined;
+      }
+    });
+    ipcMain.handle('reading:sync-action', (event, action: unknown) => {
+      if (switching.busy()) throw Error(t('资料库正在切换。'));
+      if (!isSyncWindow(event.sender)) throw Error(t('无效请求。'));
+      if (action === 'conflicts') {
+        openBrowserWindow('conflict');
+        return;
+      }
+      const owner = syncOwner && !syncOwner.isDestroyed() ? syncOwner : mainWindows()[0];
+      if (!owner || (action !== 'settings' && action !== 'libraries')) throw Error(t('无效请求。'));
+      activateWorkspace(owner);
+      owner.webContents.send('reading:sync-settings', action === 'libraries' ? action : undefined);
     });
     ipcMain.handle('reading:review-window', (event, target: unknown) => {
       if (!isOurWindow(event.sender)) throw Error(t('无效请求。'));
@@ -317,6 +373,7 @@ export function createWindowHost(baseDir: string): WindowHost {
       );
     });
     ipcMain.handle('reading:focus-todo-card', async (event, cardId: unknown) => {
+      if (switching.busy()) return false;
       if (!isOurWindow(event.sender)) throw Error(t('无效请求。'));
       const targetId = optionalZoneTarget(cardId);
       let todo = mainWindows().find(win => win !== reviewWindow && win !== systemWindow);
@@ -330,7 +387,7 @@ export function createWindowHost(baseDir: string): WindowHost {
         });
       }
       await workspaceLoads.get(todo);
-      if (todo.isDestroyed()) return false;
+      if (switching.busy() || todo.isDestroyed()) return false;
       activateWorkspace(todo);
       if (targetId) todo.webContents.send('reading:focus-todo-card', targetId);
       return true;
@@ -394,6 +451,7 @@ export function createWindowHost(baseDir: string): WindowHost {
       if (target && cardWindows.has(target)) target.close();
     });
     ipcMain.on('reading:close-ready', event => {
+      if (switching.busy()) return;
       const target = windowOf(event.sender);
       if (!target) return;
       if ((target === reviewWindow || target === systemWindow) && !pendingCloseRequests.has(target)) return;
@@ -402,8 +460,7 @@ export function createWindowHost(baseDir: string): WindowHost {
         target.hide();
         return;
       }
-      if (workspaceWindows.has(target)) approvedWindowClosures.add(target);
-      else approvedCardClosures.add(target);
+      approvedWindowClosures.add(target);
       target.close();
     });
   }
@@ -413,6 +470,7 @@ export function createWindowHost(baseDir: string): WindowHost {
     mainWindows,
     liveWindow,
     isOurWindow,
+    isSyncWindow,
     isWorkspaceWindow,
     allWindows,
     getMainWindow: () => mainWin,
@@ -426,7 +484,8 @@ export function createWindowHost(baseDir: string): WindowHost {
     openCardWindow,
     createWorkspaceWindow,
     loadWorkspace,
-    closeExtraWindowsForSwitch,
+    prepareLibrarySwitch: switching.prepare,
+    prepareSnapshotRestore: switching.prepareRestore,
     registerIpc,
   };
 }

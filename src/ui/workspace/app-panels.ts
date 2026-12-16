@@ -1,11 +1,13 @@
 /** 侧边目录控件、偏好设置、卡片菜单与学习视图刷新装配。 */
-import type { Anchor, BridgeRequest, FolderCounts, TreeNode } from '../../core/model';
-import type { StudyRequest } from '../../study/contracts';
+import { t } from '../../core/i18n';
+import type { ReadingFolderCounts } from '../../core/action-contracts-study';
+import type { Anchor, BridgeRequest, FolderCounts, StudyRequest, TreeNode } from '../../core/model';
 import type { DirectoryTree } from '../trees';
 import { mountHScroll } from '../trees';
 import { mountTreeSplitter } from '../trees';
 import { bindTreeSearch, updateTreeFilters, updateTreeToggle, type TreeType } from '../trees';
 import { setIcon, type IconName } from '../primitives';
+import { askReschedule, saveConfiguration, saveDeckConfiguration } from './reschedule-dialog';
 import { mountCardMenus } from './card-menus';
 import { PreferencesDialog, type Configuration, type PreferenceTab } from '../preferences';
 import { renderStudyCounts } from '../primitives';
@@ -60,7 +62,7 @@ export function initShellChrome(mode: string, $: <T extends HTMLElement = HTMLEl
   for (const button of document.querySelectorAll<HTMLElement>('button,summary')) button.tabIndex = -1;
   document.addEventListener('focusin', event => {
     const target = event.target as HTMLElement | null;
-    if (target?.matches('button,summary')) {
+    if (target?.matches('button,summary') && !target.closest('.reschedule-preview')) {
       target.tabIndex = -1;
       target.blur();
     }
@@ -69,7 +71,17 @@ export function initShellChrome(mode: string, $: <T extends HTMLElement = HTMLEl
     'mousedown',
     event => {
       const target = event.target as HTMLElement | null;
-      if (target && target.closest('button,summary') && !target.closest('#tree .tree-row')) event.preventDefault();
+      // 切卡的 click 之前失焦会让 Chromium 把候选拼音提交。保留焦点，让保存检查提示确认或取消。
+      const active = document.activeElement;
+      if (active?.matches('.md-cell-input[data-composing]') && target && !active.contains(target)) {
+        if (target.closest('#tree .tree-row')) event.preventDefault();
+        if (target.closest('.cm-editor')) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }
+      if (target && target.closest('button,summary') && !target.closest('#tree .tree-row, .reschedule-preview'))
+        event.preventDefault();
     },
     true,
   );
@@ -78,6 +90,20 @@ export function initShellChrome(mode: string, $: <T extends HTMLElement = HTMLEl
 export function bindDirectoryControls(groupedDeps: DirectoryControlsDeps): HTMLElement {
   const deps = { ...groupedDeps.services, ...groupedDeps.tree, ...groupedDeps.navigation };
   const { el: $, tree, directoryPane, directoryToggle } = deps;
+  // 右键菜单和目录搜索会主动移动焦点，不能只拦截 mousedown。
+  const guardComposition = (event: Event) => {
+    if (!document.activeElement?.matches('.md-cell-input[data-composing]')) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (event.type === 'beforetoggle') {
+      if (!target.matches('.tree-search') || (event as ToggleEvent).newState !== 'open') return;
+    } else if (!target.closest('.cm-editor')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    deps.message(t('请先确认或取消表格中正在输入的文字，再重试。'));
+  };
+  document.addEventListener('contextmenu', guardComposition, true);
+  document.addEventListener('beforetoggle', guardComposition, true);
   $('directory-heading-space').onclick = event => {
     event.preventDefault();
     tree.clearSelection();
@@ -188,7 +214,13 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
   const { el: $, workspaceEditor, session, tree } = deps;
 
   function applyConfiguration() {
-    deps.applyEditorFontSize(deps.getConfiguration().settings.fontSize);
+    const { fontFamily, letterSpacing, fontSize } = deps.getConfiguration().settings;
+    const style = document.documentElement.style;
+    if (fontFamily) style.setProperty('--reading-font', '"' + CSS.escape(fontFamily) + '", var(--font-text)');
+    else style.removeProperty('--reading-font');
+    if (letterSpacing) style.setProperty('--reading-spacing', letterSpacing + 'px');
+    else style.removeProperty('--reading-spacing');
+    deps.applyEditorFontSize(fontSize);
     document.documentElement.dataset.theme = 'dark';
     applyCustomCss(deps.getConfiguration().settings.customCss);
   }
@@ -221,11 +253,24 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
     updateTreeFilters($('directory-filters'), deps.getDirectoryTypes());
   }
 
+  let countsVersion = 0;
   async function refreshCounts() {
-    tree.setCounts(
-      await (deps.zoneCounts ? deps.zoneCounts() : deps.request<Record<string, FolderCounts>>('folderCounts')),
-    );
-    renderStudyCounts(session.study, session.answerShown);
+    const version = ++countsVersion;
+    const study = session.study;
+    const { folders, readingDue } =
+      !deps.zoneCounts && study?.mode === 'reading'
+        ? await deps.request<ReadingFolderCounts>('folderCounts', { readingFolderId: study.folderId })
+        : {
+            folders: await (deps.zoneCounts
+              ? deps.zoneCounts()
+              : deps.request<Record<string, FolderCounts>>('folderCounts')),
+            readingDue: undefined,
+          };
+    // 旁路编辑只同步计数。迟到的旧请求不能覆盖后续保存、切卡或切库后的快照。
+    if (version !== countsVersion || session.study !== study) return;
+    if (study && readingDue !== undefined) study.counts.readingDue = readingDue;
+    tree.setCounts(folders);
+    renderStudyCounts(study, session.answerShown);
   }
 
   async function refreshPrerequisiteQueues() {
@@ -284,7 +329,11 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
 
   const preferences = new PreferencesDialog(
     async (draft, node, priority) => {
-      const result = await deps.studyRequest('configSave', { settings: draft.settings, shortcuts: draft.shortcuts });
+      const result = await saveConfiguration(deps.studyRequest, {
+        settings: draft.settings,
+        shortcuts: draft.shortcuts,
+      });
+      if (!result) return null;
       const reordered = node && (await session.setPriority(node, priority));
       deps.setConfiguration(result);
       applyConfiguration();
@@ -296,18 +345,18 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
     },
     async (folderId, overrides) => {
       await deps.save();
-      const result = await deps.studyRequest('deckConfigSave', { folderId, overrides });
+      const result = await saveDeckConfiguration(deps.studyRequest, { folderId, overrides });
+      if (!result) return null;
       await refreshCounts();
       await session.refreshAfterSettings();
       return result;
     },
     nodeId => void window.reading.openBrowserWindow('conflict', nodeId).catch(() => {}),
-    async (node, priority) => {
-      const reordered = await session.setPriority(node, priority);
-      if (session.study && !reordered) {
-        await session.refreshSnapshot();
-        session.applyPresentation();
-      }
+    deps.save,
+    (summary, details) => askReschedule(deps.studyRequest, summary, details),
+    async () => {
+      await refreshStudyView(true);
+      return deps.getConfiguration();
     },
   );
 
@@ -320,13 +369,10 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
     );
   }
 
-  async function openDeckSettings(folderId: string, zoneNode?: TreeNode) {
+  async function openDeckSettings(folderId: string, zoneNode: TreeNode) {
     await deps.enqueue(deps.save);
-    const [deck, node] = await Promise.all([
-      deps.studyRequest('deckConfig', { folderId }),
-      zoneNode ?? deps.request<TreeNode | null>('get', { id: folderId }),
-    ]);
-    if (node) preferences.openDeck(deck, deps.getConfiguration(), node);
+    const deck = await deps.studyRequest('deckConfig', { folderId });
+    preferences.openDeck(deck, deps.getConfiguration(), zoneNode);
   }
 
   const cardMenus = mountCardMenus({

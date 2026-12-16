@@ -20,7 +20,7 @@ interface CaretApi {
 /** 指定坐标是否命中编辑器文本：光标点落在文本节点且命中其矩形。 */
 export function hitsText(view: EditorView, point: MousePoint): boolean {
   const document = view.dom.ownerDocument;
-  const caretApi = document as unknown as CaretApi;
+  const caretApi = document as Document & CaretApi;
   const caret = caretApi.caretPositionFromPoint?.(point.x, point.y) as
     | { offsetNode: Node; offset: number }
     | null

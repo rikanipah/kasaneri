@@ -1,59 +1,44 @@
 /** 读写正文高亮锚点、区间更新及定向高亮转换。 */
 import { t } from '../../core/i18n';
-import {
-  anchorRanges,
-  documentStamp,
-  highlightOfKind,
-  locateAnchor,
-  makeAnchor,
-  remapAnchor,
-} from '../../content/anchors';
-import {
-  projectDocument,
-  projectedOffset,
-  validAttachmentDocument,
-  type AttachmentDocument,
-} from '../../core/attachment-document';
+import { anchorRanges, documentStamp, highlightOfKind, makeAnchor, remapAnchor } from '../../content/anchors';
+import { type AttachmentDocument } from '../../core/attachment-document';
 import type {
   Anchor,
   AnchorRangeUpdate,
   DirectedHighlightInput,
-  HighlightAnchorChange,
   HighlightPasteInput,
   HighlightPasteResult,
   HighlightPasteUndo,
   Material,
-  SaveInput,
 } from '../../core/model';
-import { recordPrerequisiteRelation, recordRelatedRelation, saveRelatedHighlight } from '../../sync/op-reducers';
-import type { SqlCore } from '../connection';
+import {
+  anchorPair,
+  recordPrerequisiteRelation,
+  recordRelatedRelation,
+  saveRelatedHighlight,
+} from '../../sync/op-reducers';
 
 /**
  * 锚点维护：设置 / 重算 / 高亮复制粘贴。从 node-repo 拆出来的一层，
  * 只碰 nodes.anchor 与 source_id，卡片本身的增删改仍由 NodeRepository 负责。
  */
-export type AnchorHost = {
-  sql: SqlCore;
-  getNode(id: string): Material | null;
-  save(input: SaveInput): { revision: number };
-  move(
-    id: string,
-    parentId: string | null,
-    restore?: { expectedParentId: string | null },
-    peerId?: string,
-    allowCardParent?: boolean,
-  ): void;
-};
+import { pasteHighlightOp, undoHighlightPasteOp, type AnchorHost, type AnchorPasteOps } from './anchor-paste';
 
-function changedAnchors(before: Map<string, string>, after: Map<string, string>): HighlightAnchorChange[] {
-  return [...before].flatMap(([id, original]) => {
-    const current = after.get(id) ?? null;
-    return original === current ? [] : [{ id, before: original, after: current }];
-  });
-}
+export type { AnchorHost };
 
 export class AnchorRepository {
   constructor(private readonly host: AnchorHost) {}
+
+  private pasteOps(): AnchorPasteOps {
+    return {
+      host: this.host,
+      highlightAnchors: (sourceId, section) => this.highlightAnchors(sourceId, section),
+      directedAnchors: (sourceId, section) => this.directedAnchors(sourceId, section),
+      saveEditedDocument: (target, key, document) => this.saveEditedDocument(target, key, document),
+      publishDirectedAnchor: (sourceId, targetId) => this.publishDirectedAnchor(sourceId, targetId),
+      writeHighlightSource: (id, sourceId, anchor) => this.writeHighlightSource(id, sourceId, anchor),
+    };
+  }
 
   setAnchor(input: {
     id: string;
@@ -107,140 +92,11 @@ export class AnchorRepository {
   }
 
   pasteHighlight(input: HighlightPasteInput): HighlightPasteResult {
-    return this.host.sql.transaction(() => {
-      const child = this.host.getNode(input.childId),
-        source = this.host.getNode(input.sourceId),
-        target = this.host.getNode(input.targetId);
-      const previousAnchor = child?.anchor;
-      const sourceKey = input.sourceSection === 'answer' ? 'answer' : 'content',
-        key = input.section === 'answer' ? 'answer' : 'content';
-      const before = target?.documents?.[key];
-      if (
-        !child ||
-        !previousAnchor ||
-        !source ||
-        child.sourceId !== source.id ||
-        source.id === target?.id ||
-        (previousAnchor.section ?? 'question') !== input.sourceSection ||
-        locateAnchor(source[sourceKey], previousAnchor) < 0 ||
-        !validAttachmentDocument(input.document) ||
-        projectDocument(input.document).trim() !== previousAnchor.quote.trim()
-      )
-        throw Error(t('原高亮已变化，请重新复制。'));
-      if (
-        !target?.documents ||
-        !before ||
-        target.kind === 'folder' ||
-        target.revision !== input.targetRevision ||
-        JSON.stringify(before) !== JSON.stringify(input.expectedDocument) ||
-        !Number.isInteger(input.from) ||
-        !Number.isInteger(input.to) ||
-        input.from < 0 ||
-        input.to < input.from ||
-        input.to > before.text.length
-      )
-        throw Error(t('目标正文已变化，请重新粘贴。'));
-      const { from, to, document } = input,
-        delta = document.text.length - (to - from);
-      const after = {
-        text: before.text.slice(0, from) + document.text + before.text.slice(to),
-        objects: [
-          ...before.objects.filter(object => object.at < from),
-          ...document.objects.map(object => ({ ...object, at: object.at + from })),
-          ...before.objects.filter(object => object.at >= to).map(object => ({ ...object, at: object.at + delta })),
-        ],
-      };
-      const start = projectedOffset(before.objects, from),
-        end = start + projectDocument(document).length;
-      const anchor = {
-        ...makeAnchor(projectDocument(after), start, end, input.section),
-        highlight: previousAnchor.highlight,
-      };
-      const affected = this.highlightAnchors(target.id, input.section);
-      const directed = this.directedAnchors(target.id, input.section);
-      const revision = this.saveEditedDocument(target, key, after);
-      const changes = changedAnchors(affected, this.highlightAnchors(target.id, input.section));
-      const directedChanges = changedAnchors(directed, this.directedAnchors(target.id, input.section));
-      for (const change of directedChanges) this.publishDirectedAnchor(target.id, change.id);
-      this.host.move(child.id, target.id, undefined, undefined, true);
-      this.writeHighlightSource(child.id, target.id, anchor);
-      return {
-        revision,
-        document: after,
-        undo: {
-          childId: child.id,
-          sourceId: source.id,
-          previousParentId: child.parentId,
-          previousAnchor,
-          targetId: target.id,
-          section: input.section,
-          before,
-          after,
-          anchor,
-          changes,
-          directedChanges,
-        },
-      };
-    });
+    return pasteHighlightOp(this.pasteOps(), input);
   }
 
   undoHighlightPaste(undo: HighlightPasteUndo): { revision: number; document: AttachmentDocument } {
-    return this.host.sql.transaction(() => {
-      const target = this.host.getNode(undo.targetId),
-        child = this.host.getNode(undo.childId),
-        source = this.host.getNode(undo.sourceId);
-      const key = undo.section === 'answer' ? 'answer' : 'content';
-      if (
-        !target?.documents ||
-        !child ||
-        !source ||
-        child.parentId !== target.id ||
-        child.sourceId !== target.id ||
-        JSON.stringify(child.anchor) !== JSON.stringify(undo.anchor) ||
-        JSON.stringify(target.documents[key]) !== JSON.stringify(undo.after)
-      )
-        throw Error(t('高亮或目标正文已变化，无法撤销这次移动。'));
-      const oldText = undo.previousAnchor.section === 'answer' ? source.answer : source.content;
-      const at = locateAnchor(oldText, undo.previousAnchor);
-      const current = this.highlightAnchors(target.id, undo.section);
-      const originalAnchors = undo.changes.map(change => ({ change, node: this.host.getNode(change.id) }));
-      const directedRow = this.host.sql.query(
-        "SELECT anchor FROM card_relations WHERE kind='related' AND parent_id=? AND child_id=? AND source_id=?",
-      );
-      if (
-        at < 0 ||
-        originalAnchors.some(
-          ({ change, node }) =>
-            !node ||
-            (node.sourceId ?? node.parentId) !== target.id ||
-            (current.get(change.id) ?? null) !== change.after ||
-            (change.after === null && node.anchor !== null),
-        ) ||
-        undo.directedChanges.some(
-          change =>
-            !this.host.getNode(change.id) ||
-            directedRow.get(...[target.id, change.id].sort(), target.id)?.anchor !== change.after,
-        )
-      )
-        throw Error(t('高亮或目标正文已变化，无法撤销这次移动。'));
-      this.host.move(child.id, undo.previousParentId, { expectedParentId: target.id });
-      this.writeHighlightSource(child.id, source.id, {
-        ...undo.previousAnchor,
-        ...makeAnchor(oldText, at, at + undo.previousAnchor.quote.length, undo.previousAnchor.section),
-      });
-      const revision = this.saveEditedDocument(target, key, undo.before);
-      for (const { change } of originalAnchors)
-        this.host.sql.query('UPDATE nodes SET anchor=? WHERE id=?').run(change.before, change.id);
-      for (const change of undo.directedChanges) {
-        this.host.sql
-          .query(
-            "UPDATE card_relations SET anchor=? WHERE kind='related' AND parent_id=? AND child_id=? AND source_id=?",
-          )
-          .run(change.before, ...[target.id, change.id].sort(), target.id);
-        this.publishDirectedAnchor(target.id, change.id);
-      }
-      return { revision, document: undo.before };
-    });
+    return undoHighlightPasteOp(this.pasteOps(), undo);
   }
 
   setDirectedHighlight(input: DirectedHighlightInput): { quote: string; start: number } {
@@ -273,7 +129,7 @@ export class AnchorRepository {
     if (input.sourceId) {
       const source = this.host.getNode(input.sourceId);
       if (!source || source.kind === 'folder') throw Error(t('来源卡片已删除。'));
-      const [parentId, childId] = [source.id, card.id].sort();
+      const [parentId, childId] = anchorPair(this.host.sql, source.id, card.id);
       return this.host.sql.transaction(() => {
         if (input.prerequisite) return this.writePrerequisiteAnchor(source.id, card.id, null);
         const existing = this.host.sql
@@ -374,7 +230,7 @@ export class AnchorRepository {
             ? this.host.sql
                 .query(`SELECT r.anchor FROM card_relations r JOIN nodes n ON n.id=?
             WHERE r.kind='related' AND r.source_id=? AND r.parent_id=? AND r.child_id=? AND n.deleted_at IS NULL`)
-                .get(entry.id, source.id, ...[source.id, entry.id].sort())
+                .get(entry.id, source.id, ...anchorPair(this.host.sql, source.id, entry.id))
             : this.host.sql
                 .query('SELECT anchor FROM nodes WHERE id=? AND COALESCE(source_id,parent_id)=? AND deleted_at IS NULL')
                 .get(entry.id, source.id);
@@ -429,7 +285,7 @@ export class AnchorRepository {
             .query(
               "UPDATE card_relations SET anchor=? WHERE kind='related' AND source_id=? AND parent_id=? AND child_id=?",
             )
-            .run(encoded, source.id, ...[source.id, entry.id].sort());
+            .run(encoded, source.id, ...anchorPair(this.host.sql, source.id, entry.id));
       } else {
         this.host.sql.query('UPDATE nodes SET anchor=? WHERE id=?').run(encoded, entry.id);
       }
@@ -546,7 +402,7 @@ export class AnchorRepository {
   }
 
   private publishDirectedAnchor(sourceId: string, targetId: string): void {
-    const [a, b] = [sourceId, targetId].sort();
+    const [a, b] = anchorPair(this.host.sql, sourceId, targetId);
     recordRelatedRelation(this.host.sql, a, b);
   }
 

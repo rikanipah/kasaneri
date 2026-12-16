@@ -5,17 +5,21 @@ import { isReviewDeckId, isSystemFolderId, type CatalogStatus, type NodeKind } f
 import { parseSearch } from './search-syntax';
 import type { SearchTerm } from './search-syntax';
 
-export const enabled = `CASE WHEN n.kind='cloze' THEN COALESCE(r.enabled,1) ELSE COALESCE(s.enabled,1) END`;
-export const stage = `CASE WHEN n.kind='cloze' THEN COALESCE(r.stage,0) WHEN COALESCE(s.reps,0)=0 THEN 0 ELSE 2 END`;
-export const due = `CASE WHEN n.kind='cloze' THEN r.due_at ELSE s.due_at END`;
-export const activeBuriedUntil = `(CASE WHEN n.kind='cloze' AND COALESCE(r.enabled,0)=1 THEN MAX(COALESCE(r.buried_until,0),COALESCE(r.due_at,0)) ELSE COALESCE(s.buried_until,0) END)`;
+export const due = `CASE WHEN n.kind='cloze' AND (r.enabled=1 OR COALESCE(s.enabled,0)=0) THEN r.due_at ELSE s.due_at END`;
 
-export const stateExpr = `CASE WHEN n.study_ready=0 THEN 'empty'
+export const stateExpr = `CASE
   WHEN EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=n.id AND ht.tag='hold') THEN 'hold'
-  WHEN ${enabled}=1 AND EXISTS(SELECT 1 FROM node_tags bt WHERE bt.node_id=n.id AND bt.tag='buried') AND ${activeBuriedUntil}>? THEN 'buried'
-  WHEN s.enabled=1 AND(n.kind!='cloze' OR COALESCE(r.enabled,0)=0) THEN 'push'
-  WHEN (${enabled})=0 THEN 'suspended'
-  WHEN (${stage})=0 THEN 'new' WHEN (${stage}) IN(1,3) THEN 'learning' ELSE 'review' END`;
+  WHEN (CASE WHEN r.enabled=1 THEN r.buried_until WHEN s.enabled=1 THEN s.buried_until END)>? THEN 'buried'
+  WHEN n.kind='cloze' AND r.enabled=1 THEN CASE
+    WHEN n.id IN (SELECT value FROM json_each(?)) THEN 'blocked'
+    WHEN r.stage=0 THEN 'new' WHEN r.stage IN(1,3) THEN 'learning' ELSE 'review' END
+  WHEN s.enabled=1 THEN CASE WHEN n.kind='cloze' AND (r.stage>0 OR EXISTS(
+    SELECT 1 FROM settings o WHERE o.key='todoOrigin:'||n.id AND json_extract(o.value,'$.paused')=1
+  )) THEN 'suspended' ELSE 'push' END
+  WHEN (SELECT action FROM reading_log WHERE node_id=n.id AND undone_at IS NULL
+    ORDER BY reviewed_at DESC,rowid DESC LIMIT 1)='dismiss' THEN 'completed'
+  WHEN r.node_id IS NULL AND s.node_id IS NULL THEN 'unscheduled'
+  ELSE 'suspended' END`;
 export const from = `FROM nodes n LEFT JOIN nodes f ON f.id=n.folder_id
  LEFT JOIN review_cards r ON r.node_id=n.id LEFT JOIN reading_state s ON s.node_id=n.id`;
 
@@ -34,6 +38,9 @@ export function containerIds(table: 'nodes' | 'review_decks' | 'system_folders',
 }
 
 export const STATUS_VALUES: CatalogStatus[] = [
+  'unscheduled',
+  'completed',
+  'blocked',
   'new',
   'learning',
   'review',
@@ -50,6 +57,7 @@ export const SORT_KEYS = ['created', 'updated', 'title', 'due', 'kind', 'folder'
 
 export interface WhereContext {
   now(): number;
+  blockedJson?: () => string;
 
   dayStartNow(): number;
 }
@@ -60,35 +68,40 @@ export interface WhereInput {
   folderId?: string | null;
   conflictIds: string[];
 }
-export function buildWhere(context: WhereContext, input: WhereInput): { where: string; args: any[] } {
+export function buildWhere(
+  context: WhereContext,
+  input: WhereInput,
+): { where: string; args: Array<string | number | null> } {
   const conditions: string[] = [],
-    args: any[] = [];
+    args: Array<string | number | null> = [];
   const escapeLike = (value: string) => '%' + escapeLikeText(value) + '%';
 
-  const statusCondition = (status: CatalogStatus): string => {
+  const statusCondition = (status: CatalogStatus, values: typeof args): string => {
     if (status === 'conflict') {
-      args.push(JSON.stringify(input.conflictIds));
+      values.push(JSON.stringify(input.conflictIds));
       return 'n.id IN (SELECT value FROM json_each(?))';
     }
-    const parts = ['n.deleted_at IS NULL', "n.kind!='folder'"];
-    if (status === 'suspended') parts.push(`(${enabled})=0`);
-    else if (status === 'push') parts.push("s.enabled=1 AND(n.kind!='cloze' OR r.enabled=0)");
-    else if (status === 'hold') parts.push("n.id IN(SELECT node_id FROM node_tags WHERE tag='hold')");
-    else if (status === 'buried')
-      parts.push("EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag='buried')");
-    else if (status === 'leech') parts.push("EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag='leech')");
-    else if (status === 'empty') parts.push('n.study_ready=0');
-    else {
-      parts.push(`n.kind='cloze' AND n.study_ready=1 AND r.enabled=1`);
-      if (status === 'due') {
-        parts.push(`(${due})<=?`);
-        args.push(context.now());
-      } else parts.push(`(${stage}) ${status === 'new' ? '=0' : status === 'learning' ? 'IN(1,3)' : '=2'}`);
+    if (status === 'empty') return '0';
+    if (status === 'leech') return "EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag='leech')";
+    const now = context.now();
+    values.push(now, context.blockedJson?.() ?? '[]');
+    if (status === 'due') {
+      values.push(now);
+      return `(${stateExpr} IN ('new','learning','review') AND r.due_at<=?)`;
     }
-    return '(' + parts.join(' AND ') + ')';
+    // 待办暂停仍在待办队列内，保留更细的行状态，并排除已搁置和留存。
+    if (status === 'push') return `(s.enabled=1 AND ${stateExpr} IN ('push','suspended'))`;
+    values.push(status);
+    return `(${stateExpr}=?)`;
   };
-  if (input.statuses.length) conditions.push('(' + input.statuses.map(statusCondition).join(' OR ') + ')');
-  else conditions.push('n.deleted_at IS NULL', "n.kind!='folder'");
+  const live = "n.deleted_at IS NULL AND n.kind!='folder'";
+  if (input.statuses.length) {
+    const filters = input.statuses.map(status => {
+      const filter = statusCondition(status, args);
+      return status === 'conflict' ? filter : `(${live} AND ${filter})`;
+    });
+    conditions.push('(' + filters.join(' OR ') + ')');
+  } else conditions.push(live);
   if (input.kinds.length) {
     conditions.push(`n.kind IN (${input.kinds.map(() => '?').join(',')})`);
     args.push(...input.kinds);
@@ -131,11 +144,11 @@ export function buildWhere(context: WhereContext, input: WhereInput): { where: s
   const compiled = groups
     .map(group => {
       const parts: string[] = [],
-        values: any[] = [];
-      const freeText: string[] = [];
+        values: Array<string | number | null> = [];
+      const freeText: SearchTerm[] = [];
       for (const term of group) {
         if (term.field === '') {
-          freeText.push(term.value);
+          freeText.push(term);
           continue;
         }
         const not = term.negated ? 'NOT ' : '';
@@ -148,19 +161,7 @@ export function buildWhere(context: WhereContext, input: WhereInput): { where: s
           parts.push(`${not}EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`);
           values.push(escapeLike(term.value));
         } else if (term.field === 'is') {
-          const now = context.now();
-          const map: Record<string, { sql: string; args?: number[] }> = {
-            new: { sql: "n.kind='cloze' AND r.stage=0" },
-            learning: { sql: "n.kind='cloze' AND r.stage IN(1,3)" },
-            review: { sql: "n.kind='cloze' AND r.stage=2" },
-            suspended: { sql: "n.kind='cloze' AND r.enabled=0" },
-            buried: { sql: `${activeBuriedUntil}>?`, args: [now] },
-            due: { sql: "n.kind='cloze' AND r.due_at<=?", args: [now] },
-          };
-          const entry = map[term.value];
-          parts.push(`${not}(${entry?.sql ?? '1=0'})`);
-
-          if (entry?.args) values.push(...entry.args);
+          parts.push(`${not}(${statusCondition(term.value as CatalogStatus, values)})`);
         } else if (term.field === 'prop' && term.key) {
           const column: Record<string, string> = {
             ivl: 'COALESCE(r.scheduled_days,0)',
@@ -195,8 +196,9 @@ export function buildWhere(context: WhereContext, input: WhereInput): { where: s
       }
 
       for (const term of freeText) {
-        const cleanTerm = term.replaceAll('\0', '');
+        const cleanTerm = term.value.replaceAll('\0', '');
         if (!cleanTerm) continue;
+        const not = term.negated ? 'NOT ' : '';
         const characters = Array.from(cleanTerm);
         const value = escapeLike(cleanTerm);
         const like = `(n.title LIKE ? ESCAPE '\\' OR n.content LIKE ? ESCAPE '\\' OR n.answer LIKE ? ESCAPE '\\' OR n.id LIKE ? ESCAPE '\\')`;
@@ -205,11 +207,11 @@ export function buildWhere(context: WhereContext, input: WhereInput): { where: s
         if (characters.length >= 3) {
           const ftsPhrase = '"' + cleanTerm.replaceAll('"', '""') + '"';
           const candidateSql = `n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH ? UNION SELECT tn.rowid FROM node_tags t JOIN nodes tn ON tn.id=t.node_id WHERE t.tag LIKE ? ESCAPE '\\')`;
-          parts.push(`(${candidateSql})`);
+          parts.push(`${not}(${candidateSql})`);
           values.push(ftsPhrase, value);
           continue;
         }
-        parts.push(`(${like} OR ${tagged})`);
+        parts.push(`${not}(${like} OR ${tagged})`);
         values.push(value, value, value, value, value);
       }
       return { clause: parts.join(' AND '), values };

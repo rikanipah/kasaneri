@@ -1,6 +1,7 @@
 /** 将排程冲突与同步回放一起持久化，文件输出可由这些记录恢复。 */
+import { retiredConflict } from '../op-reducers';
 import { createHash } from 'node:crypto';
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 import type { SyncConflict } from '../op-reducers';
 
 const prefix = 'syncConflictRecord:';
@@ -27,6 +28,7 @@ export function rememberScheduleConflict(
   peer = '',
   file = scheduleConflictFile(detail),
 ): void {
+  if (retiredConflict(repository, detail.nodeId, detail.opId, detail.local?.id)) return;
   repository.sync.rememberScheduleConflict(detail, peer, file);
 }
 export function storedScheduleConflicts(repository: Repository): StoredScheduleConflict[] {

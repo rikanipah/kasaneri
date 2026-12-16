@@ -29,7 +29,7 @@ async function startWorker(libraryDir) {
   };
 }
 
-test('体系区提取卡图谱：只返回提取卡、支持体系目录子树筛选、局部跳数 BFS 与三类边', async (t) => {
+test('体系区提取卡图谱：只返回提取卡、支持体系目录子树筛选、局部跳数 BFS 与体系嵌套、关联两类边', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'kasaneri-graph-'));
   const { worker, call } = await startWorker(dir);
   t.after(async () => {
@@ -52,6 +52,16 @@ test('体系区提取卡图谱：只返回提取卡、支持体系目录子树�
   await call('zoneMoveCards', { zone: 'system', cardIds: [m4], containerId: sysB });
   await call('addRelatedCard', { id: m2, targetId: m3 });
 
+  // 待办树中 m1 是 m2 的父卡，体系树中仍为同级，不产生连线或局部邻居。
+  const independent = await call('graphData', { scope: 'global' });
+  assert.deepEqual(independent.edges.map(e => e.kind), ['related']);
+  assert.equal(independent.nodes.find(n => n.id === m1).degree, 0);
+  const isolated = await call('graphData', { scope: 'local', centerId: m1, depth: 3 });
+  assert.deepEqual(isolated.nodes.map(n => n.id), [m1]);
+  const reverse = await call('graphData', { scope: 'local', centerId: m2, depth: 1 });
+  assert.deepEqual(new Set(reverse.nodes.map(n => n.id)), new Set([m2, m3]));
+  await call('zoneMoveCards', { zone: 'system', cardIds: [m2], containerId: m1 });
+
   // 1. 全局图谱：只含 4 张提取卡，不含主题卡与检测卡
   const globalData = await call('graphData', { scope: 'global' });
   const ids = new Set(globalData.nodes.map((n) => n.id));
@@ -60,6 +70,8 @@ test('体系区提取卡图谱：只返回提取卡、支持体系目录子树�
   assert.equal(ids.has(m1) && ids.has(m2) && ids.has(m3) && ids.has(m4), true);
   assert.ok(globalData.edges.some((e) => e.source === m1 && e.target === m2 && e.kind === 'nested'));
   assert.ok(globalData.edges.some((e) => ((e.source === m2 && e.target === m3) || (e.source === m3 && e.target === m2)) && e.kind === 'related'));
+  const packed = await call('graphData', { scope: 'global', packed: true });
+  assert.deepEqual([...packed.packedEdges.kind], [0, 1]);
 
   // 2. 体系目录筛选：只看体系乙 -> 只有提取D
   const folderData = await call('graphData', { scope: 'global', folderId: sysB });

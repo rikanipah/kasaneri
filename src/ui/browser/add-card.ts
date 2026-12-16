@@ -250,7 +250,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     busy = true;
     try {
       await deps.enqueue(async () => {
-        const created = await deps.request<any>('create', {
+        const created = await deps.request<{ node?: { id?: string } }>('create', {
           parentId: 'folder:unfiled',
           kind,
           ...(title ? { title } : {}),

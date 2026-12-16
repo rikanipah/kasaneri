@@ -1,8 +1,20 @@
 /** 定义卡片浏览查询、分页游标与目录树投影的数据契约。 */
 import type { NodeKind, TreeNode } from './nodes';
 
-export type CatalogState = 'new' | 'learning' | 'review' | 'hold' | 'buried' | 'suspended' | 'empty' | 'push' | 'leech';
-export type CatalogStatus = CatalogState | 'due' | 'conflict';
+export type CatalogState =
+  | 'new'
+  | 'learning'
+  | 'review'
+  | 'hold'
+  | 'buried'
+  | 'suspended'
+  | 'push'
+  | 'unscheduled'
+  | 'completed'
+  | 'blocked'
+  | 'leech';
+// 旧版保存的 empty 条件仅兼容读取，现行卡片没有此状态。
+export type CatalogStatus = CatalogState | 'due' | 'conflict' | 'empty';
 
 export interface CardPickOptions {
   sourceId: string;
@@ -48,13 +60,16 @@ export interface CatalogRow {
   reps: number;
   createdAt: string;
   updatedAt: string;
+  hold?: boolean;
   reviewEnabled: boolean;
   pushEnabled: boolean;
   reviewReady: boolean;
 }
 
 export interface CatalogTreeNode extends TreeNode {
+  state: CatalogState;
   deletedAt: string | null;
+  hold?: boolean;
   reviewEnabled: boolean;
   pushEnabled: boolean;
   reviewReady: boolean;

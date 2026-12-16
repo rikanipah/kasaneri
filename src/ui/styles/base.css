@@ -22,9 +22,9 @@
   --font-text:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Microsoft YaHei UI","Noto Sans CJK SC",sans-serif;
   --font-interface:var(--font-text);
   --font-monospace:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,Courier,monospace;
-  --font-size-text:16px;
-  --text-size:16px;
-  --sidebar-width:270px;
+  --font-size-text:22px;
+  --text-size:var(--font-size-text);
+  --sidebar-width:clamp(clamp(270px,28vw,300px),20vw,520px);
   --split-size:5px;
 
   --scrollbar-thumb:rgba(255,255,255,.2);
@@ -62,9 +62,10 @@ svg.lucide {width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.
 #action-rail button.is-active {color:var(--text-accent);background:var(--background-active);}
 
 #action-rail button:focus-visible {outline:none;}
-#sync-indicator {margin-top:auto;}
+#sync-indicator {margin-top:auto;position:relative;}
+#action-rail #sync-indicator:focus-visible {outline:2px solid var(--text-accent);}
 #open-settings {margin-top:0;}
-#sync-indicator-dot {display:block;width:8px;height:8px;margin:auto;border-radius:50%;background:var(--text-faint);}
+#sync-indicator-dot {position:absolute;right:3px;bottom:3px;width:8px;height:8px;border-radius:50%;background:var(--text-faint);box-shadow:0 0 0 2px var(--rail-background,var(--background-secondary));}
 #sync-indicator[data-state="ok"] #sync-indicator-dot {background:#4caf50;}
 #sync-indicator[data-state="running"] #sync-indicator-dot {background:#d9a900;}
 #sync-indicator[data-state="warning"] #sync-indicator-dot {background:#d9a900;}
@@ -183,18 +184,29 @@ main {grid-column:1;grid-row:2;display:flex;flex-direction:column;min-width:0;mi
 #breadcrumbs .slash {color:var(--text-faint);}
 #breadcrumbs .current {color:var(--text-normal);font-weight:600;padding:2px 4px;}
 .tree-name .katex,#breadcrumbs .katex {font-size:1em;line-height:1;}
-#window-buttons {display:flex;flex:none;margin-left:auto;-webkit-app-region:no-drag;}
-#window-buttons button {width:46px;border-radius:0;font-family:var(--font-interface);font-size:18px;padding:0;}
+#window-buttons {display:flex;flex:none;align-items:stretch;align-self:stretch;margin-left:auto;-webkit-app-region:no-drag;}
+#window-buttons button {width:46px;display:flex;align-items:center;justify-content:center;border-radius:0;font-family:var(--font-interface);font-size:18px;line-height:1;padding:0;}
 #window-buttons svg {width:16px;height:16px;vertical-align:middle;}
 #toggle-outline[aria-expanded="true"] {background:var(--background-hover);color:var(--accent);}
 #editor-outline {position:absolute;z-index:9;inset-block:0;inset-inline-end:44px;
   width:calc(var(--sidebar-width) - 44px);max-width:calc(100vw - 44px);display:flex;flex-direction:column;
   background:var(--background-secondary);border-inline-start:1px solid var(--border);}
-.outline-header {padding:9px 12px;color:var(--text-muted);font-size:12px;font-weight:600;}
+.outline-header {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px 7px 12px;color:var(--text-muted);font-size:12px;font-weight:600;}
+.outline-mode-switch {display:flex;gap:2px;}
+.outline-mode-switch button {padding:2px 7px;border-radius:5px;font-size:11.5px;font-weight:500;color:var(--text-muted);background:transparent;}
+.outline-mode-switch button:hover,.outline-mode-switch button:focus-visible {background:var(--background-hover);color:var(--text-normal);}
+.outline-mode-switch button[aria-selected="true"] {background:var(--background-hover);color:var(--accent);}
 #editor-outline-list {overflow:auto;min-height:0;padding:0 6px 8px;}
 .outline-heading {display:block;width:100%;padding-block:5px;padding-inline:calc(8px + var(--outline-depth)*12px) 6px;
   text-align:start;line-height:1.4;overflow-wrap:anywhere;}
 .outline-heading:hover,.outline-heading:focus-visible,.outline-heading[aria-current] {background:var(--background-hover);}
+.outline-point-row {display:flex;align-items:center;gap:2px;}
+.outline-point-name {flex:1;min-width:0;padding-inline:8px 6px;}
+.outline-point-name.is-flashing {background:var(--background-hover);color:var(--accent);}
+.outline-point-action {flex:none;width:24px;height:24px;display:flex;align-items:center;justify-content:center;padding:0;color:var(--text-muted);background:transparent;border-radius:5px;}
+.outline-point-action:hover,.outline-point-action:focus-visible {background:var(--background-hover);color:var(--text-normal);}
+.outline-point-action svg {width:14px;height:14px;}
+.outline-point-input {flex:1;min-width:0;padding:4px 6px;font-size:inherit;}
 .editor-outline-empty {padding-inline:8px;color:var(--text-muted);}
 #close:hover {background:#b93636;color:#fff;}
 

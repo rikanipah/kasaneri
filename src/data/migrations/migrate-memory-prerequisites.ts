@@ -27,7 +27,7 @@ export function migrateMemoryPrerequisites(repository: Repository): void {
       ON o.prerequisite_id=r.parent_id AND o.dependent_id=r.child_id
     WHERE r.kind='memory' AND o.mode='ignore'
   `)
-    .all() as unknown as Dependency[];
+    .all() as Array<{ prerequisiteId: string; dependentId: string }>;
   const remove = repository.query(
     "DELETE FROM card_dependency_overrides WHERE prerequisite_id=? AND dependent_id=? AND mode='ignore'",
   );
@@ -43,7 +43,7 @@ export function migrateMemoryPrerequisites(repository: Repository): void {
     SELECT prerequisite_id AS prerequisiteId,dependent_id AS dependentId
     FROM card_dependency_overrides WHERE mode='require'
   `)
-    .all() as unknown as Dependency[];
+    .all() as Array<{ prerequisiteId: string; dependentId: string }>;
   if (manual.length) {
     const dependents = new Map<string, string[]>();
     const add = ({ prerequisiteId, dependentId }: Dependency) => {
@@ -62,7 +62,7 @@ export function migrateMemoryPrerequisites(repository: Repository): void {
       )
       ORDER BY r.parent_id,r.child_id
     `)
-      .all() as unknown as Dependency[];
+      .all() as Array<{ prerequisiteId: string; dependentId: string }>;
 
     for (const edge of inherited) {
       if (reaches(dependents, edge.dependentId, edge.prerequisiteId)) ignore.run(edge.prerequisiteId, edge.dependentId);

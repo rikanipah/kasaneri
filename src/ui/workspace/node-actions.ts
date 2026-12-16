@@ -2,6 +2,7 @@ import { t } from '../../core/i18n';
 import { projectDocument, type AttachmentDocument } from '../../core/attachment-document';
 import type { Anchor, Material, StudySnapshot, TreeNode } from '../../core/model';
 import type { UndoEntry } from '../primitives';
+import { adoptStudySnapshot, applyUndoneSession, withReadingSession } from './creation-session';
 
 /** 新建/重命名卡片这一层要调的界面动作。 */
 export type NodeActionsDeps = {
@@ -74,30 +75,46 @@ export async function newNode(
       typeof content === 'object'
         ? { content: projectDocument(content), documents: { content, answer: { text: '', objects: [] } } }
         : { content };
-    const { node } = await deps.services.request<{ node: Material }>('create', {
+    const payload = {
       parentId: target,
       kind,
       ...body,
       ...(title ? { title } : {}),
       ...(useAnchor ? anchor : {}),
       wrapId,
-    });
+    };
+    const requestPayload = withReadingSession(deps.views.session.study, payload);
+    const inHandSession = Boolean(requestPayload.readingSession);
+    const { node, study } = await deps.services.request<{ node: Material; study?: StudySnapshot }>(
+      'create',
+      requestPayload,
+    );
     if (wrapId) {
       deps.services.recordUndo({
         run: async applied => {
           await deps.services.save();
           await deps.services.request('restoreMove', { id: wrapId, parentId: target, expectedParentId: node.id });
-          await deps.services.request('undoCreation', { id: node.id });
+          const undone = (await deps.services.request('undoCreation', { id: node.id })) as {
+            parentId: string | null;
+            study?: StudySnapshot;
+          };
           applied();
           deps.editor.forgetDraft(node.id);
           await deps.views.tree.refresh([target, wrapId]);
-          await deps.services.open(wrapId, undefined, true);
+          await applyUndoneSession(deps.views.session, undone.study, deps.editor.currentCardId(), () =>
+            deps.services.request<StudySnapshot | undefined>('reviewRefresh', {
+              mode: deps.views.session.study?.mode ?? 'reading',
+            }),
+          );
+          if (deps.editor.currentCardId() !== wrapId) await deps.services.open(wrapId, undefined, true);
           await deps.refresh.counts();
         },
       });
     } else recordCreation(deps, node);
     await deps.views.tree.refresh([target], parentId && parentId !== 'folder:unfiled' ? parentId : undefined);
-    if (kind === 'folder') {
+    if (inHandSession) {
+      adoptStudySnapshot(deps.views.session, study);
+    } else if (kind === 'folder') {
       deps.state.setActiveFolder(node.id);
       await deps.views.tree.reveal(node.id);
     } else if (stayInBrowser && deps.views.browser.visible) {
@@ -164,7 +181,11 @@ export function recordCreation(deps: NodeActionsDeps, node: TreeNode): void {
   deps.services.recordUndo({
     run: async applied => {
       await deps.services.save();
-      const result = await deps.services.request<{ parentId: string | null; anchor: Anchor | null }>('undoCreation', {
+      const result = await deps.services.request<{
+        parentId: string | null;
+        anchor: Anchor | null;
+        study?: StudySnapshot;
+      }>('undoCreation', {
         id: node.id,
       });
       applied();
@@ -179,8 +200,11 @@ export function recordCreation(deps: NodeActionsDeps, node: TreeNode): void {
       if (parent?.kind === 'folder') await deps.views.tree.reveal(parent.id);
       else if (parent && wasOpen) await deps.services.open(parent.id, result.anchor || undefined);
       if (deps.views.session.study) {
-        deps.views.session.study = await deps.services.request<StudySnapshot>('reviewRefresh');
-        await deps.views.session.present();
+        await applyUndoneSession(deps.views.session, result.study, deps.editor.currentCardId(), () =>
+          deps.services.request<StudySnapshot | undefined>('reviewRefresh', {
+            mode: deps.views.session.study?.mode ?? 'reading',
+          }),
+        );
       }
       await deps.refresh.relations();
       await deps.refresh.anchors();

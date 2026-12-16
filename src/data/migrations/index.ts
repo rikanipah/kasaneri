@@ -1,19 +1,25 @@
 /** 按 schema 顺序升级资料库，并拒绝读取未来版本。 */
 import { t } from '../../core/i18n';
-import { LIBRARY_SCHEMA_VERSION } from '../../core/library-schema';
+import { assertLayoutV48 } from './upgrade-v48';
+import { BASE_LIBRARY_SCHEMA, LIBRARY_SCHEMA_VERSION } from '../../core/library-schema';
 import type { Repository } from '../database';
-import { migrateStudy } from './migrate-study';
-import { migrateDecks } from './migrate-decks';
+import { assertHistoryMigrationBoundary, assertHistorySchema } from '../snapshot-integrity';
 import { migrateAnki } from './migrate-anki';
-import { migrateWorkflow } from './migrate-workflow';
+import { migrateDecks } from './migrate-decks';
+import { migrateFtsSplit } from './migrate-fts-split';
+import { migrateDueTotals } from './migrate-due-totals';
+import { migrateHistorySplit, restoreHistoryToMain } from './migrate-history-split';
+import { migrateStudy } from './migrate-study';
+export { hasLegacyPriorityLayout, hasAscendingPriorityLayout, migrateNodePriorityV48 } from './migrate-priority-v48';
 import { migrateV7ToV39 } from './migrate-v7-v39';
 import { migratePerformanceLayer } from './migrate-v40-perf';
-import { migrateHistorySplit, restoreHistoryToMain } from './migrate-history-split';
-import { migrateFtsSplit } from './migrate-fts-split';
+import { migrateWorkflow } from './migrate-workflow';
 
 export function migrateLibrary(repository: Repository): void {
   const initialVersion = Number(repository.query('PRAGMA user_version').get()!.user_version);
   if (initialVersion > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
+  if (initialVersion === 48) assertLayoutV48(repository.db);
+  if (initialVersion >= 45) assertHistorySchema(repository.db);
   const hasFtsTable = Boolean(
     repository.query("SELECT 1 FROM fts.sqlite_master WHERE type='table' AND name='nodes_substrings'").get(),
   );
@@ -26,18 +32,13 @@ export function migrateLibrary(repository: Repository): void {
   const hasFtsTriggers = Boolean(
     repository.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name LIKE 'nodes_substrings_%'").get(),
   );
-  if (
-    initialVersion === LIBRARY_SCHEMA_VERSION &&
-    hasFtsTable &&
-    !hasMainSubstrings &&
-    !hasLegacyFts &&
-    !hasFtsTriggers
-  )
+  if (initialVersion >= BASE_LIBRARY_SCHEMA && hasFtsTable && !hasMainSubstrings && !hasLegacyFts && !hasFtsTriggers)
     return;
 
   repository.transaction(() => {
     const version = Number(repository.query('PRAGMA user_version').get()!.user_version);
     if (version > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
+    if (version < 45) assertHistoryMigrationBoundary(repository.db);
     if (!version) {
       repository.transaction(() => {
         repository.db.exec(`
@@ -113,5 +114,11 @@ export function migrateLibrary(repository: Repository): void {
     migratePerformanceLayer(repository, version);
     migrateHistorySplit(repository, version);
     migrateFtsSplit(repository, version);
+    migrateDueTotals(repository, version);
   });
 }
+
+export { migrateTodoAlgorithmV48 } from './migrate-todo-algorithm';
+export { migrateRelationsV48, legacyRelationWriter } from './migrate-relations-v48';
+
+export { assertLayoutV48, upgradeV48 } from './upgrade-v48';

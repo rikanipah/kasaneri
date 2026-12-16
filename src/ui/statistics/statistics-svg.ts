@@ -251,20 +251,20 @@ export function renderSummaryTable(rows: Array<[string, string]>): HTMLElement {
   return table;
 }
 
-export function percentileCutoff(bins: Record<string, number>, pct: number): number {
+export function percentileCutoff(bins: Record<string, number>, pct: number, descending = false): number {
   const entries = Object.entries(bins)
     .map(([k, v]) => [Number(k), Number(v)] as const)
-    .filter(([, v]) => v > 0)
-    .sort((a, b) => a[0] - b[0]);
-  if (!entries.length) return 30;
+    .filter(([k, v]) => Number.isFinite(k) && k >= 0 && Number.isFinite(v) && v > 0)
+    .sort((a, b) => (descending ? b[0] - a[0] : a[0] - b[0]));
+  if (!entries.length) return 0;
   const total = entries.reduce((s, [, v]) => s + v, 0);
   const target = total * pct;
   let acc = 0;
   for (const [k, v] of entries) {
     acc += v;
-    if (acc >= target) return Math.max(1, k);
+    if (acc >= target) return k;
   }
-  return Math.max(1, entries[entries.length - 1]![0]);
+  return entries[entries.length - 1]![0];
 }
 
 export function drawAxes(

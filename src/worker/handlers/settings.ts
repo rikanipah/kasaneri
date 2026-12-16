@@ -8,18 +8,31 @@ import {
   readSettingWrite,
   validateAssetTrashEmpty,
 } from '../../data/contracts';
+import { imagePreview } from '../../data/image-preview';
+import { importAsset } from '../../data/transfer';
 import { asStr, type WorkerActionHandler } from '../context';
+import { withReadingPointSave } from '../../sync/content-sync';
+import { invalidStudyRequest } from '../../data/contracts';
 
 export const SETTINGS_HANDLERS: { [key: string]: WorkerActionHandler } = {
   settingGet: (ctx, payload) => ctx.repository.getSetting(readSettingRead(payload).key),
-  settingSet: (ctx, payload) => {
+  settingSet: (ctx, payload, body) => {
     const input = readSettingWrite(payload);
+    if (/^(syncPointHistoryV1|kindPointMove):/.test(input.key)) invalidStudyRequest();
+    if (input.key.startsWith('cardReadingPoints:')) {
+      const id = input.key.slice('cardReadingPoints:'.length);
+      return withReadingPointSave(ctx.repository, id, () => undefined, {
+        value: input.value,
+        revision: body.revision,
+        before: body.before,
+      });
+    }
     ctx.repository.setSetting(input.key, input.value);
     return undefined;
   },
   asset: (ctx, _payload, body) => ctx.repository.getAsset(asStr(body.id)),
-  importAsset: (ctx, payload) => ctx.ops.data.importAsset(readImportAsset(payload).path),
-  preview: (ctx, _payload, body) => ctx.ops.data.imagePreview(asStr(body.id), body.bound as number | undefined),
+  importAsset: (ctx, payload) => importAsset(ctx.repository, readImportAsset(payload).path),
+  preview: (ctx, _payload, body) => imagePreview(ctx.repository, asStr(body.id), body.bound as number | undefined),
   assetUsage: (ctx, payload) => ({
     ...ctx.repository.assetUsage(readAssetTrashLimit(payload)),
     dir: join(ctx.repository.dataDir, 'assets'),

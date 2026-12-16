@@ -1,8 +1,14 @@
 /** 跨窗口 IPC 事件监听与主工作区同步调度。 */
-import { isReviewDeckId, isSystemFolderId, type Anchor, type Material, type TreeNode } from '../../core/model';
+
 import { t } from '../../core/i18n';
-import type { StudyRequest } from '../../study/contracts';
-import { isDirty } from '../primitives';
+import {
+  type Anchor,
+  isReviewDeckId,
+  isSystemFolderId,
+  type Material,
+  type StudyRequest,
+  type TreeNode,
+} from '../../core/model';
 import type { Configuration } from '../preferences';
 import type { StudySession } from './session';
 import type { WorkspaceEditor } from './workspace-editor';
@@ -28,7 +34,7 @@ export type WindowEventsDeps = {
     ) => Promise<void>;
     save: () => Promise<void>;
     emptyWorkspace: (message: string) => void;
-    commitFocusedTableCell: () => void;
+    commitFocusedTableCell: () => boolean;
   };
   views: {
     workspaceEditor: WorkspaceEditor;
@@ -82,7 +88,7 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
       return;
     }
     const draft = workspaceEditor.current;
-    if (!draft || (reload && !isDirty(draft))) {
+    if (!draft || (reload && !workspaceEditor.hasPendingCurrentEdits)) {
       await deps.open(deps.soloCard, undefined, true);
       return;
     }
@@ -96,10 +102,21 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
     await deps.renderBreadcrumbs(draft.note);
   };
 
+  let switching:
+    | {
+        token: string;
+        focus: Element | null;
+        failures: number;
+        preference: HTMLDialogElement | null;
+        wasInert: boolean;
+      }
+    | undefined;
+  let closeGeneration = 0;
   if (deps.hasZoneTree) {
     window.reading.onZoneActivate(
       ({ deckId, folderId, cardId }) =>
         void enqueue(async () => {
+          if (switching) return;
           document.body.inert = false;
           if (cardId && session.study?.mode !== 'cards') {
             await deps.open(cardId, undefined, true, 'center');
@@ -120,6 +137,7 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
     window.reading.onFocusTodoCard(
       id =>
         void enqueue(async () => {
+          if (switching) return;
           await deps.open(id, undefined, true, 'center');
           if (workspaceEditor.current?.note.id !== id) return;
           deps.setPinnedReturnCardId(id);
@@ -128,15 +146,94 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
     );
   }
 
+  const hasUnsubmittedForm = () => {
+    const form = document.getElementById('add-card-form');
+    return (
+      !!form &&
+      (!!form.querySelector('.add-tag-chips > *') ||
+        [...form.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('textarea, #add-tag-input')].some(
+          input => input.value.length > 0,
+        ))
+    );
+  };
+  const hasBlockingDialog = (preference: HTMLDialogElement | null) =>
+    [...document.querySelectorAll('dialog[open]')].some(dialog => dialog !== preference);
+  window.reading.onSwitchSave(async (token, phase, allowPreferences) => {
+    if (phase === 'cancel') {
+      if (switching?.token === token) {
+        const { focus, preference, wasInert } = switching;
+        switching = undefined;
+        if (preference) preference.inert = wasInert;
+        // 普通关闭可能先于切库开始，旧关闭回执被弃用后，仍在场的窗口必须恢复交互。
+        document.body.inert = false;
+        if (focus instanceof HTMLElement && focus.isConnected) focus.focus({ preventScroll: true });
+      }
+      return false;
+    }
+    if (phase === 'save') {
+      if (switching) return false;
+      closeGeneration++;
+      const preference = allowPreferences ? document.querySelector<HTMLDialogElement>('#preferences[open]') : null;
+      const focus = document.activeElement;
+      const failures = workspaceEditor.saveFailures;
+      const ready = performance.getEntriesByName('reading-ready').length && !hasBlockingDialog(preference);
+      if (ready && !deps.commitFocusedTableCell()) return false;
+      switching = {
+        token,
+        focus,
+        failures,
+        preference,
+        wasInert: preference?.inert ?? false,
+      };
+      if (!ready) return false;
+      document.body.inert = true;
+      // 模态设置窗口会绕过祖先的 inert，恢复等待期间也要明确冻结它。
+      if (preference) preference.inert = true;
+    }
+    if (switching?.token !== token) return false;
+    let saved = false;
+    // 工作区队列会展示并吸收异常，必须在任务内部明确记录成功。
+    await enqueue(async () => {
+      if (switching?.token !== token || workspaceEditor.saveFailures !== switching.failures) return;
+      if (phase === 'save') {
+        await deps.save();
+        await browser.flushEdit();
+      }
+      saved = !workspaceEditor.hasPendingEdits && !hasUnsubmittedForm() && !hasBlockingDialog(switching.preference);
+    });
+    return saved && switching?.token === token && document.body.inert && !workspaceEditor.hasPendingEdits;
+  });
+  const movingCards = new Map<string, () => void>();
+  window.reading.onCardMoveSave(async (token, cards) => {
+    if (!cards) {
+      const release = movingCards.get(token);
+      movingCards.delete(token);
+      release?.();
+      return false;
+    }
+    if (switching || movingCards.has(token) || !performance.getEntriesByName('reading-ready').length) return false;
+    const current = workspaceEditor.current?.note.id;
+    if (current && cards.includes(current) && (hasBlockingDialog(null) || hasUnsubmittedForm())) return false;
+    const lease = workspaceEditor.lockCardMove(cards, deps.commitFocusedTableCell);
+    if (!lease) return false;
+    movingCards.set(token, lease.release);
+    // 发起者的工作区可能正等本次 IPC；不能在它的原队列上再排入本回执。
+    return (await lease.save()) && movingCards.get(token) === lease.release;
+  });
+
   window.reading.onCloseRequested(() => {
-    deps.commitFocusedTableCell();
+    if (switching) return;
+    const generation = closeGeneration;
+    if (!deps.commitFocusedTableCell()) return;
     for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog[open]')) dialog.close();
     document.getElementById('move-picker')?.remove();
     void enqueue(async () => {
+      if (generation !== closeGeneration) return;
       document.body.inert = true;
       try {
         await deps.save();
         await browser.flushEdit();
+        if (generation !== closeGeneration) return;
         if (deps.mode === 'review' && session.study?.mode === 'cards') {
           await deps.studyRequest('reviewStop', { mode: 'cards' });
           session.study = null;
@@ -152,10 +249,11 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
         } else if (deps.zone) {
           void window.reading.uiStateSet('lastNode.' + deps.zone, lastId).catch(() => {});
         }
+        if (generation !== closeGeneration) return;
         window.reading.confirmClose();
         if (deps.zone) document.body.inert = false;
       } catch (error) {
-        document.body.inert = false;
+        if (generation === closeGeneration) document.body.inert = false;
         throw error;
       }
     });
@@ -204,7 +302,7 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
       draft.note.id !== saved.id ||
       saved.revision <= draft.note.revision ||
       !saved.documents ||
-      isDirty(draft)
+      workspaceEditor.hasPendingCurrentEdits
     )
       return;
     const kindChanged = saved.kind !== undefined && saved.kind !== draft.note.kind;

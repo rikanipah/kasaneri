@@ -9,9 +9,29 @@ export {
   type FsrsScheduler,
   parseReviewCardState,
   previewCardGrades,
+  reviewDrawInterval,
   stepTextToMs,
 } from './fsrs-adapter';
 export { constrainedFuzzBounds, fuzzBounds, fuzzDelta, minimumReviewFuzzInterval, stableRandom } from './fuzz';
 export { applyFsrsGrade, previewFsrsGrades, type GradeContext, type GradeRow } from './grade';
-export { LoadBalancer, type LoadBalanceCache } from './load-balancer';
+export {
+  LoadBalancer,
+  type LoadBalanceCache,
+  type ReviewIntervalRequest,
+  type ReviewIntervalResolution,
+} from './load-balancer';
 export { DeckSchedulerPool } from './profile-pool';
+export {
+  algorithmOverdueDays,
+  isVisibleByActualDue,
+  relativeOverdueRate,
+  resolveReadingReadInterval,
+  resolveThreeLayerInterval,
+  reviewStateInterval,
+  roundAlgorithmDays,
+  type ActualIntervalLayer,
+  type AlgorithmIntervalLayer,
+  type ResolveThreeLayerIntervalInput,
+  type ReviewIntervalStateLike,
+  type ThreeLayerInterval,
+} from '../../core/study-interval';

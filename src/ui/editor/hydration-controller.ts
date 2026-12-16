@@ -17,6 +17,7 @@ import { redraw } from './core-setup';
 
 export type ViewportDecorationHost = {
   readonly destroyed: boolean;
+  readonly trackFormatAnchors: (tr: Transaction) => void;
   readonly decorationInput: (state: import('@codemirror/state').EditorState) => EditorDecorationInput;
   readonly blockField: () => StateField<BlockDecorationState>;
   readonly currentSyntaxMode: () => 'full' | 'no-table' | 'fast';
@@ -37,6 +38,8 @@ export function createBlockDecorationField(host: ViewportDecorationHost): StateF
   return StateField.define<BlockDecorationState>({
     create: state => createBlockDecorationState(host.decorationInput(state)),
     update: (old, tr) => {
+      // 文字格式只增删标记，在装饰投影和保存前按事务移动原文锚点。
+      if (tr.docChanged && tr.isUserEvent('input.format')) host.trackFormatAnchors(tr);
       const treeChanged = host.currentSyntaxMode() !== 'fast' && syntaxTree(tr.startState) !== syntaxTree(tr.state);
       const structural = hasStructuralEffect(tr);
       const hydrate = tr.effects.some(effect => effect.is(hydrateBlocksEffect));
@@ -131,19 +134,24 @@ function hydrateViewport(view: EditorView, host: ViewportDecorationHost): void {
   }
 }
 
+const redrawFrames = new WeakMap<EditorView, number>();
+
 /** 选区重绘帧调度（交互控制器共享）。 */
 export function scheduleSelectionRedraw(view: EditorView): void {
-  const state = view as unknown as { __redrawFrame?: number };
-  if (state.__redrawFrame) cancelAnimationFrame(state.__redrawFrame);
-  state.__redrawFrame = requestAnimationFrame(() => {
-    state.__redrawFrame = 0;
-    view.dispatch({ effects: redraw.of() });
-  });
+  const prev = redrawFrames.get(view);
+  if (prev) cancelAnimationFrame(prev);
+  redrawFrames.set(
+    view,
+    requestAnimationFrame(() => {
+      redrawFrames.delete(view);
+      view.dispatch({ effects: redraw.of() });
+    }),
+  );
 }
 
 /** destroy 时取消未完成的水合帧。 */
 export function destroyHydration(view: EditorView): void {
-  const state = view as unknown as { __redrawFrame?: number };
-  if (state.__redrawFrame) cancelAnimationFrame(state.__redrawFrame);
-  state.__redrawFrame = 0;
+  const prev = redrawFrames.get(view);
+  if (prev) cancelAnimationFrame(prev);
+  redrawFrames.delete(view);
 }

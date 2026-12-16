@@ -29,7 +29,7 @@ test('schema 26：标题一律硬截 40 字，文件夹名与垃圾桶里的不�
   assert.equal(title(folder.id),folderTitle,'文件夹名不动');
   assert.equal(title(short.id),'短标题','短标题不动');
   assert.equal(chars(title(trashed.id)),80,'垃圾桶里的不动');
-  assert.equal(reopened.info().schemaVersion,46);
+  assert.equal(reopened.info().schemaVersion,47);
  }finally{db?.close();reopened?.close();}
 });
 

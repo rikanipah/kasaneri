@@ -254,3 +254,33 @@ test('仅删除此卡提升直接子卡，恢复时重建原树，彻底删除�
   assert.equal(db.getNode(grandchild.id).parentId,child.id);
  }finally{db.close();}
 });
+
+test('删除恢复沿用原队列开关，覆盖同步删除、子树、旧条目与清除后恢复',async()=>{
+ const db=repo();try{
+  let now=Date.now()-86400000;
+  const service=await StudyService.create(db,()=>now);
+  const folder=db.create({kind:'folder',title:'合成队列'}).node;
+  await service.hierarchyChanged();
+  const {id}=db.create({parentId:folder.id,kind:'cloze',title:'待办检测卡',content:'问',answer:'答'}).node;
+  service.register(id);
+  const flags=()=>['review_cards','reading_state'].map(table=>db.query('SELECT enabled FROM '+table+' WHERE node_id=?').get(id).enabled);
+  const snapshot=()=>db.query('SELECT review,reading FROM sync_content_deleted_schedule WHERE node_id=?').get(id);
+  service.setEnabled(id,true);now+=1000;service.setEnabled(id,false);
+  assert.deepEqual(flags(),[0,1]);
+  db.transaction(()=>db.removeSyncedNode(db.getNode(id)));
+  assert.deepEqual(flags(),[0,0]);assert.deepEqual({...snapshot()},{review:0,reading:1});
+  db.trashRestore(id);assert.deepEqual(flags(),[0,1]);assert.ok(!snapshot());
+  db.remove(folder.id);db.trashRestore(folder.id);assert.deepEqual(flags(),[0,1]);assert.ok(!snapshot());
+  db.remove(id);db.query('DELETE FROM sync_content_deleted_schedule WHERE node_id=?').run(id);
+  db.trashRestore(id);assert.deepEqual(flags(),[1,0]);
+  await service.hierarchyChanged();now+=1000;
+  service.start(null,'cards');const q=service.focus(id,'cards');
+  service.grade({sessionId:q.sessionId,revision:q.item.revision,token:q.item.token,rating:3});service.stop('cards');
+  const logs=()=>db.query('SELECT count(*) AS n FROM review_log WHERE node_id=?').get(id).n;
+  assert.equal(logs(),1);now+=1000;service.clearMemoryHistory(id);assert.equal(logs(),0);
+  const state=()=>db.query('SELECT state FROM review_cards WHERE node_id=?').get(id).state;
+  const cleared=state();
+  db.remove(id);db.trashRestore(id);
+  assert.equal(logs(),0);assert.equal(state(),cleared);assert.deepEqual(flags(),[1,0]);assert.ok(!snapshot());
+ }finally{db.close();}
+});

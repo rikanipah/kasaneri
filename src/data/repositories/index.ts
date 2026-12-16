@@ -13,6 +13,7 @@ export {
 } from './node-repo';
 export { ReadingRepository } from './reading-repo';
 export { SettingsRepository } from './settings-repo';
+export { DeckSettingsSync } from './deck-settings-sync';
 export { type SyncOpKind, SyncRepository } from './sync-repo';
 export { TrashStore } from './trash-store';
 export { ZoneContainersRepository } from './zone-containers-repo';

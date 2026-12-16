@@ -1,7 +1,7 @@
 /** 定义正文高亮锚点、区间更新、定向高亮与高亮粘贴的数据契约。 */
 import type { AttachmentDocument } from '../attachment-document';
 
-export type HighlightKey = 'extract' | 'cloze' | 'topic' | 'related' | 'prerequisite';
+export type HighlightKey = 'extract' | 'cloze' | 'topic' | 'related' | 'prerequisite' | 'readingPoint';
 export type HighlightVisibility = Record<HighlightKey, boolean>;
 
 export interface Anchor {
@@ -63,7 +63,7 @@ export interface HighlightAnchorChange {
   after: string | null;
 }
 
-export interface HighlightPasteUndo {
+export type HighlightPasteUndo = {
   childId: string;
   sourceId: string;
   previousParentId: string | null;
@@ -75,7 +75,7 @@ export interface HighlightPasteUndo {
   anchor: Anchor;
   changes: HighlightAnchorChange[];
   directedChanges: HighlightAnchorChange[];
-}
+};
 
 export interface HighlightPasteResult {
   revision: number;

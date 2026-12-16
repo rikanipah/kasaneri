@@ -1,103 +1,31 @@
 /** 定位和显示上下文菜单，统一菜单语义样式。 */
 import { t } from '../../core/i18n';
-import type { Anchor, LaunchRequest, NodeKind, StudySnapshot, TreeNode } from '../../core/model';
-import type { StudyRequest } from '../../study/contracts';
-import type { UndoEntry } from './undo-stack';
+import type { TreeNode } from '../../core/model';
+import { resolveEnrollmentMemory } from './enroll-choice';
 import { applyMenuTone, markMenuTones, type MenuTone } from './menu-tones';
+import {
+  arrangeContextMenu,
+  canGradeTreeReading,
+  treeReadingButtons,
+  menuElement,
+  positionMenu,
+  registerContextMenuArranger,
+  showBrowserTrashContext,
+  type CardFlags,
+  type ContextMenuDeps,
+} from './context-menu-types';
 
-export { applyMenuTone, markMenuTones, type MenuTone };
-
-export type CardFlags = {
-  enabled?: boolean;
-  reviewEnabled?: boolean;
-  pushEnabled?: boolean;
-  buried?: boolean;
-  buriedReview?: boolean;
-  buriedTodo?: boolean;
-  hold?: boolean;
-  reviewed?: boolean;
-  dismissed?: boolean;
+export {
+  canGradeTreeReading,
+  applyMenuTone,
+  markMenuTones,
+  positionMenu,
+  registerContextMenuArranger,
+  showBrowserTrashContext,
+  type CardFlags,
+  type ContextMenuDeps,
+  type MenuTone,
 };
-
-let contextMenuArranger: ((menu: HTMLElement, kind: string) => boolean) | null = null;
-
-/** 注册上下文菜单自定义排序器（由设置子包在初始化时挂载）。 */
-export function registerContextMenuArranger(fn: (menu: HTMLElement, kind: string) => boolean): void {
-  contextMenuArranger = fn;
-}
-
-function arrangeContextMenu(menu: HTMLElement, kind: string): boolean {
-  return contextMenuArranger ? contextMenuArranger(menu, kind) : !!menu.querySelector('button:not([hidden])');
-}
-
-const menuElement = () => document.getElementById('context-menu') as HTMLElement;
-
-export type ContextMenuDeps = {
-  services: {
-    ask(heading: string, initial: string, description?: string): Promise<string | null>;
-    request: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
-    studyRequest: StudyRequest;
-    enqueue: (action: () => Promise<void>) => Promise<void>;
-    save: () => Promise<void>;
-    message: (text: string) => void;
-    recordUndo: (entry: UndoEntry) => void;
-  };
-  views: {
-    currentCardId: () => string | null;
-    session: {
-      study: StudySnapshot | null;
-      start(mode: 'cards' | 'reading', folderId?: string): Promise<void>;
-      present(): Promise<void>;
-      applyPresentation(): void;
-      renderControls(): void;
-      refreshSnapshot(): Promise<StudySnapshot | null>;
-    };
-    tree: { selectedForMove(node: TreeNode): TreeNode[] };
-    focusInTree: { label: string; run(id: string): Promise<void> } | null;
-    treeRefresh(parentId: string | null): Promise<void>;
-    browser: { visible: boolean; refresh(): void; hasConflict(id: string): boolean; openConflict(id: string): void };
-  };
-  nodes: {
-    showSelectionMenu(nodes: TreeNode[], event: MouseEvent): void;
-    showMovePicker(node: TreeNode): void;
-    setActiveFolder(id: string | null): void;
-    newNode(
-      kind: 'folder' | 'topic' | 'material' | 'cloze',
-      parentId: string | null,
-      content?: string,
-      anchor?: { from: number; to: number; section: 'question' | 'answer'; revision: number },
-      options?: { jump?: boolean; wrapId?: string; stayInBrowser?: boolean },
-    ): Promise<void>;
-    rename(node: TreeNode): Promise<void>;
-    remove(node: TreeNode, mode?: 'single' | 'branch'): Promise<void>;
-    open: (id: string, source?: Anchor, force?: boolean) => Promise<void>;
-  };
-  actions: {
-    openStatistics(folderId?: string): Promise<void>;
-    openDeckSettings(folderId: string): Promise<void>;
-    openCardInfo(id: string): Promise<void>;
-    prerequisiteItems(id: string): ReadonlyArray<readonly [string, () => void, { tone?: MenuTone }?]>;
-    createRelated(id: string, relation: 'parent' | 'child' | 'sibling'): void;
-    convertToRelated(id: string): void;
-    launchCurrent(id: string): Promise<void>;
-    setLaunch(id: string): Promise<void>;
-    loadLaunch(id: string): Promise<LaunchRequest | undefined>;
-    openTerminal(cwd?: string): void;
-  };
-  refresh: {
-    counts: () => Promise<void>;
-    anchors: () => Promise<void>;
-    relations: () => Promise<void>;
-    patchCardFlags: (id: string, patch: CardFlags) => void;
-    applyCardBadge: () => void;
-  };
-};
-
-export function positionMenu(menu: HTMLElement, event: MouseEvent): void {
-  menu.hidden = false;
-  menu.style.left = Math.max(0, Math.min(event.clientX, innerWidth - menu.offsetWidth - 6)) + 'px';
-  menu.style.top = Math.max(0, Math.min(event.clientY, innerHeight - menu.offsetHeight - 6)) + 'px';
-}
 
 export function showContextMenu(
   deps: ContextMenuDeps,
@@ -139,27 +67,28 @@ export function showContextMenu(
 
     if (inBrowser && node.kind !== 'folder') {
       item(
-        '留存判定 / 取消',
+        '留存判断 / 取消',
         () =>
           void deps.services.enqueue(async () => {
             const state = await deps.services.studyRequest('nodeStudy', { id: node.id });
             const hold = !state?.hold;
-            const applyHold = async (next: boolean) => {
-              await deps.services.studyRequest('setCardHold', { id: node.id, hold: next });
+            const applyHold = async (next: boolean, undoGroup?: string) => {
+              const group = await deps.services.studyRequest('setCardHold', { id: node.id, hold: next, undoGroup });
               if (deps.views.currentCardId() === node.id) {
                 deps.refresh.patchCardFlags(node.id, { hold: next });
                 deps.refresh.applyCardBadge();
               }
               if (deps.views.browser.visible) void deps.views.browser.refresh();
+              return group;
             };
-            await applyHold(hold);
+            const group = await applyHold(hold);
             deps.services.recordUndo({
               run: async applied => {
-                await applyHold(!hold);
+                await applyHold(!hold, group);
                 applied();
               },
             });
-            deps.services.message(hold ? t('已加入留存判定。') : t('已取消留存判定。'));
+            deps.services.message(hold ? t('已加入留存判断。') : t('已取消留存判断。'));
           }),
       );
     }
@@ -193,7 +122,6 @@ export function showContextMenu(
         () => void deps.nodes.newNode('cloze', node.id, undefined, undefined, { stayInBrowser: inBrowser }),
       );
       item('待办统计', () => void deps.actions.openStatistics(node.id));
-      item('设置', () => void deps.actions.openDeckSettings(node.id));
     } else {
       const submenu = (label: string, populate: () => void, tone?: MenuTone) => {
         const button = item(
@@ -250,9 +178,7 @@ export function showContextMenu(
             () =>
               void deps.services.enqueue(async () => {
                 const previousKind = node.kind as 'topic' | 'material' | 'cloze';
-                const applyKind = async (targetKind: 'topic' | 'material' | 'cloze') => {
-                  await deps.services.save();
-                  await deps.services.request('changeKind', { id: node.id, kind: targetKind });
+                const refreshAfterKind = async () => {
                   await deps.views.treeRefresh(node.parentId);
                   if (deps.views.currentCardId() === node.id) await deps.nodes.open(node.id, undefined, true);
                   if (deps.views.browser.visible) void deps.views.browser.refresh();
@@ -263,10 +189,19 @@ export function showContextMenu(
                   }
                   await deps.refresh.counts();
                 };
-                await applyKind(kind);
+                await deps.services.save();
+                const changed = await deps.services.request<{ kindChangeUndo?: unknown }>('changeKind', {
+                  id: node.id,
+                  kind,
+                });
+                await refreshAfterKind();
+                const undo = changed?.kindChangeUndo;
                 deps.services.recordUndo({
                   run: async applied => {
-                    await applyKind(previousKind);
+                    await deps.services.save();
+                    if (undo) await deps.services.request('undoChangeKind', undo);
+                    else await deps.services.request('changeKind', { id: node.id, kind: previousKind });
+                    await refreshAfterKind();
                     applied();
                   },
                 });
@@ -296,8 +231,9 @@ export function showContextMenu(
         'related',
       );
       item('卡片信息', () => void deps.actions.openCardInfo(node.id));
+      const scheduleActions: HTMLButtonElement[] = [];
       if (node.kind === 'cloze') {
-        item(
+        scheduleActions.push(item(
           '记录一次遗忘',
           () =>
             void deps.services.enqueue(async () => {
@@ -325,16 +261,52 @@ export function showContextMenu(
               if (deps.views.browser.visible) void deps.views.browser.refresh();
               deps.services.message(t('已记录一次遗忘，可按 Ctrl+Z 撤销。'));
             }),
-        );
-        item(
-          '重置记忆信息…',
+        ));
+      }
+      if (!inBrowser || node.kind === 'cloze') {
+        scheduleActions.push(item(
+          '重置待办数据…',
+          () =>
+            void deps.services.enqueue(async () => {
+              const remember = await deps.services.confirmTodoReset(
+                false,
+                t('将「{0}」重置为新待办？保留优先度、历史记录与复习状态。', node.title),
+              );
+              if (!remember) return;
+              await deps.services.save();
+              const change = await deps.services.studyRequest('resetTodoMemory', { id: node.id });
+              const refresh = async () => {
+                if (deps.views.session.study) {
+                  deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
+                  await deps.views.session.present();
+                } else await deps.refresh.counts();
+                if (deps.views.browser.visible) void deps.views.browser.refresh();
+              };
+              deps.services.recordUndo({
+                cardId: node.id,
+                run: async applied => {
+                  await deps.services.save();
+                  await deps.services.studyRequest('restoreStudyEnabledBatch', { changes: [change] });
+                  applied();
+                  await refresh();
+                },
+              });
+              await refresh();
+              await remember();
+              deps.services.message(t('已重置待办进度，可按 Ctrl+Z 撤销。'));
+            }),
+        ));
+      }
+      if (node.kind === 'cloze') {
+        scheduleActions.push(item(
+          '重置卡片复习数据…',
           () =>
             void deps.services.enqueue(async () => {
               if (
                 !(await deps.services.ask(
-                  t('重置记忆信息'),
+                  t('重置卡片复习数据'),
                   '',
-                  t('将「{0}」重置为 FSRS 新卡？保留历史复习记录。', node.title),
+                  t('将「{0}」的复习数据重置为 FSRS 新卡？保留历史复习记录。', node.title),
                 ))
               )
                 return;
@@ -348,6 +320,7 @@ export function showContextMenu(
                 if (deps.views.browser.visible) void deps.views.browser.refresh();
               };
               deps.services.recordUndo({
+                cardId: node.id,
                 run: async applied => {
                   await deps.services.save();
                   await deps.services.studyRequest('restoreStudyEnabledBatch', { changes: [change] });
@@ -356,31 +329,32 @@ export function showContextMenu(
                 },
               });
               await refresh();
-              deps.services.message(t('已重置为新卡，可按 Ctrl+Z 撤销。'));
+              deps.services.message(t('已重置卡片复习数据，可按 Ctrl+Z 撤销。'));
             }),
-        );
-        item(
-          '清空记忆记录…',
+        ));
+        scheduleActions.push(item(
+          '清除卡片算法数据…',
           () =>
             void deps.services.enqueue(async () => {
               if (
                 !(await deps.services.ask(
-                  t('清空记忆记录'),
+                  t('清除卡片算法数据'),
                   '',
-                  t('删除「{0}」的全部评价记录，按新卡直接进入复习？此操作不能撤销。', node.title),
+                  t('清除「{0}」的排程和历史记录，优先度恢复为 5？此操作不能撤销。', node.title),
                 ))
               )
                 return;
               await deps.services.save();
               await deps.services.studyRequest('clearMemoryHistory', { id: node.id });
+              deps.services.dropCardUndo?.(node.id);
               if (deps.views.session.study) {
                 deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
                 await deps.views.session.present();
               } else await deps.refresh.counts();
               if (deps.views.browser.visible) void deps.views.browser.refresh();
-              deps.services.message(t('已清空评价记录，这张卡按新卡进入复习。'));
+              deps.services.message(t('已清除算法数据，这张卡按新卡重新开始。'));
             }),
-        );
+        ));
       }
 
       const launchRun = item('运行启动命令', () => void deps.actions.launchCurrent(node.id));
@@ -399,76 +373,86 @@ export function showContextMenu(
             deps.actions.openTerminal(launch?.cwd);
           }),
       );
-      let state = { enabled: true, reviewEnabled: false, pushEnabled: true };
-      const toggle = item(
-        node.kind === 'cloze' ? '加入复习' : '搁置',
-        () =>
-          void deps.services.enqueue(async () => {
-            const previous = node.kind === 'cloze' ? state.reviewEnabled : state.pushEnabled;
-            const applyEnabled = async (next: boolean) => {
-              await deps.services.save();
-              await deps.services.studyRequest('setStudyEnabled', { id: node.id, enabled: next });
-              await deps.refresh.counts();
-              if (deps.views.session.study) {
-                deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
-                await deps.views.session.present();
-              }
-              if (deps.views.browser.visible) void deps.views.browser.refresh();
-            };
-            await applyEnabled(!previous);
+      const refreshSchedule = async () => {
+        if (deps.views.currentCardId() === node.id) {
+          const flags = await deps.services.studyRequest('nodeStudy', { id: node.id });
+          if (flags) deps.refresh.patchCardFlags(node.id, flags);
+          deps.refresh.applyCardBadge();
+        }
+        await deps.refresh.counts();
+        if (deps.views.session.study) {
+          deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
+          await deps.views.session.present();
+        }
+        if (deps.views.browser.visible) void deps.views.browser.refresh();
+      };
+      let state: CardFlags | null = null;
+      const toggleReview = () => {
+        if (node.kind !== 'cloze' || !state || state.hold) return;
+        const previous = state.reviewEnabled;
+        void deps.services.enqueue(async () => {
+          let memoryMode: 'preserve' | 'new' | undefined;
+          if (!previous) {
+            const plan = await resolveEnrollmentMemory(deps.services.studyRequest, [node.id]);
+            if (plan.cancel) return;
+            memoryMode = plan.decisions[node.id];
+          }
+          await deps.services.save();
+          const change = await deps.services.studyRequest('setStudyEnabled', {
+            id: node.id,
+            enabled: !previous,
+            ...(memoryMode ? { memoryMode } : {}),
+          });
+          if (change) {
             deps.services.recordUndo({
+              cardId: node.id,
               run: async applied => {
-                await applyEnabled(previous);
+                await deps.services.save();
+                await deps.services.studyRequest('restoreStudyEnabledBatch', { changes: [change] });
                 applied();
+                await refreshSchedule();
               },
             });
-          }),
-      );
-      toggle.dataset.action = node.kind === 'cloze' ? '加入／暂停复习' : '搁置／恢复待办';
-      const push =
-        node.kind === 'cloze'
-          ? item(
-              '搁置',
-              () =>
-                void deps.services.enqueue(async () => {
-                  const previous = state.pushEnabled;
-                  const applyPush = async (next: boolean) => {
-                    await deps.services.save();
-                    await deps.services.studyRequest('setPushEnabled', { id: node.id, enabled: next });
-                    await deps.refresh.counts();
-                    if (deps.views.session.study) {
-                      deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
-                      await deps.views.session.present();
-                    }
-                    if (deps.views.browser.visible) void deps.views.browser.refresh();
-                  };
-                  await applyPush(!previous);
-                  deps.services.recordUndo({
-                    run: async applied => {
-                      await applyPush(previous);
-                      applied();
-                    },
-                  });
-                }),
-            )
-          : null;
-      if (push) push.dataset.action = '搁置／恢复待办';
+          }
+          await refreshSchedule();
+        });
+      };
+      const review = node.kind === 'cloze' ? item('加入复习', toggleReview, false, '加入／暂停复习') : null;
+      if (review) review.disabled = true;
+      const burial = item('搁置', () => {
+        if (!state || burial.disabled || burial.hidden) return;
+        const previous = Boolean(state.buriedTodo ?? state.buried);
+        void deps.services.enqueue(async () => {
+          await deps.services.save();
+          const { eventId } = await deps.services.studyRequest('setTodoBuried', { id: node.id, buried: !previous });
+          deps.services.recordUndo({
+            cardId: node.id,
+            run: async applied => {
+              await deps.services.save();
+              await deps.services.studyRequest('setTodoBuried', { id: node.id, buried: previous, undoEventId: eventId });
+              applied();
+              await refreshSchedule();
+            },
+          });
+          await refreshSchedule();
+        });
+      }, false, '搁置／取消搁置');
+      burial.disabled = true;
+      const grades = inBrowser ? [] : treeReadingButtons(deps.views, node, item);
+      for (const action of scheduleActions) action.disabled = true;
       void deps.services.studyRequest('nodeStudy', { id: node.id }).then(value => {
         if (!value) return;
         state = value;
-        toggle.textContent =
-          node.kind === 'cloze'
-            ? state.reviewEnabled
-              ? t('暂停复习')
-              : t('加入复习')
-            : state.pushEnabled
-              ? t('搁置')
-              : t('恢复待办');
-        if (push) {
-          push.hidden = state.reviewEnabled;
-          push.textContent = state.pushEnabled ? t('搁置') : t('恢复待办');
+        for (const button of grades) button.disabled = !canGradeTreeReading(value);
+        for (const action of scheduleActions) action.disabled = Boolean(value.hold);
+        if (review) {
+          review.disabled = Boolean(value.hold);
+          review.textContent = value.reviewEnabled ? t('暂停复习') : t('加入复习');
         }
-      });
+        burial.hidden = !value.pushEnabled || value.reviewEnabled || Boolean(value.dismissed);
+        burial.disabled = burial.hidden || Boolean(value.hold);
+        burial.textContent = (value.buriedTodo ?? value.buried) ? t('取消搁置') : t('搁置');
+      }).catch(error => deps.services.message(error instanceof Error ? error.message : String(error)));
     }
 
     for (const [label, action] of extra) item(label, action);
@@ -482,43 +466,6 @@ export function showContextMenu(
     }
   }
   if (arrangeContextMenu(menu, inBrowser ? 'browser' : (node?.kind ?? 'blank'))) {
-    markMenuTones(menu);
-    positionMenu(menu, event);
-  } else menu.hidden = true;
-}
-
-export function showBrowserTrashContext(
-  deps: ContextMenuDeps,
-  row: { id: string; kind: NodeKind; deletedAt: string | null },
-  event: MouseEvent,
-): void {
-  const menu = menuElement();
-  menu.replaceChildren();
-  const item = (text: string, action: () => void) => {
-    const button = document.createElement('button');
-    button.textContent = t(text);
-    button.dataset.action = text;
-    button.onclick = () => {
-      menu.hidden = true;
-      action();
-    };
-    menu.append(button);
-  };
-  if (deps.views.browser.hasConflict(row.id)) item('冲突文件…', () => void deps.views.browser.openConflict(row.id));
-  item(
-    '恢复卡片',
-    () =>
-      void deps.services.enqueue(async () => {
-        await deps.services.save();
-        await deps.services.request('trashRestore', { id: row.id });
-        await deps.refresh.anchors();
-        await deps.views.treeRefresh(null);
-        await deps.refresh.counts();
-        if (deps.views.browser.visible) void deps.views.browser.refresh();
-        deps.services.message(t('已从垃圾桶恢复这张卡片。'));
-      }),
-  );
-  if (arrangeContextMenu(menu, 'browser')) {
     markMenuTones(menu);
     positionMenu(menu, event);
   } else menu.hidden = true;

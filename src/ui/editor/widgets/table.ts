@@ -1,57 +1,24 @@
 /** 表格挂件组装：渲染定位辅助 + 单元格打开入口 + 键盘导航。 */
+import { appendTextStyleMenu } from '../text-style-menu';
+import { positionMenu } from '../../primitives';
 import type { EditorView } from '@codemirror/view';
+import { activeEditors, commitActiveCell, liveTableFrom, openCells, renderTable, type CellPoint } from './table-dom';
+import { layouts } from './table-layout';
+import { pasteTableSelection, quoteField } from './table-clipboard';
 import { tableAt, tableRows } from './table-source';
 import { tableControls, tableFlushers } from './table-controls';
 import { openTableCell } from './table-cell-edit';
 import { showTableMenu } from './table-menu';
 
+export { activeEditors, commitActiveCell, liveTableFrom, openCells, renderTable, type CellPoint } from './table-dom';
 export type { CellExit } from './table-cell-edit';
 export { openTableCell } from './table-cell-edit';
 export { showTableMenu } from './table-menu';
 export { tableControls } from './table-controls';
 
-export type CellPoint = { x: number; y: number };
-
-export const openCells = new WeakMap<HTMLElement, (row: number, column: number, point?: CellPoint) => void>();
-export const activeEditors = new WeakMap<HTMLElement, () => void>();
-
-/** 从渲染 DOM 反推真实表格源码位置（DOM 连接时优先实时定位）。 */
-export function liveTableFrom(view: EditorView, wrapper: HTMLElement, fallback: number): number {
-  if (wrapper.isConnected) {
-    try {
-      const pos = view.posAtDOM(wrapper);
-      if (pos >= 0) {
-        wrapper.dataset.tableSource = String(pos);
-        return pos;
-      }
-    } catch {}
-  }
-  const attr = Number(wrapper.dataset.tableSource);
-  return Number.isFinite(attr) ? attr : fallback;
-}
-
-/** 查找渲染表格元素：优先 data-table-source 精确匹配，否则全量扫描。 */
-export function renderTable(view: EditorView, from: number): HTMLElement | null {
-  const direct = view.contentDOM.querySelector<HTMLElement>('[data-table-source="' + from + '"]');
-  if (direct && liveTableFrom(view, direct, from) === from) return direct;
-  for (const el of view.contentDOM.querySelectorAll<HTMLElement>('[data-table-source]')) {
-    if (liveTableFrom(view, el, from) === from) return el;
-  }
-  return direct;
-}
-
-/** 提交当前激活单元格（失焦），返回映射后的表格起点。 */
-export function commitActiveCell(view: EditorView, from: number): number {
-  const active = view.contentDOM.querySelector<HTMLElement>('.md-cell-input:focus');
-  if (!active) return from;
-  const activeFrom = Number(active.closest<HTMLElement>('[data-table-source]')?.dataset.tableSource);
-  const length = view.state.doc.length;
-  active.blur();
-  return activeFrom < from ? from + view.state.doc.length - length : from;
-}
-
 /** 销毁渲染表格：提交/关闭当前编辑中的单元格。 */
 export function destroyRenderedTable(wrapper: HTMLElement): void {
+  layouts.get(wrapper)?.destroy();
   activeEditors.get(wrapper)?.();
 }
 
@@ -63,9 +30,10 @@ export function editRenderedTable(
   flushRows?: () => void,
 ): void {
   wrapper.dataset.tableSource = String(sourceFrom);
+  wrapper.contentEditable = 'false';
   wrapper.tabIndex = -1;
   if (flushRows) tableFlushers.set(wrapper, flushRows);
-  tableControls(wrapper, view, sourceFrom);
+  if (!wrapper.dataset.enhanced) tableControls(wrapper, view, sourceFrom);
   const currentFrom = () => liveTableFrom(view, wrapper, sourceFrom);
   const open = (row: number, column: number, point?: CellPoint) => {
     tableFlushers.get(wrapper)?.();
@@ -94,10 +62,13 @@ export function editRenderedTable(
       open((cell.parentElement as HTMLTableRowElement).rowIndex, cell.cellIndex);
     }
   });
+  wrapper.addEventListener('paste', event => pasteTableSelection(view, wrapper, currentFrom, event));
   wrapper.addEventListener('copy', event => {
     if (!wrapper.querySelector('.md-cell-selected') || !event.clipboardData) return;
     const lines = Array.from(wrapper.querySelector('table')!.rows, tr =>
-      Array.from(tr.querySelectorAll<HTMLElement>('.md-cell-selected'), td => td.innerText).join('\t'),
+      Array.from(tr.querySelectorAll<HTMLElement>('.md-cell-selected'), td =>
+        quoteField(td.innerText.replace(/\u00a0/g, ' ')),
+      ).join('\t'),
     );
     const selected = Array.from(wrapper.querySelector('table')!.rows).flatMap((tr, i) =>
       tr.querySelector('.md-cell-selected') ? [lines[i]] : [],
@@ -108,7 +79,9 @@ export function editRenderedTable(
   });
   function hit(event: MouseEvent) {
     const cell = (event.target as Element).closest<HTMLTableCellElement>('th,td');
-    return cell?.closest('table') === wrapper.querySelector('table') ? cell : null;
+    return cell && !cell.closest('.md-table-sentinel') && cell.closest('table') === wrapper.querySelector('table')
+      ? cell
+      : null;
   }
   wrapper.addEventListener('mousedown', event => {
     const cell = hit(event);
@@ -119,13 +92,21 @@ export function editRenderedTable(
       event.stopPropagation();
       const from = commitActiveCell(view, currentFrom());
       const current = renderTable(view, from);
+      const table = tableAt(view.state, from);
+      const grid = current?.querySelector('table')?.getBoundingClientRect();
+      if (table && grid && event.clientY >= grid.bottom) {
+        view.dispatch({ selection: { anchor: Math.min(table.to + 1, view.state.doc.length) }, scrollIntoView: true });
+        view.focus();
+        return;
+      }
       current?.focus({ preventScroll: true });
       current?.querySelectorAll('.md-cell-selected').forEach(td => td.classList.remove('md-cell-selected'));
       window.getSelection()?.removeAllRanges();
       return;
     }
     if (view.state.readOnly) return;
-    clearCells();
+    tableFlushers.get(wrapper)?.();
+    if (event.button !== 2 || !cell.classList.contains('md-cell-selected')) clearCells();
     if (event.button === 2) {
       event.preventDefault();
       event.stopPropagation();
@@ -139,43 +120,53 @@ export function editRenderedTable(
     let selecting = false;
     const stop = () => drag.abort();
     window.addEventListener('blur', stop, { once: true, signal: drag.signal });
-    document.addEventListener('mouseup', stop, { once: true, capture: true, signal: drag.signal });
+    const selectTo = (move: MouseEvent) => {
+      if (!selecting && Math.hypot(move.clientX - event.clientX, move.clientY - event.clientY) < 3) return;
+      const target = document.elementFromPoint(move.clientX, move.clientY)?.closest<HTMLTableCellElement>('th,td');
+      const current = target?.closest<HTMLElement>('[data-table-source]');
+      if (
+        !target ||
+        target.closest('.md-table-sentinel') ||
+        !current ||
+        current.dataset.tableSource !== wrapper.dataset.tableSource ||
+        !view.contentDOM.contains(current)
+      )
+        return;
+      const row = (target.parentElement as HTMLTableRowElement).rowIndex,
+        col = target.cellIndex;
+      if (!selecting && row === originRow && col === originCol) return;
+      selecting = true;
+      move.preventDefault();
+      move.stopImmediatePropagation();
+      const from = commitActiveCell(view, Number(current.dataset.tableSource));
+      const live = renderTable(view, from);
+      if (!live) return;
+      live.tabIndex = -1;
+      live.focus({ preventScroll: true });
+      window.getSelection()?.removeAllRanges();
+      for (const tr of live.querySelector('table')!.rows)
+        for (const td of tr.cells) {
+          td.classList.toggle(
+            'md-cell-selected',
+            (tr.rowIndex - originRow) * (tr.rowIndex - row) <= 0 &&
+              (td.cellIndex - originCol) * (td.cellIndex - col) <= 0,
+          );
+        }
+    };
+    // Chromium 可能合并拖动中的移动事件，松开时再核对最终落点。
+    document.addEventListener(
+      'mouseup',
+      up => {
+        stop();
+        if (up.button === 0) selectTo(up);
+      },
+      { once: true, capture: true, signal: drag.signal },
+    );
     document.addEventListener(
       'mousemove',
       move => {
-        if (!move.buttons) {
-          stop();
-          return;
-        }
-        const target = document.elementFromPoint(move.clientX, move.clientY)?.closest<HTMLTableCellElement>('th,td');
-        const current = target?.closest<HTMLElement>('[data-table-source]');
-        if (
-          !target ||
-          !current ||
-          current.dataset.tableSource !== wrapper.dataset.tableSource ||
-          !view.contentDOM.contains(current)
-        )
-          return;
-        const row = (target.parentElement as HTMLTableRowElement).rowIndex,
-          col = target.cellIndex;
-        if (!selecting && row === originRow && col === originCol) return;
-        selecting = true;
-        move.preventDefault();
-        move.stopImmediatePropagation();
-        const from = commitActiveCell(view, Number(current.dataset.tableSource));
-        const live = renderTable(view, from);
-        if (!live) return;
-        live.tabIndex = -1;
-        live.focus({ preventScroll: true });
-        window.getSelection()?.removeAllRanges();
-        for (const tr of live.querySelector('table')!.rows)
-          for (const td of tr.cells) {
-            td.classList.toggle(
-              'md-cell-selected',
-              (tr.rowIndex - originRow) * (tr.rowIndex - row) <= 0 &&
-                (td.cellIndex - originCol) * (td.cellIndex - col) <= 0,
-            );
-          }
+        if (!(move.buttons & 1)) stop();
+        else selectTo(move);
       },
       { capture: true, signal: drag.signal },
     );
@@ -200,6 +191,16 @@ export function editRenderedTable(
     const rowIndex = (cell.parentElement as HTMLTableRowElement).rowIndex,
       column = cell.cellIndex;
     const range = window.getSelection()?.rangeCount ? window.getSelection()!.getRangeAt(0) : null;
+    if (range && !range.collapsed && cell.isContentEditable && cell.contains(range.commonAncestorContainer)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const menu = document.getElementById('context-menu')!;
+      menu.replaceChildren();
+      menu.classList.remove('has-tones');
+      appendTextStyleMenu(menu, event, view, cell);
+      positionMenu(menu, event);
+      return;
+    }
     let offsets: [number, number] | undefined;
     if (range && cell.contains(range.startContainer) && cell.contains(range.endContainer)) {
       const prefix = document.createRange();
@@ -234,6 +235,7 @@ export function moveTableCell(view: EditorView, direction: 1 | -1): boolean {
     }
     return true;
   }
+  if (table.name === 'HTMLBlock') return false;
   const cells = rows.flatMap(row => row.cells);
   const index = cells.findIndex(cell => main.head >= cell.from && main.head <= cell.to);
   if (index < 0) return false;

@@ -9,6 +9,7 @@ export {
   nextReviewDueAt,
 } from './queue-planner';
 export {
+  type ReadonlyReviewSessionView,
   type ReviewSessionEnv,
   ReviewSessionMachine,
   type ReviewSessionState,

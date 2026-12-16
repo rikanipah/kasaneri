@@ -1,14 +1,18 @@
-import { t } from '../../core/i18n';
-import { existsSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import type { Material } from '../../core/model';
+
+import { readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { projectStoredDocuments, type StoredDocuments } from '../../content/document';
+import { assertHoldBatchAllowed } from '../../core/hold-guard';
+import { t } from '../../core/i18n';
+import type { Material } from '../../core/model';
 import type { Repository } from '../database';
 import { ftsIndexDelete } from '../fts-sync';
+import { AssetCleanup } from './asset-cleanup';
 
 type TrashRepository = Pick<
   Repository,
   | 'dataDir'
+  | 'db'
   | 'trashDir'
   | 'query'
   | 'transaction'
@@ -17,6 +21,7 @@ type TrashRepository = Pick<
   | 'move'
   | 'setSetting'
   | 'getSetting'
+  | 'directory'
 >;
 
 type PromotedChildren = {
@@ -30,7 +35,10 @@ type PromotedChildren = {
 const promotionKey = (id: string) => 'trashPromotedChildren:' + id;
 
 export class TrashStore {
-  constructor(private readonly repository: TrashRepository) {}
+  readonly orphanAssets: AssetCleanup;
+  constructor(private readonly repository: TrashRepository) {
+    this.orphanAssets = new AssetCleanup(repository);
+  }
 
   private softDelete(id: string): void {
     this.repository.query('UPDATE nodes SET deleted_at=? WHERE id=?').run(new Date().toISOString(), id);
@@ -38,7 +46,35 @@ export class TrashStore {
     this.repository.query('UPDATE reading_state SET enabled=0 WHERE node_id=?').run(id);
   }
 
-  private reenable(id: string, kind: string): void {
+  // 清空 deleted_at 会触发 sync_content_after_restore 删除快照，必须先读取删除前的队列开关。
+  private deletedQueues(id: string) {
+    return this.repository
+      .query(
+        'SELECT review AS reviewEnabled,reading AS readingEnabled FROM sync_content_deleted_schedule WHERE node_id=?',
+      )
+      .get(id) as Pick<PromotedChildren, 'reviewEnabled' | 'readingEnabled'> | undefined;
+  }
+
+  private reenable(
+    id: string,
+    kind: string,
+    queues?: Pick<PromotedChildren, 'reviewEnabled' | 'readingEnabled'>,
+  ): void {
+    // 从回收站还原并不等于取消留存。保持两个队列关闭，原身份由取消留存时恢复。
+    if (this.repository.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='hold'").get(id)) return;
+    if (queues) {
+      // 只恢复已有排程的开关，不重建已清除的历史或排程记录。
+      if (queues.reviewEnabled !== null)
+        this.repository
+          .query('UPDATE review_cards SET enabled=?,revision=revision+1 WHERE node_id=?')
+          .run(queues.reviewEnabled, id);
+      if (queues.readingEnabled !== null)
+        this.repository
+          .query('UPDATE reading_state SET enabled=?,revision=revision+1 WHERE node_id=?')
+          .run(queues.readingEnabled, id);
+      return;
+    }
+    // 历史删除条目可能尚无开关快照。
     if (kind === 'cloze')
       this.repository.query('UPDATE review_cards SET enabled=1,revision=revision+1 WHERE node_id=?').run(id);
     else if (kind !== 'folder')
@@ -155,6 +191,15 @@ export class TrashStore {
       console.error('[trash-snapshot-write]', error);
     }
   }
+  removeBatch(ids: readonly string[], mode: 'single' | 'branch' = 'branch') {
+    return this.repository.transaction(() => {
+      const { cardIds, holdIds } = this.repository.directory.listActiveCardHoldState(ids);
+      assertHoldBatchAllowed(cardIds, holdIds, 'delete');
+      const roots = this.repository.directory.removalRoots([...new Set(ids)]).filter(row => row.isRoot);
+      return roots.map(row => this.remove(row.id, mode));
+    });
+  }
+
   private removeTrashFiles(ids: string[]): void {
     if (!ids.length) return;
     const directory = this.repository.trashDir;
@@ -216,19 +261,23 @@ export class TrashStore {
   }
 
   private restoreBatch(rootId: string, now: string, at: number): string[] {
+    // 恢复前批量读出队列快照。仅用关联键判断有无快照，两列都为 NULL 也可能是有效记录。
     const pending = this.repository
-      .query(`SELECT node_id AS id FROM trash
-      WHERE parent_id=? AND restored_at IS NULL AND purged_at IS NULL AND node_id<>?`)
-      .all(rootId, rootId) as Array<{ id: string }>;
+      .query(`SELECT n.id,n.kind,s.node_id AS snapshotId,s.review AS reviewEnabled,s.reading AS readingEnabled
+      FROM trash t JOIN nodes n ON n.id=t.node_id
+      LEFT JOIN sync_content_deleted_schedule s ON s.node_id=t.node_id
+      WHERE t.parent_id=? AND t.restored_at IS NULL AND t.purged_at IS NULL AND t.node_id<>?`)
+      .all(rootId, rootId) as Array<
+      { id: string; kind: string; snapshotId: string | null } & Pick<
+        PromotedChildren,
+        'reviewEnabled' | 'readingEnabled'
+      >
+    >;
     const restored: string[] = [];
     for (const item of pending) {
-      const target = String(item.id);
-      const row = this.repository.query('SELECT kind FROM nodes WHERE id=?').get(target) as
-        | { kind: string }
-        | undefined;
-      if (!row) continue;
+      const target = item.id;
       this.repository.query('UPDATE nodes SET deleted_at=NULL,updated_at=? WHERE id=?').run(now, target);
-      this.reenable(target, String(row.kind));
+      this.reenable(target, item.kind, item.snapshotId === null ? undefined : item);
       this.repository.query('UPDATE trash SET restored_at=? WHERE node_id=?').run(at, target);
       restored.push(target);
     }
@@ -253,6 +302,7 @@ export class TrashStore {
       if (!row || !row.deleted_at || !entry) throw Error(t('垃圾桶里没有这张卡片。'));
 
       const promotion = this.repository.getSetting(promotionKey(id)) as PromotedChildren | null;
+      const queues = promotion ?? this.deletedQueues(id);
       const snapshots = promotion ? [] : this.restoreBatch(id, now, at);
 
       const parent = row.parent_id
@@ -275,16 +325,9 @@ export class TrashStore {
           if (this.repository.getNode(childId)?.parentId === from)
             this.repository.move(childId, id, { expectedParentId: from });
         }
-        if (promotion.reviewEnabled !== null)
-          this.repository
-            .query('UPDATE review_cards SET enabled=?,revision=revision+1 WHERE node_id=?')
-            .run(promotion.reviewEnabled, id);
-        if (promotion.readingEnabled !== null)
-          this.repository
-            .query('UPDATE reading_state SET enabled=?,revision=revision+1 WHERE node_id=?')
-            .run(promotion.readingEnabled, id);
         this.repository.query('DELETE FROM settings WHERE key=?').run(promotionKey(id));
-      } else this.reenable(id, String(row.kind));
+      }
+      this.reenable(id, String(row.kind), queues);
       this.repository.query('UPDATE trash SET restored_at=? WHERE node_id=?').run(at, id);
       return { parentId, title: String(row.title), snapshots: [...snapshots, id] };
     });
@@ -308,7 +351,7 @@ export class TrashStore {
       .run(rootId);
   }
   purge(id: string): void {
-    const purged = this.repository.transaction(() => {
+    const { purged, finish } = this.repository.transaction(() => {
       const row = this.repository.query('SELECT deleted_at FROM nodes WHERE id=?').get(id);
       if (!row?.deleted_at || !this.get(id)) throw Error(t('垃圾桶里没有这张卡片。'));
 
@@ -340,55 +383,29 @@ export class TrashStore {
 
       this.repository.query(`UPDATE nodes SET source_id=NULL WHERE source_id IN (${targetIds})`).run(ids);
 
-      const hashes = new Set<string>();
-      for (const target of targets) {
-        const row = this.repository.getNode(target, true);
-        for (const text of [row?.content || '', row?.answer || '']) {
-          for (const match of text.matchAll(/asset:([a-f0-9]{64})/g)) hashes.add(match[1]!);
-        }
-      }
+      const queued = this.orphanAssets.capture(ids);
       for (const target of targets) {
         this.repository.query('DELETE FROM settings WHERE key=?').run(promotionKey(target));
         ftsIndexDelete(this.repository, target);
         this.repository.query('DELETE FROM nodes WHERE id=?').run(target);
       }
-      this.purgeOrphanAssets(hashes);
       this.repository.query(`UPDATE trash SET purged_at=? WHERE node_id IN (${targetIds})`).run(Date.now(), ids);
-      return targets;
+      return { purged: targets, finish: queued ? this.orphanAssets.finalize() : undefined };
     });
-    this.removeTrashFiles(purged);
+    finish?.();
+    if (!this.repository.db.isTransaction) this.removeTrashFiles(purged);
+    else
+      setImmediate(() => {
+        if (!this.repository.db.isOpen || this.repository.db.isTransaction) return;
+        const ids = this.repository
+          .query(
+            'SELECT node_id FROM trash WHERE purged_at IS NOT NULL AND node_id IN (SELECT value FROM json_each(?))',
+          )
+          .all(JSON.stringify(purged));
+        this.removeTrashFiles(ids.map(row => String(row.node_id)));
+      }).unref();
   }
 
-  private purgeOrphanAssets(hashes: Set<string>): void {
-    if (!hashes.size) return;
-    const assetDirs = [join(this.repository.dataDir, 'assets'), join(dirname(this.repository.trashDir), 'assets')];
-    for (const hash of hashes) {
-      const used = this.repository
-        .query(
-          'SELECT 1 FROM nodes WHERE content LIKE ? OR answer LIKE ? OR content_objects LIKE ? OR answer_objects LIKE ? LIMIT 1',
-        )
-        .get(...Array(4).fill('%' + hash + '%'));
-      if (used) continue;
-      const row = this.repository.query('SELECT relative_path AS path FROM assets WHERE id=?').get(hash) as
-        | { path?: string }
-        | undefined;
-      if (row?.path) {
-        for (const dir of assetDirs) {
-          try {
-            const file = join(dir, row.path);
-            if (existsSync(file)) rmSync(file, { force: true });
-          } catch {
-            // 物理附件可能已不存在
-          }
-        }
-      }
-      try {
-        this.repository.query('DELETE FROM assets WHERE id=?').run(hash);
-      } catch (error) {
-        console.error('[trash-orphan-asset-delete]', hash, error);
-      }
-    }
-  }
   cleanup(now = Date.now(), retentionDays = 30): { purged: number } {
     const day = 86400000,
       cutoff = now - Math.max(1, retentionDays) * day;
@@ -406,6 +423,7 @@ export class TrashStore {
       }
     }
 
+    this.orphanAssets.retry();
     this.pruneTrashFiles(cutoff);
     return { purged };
   }

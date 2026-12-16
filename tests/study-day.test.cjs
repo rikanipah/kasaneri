@@ -105,6 +105,7 @@ test('legacy cards share calendar intervals across information, statistics, prer
     delete state.finalIntervalDays;delete state.dayLearning;
     const serialized=JSON.stringify(state);
     repository.query('UPDATE review_cards SET state=?,stage=2,due_at=? WHERE node_id=?').run(serialized,due,source.id);
+    require('./seed-review-history.cjs')(repository,source.id,state);
     service.setPrerequisite({id:parent.id,prerequisiteId:source.id,mode:'require'});
     assert.equal(service.cardInfo({id:source.id}).intervalDays,4);
     const statistics=service.statistics({folderId:deck.id});
@@ -155,6 +156,7 @@ test('rescheduling uses calendar days near cutoff across both DST transitions',a
     repository.save({id:card.id,revision:0,content:'Question',answer:'Answer'});service.register(card.id);service.setEnabled(card.id,true);
     const raw=JSON.parse(repository.query('SELECT state FROM review_cards WHERE node_id=?').get(card.id).state);
     const state={...raw,state:2,stability:10,difficulty:5,reps:3,lastReviewAt:last,dueAt:new Date(now).toISOString()};
+    require('./seed-review-history.cjs')(repository,card.id,state);
     repository.query('UPDATE review_cards SET state=?,stage=2,due_at=? WHERE node_id=?').run(JSON.stringify(state),now,card.id);cards.push(card);
    }
    service.rescheduleCards(deck.id);

@@ -1,6 +1,7 @@
 /** 渲染评分按钮、队列数量和复习显示开关。 */
 import { t, getLocale } from '../../core/i18n';
 import type { HighlightKey, HighlightVisibility, StudySnapshot, TreeNode } from '../../core/model';
+import { isHighlightControlVisible, isHighlightToggleActive } from '../../core/settings';
 import type { CommandId } from '../../core/settings';
 import { setIcon } from './icons';
 
@@ -112,18 +113,15 @@ export function renderStudyBar(state: StudyControlsState, actions: StudyControls
   const systemZone = Boolean(state.systemZone) || document.body.dataset.zone === 'system';
   for (const button of filters.querySelectorAll<HTMLButtonElement>('button')) {
     const key = button.dataset.highlight as 'all' | HighlightKey;
-    if (key === 'all') button.title = actions.shortcutTitle(t('全部高亮开关'), 'toggleHighlightAll');
-    button.hidden = systemZone && key !== 'related' && key !== 'all';
-    button.setAttribute(
-      'aria-pressed',
-      String(
-        key === 'all'
-          ? systemZone
-            ? Boolean(highlights.related)
-            : Object.values(highlights).every(Boolean)
-          : highlights[key],
-      ),
-    );
+    if (key === 'all') {
+      button.title = actions.shortcutTitle(t('全部高亮开关'), 'toggleHighlightAll');
+      button.hidden = false;
+    } else {
+      button.hidden = !isHighlightControlVisible(systemZone, key);
+      if (key === 'readingPoint')
+        button.title = actions.shortcutTitle(t('阅读点高亮'), 'toggleHighlightReadingPoint');
+    }
+    button.setAttribute('aria-pressed', String(isHighlightToggleActive(highlights, systemZone, key)));
   }
   document.body.classList.toggle('study-cards-mode', study?.mode === 'cards');
   document.body.classList.toggle('study-reading-mode', study?.mode === 'reading');
@@ -135,7 +133,10 @@ export function renderStudyBar(state: StudyControlsState, actions: StudyControls
   element<HTMLButtonElement>('study-bury').textContent = t(item?.kind === 'reading' ? '待办搁置' : '记忆搁置');
   const priority = element<HTMLButtonElement>('study-priority');
   priority.hidden = item?.kind !== 'reading';
-  if (item?.kind === 'reading') priority.textContent = t('优先级 {0}', item.priority);
+  if (item?.kind === 'reading') {
+    priority.textContent = t('优先级 {0}', item.priority);
+    priority.title = item.ascendingTodoPriority ? t('待办优先度（10 最高，0 未设置）') : t('设置当前材料的优先级（1 高 / 9 低 / 0 绝对优先）');
+  }
   const edit = element<HTMLButtonElement>('study-edit');
   edit.hidden = item?.kind !== 'fsrs' || item.id !== current?.id;
   edit.textContent = editing ? t('完成编辑') : t('编辑');
@@ -225,7 +226,7 @@ export function renderStudyBar(state: StudyControlsState, actions: StudyControls
     );
     addChoice(t('置于末尾'), () => actions.grade({ action: 'soon' }), '', 'readSoon');
     addChoice(t('完成'), () => actions.grade({ action: 'dismiss' }), '', 'readDismiss');
-    if (item.isTest)
+    if (item.isTest && !item.dismissed)
       addChoice(t('加入复习'), () => actions.enroll(item.id), '', 'enrollCard').dataset.enrollCard = item.id;
     return;
   }

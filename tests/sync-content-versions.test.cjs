@@ -484,7 +484,7 @@ test('同步转换卡片类型，保留复习历史，并按新类型决定是�
     b.receive(a.captureDirty());
     assert.equal(b.apply(nodeId).status,'applied');
     assert.equal(second.getNode(nodeId).kind,'cloze');
-    assert.equal(second.query('SELECT study_ready FROM nodes WHERE id=?').get(nodeId).study_ready,0);
+    assert.equal(second.query('SELECT study_ready FROM nodes WHERE id=?').get(nodeId).study_ready,1);
     assert.deepEqual(memory(),{...before,enabled:0});
     assert.equal(second.query('SELECT count(*) n FROM review_log WHERE node_id=?').get(nodeId).n,1);
   }finally{first.close();second.close();}
@@ -499,7 +499,7 @@ function twoLibraries(prefix){
   return {first,second};
 }
 
-test('两端独立删除时自动合并本地版本，不生成冲突文件',()=>{
+test('双方均收到回执，标题与正文并行修改仍保留两版，手选后收敛',()=>{
   const {first,second}=twoLibraries('content-merge-clean-');
   try{
     const a=new ContentJournal(first),b=new ContentJournal(second);
@@ -510,7 +510,7 @@ test('两端独立删除时自动合并本地版本，不生成冲突文件',()=
     const [changeA]=a.captureDirty();
     second.rename(nodeId,'乙机改动');
     const [changeB]=b.captureDirty();
-    // 落成版本 ≠ 对端已收到：只有回执覆盖到这个序号才算发布完成（否则并发改动会被静默合并）。
+    // 两版都已发布，收据只标识传输进度。
     const publish=(journal,db,peer)=>{
       journal.acknowledge(peer,journal.indexId(),Number(db.query('SELECT max(seq) AS seq FROM sync_content_versions').get().seq));
       assert.equal(db.query('SELECT count(*) n FROM sync_content_dirty WHERE node_id=?').get(nodeId).n,0);
@@ -519,19 +519,27 @@ test('两端独立删除时自动合并本地版本，不生成冲突文件',()=
     publish(b,second,'first');
     a.receive([changeB]);
     b.receive([changeA]);
-    const expected=mergeContentVersions(nodeId,[changeA,changeB]);
-    const outcome=b.apply(nodeId);
-    assert.deepEqual(outcome,{status:'applied',versionId:expected.id,merged:true});
-    assert.equal(second.getNode(nodeId).title,expected.value.title);
-    assert.equal(second.getNode(nodeId).content,expected.value.content);
+    const heads=[changeA.id,changeB.id].sort();
+    for(const journal of [a,b]){
+      assert.deepEqual(journal.apply(nodeId),{status:'conflict',versionIds:heads});
+      assert.deepEqual(journal.listConflicts()[0].versions.map(v=>v.id),heads);
+      assert.equal(journal.applyPending()[0].result.status,'conflict');
+    }
+    assert.equal(first.getNode(nodeId).content,'甲机改动');
+    assert.equal(second.getNode(nodeId).title,'乙机改动');
+    assert.equal(second.getNode(nodeId).content,original.content);
+    const expected=b.choose(nodeId,heads,changeA.id);
+    assert.deepEqual(expected.parents,heads);
+    assert.deepEqual(b.apply(nodeId),{status:'applied',versionId:expected.id});
+    assert.equal(second.getNode(nodeId).content,'甲机改动');
+    assert.equal(second.getNode(nodeId).title,original.title);
     assert.deepEqual(b.listConflicts(),[]);
-    const heads=b.inspect(nodeId).heads;
-    assert.equal(heads.length,1);
-    assert.deepEqual(heads[0].parents,[changeA.id,changeB.id].sort());
-    // 合并版本推给对端后，对端也只剩一个头，两端一致。
-    a.receive([heads[0]]);
+    assert.deepEqual(b.inspect(nodeId).heads.map(v=>v.id),[expected.id]);
+    a.receive([expected]);
     assert.deepEqual(a.apply(nodeId),{status:'applied',versionId:expected.id});
     assert.equal(first.getNode(nodeId).content,expected.value.content);
+    a.receive([changeA,changeB,expected]);
+    assert.deepEqual(a.applyPending(),[]);
     assert.deepEqual(a.captureDirty(),[]);
   }finally{first.close();second.close();}
 });
@@ -597,7 +605,8 @@ test('冲突里选择删除卡片，写删除版本，卡片进垃圾桶，冲�
     b.receive([changeA,changeB]);
     assert.equal(b.inspect(nodeId).heads.length,2);
     assert.deepEqual(b.listConflicts().map(item=>item.nodeId),[nodeId]);
-    const outcome=b.discard(nodeId);
+    assert.throws(()=>b.discard(nodeId),/已经变化/);
+    const outcome=b.discard(nodeId,[changeA.id,changeB.id]);
     assert.equal(outcome.status,'applied');
     assert.equal(second.getNode(nodeId),null);
     assert.ok(second.trashGet(nodeId),'删除的卡片留在垃圾桶');
@@ -606,6 +615,58 @@ test('冲突里选择删除卡片，写删除版本，卡片进垃圾桶，冲�
     assert.equal(heads.length,1);
     assert.equal(heads[0].value,null);
     assert.deepEqual(heads[0].parents,[changeA.id,changeB.id].sort());
+  }finally{first.close();second.close();}
+});
+
+test('同毫秒位置分叉遇到新墓碑和本机保存，旧选择与删除均拒绝',()=>{
+  const {first,second}=twoLibraries('content-stale-');
+  try{
+    const j=new ContentJournal(first);
+    const base=j.captureDirty().find(v=>v.nodeId===nodeId);
+    const move=position=>makeContentVersion(nodeId,[base.id],{...base.value,position},100);
+    const left=move(40),right=move(60);
+    j.receive([left,right]);
+    const pair=[left.id,right.id].sort();
+    assert.deepEqual(j.apply(nodeId),{status:'conflict',versionIds:pair});
+    assert.equal(first.getNode(nodeId).position,base.value.position);
+    const deleted=makeContentVersion(nodeId,[base.id],null,101);
+    j.receive([deleted]);
+    assert.throws(()=>j.choose(nodeId,pair,left.id),/已经变化/);
+    assert.throws(()=>j.discard(nodeId,pair),/已经变化/);
+    const triple=[...pair,deleted.id].sort();
+    assert.deepEqual(j.apply(nodeId),{status:'conflict',versionIds:triple});
+    first.rename(nodeId,'刚刚保存');
+    assert.throws(()=>j.choose(nodeId,triple,deleted.id),/已经变化/);
+    const [item]=j.listConflicts();
+    assert.equal(item.versions.length,4);
+    assert.ok(item.versions.some(v=>v.value?.title==='刚刚保存'));
+    assert.throws(()=>j.discard(nodeId,triple),/已经变化/);
+    assert.equal(first.getNode(nodeId).title,'刚刚保存');
+    j.choose(nodeId,item.versions.map(v=>v.id),right.id);
+    assert.equal(j.apply(nodeId).status,'applied');
+    assert.equal(first.getNode(nodeId).position,60);
+    assert.deepEqual(j.listConflicts(),[]);
+  }finally{first.close();second.close();}
+});
+
+test('同父独立删除按内容去重，不同父的删除仍保留两个版本',()=>{
+  const {first,second}=twoLibraries('content-two-deletes-');
+  try{
+    const j=new ContentJournal(first);
+    const base=j.captureDirty().find(v=>v.nodeId===nodeId);
+    const a=makeContentVersion(nodeId,[base.id],null,100);
+    const copy=makeContentVersion(nodeId,[base.id],null,200);
+    assert.equal(a.id,copy.id);
+    j.receive([a,copy]);
+    assert.equal(j.apply(nodeId).status,'applied');
+    const edit=makeContentVersion(nodeId,[base.id],{...base.value,answer:'对端'},101);
+    const b=makeContentVersion(nodeId,[edit.id],null,201);
+    j.receive([b,edit]);
+    assert.deepEqual(j.apply(nodeId),{status:'conflict',versionIds:[a.id,b.id].sort()});
+    assert.equal(first.getNode(nodeId),null);
+    j.choose(nodeId,[a.id,b.id],a.id);
+    assert.equal(j.apply(nodeId).status,'applied');
+    assert.deepEqual(j.listConflicts(),[]);
   }finally{first.close();second.close();}
 });
 
@@ -622,7 +683,7 @@ test('schema 12 迁移补上同步版本的 created_at',()=>{
     db.close();
     const migrated=new Repository(folder);
     try{
-      assert.equal(migrated.info().schemaVersion,46);
+      assert.equal(migrated.info().schemaVersion,47);
       const columns=migrated.query('PRAGMA table_info(sync_content_versions)').all().map(row=>String(row.name));
       assert.ok(columns.includes('created_at'));
       const journal=new ContentJournal(migrated);
@@ -799,7 +860,7 @@ test('对端只是探测过版本号不算已发布：之后收到的并发改�
   }finally{first.close();second.close();}
 });
 
-test('对端回执覆盖到版本之后，同样场景可以自动合并',()=>{
+test('第三台设备的回执覆盖到版本之后，另一台设备的并行改动仍须选择',()=>{
   const {first,second}=twoLibraries('content-ack-published-');
   try{
     const a=new ContentJournal(first),b=new ContentJournal(second);
@@ -807,14 +868,19 @@ test('对端回执覆盖到版本之后，同样场景可以自动合并',()=>{
     first.save({id:nodeId,revision:first.getNode(nodeId).revision,content:'甲机改动',answer:'原答案'});
     const [changeA]=a.captureDirty();
     const highest=Number(first.query('SELECT max(seq) AS seq FROM sync_content_versions').get().seq);
-    assert.equal(a.acknowledge('second',a.indexId(),highest),true);
+    assert.equal(a.acknowledge('third',a.indexId(),highest),true);
     assert.equal(first.query('SELECT applied_version_id FROM sync_content_local WHERE node_id=?').get(nodeId).applied_version_id,changeA.id,
       '回执覆盖到该序号才算发布完成');
     second.rename(nodeId,'乙机改动');
     const [changeB]=b.captureDirty();
     a.receive([changeB]);
-    const expected=mergeContentVersions(nodeId,[changeA,changeB]);
-    assert.deepEqual(a.apply(nodeId),{status:'applied',versionId:expected.id,merged:true});
+    const heads=[changeA.id,changeB.id].sort();
+    assert.deepEqual(a.apply(nodeId),{status:'conflict',versionIds:heads});
+    assert.equal(first.getNode(nodeId).content,'甲机改动');
+    // 兼容旧端已生成的合并头，保留原有哈希。
+    const legacy=mergeContentVersions(nodeId,[changeA,changeB]);
+    a.receive([legacy]);
+    assert.deepEqual(a.apply(nodeId),{status:'applied',versionId:legacy.id});
   }finally{first.close();second.close();}
 });
 

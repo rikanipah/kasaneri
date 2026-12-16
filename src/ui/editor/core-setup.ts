@@ -6,34 +6,49 @@ import { HighlightStyle, indentUnit, syntaxTree } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 import type { AttachmentDocument } from '../../core/attachment-document';
 import type { Anchor, Asset, HighlightVisibility } from '../../core/model';
-import type { TextAnchorEdit } from '../primitives';
+import type { TextAnchorEdit, TextPointEdit } from '../primitives';
 import type { AttachmentTarget } from './widgets';
+import type { ReadingPointMark } from './reading-points';
 
 export type EditorMode = 'live' | 'source' | 'reading';
 
 export interface EditorOptions {
+  tableLayoutScope?: string;
   value: string;
   document?: AttachmentDocument;
   label: string;
   section: 'question' | 'answer';
   anchors: Anchor[];
   highlights?: Partial<HighlightVisibility>;
+  /** 打开卡片时从本机阅读点承载恢复的初始锚点（Schema 47 本地闭环）。 */
+  readingPoints?: readonly ReadingPointMark[];
+  /** 显式新增/重命名/删除阅读点后的回调，用于写回本机承载并刷新大纲栏。 */
+  onReadingPointsChanged?: (points: readonly ReadingPointMark[]) => void;
+  /** 正文右键菜单「添加阅读点」：以原文坐标区间创建阅读点。 */
+  onAddReadingPoint?: (section: 'question' | 'answer', sourceFrom: number, sourceTo: number) => void;
   textOnlyCursor?: boolean;
   readOnly?: boolean;
   mode?: EditorMode;
-  snapshot?: any;
+  snapshot?: unknown;
   onStructureChange?: () => void;
+  beforeChange?: () => void;
   onChange: (
     value: string,
     typing: boolean,
     document: AttachmentDocument,
     composition?: string,
     anchors?: TextAnchorEdit[],
+    points?: TextPointEdit,
   ) => void;
   audioAutoplay?: boolean;
   onNavigate: (id: string) => void;
   onNavigateChoice?: (ids: string[], at: { x: number; y: number }, types: Record<string, string>) => void;
-  onInsertMenu: (event: MouseEvent, attachment: () => void, fileLink: () => void) => void;
+  onInsertMenu: (
+    event: MouseEvent,
+    attachment: () => void,
+    fileLink: () => void,
+    addReadingPoint?: () => void,
+  ) => void;
   onAnchorContext?: (
     event: MouseEvent,
     ids: Array<{ id: string; prerequisite: boolean }>,

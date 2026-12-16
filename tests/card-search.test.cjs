@@ -2,7 +2,7 @@ const assert=require('node:assert/strict');
 const {test}=require('node:test');
 const {mkdtempSync}=require('node:fs'),os=require('node:os');
 const {join}=require('node:path');
-const {Repository,CardRelations,CardCatalog,parseCardSearch}=require('../dist/storage-test.cjs');
+const {Repository,CardRelations,CardCatalog,parseCardSearch,StudyService}=require('../dist/storage-test.cjs');
 
 function library(){return join(mkdtempSync(join(os.tmpdir(),'card-search-')),'library');}
 function tag(db,id,value){db.query('INSERT INTO node_tags VALUES (?,?)').run(id,value);}
@@ -192,4 +192,70 @@ test('搜索 OR 分组：组内 AND、组间 OR，且不吞掉外层筛选',()=>
     // 只有 OR、没有任何实际条件时，等价于空查询（全部返回），不报 SQL 语法错
     assert.deepEqual(ids('OR OR'),[kana.id,kanji.id,func.id].sort());
   }finally{db.close();}
+});
+
+test('浏览搜索：长短普通排除词同时作用于正文和标签，树表结果相同', () => {
+  const db = new Repository(library());
+  try {
+    const parentId = db.create({ kind: 'folder', title: '饮品' }).node.id;
+    const add = (title, content) => db.create({ parentId, kind: 'topic', title, content }).node.id;
+    const green = add('绿茶', '萃取步骤');
+    const red = add('红茶', '咖啡豆');
+    const black = add('黑茶', '焙火');
+    const cocoa = add('可可', '可可粉');
+    tag(db, black, '咖啡豆');
+    const catalog = new CardCatalog(db);
+    const check = (query, expected) => {
+      const page = catalog.list({ query });
+      const branches = catalog.tree({ query });
+      assert.deepEqual(page.items.map(row => row.id).sort(), [...expected].sort(), query);
+      assert.equal(page.total, expected.length, query);
+      assert.deepEqual(branches.flatMap(branch => branch.items.map(row => row.id)).sort(), [...expected].sort(), query);
+    };
+    check('茶', [green, red, black]);
+    check('茶 咖啡豆', [red, black]);
+    check('茶 -咖啡豆', [green]);
+    check('茶 -豆', [green]);
+    check('-咖啡豆', [green, cocoa]);
+    check('茶 -咖啡豆 OR 可可', [green, cocoa]);
+  } finally {
+    db.close();
+  }
+});
+
+test('浏览搜索：正常评分后的未来卡不算搁置，搁置查询与状态按钮一致', async () => {
+  const db = new Repository(library());
+  try {
+    const now = new Date(2026, 11, 12, 12).getTime();
+    const study = await StudyService.create(db, () => now);
+    const catalog = new CardCatalog(db, () => now);
+    const parentId = db.create({ kind: 'folder', title: '搁置验证' }).node.id;
+    const add = title => {
+      const id = db.create({ parentId, kind: 'cloze', title, content: '问题 […]', answer: '答案' }).node.id;
+      study.register(id);
+      study.setEnabled(id, true);
+      return id;
+    };
+    const rated = add('正常评分');
+    const session = study.start(parentId, 'cards');
+    assert.equal(session.item.id, rated);
+    study.grade({ sessionId: session.sessionId, token: session.item.token, revision: session.item.revision, rating: 3 });
+    study.stop('cards');
+    const row = db.query('SELECT due_at, buried_until FROM review_cards WHERE node_id=?').get(rated);
+    assert.ok(row.due_at > now);
+    assert.equal(row.buried_until, 0);
+    assert.equal(db.nodes.cardTags(rated).includes('buried'), false);
+    const buried = add('主动搁置');
+    study.bury(buried, 'cards');
+    const ids = input => catalog.list(input).items.map(item => item.id).sort();
+    assert.deepEqual(ids({ status: 'buried' }), [buried]);
+    assert.deepEqual(ids({ query: 'is:buried' }), [buried]);
+    assert.deepEqual(ids({ query: '-is:buried' }), [rated]);
+    assert.deepEqual(catalog.tree({ query: 'is:buried' }).flatMap(group => group.items.map(item => item.id)), [buried]);
+    study.unbury(buried);
+    assert.deepEqual(ids({ status: 'buried' }), []);
+    assert.deepEqual(ids({ query: 'is:buried' }), []);
+  } finally {
+    db.close();
+  }
 });

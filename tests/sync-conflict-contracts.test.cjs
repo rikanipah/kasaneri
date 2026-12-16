@@ -40,7 +40,9 @@ test('worker validates settingGet and syncSettingsResolve without coercing inval
   };
   const received=await req('syncSettingsReceive',{snapshots:[remoteSnapshot],peer:'peer-dev',deviceId:'local-dev'});
   assert.equal(received.conflicts.length,1);
-  assert.equal((await req('syncSettingsConflicts')).length,1);
+  const [shown]=await req('syncSettingsConflicts');
+  assert.equal(shown.key,'dayStartHour');
+  assert.match(shown.choiceKey,/^settingChoice:[a-f0-9]{64}$/);
 
   // 旧版把 choice:'typo' 静默折成 'local' 直接解掉冲突；新版必须拒为 Invalid request 并保持冲突未解。
   for(const invalid of [
@@ -50,14 +52,46 @@ test('worker validates settingGet and syncSettingsResolve without coercing inval
     {key:'dayStartHour',choice:1},{key:'dayStartHour',choice:null},
     {key:'dayStartHour',choice:'remote',deviceId:''},{key:'dayStartHour',choice:'remote',deviceId:'   '},
     {key:'dayStartHour',choice:'remote',deviceId:123},
+    {key:'dayStartHour',choice:'remote'},
+    {key:shown.choiceKey,choice:'typo'},
+    {key:shown.choiceKey,choice:'remote',deviceId:'   '},
+    {key:shown.choiceKey,choice:'remote',deviceId:123},
   ])await assert.rejects(req('syncSettingsResolve',invalid),/Invalid request/,JSON.stringify(invalid));
   assert.equal((await req('syncSettingsConflicts')).length,1);
   assert.equal((await req('configGet')).settings.dayStartHour,5);
 
-  const resolved=await req('syncSettingsResolve',{key:'dayStartHour',choice:'remote',deviceId:'local-dev'});
+  const resolved=await req('syncSettingsResolve',{key:shown.choiceKey,choice:'remote',deviceId:'local-dev'});
   assert.equal(resolved.value,6);
   assert.deepEqual(await req('syncSettingsConflicts'),[]);
   assert.equal((await req('configGet')).settings.dayStartHour,6);
+}));
+
+test('全局额度冲突显示 25，变为 32 后旧按钮拒绝；本机变更也必须重选',async()=>open('sync-preview',async req=>{
+  const local=async newPerDay=>{
+    const cfg=await req('configGet');
+    await req('configSave',{settings:{...cfg.settings,newPerDay},shortcuts:cfg.shortcuts});
+  };
+  const send=value=>req('syncSettingsReceive',{snapshots:[{key:'newPerDay',value,valueHash:settingsHash(value),
+    updatedAt:1000+value,deviceId:'peer',ancestors:[]}],deviceId:'here'});
+  const view=async()=> (await req('syncSettingsConflicts')).find(item=>item.key==='newPerDay');
+  const choose=(item,choice)=>req('syncSettingsResolve',{key:item.choiceKey,choice});
+  await local(12);await send(25);
+  const shown=await view();
+  assert.equal(shown.remote.value,25);
+  await send(32);
+  await assert.rejects(choose(shown,'remote'),/setting conflict changed/);
+  assert.equal((await req('configGet')).settings.newPerDay,12);
+  const updated=await view();
+  assert.equal(updated.remote.value,32);
+  assert.notEqual(updated.choiceKey,shown.choiceKey);
+  await local(14);
+  await assert.rejects(choose(updated,'local'),/setting conflict changed/);
+  const fresh=await view();
+  assert.equal(fresh.local.value,14);
+  await choose(fresh,'remote');
+  assert.equal((await req('configGet')).settings.newPerDay,32);
+  assert.deepEqual(await req('syncSettingsConflicts'),[]);
+  await assert.rejects(choose(fresh,'remote'));
 }));
 
 test('worker validates syncChooseContent and syncDiscardContent payloads', {timeout:15000}, async()=>await open('content-conflict-contract',async(req,db)=>{
@@ -107,14 +141,18 @@ test('worker validates syncChooseContent and syncDiscardContent payloads', {time
 
   for(const invalid of [
     null,undefined,[],{},{nodeId:''},{nodeId:'   '},{nodeId:123},{nodeId:null},
+    {nodeId:cardB.id,heads:null},{nodeId:cardB.id,heads:[]},{nodeId:cardB.id,heads:[fakeHex,fakeHex]},
+    {nodeId:cardB.id,heads:[remoteB.id,'bad-id']},
   ])await assert.rejects(req('syncDiscardContent',invalid),/Invalid request/,JSON.stringify(invalid));
+  await assert.rejects(req('syncDiscardContent',{nodeId:cardB.id}),/已经变化|card versions changed/);
+  await assert.rejects(req('syncDiscardContent',{nodeId:cardB.id,heads:headsA}),/已经变化|card versions changed/);
   assert.equal(versionCount(),beforeCount);
 
   const chosen=await req('syncChooseContent',{nodeId:cardA.id,heads:headsA,selected:remoteA.id});
   assert.equal(chosen.status,'applied');
   assert.equal((await req('get',{id:cardA.id})).title,'Peer A');
 
-  const discarded=await req('syncDiscardContent',{nodeId:cardB.id});
+  const discarded=await req('syncDiscardContent',{nodeId:cardB.id,heads:conflictB.versions.map(v=>v.id)});
   assert.equal(discarded.status,'applied');
   assert.equal(await req('get',{id:cardB.id}),null);
   assert.deepEqual(await req('syncContentConflicts'),[]);

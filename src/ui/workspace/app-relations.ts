@@ -1,9 +1,15 @@
 /** 关联树操作、直属卡放置、高亮关联/先修选卡与图片遮挡视图刷新。 */
 import { t } from '../../core/i18n';
 import type { ImageOcclusionUndo } from '../../core/image-occlusion';
-import type { ActionName, Material, MemoryBranch } from '../../core/model';
-import type { RelationRequest } from '../../data/contracts';
-import type { DirectoryMoveActions, DirectoryMoveRequest } from '../../data/directory-moves';
+import type {
+  ActionName,
+  Anchor,
+  DirectoryMoveActions,
+  DirectoryMoveRequest,
+  Material,
+  MemoryBranch,
+  RelationRequest,
+} from '../../core/model';
 import type { CardBrowser } from '../browser';
 import type { DirectoryTree } from '../trees';
 import type { UndoEntry } from '../primitives';
@@ -15,7 +21,7 @@ export type DirectPlacement = DirectoryMoveActions['placeDirectCards']['input'];
 export interface RelationsBridgeDeps {
   mode: string;
   services: {
-    request: <T = unknown>(action: ActionName, payload?: any) => Promise<T>;
+    request: <T = unknown>(action: ActionName, payload?: unknown) => Promise<T>;
     directoryMove: DirectoryMoveRequest;
     relationRequest: RelationRequest;
     enqueue: (action: () => Promise<void>) => Promise<void>;
@@ -33,7 +39,12 @@ export interface RelationsBridgeDeps {
   };
   navigation: {
     setActiveFolderId: (id: string | null) => void;
-    open: (id: string, source?: any, force?: boolean, treeScroll?: 'center' | 'preserve' | 'selected') => Promise<void>;
+    open: (
+      id: string,
+      source?: Anchor,
+      force?: boolean,
+      treeScroll?: 'center' | 'preserve' | 'selected',
+    ) => Promise<void>;
     renderBreadcrumbs: (note: Material) => Promise<void>;
   };
   refresh: {

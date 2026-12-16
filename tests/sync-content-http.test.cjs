@@ -145,14 +145,14 @@ if(process.argv[2]==='--peer'){
           const result=await summary(resumedPost,resumed.call,true,deviceId,receiver);
           assert.equal(firstSince===0,phase==='syncContentReceive',phase);
           assert.deepEqual(result,phase==='/sync/content/ack'
-            ?{received:0,applied:0,merged:0,attachments:0,conflicts:0,pending:0}
-            :{received:0,applied:2,merged:0,attachments:1,conflicts:0,pending:0},phase);
+            ?{received:0,applied:0,merged:0,attachments:0,conflicts:0,structureConflicts:0,pending:0}
+            :{received:0,applied:2,merged:0,attachments:1,conflicts:0,structureConflicts:0,pending:0},phase);
           assert.equal((await resumed.call('get',{id:'20'})).title,'对端更新');
           assert.equal((await resumed.call('get',{id:'30'})).title,'对端冲突版本');
           const saved=await resumed.call('asset',{id:asset.id});
           assert.deepEqual(readFileSync(join(localDir,'assets',saved.relativePath)),assetBytes);
           assert.deepEqual(await summary(post,resumed.call,true,deviceId,receiver),
-            {received:0,applied:0,merged:0,attachments:0,conflicts:0,pending:0},phase);
+            {received:0,applied:0,merged:0,attachments:0,conflicts:0,structureConflicts:0,pending:0},phase);
         }finally{await resumed.worker.terminate();}
       }
     }finally{
@@ -298,7 +298,7 @@ if(process.argv[2]==='--peer'){
       const denied=await legacy('/sync/content/ids');
       assert.equal(denied.status,401);
       await denied.arrayBuffer();
-      assert.deepEqual(await summary(post,call),{received:2,applied:0,merged:0,attachments:0,conflicts:1,pending:1});
+      assert.deepEqual(await summary(post,call),{received:2,applied:0,merged:0,attachments:0,conflicts:1,structureConflicts:0,pending:1});
       assert.equal((await call('get',{id:'20'})).title,'原卡');
       const corrupted=async(path,payload)=>{
         const reply=await post(path,payload);
@@ -310,14 +310,14 @@ if(process.argv[2]==='--peer'){
       await assert.rejects(pullContentVersions(corrupted,call,true),/SHA-256 校验失败/);
       assert.equal(await call('asset',{id:asset.id}),undefined);
       assert.deepEqual(readdirSync(join(localDir,'assets')),[]);
-      assert.deepEqual(await summary(post,call,true),{received:0,applied:1,merged:0,attachments:1,conflicts:1,pending:0});
+      assert.deepEqual(await summary(post,call,true),{received:0,applied:1,merged:0,attachments:1,conflicts:1,structureConflicts:0,pending:0});
       assert.equal((await call('get',{id:'20'})).title,'对端更新');
       assert.equal((await call('get',{id:'30'})).title,'本机冲突版本');
       const saved=await call('asset',{id:asset.id});
       assert.equal(saved.filename,asset.filename);
       assert.equal(saved.mime,'audio/mpeg');
       assert.deepEqual(readFileSync(join(localDir,'assets',saved.relativePath)),originalBytes);
-      assert.deepEqual(await summary(post,call,true),{received:0,applied:0,merged:0,attachments:0,conflicts:1,pending:0});
+      assert.deepEqual(await summary(post,call,true),{received:0,applied:0,merged:0,attachments:0,conflicts:1,structureConflicts:0,pending:0});
       const [conflict]=await call('syncContentConflicts');
       assert.equal(conflict.nodeId,'30');
       assert.equal(conflict.versions.length,2);

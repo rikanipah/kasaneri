@@ -154,7 +154,10 @@ export class AnchorController {
     const types: Record<string, string> = {};
     for (const anchor of this.options.anchors) {
       if (!anchor.nodeId || types[anchor.nodeId] || !ids.includes(anchor.nodeId)) continue;
-      types[anchor.nodeId] = anchor.highlight ?? 'extract';
+      const type = anchor.highlight ?? 'extract';
+      if ((anchor.section ?? 'question') !== this.options.section || this.options.highlights?.[type] === false)
+        continue;
+      types[anchor.nodeId] = type;
     }
     return types;
   }

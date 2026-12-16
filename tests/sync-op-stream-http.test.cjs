@@ -87,7 +87,7 @@ async function createPeer(name) {
     verify: createSyncRequestVerifier(':memory:'),
     waitForDatabase: async () => {},
     call,
-    getVersion: () => '1.305.235',
+    getVersion: () => '0.9.0',
     deviceId: 'dev-' + name,
     async promoteLegacyDecisions() {},
     async writeConflicts() {},
@@ -104,7 +104,7 @@ async function createPeer(name) {
     pushed: 0,
     peerBuilds: {},
     peerVersions: {},
-    version: '1.305.235',
+    version: '0.9.0',
   };
   let lastLogSignature = '';
   const ctx = {
@@ -114,7 +114,7 @@ async function createPeer(name) {
       deviceName: 'Peer ' + name,
       passphrase: SECRET,
       port,
-      getVersion: () => '1.305.235',
+      getVersion: () => '0.9.0',
     },
     status: syncStatus,
     state: {

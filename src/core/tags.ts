@@ -1,11 +1,12 @@
 import { t } from './i18n';
 
 /** Built-in spellings are accepted in either language. Persisted tags use stable values. */
-export const TAG_LABELS: Record<string, string> = { hold: '留存判定', buried: '已搁置' };
+export const TAG_LABELS: Record<string, string> = { hold: '留存判断', buried: '已搁置' };
 
-const TAG_VALUES: Record<string, string> = Object.fromEntries(
-  Object.entries(TAG_LABELS).map(([tag, label]) => [label, tag] as const),
-);
+const TAG_VALUES: Record<string, string> = {
+  ...Object.fromEntries(Object.entries(TAG_LABELS).map(([tag, label]) => [label, tag] as const)),
+  留存判定: 'hold',
+};
 
 export function tagLabel(tag: string): string {
   const label = TAG_LABELS[tag];

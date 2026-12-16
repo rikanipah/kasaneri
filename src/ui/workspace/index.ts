@@ -18,6 +18,7 @@ export * from './node-operations';
 export * from './scrollbar-sizing';
 export * from './session';
 export * from './terminal';
+export * from './view-state';
 export * from './window-events';
 export * from './workspace-chrome';
 export * from './workspace-editor';

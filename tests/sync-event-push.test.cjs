@@ -5,11 +5,38 @@ const {createChangePush,isLocalChangeAction,createSyncHttpServer,createSyncReque
 
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
+test('仅新布局牌组实际保存进入快速推送，预览、取消、旧库和切库不触发',async()=>{
+  const {notifyLocalChange}=require('../dist/storage-test.cjs');
+  let pushes=0,checks=0,scale='ascending-v1';
+  const state={
+    config:{enabled:true,peers:[{name:'A',address:'127.0.0.1:10001'}]},passphrase:'local-test',
+    shares:{byLibrary:()=>[]},changePush:{notify:()=>{pushes++;}},
+    deps:{requirePriorityScale:true,isDatabaseRunning:()=>true,call:async action=>{
+      assert.equal(action,'syncPriorityScale');checks++;return scale;
+    },writeLog:()=>assert.fail('读取布局失败')},
+  };
+  notifyLocalChange(state,'deckConfigPreview');
+  notifyLocalChange(state,'configPreviewCancel');
+  assert.equal(checks,0);
+  const save=async()=>{notifyLocalChange(state,'deckConfigSave');await new Promise(setImmediate);};
+  await save();
+  assert.equal(pushes,1);
+  scale='legacy-v1';
+  await save();
+  assert.equal(pushes,1);
+  assert.equal(checks,2);
+  scale='ascending-v1';
+  const delayed=save();
+  state.config.enabled=false;
+  await delayed;
+  assert.equal(pushes,1);
+});
+
 test('只有会改同步索引的动作才算本地改动',()=>{
   for(const action of ['save','setAnchor','move','moveCards','restoreMove','restoreMovedCards','moveAsParent','restoreParentMove','remove','undoCreation','trashRestore','trashPurge','trashCleanup','addCardTag','reviewGrade','reviewUndo',
-    'setReadingPosition','configSave','enrollReadingCard','undoReadingEnrollment','importAnkiExport','relateMemoryCards','restoreMemoryEdges','restoreCardRelations'])assert.equal(isLocalChangeAction(action),true,action);
+    'setReadingPosition','configSave','deckConfigSave','enrollReadingCard','undoReadingEnrollment','importAnkiExport','relateMemoryCards','restoreMemoryEdges','restoreCardRelations'])assert.equal(isLocalChangeAction(action),true,action);
   for(const action of ['info','get','catalog','search','nodeStudy','settingGet','settingSet',
-    'deckConfigSave','syncContentList','syncApplyOps','asset'])assert.equal(isLocalChangeAction(action),false,action);
+    'deckConfigPreview','configPreviewCancel','syncContentList','syncApplyOps','asset'])assert.equal(isLocalChangeAction(action),false,action);
 });
 
 test('连续改动合成一轮推送，跑的过程中来的改动补一轮，停掉后不再推',async()=>{

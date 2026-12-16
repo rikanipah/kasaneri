@@ -1,6 +1,12 @@
 /** 设置读写、同步配置及内容/结构/设置冲突裁决请求校验。 */
-import type { SyncConflictChoice, SyncConflictResolution, SyncStructureResolutionInput } from '../../core/model';
-import { isSyncSettingKey, type SettingsSnapshot } from '../../settings/sync';
+import type {
+  ClearRatingChoice,
+  ClearRatingGroup,
+  SyncConflictChoice,
+  SyncConflictResolution,
+  SyncStructureResolutionInput,
+} from '../../core/model';
+import type { SettingsSnapshot } from '../../settings/sync';
 import type { ContentJournal } from '../../sync/content-sync';
 import { isVersionId } from '../../sync/content-sync';
 import type { SyncConflict, SyncOp } from '../../sync/op-reducers';
@@ -72,6 +78,7 @@ export interface SyncChooseContentInput {
 
 export interface SyncDiscardContentInput {
   nodeId: string;
+  heads?: string[];
 }
 
 export interface SyncResolveConflictInput {
@@ -103,7 +110,17 @@ export interface SyncContentCursorInput {
   seq: number;
 }
 
+export function readClearRatingChoice(value: unknown): ClearRatingChoice {
+  const input = record(value);
+  const { choice, token } = input;
+  if (Object.keys(input).length !== 3 || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) invalid();
+  if (choice !== 'keep' && choice !== 'discard') invalid();
+  return { cardId: id(input.cardId), choice, token };
+}
+
 export interface SyncConflictActions {
+  syncClearRatings: { input: undefined; output: ClearRatingGroup[] };
+  syncChooseRatings: { input: ClearRatingChoice; output: boolean };
   syncChooseContent: { input: SyncChooseContentInput; output: ReturnType<ContentJournal['apply']> };
   syncDiscardContent: { input: SyncDiscardContentInput; output: ReturnType<ContentJournal['discard']> };
   syncResolveStructure: { input: SyncStructureResolutionInput; output: ReturnType<ContentJournal['resolveStructure']> };
@@ -115,35 +132,62 @@ export interface SyncConflictActions {
   syncContentAcknowledge: { input: SyncContentCursorInput; output: boolean };
 }
 
-const SCHEDULE_KINDS = new Set(['fsrs', 'reading', 'schedule']);
-
 function readConflictOp(value: unknown): SyncOp {
   const op = record(value);
-  id(op.id);
-  id(op.nodeId);
+  const opId = id(op.id);
+  const nodeId = id(op.nodeId);
+  const kind = op.kind;
   if (
-    typeof op.kind !== 'string' ||
-    !SCHEDULE_KINDS.has(op.kind) ||
+    (kind !== 'fsrs' && kind !== 'reading' && kind !== 'schedule') ||
     typeof op.afterState !== 'string' ||
     typeof op.reviewedAt !== 'number' ||
     !Number.isFinite(op.reviewedAt)
   )
     invalid();
-  return op as unknown as SyncOp;
+  return {
+    id: opId,
+    kind,
+    nodeId,
+    reviewedAt: op.reviewedAt,
+    rating: typeof op.rating === 'number' ? op.rating : null,
+    action: typeof op.action === 'string' ? op.action : null,
+    algorithmVersion: typeof op.algorithmVersion === 'string' ? op.algorithmVersion : null,
+    beforeState: typeof op.beforeState === 'string' ? op.beforeState : '',
+    afterState: op.afterState,
+    details: typeof op.details === 'string' ? op.details : '',
+    undoneAt: typeof op.undoneAt === 'number' ? op.undoneAt : null,
+  };
+}
+
+function readConflict(value: unknown, requireOpMeta = false, requireLocal = false): SyncConflict {
+  const conflict = record(value);
+  const nodeId = id(conflict.nodeId);
+  if (requireOpMeta) {
+    id(conflict.opId);
+    if (typeof conflict.opAt !== 'number' || !Number.isFinite(conflict.opAt)) invalid();
+  }
+  const incoming = readConflictOp(conflict.incoming);
+  const local =
+    !requireLocal && (conflict.local === null || conflict.local === undefined) ? null : readConflictOp(conflict.local);
+  const opId = typeof conflict.opId === 'string' ? id(conflict.opId) : incoming.id;
+  const opAt =
+    typeof conflict.opAt === 'number' && Number.isFinite(conflict.opAt) ? conflict.opAt : incoming.reviewedAt;
+  const localAt = typeof conflict.localAt === 'number' && Number.isFinite(conflict.localAt) ? conflict.localAt : 0;
+  const reason = conflict.reason === 'diverged' ? 'diverged' : 'older';
+  return { nodeId, opId, opAt, localAt, reason, incoming, local, localState: conflict.localState };
+}
+
+function readConflictHeads(input: unknown): string[] {
+  if (!Array.isArray(input) || input.length < 2 || input.length > 64 || !input.every(isVersionId)) invalid();
+  if (new Set(input).size !== input.length) invalid();
+  return input;
 }
 
 export function readSyncChooseContent(input: unknown): SyncChooseContentInput {
   const value = record(input),
-    nodeId = id(value.nodeId);
-  if (
-    !Array.isArray(value.heads) ||
-    value.heads.length < 2 ||
-    value.heads.length > 64 ||
-    !value.heads.every(isVersionId)
-  )
-    invalid();
-  const heads = [...new Set(value.heads)];
-  if (heads.length < 2 || !isVersionId(value.selected) || !heads.includes(value.selected)) invalid();
+    nodeId = id(value.nodeId),
+    heads = readConflictHeads(value.heads);
+  if (!isVersionId(value.selected) || !heads.includes(value.selected)) invalid();
   return { nodeId, heads, selected: value.selected };
 }
 
@@ -163,42 +207,38 @@ export function readSyncResolveStructure(input: unknown): SyncStructureResolutio
 }
 
 export function readSyncDiscardContent(input: unknown): SyncDiscardContentInput {
-  return { nodeId: id(record(input).nodeId) };
+  const { nodeId, heads } = record(input);
+  if (heads === undefined) return { nodeId: id(nodeId) };
+  return { nodeId: id(nodeId), heads: readConflictHeads(heads) };
 }
 
 export function readSyncResolveConflict(input: unknown): SyncResolveConflictInput {
   const value = record(input),
     { file, choice } = value;
   if (!isConflictFile(file) || (choice !== 'local' && choice !== 'incoming')) invalid();
-  const conflict = record(value.conflict);
-  id(conflict.nodeId);
-  readConflictOp(conflict.local);
-  readConflictOp(conflict.incoming);
-  return { file, conflict: conflict as unknown as SyncConflict, choice };
+  return { file, conflict: readConflict(value.conflict, false, true), choice };
 }
 
 export function readSyncSettingsResolve(input: unknown): SyncSettingsResolveInput {
   const value = record(input),
     { key, choice } = value;
-  if (typeof key !== 'string' || !isSyncSettingKey(key) || (choice !== 'local' && choice !== 'remote')) invalid();
+  if (
+    typeof key !== 'string' ||
+    !/^(settingChoice|deckChoice):[a-f0-9]{64}$/.test(key) ||
+    (choice !== 'local' && choice !== 'remote')
+  )
+    invalid();
   const deviceId = optId(value.deviceId);
   return deviceId === undefined ? { key, choice } : { key, choice, deviceId };
 }
 
 export function readSyncRememberConflict(input: unknown): SyncRememberConflictInput {
-  const value = record(input),
-    detail = record(value.detail);
-  id(detail.nodeId);
-  id(detail.opId);
-  if (typeof detail.opAt !== 'number' || !Number.isFinite(detail.opAt)) invalid();
-  readConflictOp(detail.incoming);
-  if (detail.local !== null && detail.local !== undefined) readConflictOp(detail.local);
+  const value = record(input);
+  const detail = readConflict(value.detail, true);
   const peer = value.peer === undefined ? '' : value.peer;
   if (typeof peer !== 'string' || peer.length > 200 || (value.file !== undefined && !isConflictFile(value.file)))
     invalid();
-  return value.file === undefined
-    ? { detail: detail as unknown as SyncConflict, peer }
-    : { detail: detail as unknown as SyncConflict, peer, file: value.file };
+  return value.file === undefined ? { detail, peer } : { detail, peer, file: value.file };
 }
 
 export function readSyncArchiveConflict(input: unknown): SyncArchiveConflictInput {

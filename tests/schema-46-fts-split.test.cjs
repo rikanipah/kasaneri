@@ -10,7 +10,7 @@ const repo = () => new Repository(fs.mkdtempSync(join(os.tmpdir(), 'fts-split-')
 test('schema 46 将 nodes_substrings 迁入独立 fts.sqlite，热库不残留 FTS 表与触发器', () => {
   const db = repo();
   try {
-    assert.equal(db.info().schemaVersion, 46);
+    assert.equal(db.info().schemaVersion, 47);
     assert.ok(fs.existsSync(join(db.dataDir, 'fts.sqlite')), '同目录生成 fts.sqlite');
     assert.ok(
       db.query("SELECT 1 FROM fts.sqlite_master WHERE type='table' AND name='nodes_substrings'").get(),

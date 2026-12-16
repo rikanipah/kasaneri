@@ -13,8 +13,9 @@ import type {
 } from '../../core/model';
 import {
   recordMemoryEvent,
+  hasDirectedRelations,
+  relatedSlot,
   recordRelatedRelation,
-  relatedRoleForOtherEnd,
   saveRelatedHighlight,
 } from '../../sync/op-reducers';
 import type { Repository } from '../database';
@@ -27,6 +28,7 @@ import {
   type RestorableRelation,
 } from './edges';
 import { listRequiredPrerequisitesForIds, requireMemoryPrerequisite, searchRelationCandidates } from './prerequisites';
+import { removeAllBranchRelations, removeCurrentRelations, restoreSavedRelations } from './relation-cleanup';
 import { buildRelationTree } from './tree-query';
 
 export type { MemoryEdge, RestorableRelation };
@@ -45,7 +47,7 @@ export class CardRelations {
       WHERE (r.parent_id=current.id OR r.child_id=current.id) AND other.deleted_at IS NULL
       ORDER BY other.title COLLATE NOCASE,other.id
     `)
-      .all(id) as unknown as CardRelation[];
+      .all(id) as CardRelation[];
   }
 
   tree(id: string, branch?: MemoryBranch): MemoryTreeSnapshot {
@@ -70,6 +72,14 @@ export class CardRelations {
         child = this.repository.getNode(targetId);
       if (!parent || parent.kind === 'folder' || !child || child.kind === 'folder') throw Error(t('卡片不存在。'));
 
+      if (hasDirectedRelations(this.repository)) {
+        const prerequisite =
+          requirePrerequisite &&
+          (requirePrerequisite === 'parent'
+            ? this.requireMemoryPrerequisite(id, targetId)
+            : this.requireMemoryPrerequisite(targetId, id));
+        return this.addRelated(id, targetId, 'child') || !!prerequisite;
+      }
       const existing = this.repository
         .query("SELECT 1 FROM card_relations WHERE parent_id=? AND child_id=? AND kind='memory'")
         .get(id, targetId);
@@ -157,7 +167,7 @@ export class CardRelations {
       if (this.memoryPathExists(childId, parentId)) throw Error(t('两张卡片不能互为子卡片，这会形成循环。'));
       const stale = this.repository
         .query("SELECT parent_id AS parentId FROM card_relations WHERE child_id=? AND kind='memory'")
-        .all(childId) as unknown as Array<{ parentId: string }>;
+        .all(childId) as Array<{ parentId: string }>;
       const nodes = new Set<string>([childId, parentId]);
       for (const row of stale) nodes.add(row.parentId);
       const before = this.memoryEdgesAmong(nodes);
@@ -231,7 +241,7 @@ export class CardRelations {
       .query(`
       SELECT parent_id AS parentId,child_id AS childId FROM card_relations
       WHERE kind='sibling' AND (parent_id=? OR child_id=?)`)
-      .all(id, id) as unknown as MemoryEdge[];
+      .all(id, id) as MemoryEdge[];
     let changed = false;
     for (const edge of siblings) changed = this.deleteEdge({ ...edge, kind: 'sibling' }) || changed;
     return changed;
@@ -273,13 +283,13 @@ export class CardRelations {
     return this.repository.transaction(() => {
       const parents = this.repository
         .query("SELECT parent_id AS parentId FROM card_relations WHERE child_id=? AND kind='memory'")
-        .all(parentId) as unknown as Array<{ parentId: string }>;
+        .all(parentId) as Array<{ parentId: string }>;
       const children = this.repository
         .query("SELECT child_id AS childId FROM card_relations WHERE parent_id=? AND kind='memory'")
-        .all(parentId) as unknown as Array<{ childId: string }>;
+        .all(parentId) as Array<{ childId: string }>;
       const childParents = this.repository
         .query("SELECT parent_id AS parentId FROM card_relations WHERE child_id=? AND kind='memory'")
-        .all(childId) as unknown as Array<{ parentId: string }>;
+        .all(childId) as Array<{ parentId: string }>;
       const nodes = new Set<string>([parentId, childId]);
       for (const row of parents) nodes.add(row.parentId);
       for (const row of children) nodes.add(row.childId);
@@ -344,7 +354,7 @@ export class CardRelations {
         target = this.repository.getNode(targetId);
       if (!source || source.kind === 'folder' || !target || target.kind === 'folder') throw Error(t('卡片不存在。'));
       if (source.revision !== input.revision) throw Error(t('来源正文已改变，请重新选择。'));
-      const [a, b] = [sourceId, targetId].sort();
+      const { a, b } = relatedSlot(this.repository, sourceId, targetId, relation);
       const existing = this.repository
         .query("SELECT source_id,anchor FROM card_relations WHERE parent_id=? AND child_id=? AND kind='related'")
         .get(a, b);
@@ -374,8 +384,7 @@ export class CardRelations {
       const card = this.repository.getNode(id),
         target = this.repository.getNode(targetId);
       if (!card || card.kind === 'folder' || !target || target.kind === 'folder') throw Error(t('卡片不存在。'));
-      const [parentId, childId] = [id, targetId].sort();
-      const canonicalRole = role && id !== parentId ? relatedRoleForOtherEnd(role) : role;
+      const { a: parentId, b: childId, role: canonicalRole } = relatedSlot(this.repository, id, targetId, role);
       const changed = this.repository
         .query(`INSERT INTO card_relations(parent_id,child_id,kind,related_role)
         VALUES(?,?,'related',?) ON CONFLICT(parent_id,child_id,kind) DO UPDATE SET related_role=excluded.related_role
@@ -387,82 +396,25 @@ export class CardRelations {
   }
 
   removeCurrent(id: string): { removed: RestorableRelation[]; promoted: CardRelationKey[] } {
-    return this.repository.transaction(() => {
-      const edges = this.repository
-        .query(`SELECT parent_id AS parentId,child_id AS childId,kind,source_id AS sourceId,anchor,related_role AS relatedRole
-        FROM card_relations WHERE parent_id=? OR child_id=?`)
-        .all(id, id) as unknown as Array<
-        CardRelationKey & { sourceId: string | null; anchor: string | null; relatedRole: RelationRole | null }
-      >;
-      const removed: RestorableRelation[] = [];
-      for (const { sourceId, anchor, relatedRole, ...edge } of edges) {
-        const saved: RestorableRelation = {
-          ...edge,
-          ...(relatedRole ? { relatedRole } : {}),
-          ...(sourceId ? { sourceId, anchor: anchor ? (JSON.parse(anchor) as Anchor) : null } : {}),
-        };
-        if (this.remove(id, edge)) removed.push(saved);
-      }
-      return { removed, promoted: [] };
-    });
+    return removeCurrentRelations(this.repository, this.cleanupHost(), id);
   }
 
   restore(removed: RestorableRelation[], promoted: CardRelationKey[]): boolean {
-    return this.repository.transaction(() => {
-      let changed = false;
-      for (const edge of promoted) changed = this.deleteEdge(edge) || changed;
-      for (const edge of removed) {
-        const { parentId, childId, kind, sourceId, anchor, relatedRole } = edge;
-        if (kind === 'memory') {
-          changed = this.addMemoryChild(parentId, childId) || changed;
-        } else if (kind === 'sibling') {
-          changed = this.restoreMemoryEdges([{ parentId, childId, kind }], []) || changed;
-        } else if (sourceId) {
-          const targetId = sourceId === parentId ? childId : parentId;
-          const source = this.repository.getNode(sourceId),
-            target = this.repository.getNode(targetId);
-          if (!source || source.kind === 'folder' || !target || target.kind === 'folder')
-            throw Error(t('卡片不存在。'));
-          const [a, b] = [parentId, childId].sort();
-          if (
-            !this.repository
-              .query("SELECT 1 FROM card_relations WHERE parent_id=? AND child_id=? AND kind='related'")
-              .get(a, b)
-          ) {
-            saveRelatedHighlight(
-              this.repository,
-              sourceId,
-              targetId,
-              anchor ?? null,
-              relatedRole && sourceId !== a ? relatedRoleForOtherEnd(relatedRole) : relatedRole,
-            );
-            changed = true;
-          }
-        } else {
-          changed = this.addRelated(parentId, childId, relatedRole) || changed;
-        }
-      }
-      return changed;
-    });
+    return restoreSavedRelations(this.repository, this.cleanupHost(), removed, promoted);
   }
 
   removeAll(id: string): number {
-    return this.repository.transaction(() => {
-      const subtree = (
-        this.repository
-          .query(`WITH RECURSIVE branch(id) AS (
-          SELECT ?
-          UNION SELECT r.child_id FROM card_relations r JOIN branch b ON r.parent_id=b.id WHERE r.kind='memory'
-        ) SELECT id FROM branch`)
-          .all(id) as Array<{ id: string }>
-      ).map(row => String(row.id));
-      const payload = JSON.stringify(subtree);
-      const edges = this.repository
-        .query(`SELECT parent_id AS parentId,child_id AS childId,kind FROM card_relations
-        WHERE parent_id IN (SELECT value FROM json_each(?)) OR child_id IN (SELECT value FROM json_each(?))`)
-        .all(payload, payload) as unknown as CardRelationKey[];
-      return edges.filter(edge => this.deleteEdge(edge)).length;
-    });
+    return removeAllBranchRelations(this.repository, this.cleanupHost(), id);
+  }
+
+  private cleanupHost() {
+    return {
+      remove: (id: string, edge: CardRelationKey) => this.remove(id, edge),
+      deleteEdge: (edge: CardRelationKey) => this.deleteEdge(edge),
+      addMemoryChild: (parentId: string, childId: string) => this.addMemoryChild(parentId, childId),
+      restoreMemoryEdges: (edges: MemoryEdge[], removed: MemoryEdge[]) => this.restoreMemoryEdges(edges, removed),
+      addRelated: (a: string, b: string, role?: RelationRole) => this.addRelated(a, b, role),
+    };
   }
 
   private deleteEdge(edge: CardRelationKey): boolean {
@@ -472,7 +424,8 @@ export class CardRelations {
   remove(id: string, { parentId, childId, kind }: CardRelationKey): boolean {
     if ((id !== parentId && id !== childId) || !['memory', 'related', 'sibling'].includes(kind))
       throw Error(t('无效的卡片关系。'));
-    if (kind !== 'memory' && parentId > childId) [parentId, childId] = [childId, parentId];
+    if (kind !== 'memory' && parentId > childId && !(kind === 'related' && hasDirectedRelations(this.repository)))
+      [parentId, childId] = [childId, parentId];
     return this.repository.transaction(() => {
       const changes = Number(
         this.repository
@@ -485,7 +438,7 @@ export class CardRelations {
           a: parentId,
           b: childId,
           state: 'off',
-          payload: { kind },
+          payload: { kind, ...(kind === 'related' && parentId > childId ? { reverseSlot: true } : {}) },
         });
       return changes > 0;
     });

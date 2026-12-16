@@ -2,7 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {mkdtempSync,mkdirSync}=require('node:fs'),os=require('node:os');
 const {join,resolve}=require('node:path');
-const {Repository,StudyService,DEFAULT_SETTINGS,DEFAULT_SHORTCUTS,normalizeSettings,normalizeShortcuts,shortcutFromEvent,retentionReport,CardRelations}=require('../dist/storage-test.cjs');
+const {Repository,StudyService,DEFAULT_SETTINGS,DEFAULT_SHORTCUTS,normalizeSettings,normalizeShortcuts,shortcutFromEvent,retentionReport,CardRelations,constrainedFuzzBounds,studyDayInterval}=require('../dist/storage-test.cjs');
 // 单测按「学习卡必须等到点」的语义编写；学习提前限制默认 20 会让这些断言失效，测试里统一关掉，另有一条用例单独验证它。
 DEFAULT_SETTINGS.learnAheadMinutes=0;DEFAULT_SETTINGS.directoryDispersion=false;DEFAULT_SETTINGS.learningStepFuzz=false;DEFAULT_SETTINGS.reviewFuzz=false;
 const parent=os.tmpdir();mkdirSync(parent,{recursive:true});
@@ -126,16 +126,17 @@ test('卡片属性里删掉 hold / buried 标签会连带恢复队列状态',asy
   const target=ready(db,service,deck.id);
   const state=id=>db.query('SELECT enabled,due_at FROM review_cards WHERE node_id=?').get(id);
   const push=id=>db.query('SELECT enabled,due_at FROM reading_state WHERE node_id=?').get(id);
-  // 留存判定：删标签＝退出暂存点，回到待办
+  // 留存判断：删标签＝退出暂存点，按加入前来源（原为复习中）恢复复习
   service.setHold(target.id,true);
   assert.equal(Number(state(target.id).enabled),0);assert.equal(Number(push(target.id).enabled),0);
   service.setCardTag(target.id,'hold',false);
   assert.equal(db.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='hold'").get(target.id),undefined,'hold 标签删掉');
-  assert.equal(Number(push(target.id).enabled),1,'回到待办');
+  assert.equal(Number(state(target.id).enabled),1,'回到复习');
+  assert.equal(Number(push(target.id).enabled),0,'保持不开启待办');
   // 搁置：删标签＝取消搁置，到期时间拉回现在
   service.bury(target.id);
   assert.ok(db.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(target.id));
-  assert.ok(Number(db.query('SELECT buried_until FROM reading_state WHERE node_id=?').get(target.id).buried_until)>now,'搁置到下个日切点');
+  assert.ok(Number(db.query('SELECT buried_until FROM review_cards WHERE node_id=?').get(target.id).buried_until)>now,'搁置到下个日切点');
   service.setCardTag(target.id,'buried',false);
   assert.equal(db.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(target.id),undefined,'buried 标签删掉');
   assert.ok(Number(state(target.id).due_at)<=now,'到期时间拉回现在');
@@ -277,6 +278,14 @@ test('all four ratings match the official FSRS-7 scheduler, short steps and chan
   const oracle=await DefaultScheduler({version:'FSRS-7',desiredRetention:.9,maximumInterval:36500,enableShortTerm:true,enableFuzz:false,
    learningSteps:['1m','10m'],relearningSteps:['10m'],allowModelOverride:false});
   const alignDay=ms=>{const d=new Date(ms);d.setHours(4,0,0,0);if(d.getTime()>ms)d.setDate(d.getDate()-1);return d.getTime();};
+  // 只使用官方调度器的 scheduledDays 与测试自有的日切计算，独立校验持久化算法字段。
+  const appendAlgorithmFields=card=>{
+   if(card.state!==2)return;
+   card.algorithmIntervalDays=card.scheduledDays;
+   card.algorithmRoundedDays=Math.min(36500,Math.max(1,Math.round(card.scheduledDays)));
+   const due=new Date(alignDay(now));due.setDate(due.getDate()+card.algorithmRoundedDays);
+   card.algorithmDueAt=due.toISOString();
+  };
   for(const rating of [1,2,3,4]){
    const node=ready(db,service,f.id),snapshot=service.start(f.id,'cards');assert.equal(snapshot.item.id,node.id);
    const before=JSON.parse(db.query('SELECT state FROM review_cards WHERE node_id=?').get(node.id).state);
@@ -292,6 +301,7 @@ test('all four ratings match the official FSRS-7 scheduler, short steps and chan
    assert.equal(snapshot.item.preview.find(p=>p.rating===rating).dueAt,expectedDue);
    grade(service,snapshot,rating);
    const stored=db.query('SELECT * FROM review_cards WHERE node_id=?').get(node.id);
+   appendAlgorithmFields(expected);
    assert.deepEqual(JSON.parse(stored.state),JSON.parse(JSON.stringify(expected)));
    assert.equal(Number(stored.due_at),expectedDue,'库里 due_at 也要和状态 JSON 对齐');
    assert.equal(stored.algorithm_version,'ts-fsrs/6.0.0:FSRS-7');
@@ -310,6 +320,7 @@ test('all four ratings match the official FSRS-7 scheduler, short steps and chan
   expected.finalIntervalDays=expected.state===2||directDayLearning
    ?Math.round((alignDay(expected.dueAt.getTime())-alignDay(now))/86400000):(expected.dueAt.getTime()-now)/86400000;
   grade(service,snapshot,3);
+  appendAlgorithmFields(expected);
   assert.deepEqual(JSON.parse(db.query('SELECT state FROM review_cards WHERE node_id=?').get(node.id).state),JSON.parse(JSON.stringify(expected)));
   const data=db.dataDir;db.close();const reopened=new Repository(data),next=await StudyService.create(reopened,()=>now);
   assert.equal(next.config().settings.desiredRetention,.95);assert.equal(next.config().settings.enableShortTerm,false);
@@ -426,7 +437,7 @@ test('1.7 auto-postpone protects high priority and reading position persists',as
  }finally{db.close();}
 });
 
-test('global review omits empty and suspended cards, spans folders and keeps moved branches eligible',async()=>{
+test('global review accepts cleared content but omits suspended cards, spans folders and keeps moved branches eligible',async()=>{
  const db=repo();try{
   const service=await serviceWithSteps(db,()=>base),a=folder(db,'A'),b=folder(db,'B');
   const topic=ready(db,service,a.id,'topic'),child=ready(db,service,topic.id),other=ready(db,service,b.id);
@@ -438,7 +449,7 @@ test('global review omits empty and suspended cards, spans folders and keeps mov
   assert.equal(service.counts()[a.id].new,0);assert.equal(service.counts()[b.id].new,2);
   snapshot=service.start(b.id,'cards');assert.ok([child.id,other.id].includes(snapshot.item.id));
   const picked=db.getNode(snapshot.item.id);db.save({id:picked.id,revision:picked.revision,content:'',answer:''});service.invalidate();
-  assert.throws(()=>grade(service,snapshot,3),/补全/);assert.notEqual(service.refresh().item?.id,picked.id);
+  grade(service,snapshot,3);assert.equal(db.query('SELECT COUNT(*) n FROM review_log WHERE node_id=?').get(picked.id).n,1);assert.notEqual(service.refresh().item?.id,picked.id);
   const countsBefore={...service.counts()[b.id]};
   db.remove(b.id);await service.hierarchyChanged();
   // 1.121：删文件夹＝整棵子树一起进垃圾桶（不再把分支上移到上级）
@@ -459,7 +470,11 @@ test('schema-2 migration preserves content and previous FSRS state and assigns a
   const rows=db.query("SELECT id,content,answer FROM nodes WHERE kind!='folder'").all();
   db.db.exec(`DROP TRIGGER node_requires_folder_insert;DROP TRIGGER node_requires_folder_update;
    DROP TRIGGER IF EXISTS node_kind_totals_insert;DROP TRIGGER IF EXISTS node_kind_totals_update;DROP TRIGGER IF EXISTS node_kind_totals_delete;DROP TABLE IF EXISTS node_kind_totals;
+   DROP TRIGGER IF EXISTS review_due_day_totals_insert;DROP TRIGGER IF EXISTS review_due_day_totals_delete;DROP TRIGGER IF EXISTS review_due_day_totals_update;DROP TABLE IF EXISTS review_due_day_totals;
+   DROP TRIGGER IF EXISTS reading_due_day_totals_insert;DROP TRIGGER IF EXISTS reading_due_day_totals_delete;DROP TRIGGER IF EXISTS reading_due_day_totals_update;DROP TABLE IF EXISTS reading_due_day_totals;
    DROP TRIGGER IF EXISTS node_kind_totals_insert;DROP TRIGGER IF EXISTS node_kind_totals_update;DROP TRIGGER IF EXISTS node_kind_totals_delete;DROP TABLE IF EXISTS node_kind_totals;
+   DROP TRIGGER IF EXISTS review_due_day_totals_insert;DROP TRIGGER IF EXISTS review_due_day_totals_delete;DROP TRIGGER IF EXISTS review_due_day_totals_update;DROP TABLE IF EXISTS review_due_day_totals;
+   DROP TRIGGER IF EXISTS reading_due_day_totals_insert;DROP TRIGGER IF EXISTS reading_due_day_totals_delete;DROP TRIGGER IF EXISTS reading_due_day_totals_update;DROP TABLE IF EXISTS reading_due_day_totals;
    DROP INDEX nodes_folder;DROP INDEX nodes_push_ready;DROP INDEX IF EXISTS idx_nodes_tree_light;DROP INDEX IF EXISTS idx_nodes_study_counts;DROP INDEX IF EXISTS idx_review_cards_queue;DROP INDEX IF EXISTS idx_reading_state_counts;DROP INDEX IF EXISTS idx_review_cards_due_cover;DROP INDEX IF EXISTS idx_review_cards_stage_stream;DROP INDEX IF EXISTS idx_reading_state_due_cover;DROP INDEX IF EXISTS idx_nodes_abs_priority;DROP TRIGGER IF EXISTS nodes_study_denorm_update;DROP TRIGGER IF EXISTS review_cards_denorm_insert;DROP TRIGGER IF EXISTS review_cards_denorm_enabled;DROP TRIGGER IF EXISTS review_cards_denorm_deck;DROP TRIGGER IF EXISTS review_cards_denorm_delete;DROP TRIGGER IF EXISTS reading_state_denorm_insert;DROP INDEX review_stage_due;DROP TABLE reading_state;DROP TABLE reading_log;DROP TABLE study_operations;
    DROP TRIGGER sync_content_insert;DROP TRIGGER sync_content_update;DROP TRIGGER sync_content_delete;DROP TRIGGER sync_content_attachment_update;
    DROP TRIGGER sync_content_before_delete;DROP TRIGGER sync_content_after_restore;DROP TRIGGER sync_content_after_purge;
@@ -469,7 +484,7 @@ test('schema-2 migration preserves content and previous FSRS state and assigns a
   db.query('UPDATE nodes SET parent_id=NULL WHERE id=?').run(root.id);db.setSetting('studySeededV3',false);
   const path=db.dataDir;db.close();const migrated=new Repository(path);
   try{
-   assert.equal(migrated.info().schemaVersion,46);assert.equal(migrated.getNode(root.id).folderId,'folder:unfiled');
+   assert.equal(migrated.info().schemaVersion,47);assert.equal(migrated.getNode(root.id).folderId,'folder:unfiled');
    assert.equal(migrated.getNode(card.id).folderId,'folder:unfiled');
    assert.deepEqual(migrated.query("SELECT id,content,answer FROM nodes WHERE kind!='folder'").all(),rows);
    assert.equal(migrated.query('SELECT state FROM review_cards WHERE node_id=?').get(card.id).state,before);
@@ -481,8 +496,8 @@ test('schema-2 migration preserves content and previous FSRS state and assigns a
  }finally{try{db.close();}catch{}}
 });
 
-// 1.135：搁置关联卡片到次日——记忆树里的父/子检测卡一起挪到明天零点，撤销时回滚
-test('burying related cards postpones them to tomorrow and undo restores their due date',async()=>{
+// R02：评价先修子卡后搁置直接先修父卡至下一学习日（仅手动先修、保原到期、不反向），撤销解除搁置不改原到期。
+test('burying direct prerequisite parent keeps due date and undo removes burial only',async()=>{
  const db=repo();let now=base;
  try{
   const service=await StudyService.create(db,()=>now),deck=folder(db);
@@ -496,31 +511,51 @@ test('burying related cards postpones them to tomorrow and undo restores their d
   };
   const children=['子甲','子乙'].map(makeChild);
   const config=service.config();
-  await service.saveConfig({settings:{...config.settings,enableShortTerm:false,buryNew:true,masteryReps:1},shortcuts:config.shortcuts});
-  for(const child of children)service.setPrerequisite({id:parentCard.id,prerequisiteId:child.id,mode:'ignore'});
+  await service.saveConfig({settings:{...config.settings,enableShortTerm:false,buryNew:true,buryReview:true,buryLearning:true,prerequisiteReviewDays:1,loadBalance:false,reviewFuzz:false},shortcuts:config.shortcuts});
+  for(const child of children)service.setPrerequisite({id:parentCard.id,prerequisiteId:child.id,mode:'require'});
   for(const card of [parentCard,...children])service.setEnabled(card.id,true);
   const dueOf=id=>Number(db.query('SELECT due_at FROM review_cards WHERE node_id=?').get(id).due_at);
+  const buriedOf=id=>Boolean(db.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(id));
   const tomorrow=new Date(now);tomorrow.setHours(4,0,0,0);if(tomorrow.getTime()<=now)tomorrow.setDate(tomorrow.getDate()+1);
   const childDue=now+1;
   db.query('UPDATE review_cards SET due_at=? WHERE node_id IN (?,?)').run(childDue,...children.map(card=>card.id));
-  const snapshot=service.start();
-  assert.equal(snapshot.item.id,parentCard.id);
-  // 1.156：单向——父卡复习不搁置子卡
-  grade(service,snapshot,3);
-  for(const child of children)assert.equal(dueOf(child.id),childDue,child.title+' 不应因父卡复习被搁置');
-  // 让子卡先到期，验证它会把同一天到期的父卡搁置到次日。
-  now=childDue;
-  db.query('UPDATE review_cards SET due_at=?,stage=0 WHERE node_id=?').run(now+1,parentCard.id);
-  const next=service.start();
-  assert.ok(children.some(card=>card.id===next.item?.id));
-  const sibling=children.find(card=>card.id!==next.item.id);
+  // 两张子卡先各自达标（首次达标会按开关把当日待出的父卡搁置，随后解除）
+  for(const child of children){
+   db.query('UPDATE review_cards SET due_at=? WHERE node_id=?').run(now,child.id);
+   service.invalidate();
+   service.start();
+   grade(service,service.focus(child.id),4);
+  }
+  assert.ok(service.prerequisites(parentCard.id).blocked===false,'子卡全部达标后父卡解锁');
+  service.unbury(parentCard.id);
   const parentBefore=dueOf(parentCard.id);
-  const siblingBefore=dueOf(sibling.id);
-  grade(service,next,3);
-  assert.equal(dueOf(parentCard.id),tomorrow.getTime(),'子卡复习应把父卡搁置到次日');
-  assert.equal(dueOf(sibling.id),siblingBefore,'其它子卡不受影响');
+  const childDueBefore=children.map(card=>dueOf(card.id));
+  // 反向不搁置：评价父卡不会搁置它的先修子卡
+  service.invalidate();
+  service.start();
+  const opened=service.focus(parentCard.id);
+  assert.equal(opened.item.id,parentCard.id);
+  grade(service,opened,3);
+  children.forEach((child,i)=>{
+   assert.equal(buriedOf(child.id),false,child.title+' 不应因父卡复习被搁置');
+   assert.equal(dueOf(child.id),childDueBefore[i]);
+  });
+  // 让父卡重新成为当日待出的新卡，再评价已达标子卡
+  db.query("UPDATE review_cards SET stage=0,due_at=? WHERE node_id=?").run(now+1,parentCard.id);
+  db.query("UPDATE review_cards SET stage=2,due_at=? WHERE node_id=?").run(now-1000,children[0].id);
+  service.invalidate();
+  const parentBeforeBury=dueOf(parentCard.id);
+  service.start();
+  const snap=service.focus(children[0].id);
+  grade(service,snap,3);
+  assert.equal(dueOf(parentCard.id),parentBeforeBury,'搁置直接先修父卡必须保留原到期日');
+  assert.equal(buriedOf(parentCard.id),true,'达标子卡评价后应搁置直接先修父卡');
+  assert.equal(Number(db.query('SELECT buried_until FROM review_cards WHERE node_id=?').get(parentCard.id).buried_until),tomorrow.getTime());
+  assert.equal(buriedOf(children[1].id),false,'兄弟子卡不受影响');
   service.undo();
-  assert.equal(dueOf(parentCard.id),parentBefore,'撤销应把父卡放回原到期日');
+  assert.equal(dueOf(parentCard.id),parentBeforeBury,'撤销搁置评价必须保留父卡原到期日');
+  assert.equal(buriedOf(parentCard.id),false,'撤销后移除搁置标签');
+  assert.equal(Number(db.query('SELECT buried_until FROM review_cards WHERE node_id=?').get(parentCard.id).buried_until),0);
  }finally{db.close();}
 });
 
@@ -607,7 +642,7 @@ test('负载均衡不改今天的队列：当天到期的复习卡数量不变',
  }finally{db.close();}
 });
 
-test('负载均衡跳过间隔超过 90 天的卡片',async()=>{
+test('负载均衡包含间隔超过 90 天的卡片，保持算法间隔不变并落在 fuzz 安全窗口内',async()=>{
  const run=async settings=>{
   const db=repo(),now=base;
   try{
@@ -628,10 +663,15 @@ test('负载均衡跳过间隔超过 90 天的卡片',async()=>{
  };
  const off=await run({loadBalance:false,reviewFuzz:false}),on=await run({loadBalance:true,reviewFuzz:false});
  assert.ok((off.dueAt-base)/86400000>90,'这条用例要覆盖间隔 >90 天：'+((off.dueAt-base)/86400000).toFixed(1));
- assert.equal(on.dueAt,off.dueAt,'间隔 >90 天时不参与负载均衡');
+ // 目标行为：启用负载均衡时取消固定 90 天限制，>90 天卡片同样在 fuzz 安全窗口内参与选日，算法间隔与底层状态不变。
+ const [lower,upper]=constrainedFuzzBounds(off.state.scheduledDays,1,DEFAULT_SETTINGS.maximumInterval);
+ const onDays=studyDayInterval(base,on.dueAt,DEFAULT_SETTINGS.dayStartHour);
+ assert.ok(onDays>=lower&&onDays<=upper,'长间隔落定日应在 fuzz 安全窗口内：'+JSON.stringify({onDays,lower,upper}));
+ assert.equal(on.state.scheduledDays,off.state.scheduledDays,'算法间隔不因负载均衡改变');
+ assert.equal(on.state.stability,off.state.stability,'底层记忆状态不变');
  // 状态 JSON 里的 dueAt 要和库里一致，同步重放才不会拿到旧日期
  assert.equal(new Date(on.state.dueAt).getTime(),on.dueAt);
- assert.equal(on.state.scheduledDays,off.state.scheduledDays);
+ assert.equal(on.state.finalIntervalDays,onDays);
 });
 
 test('复习间隔 fuzz：落在 Anki 的 fuzz 区间内，且同一张卡的输入结果稳定',async()=>{
@@ -807,7 +847,7 @@ test('暂停后加入复习只是取消暂停：记忆状态保留',async()=>{
  }finally{db.close();}
 });
 
-test('从没记忆过的检测卡加入复习＝作为新卡',async()=>{
+test('从没记忆过的检测卡加入复习＝直接按 FSRS 新卡开始',async()=>{
  const db=repo();let now=base;
  try{
   const service=await StudyService.create(db,()=>now),deck=folder(db);
@@ -860,8 +900,9 @@ test('rescheduling keeps due representations aligned and repeated application ma
   await study.hierarchyChanged();
   const id=ready(db,study,deck.id).id;
   const row=db.query('SELECT state FROM review_cards WHERE node_id=?').get(id);
-  const state={...JSON.parse(row.state),state:2,stability:10,stabilityFast:10,reps:2,lastReviewAt:new Date(now-86400000),dueAt:new Date(now)};
+  const state={...JSON.parse(row.state),state:2,stability:10,stabilityFast:10,difficulty:5,reps:2,lastReviewAt:new Date(now-86400000),dueAt:new Date(now)};
   db.query('UPDATE review_cards SET state=?,stage=2,due_at=? WHERE node_id=?').run(JSON.stringify(state),now,id);
+  require('./seed-review-history.cjs')(db,id,state);
   assert.equal(study.rescheduleCards('review-deck:default'),1);
   const after=db.query('SELECT state,due_at,revision FROM review_cards WHERE node_id=?').get(id);
   assert.equal(new Date(JSON.parse(after.state).dueAt).getTime(),Number(after.due_at));
@@ -928,7 +969,7 @@ test('待办统计、下次出卡和父级额度共享出卡资格',async()=>{
   const buried=ready(db,service,deck.id,'material','暂时搁置');
   const prerequisite=ready(db,service,deck.id,'cloze','复习中');
   const locked=ready(db,service,deck.id,'cloze','先修未完成');
-  ready(db,service,deck.id,'topic','空白','');
+  const blank=ready(db,service,deck.id,'topic','空白','');
   service.setEnabled(paused.id,false);
   service.setEnabled(locked.id,false);
   assert.equal(service.setPrerequisite({id:locked.id,prerequisiteId:prerequisite.id,mode:'require',expected:null}).blocked,true);
@@ -939,14 +980,15 @@ test('待办统计、下次出卡和父级额度共享出卡资格',async()=>{
   const summary=()=>service.readingStatistics({folderId:deck.id}).summary;
   const before=summary();
   assert.equal(before.total,3);
-  assert.equal(before.eligible,4);
-  assert.equal(before.dueToday,3);
+  assert.equal(before.eligible,5);
+  assert.equal(before.dueToday,4);
   assert.equal(before.availableToday,1);
   assert.equal(service.folderCounts()[deck.id].readingDue,1);
-  assert.ok([topic.id,paused.id,locked.id].includes(service.startDeck(deck.id,'reading').item.id));
+  assert.ok([topic.id,paused.id,locked.id,blank.id].includes(service.startDeck(deck.id,'reading').item.id));
   service.setPushEnabled(topic.id,false);
   service.setPushEnabled(paused.id,false);
   service.setPushEnabled(locked.id,false);
+  service.setPushEnabled(blank.id,false);
   const sleeping=service.startDeck(deck.id,'reading');
   assert.equal(sleeping.item,null);
   assert.equal(sleeping.nextDueAt,release);

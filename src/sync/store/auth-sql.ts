@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 export function createNonceInserter(noncesPath: string, toleranceMs: number) {
   let database: DatabaseSync | undefined,
     nextCleanup = 0;
-  return (nonce: string, sentAt: number, now: number): boolean => {
+  const insert = (nonce: string, sentAt: number, now: number): boolean => {
     if (!database) {
       database = new DatabaseSync(noncesPath);
       database.exec(`CREATE TABLE IF NOT EXISTS sync_request_nonce(nonce TEXT PRIMARY KEY,expires_at INTEGER NOT NULL);
@@ -20,4 +20,11 @@ export function createNonceInserter(noncesPath: string, toleranceMs: number) {
       .run(nonce, sentAt + toleranceMs);
     return inserted.changes > 0;
   };
+  return Object.assign(insert, {
+    close: () => {
+      database?.close();
+      database = undefined;
+      nextCleanup = 0;
+    },
+  });
 }

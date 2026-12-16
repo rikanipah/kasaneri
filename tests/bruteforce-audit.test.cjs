@@ -10,6 +10,7 @@ const {
   Repository,
   StudyService,
   CardCatalog,
+  CardDependencies,
   CardRelations,
   applySyncOps,
   collectSyncIds,
@@ -229,50 +230,48 @@ test('BF-3: review queue creation-date gather/sort orders (lowest, highest, adde
   });
 });
 
-test('BF-4: buryRelatedCards preserves due_at, sets buried_until, and survives cleanupExpiredBuriedTags', async () => {
+test('BF-4: buryRelatedCards keeps original due_at, sets buried_until, survives same-day cleanup and undo/rollover keep due', async () => {
   await withTempDirAsync('bury-related', async root => {
     const repo = new Repository(join(root, 'library'), join(root, 'trash'));
     try {
       let now = Date.UTC(2026, 11, 6, 12, 0, 0);
       const study = await StudyService.create(repo, () => now);
+      const config = study.config();
       await study.saveConfig({
-        settings: { ...study.config().settings, buryNew: true, buryReview: true, buryLearning: true },
-        shortcuts: study.config().shortcuts,
+        settings: { ...config.settings, buryNew: true, buryReview: true, buryLearning: true, enableShortTerm: false, prerequisiteReviewDays: 1, loadBalance: false, reviewFuzz: false },
+        shortcuts: config.shortcuts,
       });
       const folderId = repo.ensureDefaultFolder();
       const parent = repo.create({ parentId: folderId, kind: 'cloze', title: 'Parent', content: 'QP', answer: 'AP' }).node;
       const child = repo.create({ parentId: folderId, kind: 'cloze', title: 'Child', content: 'QC', answer: 'AC' }).node;
-      const relations = new CardRelations(repo);
-      relations.addMemoryChild(parent.id, child.id);
-      for (const id of [parent.id, child.id]) {
-        study.register(id);
-        study.setEnabled(id, true);
-      }
+      new CardDependencies(repo).setOverride(parent.id, child.id, 'require');
+      for (const id of [parent.id, child.id]) { study.register(id); study.setEnabled(id, true); }
       const originalParentDue = Number(repo.query('SELECT due_at FROM review_cards WHERE node_id=?').get(parent.id).due_at);
-
-      // Focus child in review session and grade it Good -> should bury related parent!
       study.start(null, 'cards');
       const focused = study.focus(child.id, 'cards');
-      study.grade({ sessionId: focused.sessionId, token: focused.item.token, revision: focused.item.revision, rating: 3 });
-
+      study.grade({ sessionId: focused.sessionId, token: focused.item.token, revision: focused.item.revision, rating: 4 });
       const parentRow = repo.query('SELECT due_at, buried_until FROM review_cards WHERE node_id=?').get(parent.id);
       assert.ok(Number(parentRow.buried_until) > now, 'buryRelatedCards must set buried_until > now');
-      assert.ok(Number(parentRow.due_at) > now, 'buryRelatedCards sets due_at to next study day');
-
-      // Trigger counts() (which calls cleanupBuriedTags) on the same study day: parent must STILL be buried!
+      assert.equal(Number(parentRow.due_at), originalParentDue, 'buryRelatedCards must keep original due_at');
       study.invalidate();
       study.counts();
-      const hasBuriedTag = repo.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(parent.id);
-      assert.ok(hasBuriedTag, 'buried tag must survive cleanupExpiredBuriedTags while buried_until > now');
-
-      // Undo restores parent's original due_at AND removes buried_until + buried tag
+      assert.ok(repo.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(parent.id), 'buried tag must survive same-day cleanup');
       study.undo();
-      const restoredParent = repo.query('SELECT due_at, buried_until FROM review_cards WHERE node_id=?').get(parent.id);
-      assert.equal(Number(restoredParent.due_at), originalParentDue, 'undo must restore parent original due_at');
-      assert.equal(Number(restoredParent.buried_until), 0, 'undo must reset parent buried_until to 0');
+      const restored = repo.query('SELECT due_at, buried_until FROM review_cards WHERE node_id=?').get(parent.id);
+      assert.equal(Number(restored.due_at), originalParentDue, 'undo must keep original due_at');
+      assert.equal(Number(restored.buried_until), 0, 'undo must reset buried_until to 0');
       assert.equal(repo.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(parent.id), undefined);
-
-      // Also test catalog buried status for a reading (topic) card
+      const again = study.snapshot();
+      study.grade({ sessionId: again.sessionId, token: again.item.token, revision: again.item.revision, rating: 4 });
+      assert.ok(repo.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(parent.id), 'grading again re-buries parent');
+      const boundary = new Date(now); boundary.setHours(4, 0, 0, 0); if (boundary.getTime() <= now) boundary.setDate(boundary.getDate() + 1);
+      now = boundary.getTime() + 1000;
+      study.invalidate();
+      study.counts();
+      const rolled = repo.query('SELECT due_at, buried_until FROM review_cards WHERE node_id=?').get(parent.id);
+      assert.equal(Number(rolled.buried_until), 0);
+      assert.equal(Number(rolled.due_at), originalParentDue, 'rollover cleanup must keep original due_at');
+      assert.equal(repo.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(parent.id), undefined);
       const topic = repo.create({ parentId: folderId, kind: 'topic', title: 'Topic bury', content: 'body' }).node;
       study.register(topic.id);
       study.bury(topic.id);

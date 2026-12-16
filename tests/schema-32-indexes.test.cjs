@@ -18,7 +18,7 @@ test('旧库从 schema 31 迁移：补两条索引，cardInfo 与内容拓扑都
 
   const db = new Repository(dir);
   try {
-    assert.equal(Number(db.query('PRAGMA user_version').get().user_version), 46, '升级后应是 schema 46');
+    assert.equal(Number(db.query('PRAGMA user_version').get().user_version), 47, '升级后应是 schema 46');
     const indexes = db
       .query("SELECT name FROM main.sqlite_schema WHERE type='index' UNION ALL SELECT name FROM hist.sqlite_schema WHERE type='index'")
       .all()
@@ -41,7 +41,7 @@ test('旧库从 schema 31 迁移：补两条索引，cardInfo 与内容拓扑都
 test('新库含两条 schema 32 索引', () => {
   const db = new Repository(join(mkdtempSync(join(os.tmpdir(), 'schema32-new-')), 'library'));
   try {
-    assert.equal(Number(db.query('PRAGMA user_version').get().user_version), 46);
+    assert.equal(Number(db.query('PRAGMA user_version').get().user_version), 47);
     const indexes = db
       .query("SELECT name FROM main.sqlite_schema WHERE type='index' UNION ALL SELECT name FROM hist.sqlite_schema WHERE type='index'")
       .all()

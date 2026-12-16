@@ -7,6 +7,7 @@ export type ShortcutState = {
   editing: boolean;
   answerShown: boolean;
   currentCardId: string | null;
+  treeReading?: 'cloze' | 'topic' | 'material';
   hasTaggableCard: boolean;
   mode: 'main' | 'review' | 'system' | 'card' | 'browser' | 'add' | 'stats' | 'graph';
   soloWindow: boolean;
@@ -15,6 +16,7 @@ export type ShortcutState = {
 
 export type ShortcutActions = {
   undoLatest(): void;
+  redoLatest(): void;
 
   editorCanUndo?: () => boolean;
   undoShortcut(): string;
@@ -51,6 +53,8 @@ export type ShortcutActions = {
   collapseAll(): void;
   deleteCurrentCard(): void;
   toggleHighlightAll(): void;
+  addReadingPoint(): void;
+  toggleHighlightReadingPoint(): void;
   preferences(tab: 'settings' | 'shortcuts'): void;
 };
 
@@ -84,10 +88,16 @@ export function installShortcuts(deps: ShortcutDeps): void {
 
       if ((event.target as Element)?.closest('.cm-editor') && actions.editorCanUndo?.()) return;
       const shortcut = actions.undoShortcut();
-      if (!shortcut || shortcutFromEvent(event) !== shortcut) return;
+      const key = shortcutFromEvent(event);
+      const redo =
+        (key === 'Ctrl+Y' || key === 'Ctrl+Shift+Z') &&
+        !!(event.target as Element)?.closest('#workspace') &&
+        !COMMANDS.some(command => actions.shortcutOf(command.id) === key);
+      if (!redo && (!shortcut || key !== shortcut)) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      actions.undoLatest();
+      if (redo) actions.redoLatest();
+      else actions.undoLatest();
     },
     true,
   );
@@ -121,11 +131,26 @@ export function installShortcuts(deps: ShortcutDeps): void {
           if (candidate.id === 'buryCard' && (editable || event.repeat)) return false;
           return !!state.study && isActual && state.study.item?.kind === 'fsrs' && !state.editing;
         }
+        if (candidate.scope === 'reading' && !isActual)
+          return (
+            !!state.treeReading &&
+            !!state.currentCardId &&
+            state.mode === 'main' &&
+            !state.soloWindow &&
+            !state.browserVisible &&
+            !state.editing &&
+            !event.repeat &&
+            (candidate.id === 'readDone' ||
+              candidate.id === 'readLater' ||
+              (candidate.id === 'readDismiss' && state.treeReading !== 'cloze')) &&
+            (key.includes('+') || (!editable && !/^\d$/.test(key)) || /^F\d+$/.test(key))
+          );
         if (candidate.scope === 'reading')
           return (
             !!state.study &&
             isActual &&
             state.study.item?.kind === 'reading' &&
+            (candidate.id !== 'enrollCard' || (state.study.item.isTest && !state.study.item.dismissed)) &&
             (key.includes('+') || (!editable && !/^\d$/.test(key)) || /^F\d+$/.test(key))
           );
         if (candidate.id === 'deleteCurrentCard') {
@@ -138,7 +163,8 @@ export function installShortcuts(deps: ShortcutDeps): void {
           );
         }
         if (candidate.id === 'cardTags') return state.hasTaggableCard && !state.browserVisible;
-        if (candidate.id === 'toggleHighlightAll') return !!state.currentCardId && !state.browserVisible;
+        if (candidate.id === 'toggleHighlightAll' || candidate.id === 'toggleHighlightReadingPoint')
+          return !!state.currentCardId && !state.browserVisible;
         if (candidate.id === 'undoReview') return false;
         return true;
       });
@@ -258,6 +284,12 @@ export function installShortcuts(deps: ShortcutDeps): void {
           return;
         case 'toggleHighlightAll':
           if (!event.repeat) actions.toggleHighlightAll();
+          return;
+        case 'addReadingPoint':
+          if (!event.repeat) actions.addReadingPoint();
+          return;
+        case 'toggleHighlightReadingPoint':
+          if (!event.repeat) actions.toggleHighlightReadingPoint();
           return;
         case 'settings':
           actions.preferences('settings');

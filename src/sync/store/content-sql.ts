@@ -1,5 +1,5 @@
 /** 内容同步存储：版本表、接收进度、对端水位与孤儿回收 SQL。 */
-import type { Repository } from '../../data/database';
+import type { Repository } from '../../core/model';
 
 type StoredVersion = { version_id: string; node_id: string; parents: string; value: string; created_at: number };
 

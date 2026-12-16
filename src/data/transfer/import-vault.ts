@@ -124,7 +124,33 @@ export function importVault(repository: Repository, vaultPath: string): { count:
     .map(name => join(root, '.obsidian', 'plugins', name, 'data.json'))
     .find(existsSync);
   const legacy = index ? JSON.parse(readFileSync(index, 'utf8').replace(/^\uFEFF/, '')) : {};
-  const oldNodes: Array<any> = Array.isArray(legacy.nodes) ? legacy.nodes : [];
+  type LegacyVaultNode = {
+    id?: unknown;
+    path?: unknown;
+    kind?: unknown;
+    type?: unknown;
+    parentId?: unknown;
+    parent?: unknown;
+    folderId?: unknown;
+    title?: unknown;
+    sourceId?: unknown;
+    source?: unknown;
+    position?: unknown;
+    content?: unknown;
+    answer?: unknown;
+    anchor?: unknown;
+    priority?: unknown;
+    enabled?: unknown;
+    reviewEnabled?: unknown;
+    pushEnabled?: unknown;
+    dueAt?: unknown;
+    interval?: unknown;
+    reps?: unknown;
+    lastReadAt?: unknown;
+    state?: unknown;
+    tags?: unknown;
+  };
+  const oldNodes: LegacyVaultNode[] = Array.isArray(legacy.nodes) ? legacy.nodes : [];
   const oldByPath = new Map(oldNodes.map(node => [node.path, node]));
   const oldOrder = new Map(oldNodes.map((node, index) => [node.id, index]));
   const byPath = new Map<string, NodeInput>();
@@ -153,7 +179,24 @@ export function importVault(repository: Repository, vaultPath: string): { count:
     const old = oldByPath.get(relativePath);
     const text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
     const match = text.match(/^---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m);
-    let props: Record<string, unknown> = {};
+    let props: {
+      [K in
+        | '渐进阅读编号'
+        | '渐进阅读父级编号'
+        | '渐进阅读类型'
+        | '渐进阅读目录'
+        | '渐进阅读标题'
+        | '渐进阅读来源'
+        | 'id'
+        | 'type'
+        | 'title'
+        | 'tags'
+        | 'parent'
+        | 'priority'
+        | 'source'
+        | 'position'
+        | 'folder']?: unknown;
+    } = {};
     if (match?.index === 0) {
       try {
         props = parse(match[1]) || {};
@@ -301,7 +344,8 @@ export function importVault(repository: Repository, vaultPath: string): { count:
   if (existsSync(workspaceFile)) {
     try {
       const workspace = JSON.parse(readFileSync(workspaceFile, 'utf8'));
-      const leaves: any[] = [workspace.main];
+      type WorkspaceLeaf = { id?: unknown; state?: { state?: { file?: string } }; children?: WorkspaceLeaf[] };
+      const leaves: WorkspaceLeaf[] = [workspace.main];
       let active: string | undefined;
       while (leaves.length) {
         const leaf = leaves.pop();

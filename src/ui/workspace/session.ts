@@ -1,4 +1,3 @@
-import type { StudyRequest } from '../../study/contracts';
 /** 呈现复习和待办会话，提交评分并管理编辑和撤销。 */
 import { t } from '../../core/i18n';
 import { hasImageMask } from '../../core/image-occlusion';
@@ -7,8 +6,16 @@ import { type Draft } from '../primitives';
 import { renderStudyBar, type StudyAnswer } from '../primitives';
 import { renderStudyToggles } from '../primitives';
 import type { CommandId } from '../../core/settings';
-import type { AgainChildCandidate, AgainChildSelection, StudySnapshot, TreeNode } from '../../core/model';
+import type { AgainChildCandidate, AgainChildSelection, StudyRequest, StudySnapshot, TreeNode } from '../../core/model';
 
+import {
+  burySessionCard,
+  enrollSessionCard,
+  gradeTreeCard,
+  pauseSessionReview,
+  toggleSessionCardHold,
+  type SessionActionHost,
+} from './session-actions';
 import { type CardFlags, type SessionDeps } from './session-deps';
 
 export type { CardFlags, SessionDeps };
@@ -73,7 +80,7 @@ export class StudySession {
     hint('open-settings', t('设置'), 'settings');
     hint('toggle-directory', t('待办树'), 'toggleDirectory');
     hint('study-undo', t('撤销上次'), 'undoReview');
-    hint('study-pause', t('留存判定'), 'stopCard');
+    hint('study-pause', t('留存判断'), 'stopCard');
     hint('study-pause-review', t('待办暂停'), 'pauseReview');
 
     for (const id of ['study-pause-review']) {
@@ -139,56 +146,36 @@ export class StudySession {
     );
   }
 
+  private actionHost(): SessionActionHost {
+    const owner = this;
+    return {
+      get study() {
+        return owner.study;
+      },
+      set study(v) {
+        owner.study = v;
+      },
+      get busy() {
+        return owner.busy;
+      },
+      set busy(v) {
+        owner.busy = v;
+      },
+      editing: this.editing,
+      deps: this.deps,
+      studyRequest: this.studyRequest,
+      renderControls: () => this.renderControls(),
+      present: () => this.present(),
+      applyPresentation: () => this.applyPresentation(),
+    };
+  }
+
   enroll(id: string): void {
-    const snapshot = this.study,
-      item = snapshot?.item;
-    if (
-      this.busy ||
-      !snapshot ||
-      item?.kind !== 'reading' ||
-      !item.isTest ||
-      item.id !== id ||
-      this.deps.views.current()?.note.id !== id
-    )
-      return;
-    const input = {
-      id,
-      sessionId: snapshot.sessionId,
-      token: item.token,
-      revision: item.revision,
-      memoryMode: 'preserve',
-      useDefaultDeck: true,
-    } as const;
-    this.busy = true;
-    this.renderControls();
-    void this.deps.services.enqueue(async () => {
-      try {
-        await this.deps.services.save();
-        const { change, study, previousDeckId } = await this.studyRequest('enrollReadingCard', input);
-        this.study = study;
-        if (change)
-          this.deps.services.recordUndo({
-            run: async applied => {
-              await this.deps.services.save();
-              this.study = await this.studyRequest('undoReadingEnrollment', {
-                change,
-                previousDeckId,
-                sessionId: this.study?.sessionId,
-              });
-              applied();
-              if (this.study) await this.present();
-              else {
-                this.applyPresentation();
-                await this.deps.services.refreshCounts();
-              }
-            },
-          });
-        await this.present();
-      } finally {
-        this.busy = false;
-        this.renderControls();
-      }
-    });
+    enrollSessionCard(this.actionHost(), id);
+  }
+
+  gradeTree(id: string, action: 'read' | 'later' | 'dismiss'): void {
+    gradeTreeCard(this.actionHost(), id, action);
   }
 
   revealAnswer(): void {
@@ -217,8 +204,6 @@ export class StudySession {
       if (position) this.deps.ui.scrollEditorTo(position);
     }
 
-    if (this.study.postponed)
-      this.deps.services.message(t('待办积压超出上限，已自动延后 {0} 项低优先级材料。', this.study.postponed));
     this.applyPresentation();
     await this.deps.services.refreshCounts();
   }
@@ -366,6 +351,7 @@ export class StudySession {
           againChildren,
           ...(position === undefined ? {} : { position }),
         });
+        if (input.action === 'soon' && this.study?.item?.token === item.token) return;
         if (input.action !== 'soon') {
           this.deps.services.recordUndo({
             run: async applied => {
@@ -380,7 +366,7 @@ export class StudySession {
           this.deps.services.recordUndo({
             run: async applied => {
               await this.deps.services.save();
-              this.study = await this.studyRequest('readingUnqueue', { id: item.id });
+              this.study = await this.studyRequest('readingUnqueue', { id: item.id, sessionId: snapshot.sessionId });
               applied();
               if (this.study) await this.present();
               else await this.deps.services.refreshCounts();
@@ -402,114 +388,15 @@ export class StudySession {
   }
 
   bury(): void {
-    const draft = this.deps.views.current();
-    if (this.busy || this.editing || !this.study?.item || this.study.item.id !== draft?.note.id) return;
-    const { sessionId, item } = this.study;
-    this.busy = true;
-    this.renderControls();
-    void this.deps.services.enqueue(async () => {
-      try {
-        await this.deps.services.save();
-        const { change, study: next } = await this.studyRequest('buryCard', {
-          sessionId,
-          token: item.token,
-          revision: item.revision,
-        });
-        this.study = next;
-        this.deps.services.recordUndo({
-          run: async applied => {
-            await this.deps.services.save();
-            this.study = await this.studyRequest('undoBuryCard', { change, sessionId });
-            applied();
-            this.deps.state.clearCardFlags(item.id);
-            if (this.study) await this.present();
-            else {
-              await this.deps.services.open(item.id, undefined, true);
-              await this.deps.services.refreshCounts();
-            }
-          },
-        });
-        this.deps.state.patchCardFlags(item.id, { buried: true });
-        await this.present();
-        this.deps.ui.flashCardNotice(t('已搁置到下一个日切点'));
-      } finally {
-        this.busy = false;
-        this.renderControls();
-      }
-    });
+    burySessionCard(this.actionHost());
   }
 
   pauseCard(): void {
-    void this.deps.services.enqueue(async () => {
-      this.deps.ui.hideStudyMenu();
-      const id = this.study?.item?.id || this.deps.views.current()?.note.id;
-      if (!id) return;
-      await this.deps.services.save();
-      const state = await this.studyRequest('nodeStudy', { id });
-      const hold = !state?.hold;
-      await this.studyRequest('setCardHold', { id, hold });
-      this.deps.state.patchCardFlags(id, { hold, reviewEnabled: false, enabled: false });
-      this.deps.ui.applyCardBadge();
-      this.deps.services.message(
-        hold
-          ? t('已加入留存判定：先放进暂存点，之后可在浏览卡片里取消或删除。')
-          : t('已取消留存判定：卡片回到待办/复习流程。'),
-      );
-      this.deps.services.recordUndo({
-        run: async applied => {
-          await this.studyRequest('setCardHold', { id, hold: !hold });
-          applied();
-          const flags = await this.studyRequest('nodeStudy', { id });
-          if (flags) this.deps.state.patchCardFlags(id, flags);
-          this.deps.ui.applyCardBadge();
-          await this.deps.services.refreshCounts();
-          this.deps.services.message(
-            !hold ? t('已撤销：卡片回到留存判定。') : t('已取消留存判定：卡片回到待办/复习流程。'),
-          );
-        },
-      });
-    });
+    toggleSessionCardHold(this.actionHost());
   }
 
   pauseReview(): void {
-    void this.deps.services.enqueue(async () => {
-      this.deps.ui.hideStudyMenu();
-      if (!this.study?.item || this.study.item.kind !== 'fsrs') return;
-      await this.deps.services.save();
-      const { sessionId, item } = this.study;
-
-      const { change, study: next } = await this.studyRequest('pauseCard', {
-        sessionId,
-        token: item.token,
-        revision: item.revision,
-      });
-      this.study = next;
-      this.deps.services.recordUndo({
-        run: async applied => {
-          const restored = await this.studyRequest('undoPauseCard', { change, sessionId });
-          applied();
-          this.study = restored;
-          this.deps.state.patchCardFlags(item.id, { reviewEnabled: true, pushEnabled: true });
-          if (this.study) {
-            await this.present();
-            this.deps.views.tree().reveal(item.id);
-          } else {
-            await this.deps.services.open(item.id, undefined, true);
-          }
-          this.deps.ui.applyCardBadge();
-          this.deps.services.message(
-            this.study?.pauseUndoStale
-              ? t('卡片期间已有新的排程变化，未覆盖新状态；已按当前状态保持待办暂停。')
-              : t('已撤销：卡片恢复暂停前的排程。'),
-          );
-        },
-      });
-      this.deps.state.patchCardFlags(item.id, { reviewEnabled: false, pushEnabled: true });
-
-      await this.present();
-      this.deps.ui.applyCardBadge();
-      this.deps.ui.flashCardNotice(t('上张卡片已进入待办暂停'));
-    });
+    pauseSessionReview(this.actionHost());
   }
 
   async toggleEditing(): Promise<void> {
@@ -545,13 +432,23 @@ export class StudySession {
           }
         : undefined;
     if (reading) await this.deps.services.save();
-    const reordered = await this.studyRequest('setPriority', { id: node.id, priority, reading });
+    const eventId = crypto.randomUUID();
+    const reordered = await this.studyRequest('setPriority', {
+      id: node.id,
+      priority,
+      reading,
+      priorityEvent: { eventId, expected: previousPriority },
+    });
     node.priority = priority;
     this.deps.views.tree().update(node);
     if (draft?.note.id === node.id) draft.note.priority = priority;
     this.deps.services.recordUndo({
       run: async applied => {
-        await this.studyRequest('setPriority', { id: node.id, priority: previousPriority });
+        await this.studyRequest('setPriority', {
+          id: node.id,
+          priority: previousPriority,
+          priorityEvent: { eventId, expected: priority, undo: true },
+        });
         node.priority = previousPriority;
         this.deps.views.tree().update(node);
         const cur = this.deps.views.current();
@@ -564,8 +461,18 @@ export class StudySession {
       },
     });
     if (!reordered) return false;
+    const keptCurrent =
+      reading &&
+      reordered.sessionId === reading.sessionId &&
+      reordered.item?.kind === 'reading' &&
+      reordered.item.id === node.id &&
+      reordered.item.token === reading.token &&
+      this.deps.views.current()?.note.id === node.id;
     this.study = reordered;
-    await this.present();
+    if (keptCurrent) {
+      this.applyPresentation();
+      await this.deps.services.refreshCounts();
+    } else await this.present();
     return true;
   }
 

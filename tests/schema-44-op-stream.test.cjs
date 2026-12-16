@@ -35,7 +35,7 @@ test('schema 44 建立事件流并回填存量事件，索引标识稳定',async
 
  const reopened=new Repository(dir);
  try{
-  assert.equal(reopened.info().schemaVersion,46);
+  assert.equal(reopened.info().schemaVersion,47);
   assert.equal(syncOpIndexId(reopened),indexId,'索引标识跨重开保持不变');
   const streamed=reopened.query('SELECT kind,event_id FROM sync_op_stream ORDER BY seq').all();
   const kinds=new Set(streamed.map(row=>String(row.kind)));

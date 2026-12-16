@@ -1,6 +1,8 @@
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { t } from '../core/i18n';
+import { LIBRARY_SCHEMA_VERSION } from '../core/library-schema';
 
 /**
  * 预编译语句缓存的容量上限。
@@ -33,14 +35,28 @@ export class SqlCore {
 
   constructor(readonly dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
-    this.db = new DatabaseSync(join(dataDir, 'library.sqlite'), { timeout: 10000 });
-    this.db.exec(
-      'PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-131072; PRAGMA mmap_size=1073741824; PRAGMA temp_store=MEMORY;',
-    );
-    this.db.exec(`ATTACH DATABASE '${join(dataDir, 'history.sqlite').replaceAll("'", "''")}' AS hist`);
-    this.db.exec('PRAGMA hist.journal_mode=WAL; PRAGMA hist.synchronous=NORMAL; PRAGMA hist.cache_size=-32768;');
-    this.db.exec(`ATTACH DATABASE '${join(dataDir, 'fts.sqlite').replaceAll("'", "''")}' AS fts`);
-    this.db.exec('PRAGMA fts.journal_mode=WAL; PRAGMA fts.synchronous=NORMAL; PRAGMA fts.cache_size=-32768;');
+    const library = join(dataDir, 'library.sqlite'),
+      history = join(dataDir, 'history.sqlite');
+    if (!statSync(library, { throwIfNoEntry: false })?.size && statSync(history, { throwIfNoEntry: false })?.size)
+      throw Error(t('资料库完整性校验失败。'));
+    this.db = new DatabaseSync(library, { timeout: 10000 });
+    try {
+      if (!existsSync(history)) {
+        const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
+        if (version > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
+        if (version >= 45) throw Error(t('快照缺少历史日志库文件。'));
+      }
+      this.db.exec(
+        'PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-131072; PRAGMA mmap_size=1073741824; PRAGMA temp_store=MEMORY;',
+      );
+      this.db.prepare('ATTACH DATABASE ? AS hist').run(history);
+      this.db.exec('PRAGMA hist.journal_mode=WAL; PRAGMA hist.synchronous=NORMAL; PRAGMA hist.cache_size=-32768;');
+      this.db.exec(`ATTACH DATABASE '${join(dataDir, 'fts.sqlite').replaceAll("'", "''")}' AS fts`);
+      this.db.exec('PRAGMA fts.journal_mode=WAL; PRAGMA fts.synchronous=NORMAL; PRAGMA fts.cache_size=-32768;');
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   query(sql: string): StatementSync {

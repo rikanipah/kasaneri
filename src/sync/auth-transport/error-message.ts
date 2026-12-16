@@ -1,5 +1,3 @@
-import { t } from '../../core/i18n';
-
 /**
  * 同步错误的人话解释。
  *
@@ -7,6 +5,10 @@ import { t } from '../../core/i18n';
  * `error.cause` 里（undici 的 `UND_ERR_*` 或系统的 `ECONNRESET` / `EHOSTUNREACH` 等）。
  * 不把 cause 带出来，日志里永远只有一句「fetch failed」，看不出卡在哪一步。
  */
+
+import { t } from '../../core/i18n';
+
+export const SYNC_PRIORITY_BLOCKED = 412;
 
 type FetchCause = {
   code?: string;
@@ -41,6 +43,7 @@ export function syncErrorMessage(reason: unknown): string {
   if (error.status === 401) return t('口令不一致（401），请核对两台设备的同步口令。');
   if (error.status === 408) return t('同步请求时间超出容差，请校准两端系统时间。');
   if (error.status === 409) return t('对端拒绝了重复的同步请求。');
+  if (error.status === SYNC_PRIORITY_BLOCKED) return t('对端版本不一致') + ' · ' + t('已暂停');
   if (code === 'ECONNREFUSED') return t('连接被拒绝，请检查对端程序和端口。') + where + detail;
   if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH')
     return t('对端地址不可达，可能是网络或防火墙拦住了。') + where + detail;

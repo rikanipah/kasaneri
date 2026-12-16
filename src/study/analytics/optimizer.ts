@@ -1,64 +1,110 @@
 /** FSRS 一键参数优化与留存度测算（延迟加载原生 binding）。 */
+import { createHash } from 'node:crypto';
+import { studyHistoryCutoff } from '../../core/study-day';
 import { t } from '../../core/i18n';
-import type { Repository } from '../../data/database';
-import { inReviewDeck } from '../store';
-import { queryOptimizationDecks, queryOptimizationRows, queryRetentionReportRows } from '../store';
+import {
+  FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD,
+  type OptimizeAssessment,
+  type OptimizeResult,
+  type OptimizationHealthStatus,
+  type Repository,
+} from '../../core/model';
+import { buildOptimizeAssessment, FSRS6_DEFAULT_BASELINE_WEIGHTS } from './optimizer-health';
+import type { ReviewSettings } from '../../core/settings';
+import { inReviewDeck, validRecall, reviewHistoryFrom, activeReviewHistory, trainingHistory } from '../store';
+import { queryOptimizationDecks, queryOptimizationGlobalCount, queryOptimizationRows, queryRetentionReportRows } from '../store';
+import { compareTrainingSamples } from './optimizer-comparison';
 
 export const MIN_OPTIMIZATION_REVIEWS = 50;
 
-export interface OptimizeResult {
-  weights: number[];
-  reviewCount: number;
-  trainingItemCount: number;
-  cardCount: number;
-  durationMs: number;
-  evaluation: { logLoss: number; rmseBins: number } | null;
-  currentEvaluation: { logLoss: number; rmseBins: number } | null;
-}
+export type { OptimizeResult } from '../../core/model';
 
-export const validRecall = `l.rating IN (1,2,3,4) AND
-  COALESCE(json_extract(l.details,'$.anki.type'),-1) NOT IN (4,5) AND NOT (
-    COALESCE(json_extract(l.details,'$.anki.type'),-1)=3 AND
-    COALESCE(json_extract(l.details,'$.anki.factor'),-1)=0
-  )`;
-
-const reviewHistoryFrom = `FROM review_log l JOIN nodes n ON n.id=l.node_id
-  JOIN review_cards r ON r.node_id=n.id JOIN review_decks d ON d.id=r.review_deck_id`;
-const activeReviewHistory = "n.kind='cloze' AND n.deleted_at IS NULL AND d.deleted_at IS NULL";
-
-const trainingHistory = `l.undone_at IS NULL AND ${activeReviewHistory} AND ${validRecall}
-  AND n.id<>'' AND n.id NOT GLOB '*[^0-9]*' AND l.reviewed_at>0 AND l.reviewed_at<1e999`;
+export { validRecall };
 
 export function listOptimizationDecks(
   repository: Repository,
+  cutoffFor?: (id: string) => number,
 ): Array<{ folderId: string; title: string; count: number }> {
-  return queryOptimizationDecks(repository, reviewHistoryFrom, trainingHistory, MIN_OPTIMIZATION_REVIEWS);
+  const cutoffs = cutoffFor
+    ? repository.reviewDecks().map(({ id }) => [id, cutoffFor(id)] as const).filter(([, ms]) => ms > 0)
+    : [];
+  return queryOptimizationDecks(repository, reviewHistoryFrom, trainingHistory, MIN_OPTIMIZATION_REVIEWS, cutoffs);
 }
 
-export async function optimizeParameters(
+export function optimizationGlobalSummary(
   repository: Repository,
-  input: {
-    folderId: string | null;
-    includeDescendants?: boolean;
-    modelVersion: 'FSRS-6' | 'FSRS-7';
-    enableShortTerm: boolean;
-    currentWeights: number[] | null;
-    evaluate?: boolean;
-    timezone?: string | number;
-    nextDayStartsAt?: number;
-    maxRows?: number;
-    ignoreRevlogsBefore?: string | number | null;
-  },
-): Promise<OptimizeResult> {
-  const begin = Date.now();
-  if (!['FSRS-6', 'FSRS-7'].includes(input.modelVersion)) throw Error(t('FSRS 模型无效。'));
+  cutoff = 0,
+): { folderId: null; title: string; count: number } {
+  return {
+    folderId: null,
+    title: t('全局默认'),
+    count: queryOptimizationGlobalCount(repository, reviewHistoryFrom, trainingHistory, cutoff),
+  };
+}
 
-  let binding: any;
-  try {
-    binding = require('node:module').createRequire(__filename)('@open-spaced-repetition/binding');
-  } catch {
-    throw Error(t('未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。'));
+type NativeBinding = typeof import('@open-spaced-repetition/binding', { with: { 'resolution-mode': 'import' } });
+
+async function assessOptimization(
+  binding: NativeBinding,
+  converted: Awaited<ReturnType<NativeBinding['convertCsvToFsrsItemsWithCardIds']>>,
+  options: NonNullable<Parameters<NativeBinding['computeParameters']>[1]>,
+  input: { modelVersion: 'FSRS-6' | 'FSRS-7'; currentWeights: number[] | null },
+  comparison: OptimizeResult['comparison'],
+): Promise<OptimizeAssessment> {
+  const trainingItemCount = converted.items.length;
+  let healthStatus: OptimizationHealthStatus =
+    input.modelVersion !== 'FSRS-6' ? 'unsupported-model' : 'skipped-low-samples';
+  let healthChecked = false;
+  let candidateLogLoss: number | null = null;
+  let baselineLogLoss: number | null = null;
+  // FSRS-6 只在有效训练样本超过 300 时做时间切分检查；其余模型不套用该阈值。
+  if (input.modelVersion === 'FSRS-6' && trainingItemCount > FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD) {
+    healthChecked = true;
+    try {
+      const candidate = await binding.evaluateWithTimeSeriesSplits(converted.items, options);
+      const current = input.currentWeights;
+      const useCurrent =
+        Array.isArray(current) && current.length > 0 && current.every(value => Number.isFinite(value));
+      let baseline: { logLoss: number; rmseBins: number };
+      try {
+        baseline = new binding.FSRSBinding(useCurrent ? current : FSRS6_DEFAULT_BASELINE_WEIGHTS).evaluate(
+          converted.items,
+          converted.cardIds,
+        );
+      } catch (error) {
+        if (!useCurrent) throw error;
+        baseline = new binding.FSRSBinding(FSRS6_DEFAULT_BASELINE_WEIGHTS).evaluate(
+          converted.items,
+          converted.cardIds,
+        );
+      }
+      const finite = [candidate.logLoss, candidate.rmseBins, baseline.logLoss, baseline.rmseBins].every(
+        Number.isFinite,
+      );
+      if (finite) {
+        candidateLogLoss = candidate.logLoss;
+        baselineLogLoss = baseline.logLoss;
+        healthStatus = candidate.logLoss <= baseline.logLoss ? 'passed' : 'failed';
+      } else {
+        healthStatus = 'error';
+      }
+    } catch {
+      healthStatus = 'error';
+    }
   }
+  return buildOptimizeAssessment({
+    modelVersion: input.modelVersion,
+    trainingItemCount,
+    healthStatus,
+    healthChecked,
+    candidateLogLoss,
+    baselineLogLoss,
+    comparison,
+  });
+}
+
+/** 训练与断点复核共享筛选、排序、临时编号和输入值归一化，复核无需加载训练组件。 */
+function trainingInput(repository: Repository, input: Parameters<typeof optimizeParameters>[1]) {
   const tz = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     startAt = input.nextDayStartsAt ?? 4;
 
@@ -70,21 +116,14 @@ export async function optimizeParameters(
     conditions.push(input.includeDescendants === false ? 'r.review_deck_id=?' : inReviewDeck);
     args.push(String(input.folderId));
   }
-  if (input.ignoreRevlogsBefore) {
-    const cutoffMs =
-      typeof input.ignoreRevlogsBefore === 'number'
-        ? input.ignoreRevlogsBefore
-        : /^\d{4}-\d{2}-\d{2}$/.test(String(input.ignoreRevlogsBefore).trim())
-          ? Date.parse(String(input.ignoreRevlogsBefore).trim() + 'T00:00:00Z')
-          : 0;
-    if (Number.isFinite(cutoffMs) && cutoffMs > 0) {
-      conditions.push('l.reviewed_at>=?');
-      args.push(cutoffMs);
-    }
+  const cutoffMs = studyHistoryCutoff(input.ignoreRevlogsBefore, startAt, input.timezone);
+  if (cutoffMs > 0) {
+    conditions.push('l.reviewed_at>=?');
+    args.push(cutoffMs);
   }
   const rows = queryOptimizationRows(repository, reviewHistoryFrom, conditions, args, limit);
 
-  const stateOf = (row: Record<string, unknown>, type: unknown): number => {
+  const stateOf = (row: { before_state: string }, type: unknown): number => {
     if (type === 0) return 1;
     if (type === 1 || type === 3) return 2;
     if (type === 2) return 3;
@@ -99,21 +138,90 @@ export async function optimizeParameters(
     return 2;
   };
   const lines = ['card_id,review_time,review_rating,review_state,review_duration'];
-  const cards = new Set<string>();
+  // SQL 仍从新到旧取相同一批事件；以各卡最早的有效事件确定临时编号。
+  const cards = new Map<string, { id: number; firstRow: number }>();
   for (const row of rows) {
     const id = String(row.node_id),
       rating = Number(row.rating),
       time = Number(row.reviewed_at);
-    let details: any;
+    let details: { anki?: { type?: unknown; time?: unknown }; durationMs?: unknown } | undefined;
     try {
       details = JSON.parse(String(row.details || '{}'));
     } catch {}
     const ankiTime = details?.anki?.time;
     const duration = typeof ankiTime === 'number' && ankiTime > 0 ? ankiTime : details?.durationMs;
-    const durationMs = typeof duration === 'number' && duration > 0 ? Math.round(duration) : 0;
-    lines.push(`${id},${time},${rating},${stateOf(row, details?.anki?.type)},${durationMs}`);
-    cards.add(id);
+    const durationMs = typeof duration === 'number' && duration > 0 && duration <= 2147483647 ? Math.round(duration) : 0;
+    let card = cards.get(id);
+    if (!card) {
+      card = { id: cards.size + 1, firstRow: lines.length };
+      cards.set(id, card);
+    }
+    card.firstRow = lines.length;
+    lines.push(`${card.id},${time},${rating},${stateOf(row, details?.anki?.type)},${durationMs}`);
   }
+  // 原始 ID 不进 CSV。按事件次序编号，也不会因某张旧卡刚复习过就把所有组改号。
+  const csvId: string[] = [];
+  const firstReviewed = Array.from(cards.values()).sort((a, b) => b.firstRow - a.firstRow);
+  for (const [index, card] of firstReviewed.entries()) csvId[card.id] = String(index + 1).padStart(16, '0');
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i],
+      comma = line.indexOf(',');
+    lines[i] = csvId[Number(line.slice(0, comma))] + line.slice(comma);
+  }
+
+  return { lines, cardCount: cards.size, startAt, tz, cutoffMs };
+}
+
+/** 仅比较训练数据和采用判定依据。少于训练门槛时仍可复核，例如撤销后跌破门槛。 */
+export function optimizationFingerprint(
+  repository: Repository,
+  options: Parameters<typeof optimizeParameters>[1],
+): string {
+  const { lines, startAt, tz, cutoffMs } = trainingInput(repository, options);
+  const profile = options.comparisonProfile;
+  const header = [
+    'fsrs-input-v1',
+    options.folderId,
+    options.folderId === null || options.includeDescendants !== false,
+    options.modelVersion,
+    !!options.enableShortTerm,
+    options.currentWeights ?? [],
+    startAt,
+    tz,
+    cutoffMs,
+    profile === undefined ? 'absent' : profile && [profile.fsrsVersion, profile.fsrsWeights],
+  ];
+  const hash = createHash('sha256').update(JSON.stringify(header));
+  for (const line of lines) hash.update('\n').update(line);
+  return hash.digest('hex');
+}
+
+export async function optimizeParameters(
+  repository: Repository,
+  input: {
+    folderId: string | null;
+    includeDescendants?: boolean;
+    modelVersion: 'FSRS-6' | 'FSRS-7';
+    enableShortTerm: boolean;
+    currentWeights: number[] | null;
+    evaluate?: boolean;
+    comparisonProfile?: ReviewSettings | null;
+    timezone?: string | number;
+    nextDayStartsAt?: number;
+    maxRows?: number;
+    ignoreRevlogsBefore?: string | number | null;
+  },
+): Promise<OptimizeResult> {
+  const begin = Date.now();
+  if (!['FSRS-6', 'FSRS-7'].includes(input.modelVersion)) throw Error(t('FSRS 模型无效。'));
+
+  let binding: NativeBinding;
+  try {
+    binding = require('node:module').createRequire(__filename)('@open-spaced-repetition/binding');
+  } catch {
+    throw Error(t('未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。'));
+  }
+  const { lines, cardCount, startAt, tz } = trainingInput(repository, input);
   if (lines.length - 1 < MIN_OPTIMIZATION_REVIEWS)
     throw Error(t('可用复习记录太少（至少 {0} 条），暂不优化。', MIN_OPTIMIZATION_REVIEWS));
 
@@ -122,7 +230,7 @@ export async function optimizeParameters(
     startAt,
     tz,
     input.modelVersion,
-  ) as { items: any[]; cardIds: number[] };
+  );
   if (!converted.items.length) throw Error(t('没有可用的训练记录。'));
   const options = {
     modelVersion: input.modelVersion,
@@ -144,15 +252,26 @@ export async function optimizeParameters(
       } catch {}
     }
   }
-  return {
+  const result: OptimizeResult = {
     weights,
     evaluation,
     currentEvaluation,
     reviewCount: lines.length - 1,
     trainingItemCount: converted.items.length,
-    cardCount: cards.size,
+    cardCount,
     durationMs: Date.now() - begin,
   };
+  if (input.comparisonProfile !== undefined) {
+    result.comparison = await compareTrainingSamples(
+      binding,
+      converted,
+      input.modelVersion,
+      input.comparisonProfile,
+      weights,
+    );
+    result.assessment = await assessOptimization(binding, converted, options, input, result.comparison);
+  }
+  return result;
 }
 
 export interface RetentionRow {
@@ -178,7 +297,7 @@ export function retentionReport(
     now = Number(input.now) || Date.now(),
     day = 86400000;
   const conditions = ['l.undone_at IS NULL', activeReviewHistory, validRecall],
-    args: any[] = [];
+    args: string[] = [];
   if (input.folderId) {
     conditions.push(inReviewDeck);
     args.push(String(input.folderId));

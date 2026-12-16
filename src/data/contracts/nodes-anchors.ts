@@ -217,7 +217,7 @@ export function readHighlightMoveUndo(input: unknown): HighlightPasteUndo {
     !timingSafeEqual(Buffer.from(proof, 'hex'), signUndo(undo))
   )
     invalid();
-  return undo as unknown as HighlightPasteUndo;
+  return undo as HighlightPasteUndo;
 }
 
 export function highlightMovePublication(
@@ -283,6 +283,12 @@ export function readCreateRequest(input: unknown): CreateInput {
     invalid();
   const wrapId = optText(value.wrapId);
   if (wrapId !== undefined && !wrapId.trim()) invalid();
+  let readingSession: { sessionId: string; token: string } | undefined;
+  if (value.readingSession !== undefined) {
+    const rs = record(value.readingSession);
+    if (!validStudyId(rs.sessionId) || typeof rs.token !== 'string' || !rs.token.trim()) invalid();
+    readingSession = { sessionId: rs.sessionId, token: rs.token };
+  }
   return {
     parentId,
     kind,
@@ -295,6 +301,7 @@ export function readCreateRequest(input: unknown): CreateInput {
     ...(sourceId === undefined ? {} : { sourceId }),
     ...(prerequisite === undefined ? {} : { prerequisite }),
     ...(wrapId === undefined ? {} : { wrapId }),
+    ...(readingSession === undefined ? {} : { readingSession }),
     documents: optCardDocuments(value.documents),
   };
 }

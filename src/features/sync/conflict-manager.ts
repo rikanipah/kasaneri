@@ -1,7 +1,9 @@
 /** 协调同步冲突弹窗、裁决和历史读取。 */
+import { clearRatingPanel } from './clear-ratings';
+import { readingPointIssues } from './point-issues';
 import { getLocale, t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
-import { preferenceHint } from '../../ui/preferences';
+import { preferenceHint } from '../../ui/preference-hint';
 import type { SyncConflictHistory, SyncConflictItem, SyncPendingItem, SyncStructureConflict } from '../../core/model';
 
 export type ConflictManagerDeps = {
@@ -15,6 +17,7 @@ export type ConflictManagerDeps = {
 };
 
 export type ConflictManager = {
+  refreshClearRatings: () => Promise<void>;
   section: HTMLElement;
   refresh: () => Promise<void>;
   renderPending: (items: readonly SyncPendingItem[]) => void;
@@ -72,7 +75,9 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
   const structureHost = document.createElement('div');
   const waitingHost = document.createElement('div');
   const historyHost = document.createElement('div');
-  host.append(contentHost, scheduleHost, structureHost, waitingHost, historyHost);
+  const clearHost = document.createElement('div');
+  const refreshClearRatings = clearRatingPanel(clearHost, status);
+  host.append(readingPointIssues(), clearHost, contentHost, scheduleHost, structureHost, waitingHost, historyHost);
 
   const renderWaiting = (container: HTMLElement, groupTitle: string, items: readonly SyncPendingItem[]) => {
     container.replaceChildren();
@@ -191,50 +196,35 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     renderWaiting(waitingHost, t('待写回 · {0} 张', waiting.length), waiting);
   };
 
-  const run = async (label: string, work: () => Promise<number>) => {
+  let resolving = false;
+  const batchSchedule = async (items: ScheduleItem[], choice: 'local' | 'incoming') => {
+    if (resolving) return;
+    resolving = true;
     status.classList.remove('error');
     status.textContent = t('批量处理中…');
+    const completed = new Set<string>();
+    let failure = '';
     try {
-      const done = await work();
-      status.textContent = t('已处理 {0} 项。', done);
-      await refresh();
-    } catch (reason) {
-      status.classList.add('error');
-      status.textContent = t('{0}失败：{1}', label, errorText(reason));
-    }
-  };
-
-  const batchContent = (items: ContentItem[]) =>
-    run(t('全部采用较新版本'), async () => {
-      let done = 0;
-      for (const item of items) {
-        const newest = newestVersion(item);
-        const result = await window.reading.syncChooseContent(
-          item.nodeId,
-          item.versions.map(version => version.id),
-          newest.id,
-        );
-        if (
-          result.status === 'applied' ||
-          result.status === 'current' ||
-          result.status === 'empty' ||
-          result.status === 'pending'
-        )
-          done++;
-      }
-      return done;
-    });
-
-  const batchSchedule = (items: ScheduleItem[], choice: 'local' | 'incoming') =>
-    run(choice === 'local' ? t('全部采用本机排程') : t('全部采用对端排程'), async () => {
-      let done = 0;
       for (const item of items) {
         if (!item.selectable) continue;
         await window.reading.syncResolveConflict(item.file, choice);
-        done++;
+        completed.add(item.file);
       }
-      return done;
-    });
+    } catch (reason) {
+      const label = choice === 'local' ? t('全部采用本机排程') : t('全部采用对端排程');
+      failure = t('{0}失败：{1}', label, errorText(reason));
+    }
+    try {
+      // 每项独立提交。即使重新读取失败，重试也应跳过已归档的文件。
+      if (completed.size) renderSchedule(items.filter(item => !completed.has(item.file)));
+      const refreshError = await reload();
+      const message = failure || refreshError;
+      if (message) status.classList.add('error');
+      status.textContent = [t('已处理 {0} 项。', completed.size), message].filter(Boolean).join(' ');
+    } finally {
+      resolving = false;
+    }
+  };
 
   const renderContent = (items: ContentItem[]) => {
     contentHost.replaceChildren();
@@ -249,12 +239,7 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     openFirst.onclick = () => {
       if (items[0]) deps.openConflicts(items[0].nodeId);
     };
-    const batch = document.createElement('button');
-    batch.type = 'button';
-    batch.textContent = t('全部采用较新版本');
-    batch.disabled = !items.length;
-    batch.onclick = () => void batchContent(items);
-    title.append(heading, openFirst, batch);
+    title.append(heading, openFirst);
     contentHost.append(title);
     if (!items.length) {
       contentHost.append(preferenceHint(t('没有待处理的卡片内容冲突。')));
@@ -306,7 +291,16 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
       const row = document.createElement('div');
       row.className = 'setting-row is-clickable';
       const label = document.createElement('span');
-      label.textContent = [item.nodeId, item.peer, time(item.at), item.selectable ? '' : t('记录缺少可应用的双方操作')]
+      label.textContent = [
+        item.nodeId,
+        item.peer,
+        time(item.at),
+        item.sourceMismatch
+          ? t('排程文件与数据库记录不一致，已停用此处的选择和删除。')
+          : item.selectable
+            ? ''
+            : t('记录缺少可应用的双方操作'),
+      ]
         .filter(Boolean)
         .join(' · ');
       row.onclick = () => deps.openConflicts(item.nodeId);
@@ -349,19 +343,31 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
       const row = document.createElement('div');
       row.className = 'setting-row';
       const label = document.createElement('span');
-      label.textContent = [item.nodeId, item.peer, time(item.at), item.file].filter(Boolean).join(' · ');
+      label.textContent = [
+        item.nodeId,
+        item.peer,
+        time(item.at),
+        item.reason === '已被最新选择取代' ? t('已被最新选择取代') : '',
+        item.file,
+      ]
+        .filter(Boolean)
+        .join(' · ');
       row.append(label);
       details.append(row);
     }
     historyHost.append(details);
   };
 
-  async function refresh(): Promise<void> {
+  let refreshVersion = 0;
+  async function reload(): Promise<string | undefined> {
+    const version = ++refreshVersion;
+    void refreshClearRatings();
     try {
       const [conflicts, history] = await Promise.all([
         window.reading.syncConflicts(),
         window.reading.syncConflictHistory(),
       ]);
+      if (version !== refreshVersion) return;
       const content = conflicts.items.filter((item): item is ContentItem => item.kind === 'content');
       const schedule = conflicts.items.filter((item): item is ScheduleItem => item.kind === 'schedule');
       renderContent(content);
@@ -370,11 +376,18 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
       renderStructure(structure);
       renderHistory(history);
     } catch (reason) {
+      if (version === refreshVersion) return errorText(reason);
+    }
+  }
+
+  async function refresh(): Promise<void> {
+    const message = await reload();
+    if (message) {
       status.classList.add('error');
-      status.textContent = errorText(reason);
+      status.textContent = message;
     }
   }
 
   void refresh();
-  return { section: card, refresh, renderPending };
+  return { section: card, refresh, renderPending, refreshClearRatings };
 }

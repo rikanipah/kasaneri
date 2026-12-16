@@ -1,0 +1,211 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<title>Kasaneri</title>
+<style>
+:root{
+ color-scheme:dark;
+ --background-primary:#1c1c1c;--background-primary-alt:#242424;--panel-head:#2b2b30;--stripe:#28282d;
+ --background-hover:#34343a;--background-active:#35303e;--border:#38383f;--control:#555260;
+ --text-normal:#dadada;--text-muted:#b0b0ba;--text-accent:#c4abfa;
+ --primary:#6f3fd8;--primary-hover:#5e31c2;--on-primary:#ffffff;--focus:#d7c4ff;--backdrop:#05040acc;
+ --good:#66d19e;--bad:#ff8b99;--warn:#f0be6a;--btn-bg:#2a2a30;--btn-hover:#363342;--shadow:0 14px 44px #0009;
+ --bg:var(--background-primary);--paper:var(--background-primary-alt);--ink:var(--text-normal);--dim:var(--text-muted);
+ --accent:var(--text-accent);--soft:var(--background-active);
+}
+@media(prefers-color-scheme:light){
+ :root{
+  color-scheme:light;
+  --background-primary:#f6f5f9;--background-primary-alt:#ffffff;--panel-head:#f3f2f7;--stripe:#faf9fc;
+  --background-hover:#f0ebf8;--background-active:#ebe4f7;--border:#dedbe6;--control:#81798c;
+  --text-normal:#25212e;--text-muted:#555061;--text-accent:#58309e;
+  --primary:#6436ae;--primary-hover:#512894;--on-primary:#ffffff;--focus:#4f2398;--backdrop:#23153d68;
+  --good:#0a6946;--bad:#a6263c;--warn:#815000;--btn-bg:#ffffff;--btn-hover:#f0ebf8;--shadow:0 10px 36px #0002;
+ }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--dim) 32%,transparent);border-radius:6px;border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--dim) 55%,transparent);background-clip:content-box}
+header,.row,h2,nav,.tabs{display:flex;align-items:center;gap:10px}
+header{padding:12px 28px;background:var(--panel-head);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10}
+h1{font-size:18px;font-weight:600;margin:0;letter-spacing:.01em}
+#headerDevice{margin:0 auto 0 6px;font-size:13px;color:var(--dim);font-weight:500}
+svg{width:22px;height:22px;fill:none;stroke:var(--accent);stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8;flex:none}
+button{font:inherit;font-weight:500;border:1px solid var(--control);border-radius:6px;padding:5px 12px;background:var(--btn-bg);color:var(--ink);cursor:pointer}
+button:enabled:hover{border-color:var(--accent);color:var(--accent);background:var(--btn-hover)}
+#settings:enabled,#add:enabled,#accept:enabled{background:var(--primary);color:var(--on-primary);border-color:transparent}
+#settings:enabled:hover,#add:enabled:hover,#accept:enabled:hover{background:var(--primary-hover);color:var(--on-primary)}
+::selection{background:var(--primary);color:var(--on-primary)}
+main{max-width:1280px;margin:auto;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;padding:22px 28px 40px}
+section{min-width:0}
+article{border:1px solid var(--border);border-radius:6px;background:var(--paper);margin-bottom:18px;overflow:hidden}
+h2{font-size:15px;font-weight:600;margin:0;padding:11px 16px;background:var(--panel-head);border-bottom:1px solid var(--border)}
+h2 span,.tag{color:var(--accent);background:var(--soft);font-size:12px;padding:2px 8px;border-radius:4px;flex:none}
+.row,.block{padding:11px 16px;overflow-wrap:anywhere}
+.row+.row,.block+.block{border-top:1px solid var(--border)}
+.row{justify-content:space-between}
+.point-issues-row{flex-wrap:wrap}
+#pointIssuesHint{flex:1 1 230px}
+.row b,.block b{font-weight:600}
+small,.muted,.row>span:first-child{font-size:13px;color:var(--dim)}
+small{display:block;margin-top:3px}
+.block .row{padding:7px 10px;border:none;border-radius:4px}
+.block .row:nth-child(odd){background:var(--stripe)}
+.row>span:last-child{text-align:right;font-variant-numeric:tabular-nums}
+#active{font-size:16px}
+#summary{padding:9px 16px;background:var(--soft);border-bottom:1px solid var(--border);overflow-wrap:anywhere;font-weight:600;font-size:13px}
+#summary:before{content:"";display:inline-block;width:8px;height:8px;background:currentColor;margin-right:9px;border-radius:50%}
+[data-state=ok]{color:var(--good)}
+[data-state=error],#error{color:var(--bad)}
+[data-state=off]{color:var(--dim)}
+[data-state=running],[data-state=warning]{color:var(--warn)}
+#error:not(:empty){padding:12px 28px 0}
+@media(max-width:720px){main{grid-template-columns:1fr;gap:0}header{flex-wrap:wrap}}
+h2 button{margin-left:auto}
+.actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
+.actions button,h2 button{font-size:13px;padding:4px 10px}
+#copy,#discover{color:var(--accent)}
+#remove{color:var(--bad)}
+dialog{box-sizing:border-box;width:min(640px,92vw);border-radius:10px;background:var(--paper);color:var(--ink);border:1px solid var(--border);padding:0;box-shadow:var(--shadow);overflow:hidden}
+dialog::backdrop{background:var(--backdrop)}
+dialog h2{padding:14px 20px;font-size:16px;background:var(--panel-head);border-bottom:1px solid var(--border)}
+.modal-body{padding:16px 20px;max-height:70vh;overflow-y:auto}
+.tabs{gap:4px;padding:12px 20px 0;border-bottom:1px solid var(--border);background:var(--paper)}
+.tabs button{border:1px solid transparent;border-bottom:none;border-radius:6px 6px 0 0;background:transparent;color:var(--dim);padding:7px 14px;font-size:13px;margin-bottom:-1px}
+.tabs button[aria-selected="true"]{background:var(--paper);color:var(--ink);border-color:var(--border);font-weight:600}
+.tabs button:hover:not([aria-selected="true"]){color:var(--accent);background:var(--background-hover);border-color:transparent}
+dialog label{display:block;margin-top:12px;font-size:13px}
+dialog label:first-child{margin-top:0}
+.check-row{display:flex!important;align-items:flex-start;gap:10px;padding:8px 10px;border-radius:6px;background:var(--stripe);margin-top:8px!important}
+.check-row input[type=checkbox]{width:auto;margin:3px 0 0;flex:none}
+.input-group{display:flex;gap:8px;align-items:center;margin-top:5px}
+.input-group input{margin-top:0;flex:1}
+.adv-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}
+.adv-col{display:flex;flex-direction:column;gap:10px}
+.adv-card{padding:12px;border:1px solid var(--border);border-radius:6px;background:var(--stripe);display:flex;align-items:center;justify-content:space-between;gap:10px}
+input,textarea{display:block;width:100%;margin-top:5px;padding:8px 10px;font:inherit;background:var(--bg);color:var(--ink);accent-color:var(--primary);border:1px solid var(--control);border-radius:6px}
+input[readonly],input::placeholder,textarea::placeholder{color:var(--dim);opacity:1}
+textarea{resize:vertical;min-height:72px}
+dialog nav{margin:0;padding:12px 20px;justify-content:flex-end;background:var(--panel-head);border-top:1px solid var(--border)}
+#deviceError,#formError{color:var(--bad);overflow-wrap:anywhere}
+#deviceError:not(:empty){padding:10px 16px}
+#formError{margin-top:8px}
+#prompt{overflow-wrap:anywhere;margin:12px 0 0}
+button:disabled{background:var(--bg);color:var(--dim);border-color:var(--border);border-style:dashed;opacity:.85;cursor:not-allowed}
+#shareList label{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+#shareList input{width:auto;display:inline;margin:0;accent-color:var(--primary)}
+#shareList small{margin:0;overflow-wrap:anywhere}
+#shareHelp,#shareError:not(:empty){padding:10px 16px 0}
+#shareError,#manageError,.error{color:var(--bad)}
+.entry+.entry,article>details+details,article>.toolbar{border-top:1px solid var(--border)}
+summary{cursor:pointer;padding:11px 16px;font-weight:600;overflow-wrap:anywhere}
+summary::marker{color:var(--dim)}
+summary:hover{background:var(--background-hover)}
+summary:focus-visible{outline:2px solid var(--focus);outline-offset:-3px}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@media(forced-colors:active){:focus-visible{outline-color:Highlight!important}button:disabled{color:GrayText}}
+.entry[open]>summary{background:var(--soft)}
+summary .phase,.activity{float:right;margin-left:8px}
+summary::after{content:"";display:block;clear:both}
+.phase{font-size:13px;font-weight:500}
+.activity{display:flex;flex-direction:column;text-align:right}
+.activity .phase{margin:0}
+.rate,#rates,#uptime{font-variant-numeric:tabular-nums;white-space:pre-wrap}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;padding:11px 16px;background:var(--panel-head)}
+.toolbar button{font-size:13px;padding:5px 10px}
+.toolbar #manageLibraries{margin-left:auto}
+#all:not([hidden]){display:flex;flex-wrap:wrap;gap:8px}
+#controls[aria-busy=true] button{pointer-events:none;cursor:wait;border-style:dotted}
+#manageError:not(:empty),#result:not(:empty){margin:0 16px 12px;overflow-wrap:anywhere}
+#result{color:var(--good)}
+#metrics .row>span:first-child,#device .row>span:first-child{flex-shrink:0;max-width:44%}
+#metrics .row>span:nth-child(2),#device .row>span:nth-child(2){min-width:0}
+.entry[open]>.block,.log{padding-top:10px;padding-bottom:10px}
+.log{font-size:13px;color:var(--ink)}
+.log[data-state=error] b{color:var(--bad)}
+.log small{margin:0 0 5px}
+#storage{border-top:1px solid var(--border)}
+#files:not(:empty){padding:0 16px 12px;overflow-wrap:anywhere}
+#active{min-width:0}
+#pairLanList{display:flex;flex-direction:column;gap:8px}
+#pairLanList button{text-align:left}
+@media(max-width:850px){main{gap:14px;padding:16px}header{padding:12px 16px}.adv-grid{grid-template-columns:1fr}.toolbar,.block,.row,summary,h2{padding-left:13px;padding-right:13px}.toolbar #manageLibraries{margin-left:0}}
+</style>
+<script defer src="sync.js"></script>
+</head>
+<body>
+<header><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 0 1 15-5l3 3m0-6v6h-6M21 13a9 9 0 0 1-15 5l-3-3m0 6v-6h6"/></svg><h1 id="title"></h1><span id="headerDevice"></span>
+<nav><button id="conflicts"></button><button id="settings"></button></nav></header>
+<div role="alert" id="error"></div>
+<main>
+<section>
+<article id="controls"><h2 id="libraries"></h2><div class="row"><b id="active"></b><strong class="tag" id="current"></strong></div>
+<div id="summary" role="status"></div><div class="block" id="metrics"></div>
+<div class="row point-issues-row"><button id="pointIssues" type="button" aria-describedby="pointIssuesHint"></button><small id="pointIssuesHint"></small></div>
+<div id="others" hidden><h2 id="otherTitle"></h2><div id="list"></div></div>
+<div class="toolbar"><div id="all" hidden><button id="global"></button><button id="rescanAll"></button></div><button id="manageLibraries"></button></div>
+<div role="alert" id="manageError"></div><div role="status" id="result"></div></article>
+<article id="inbox" hidden><h2 id="inviteTitle"></h2><div id="invites"></div></article>
+<article><h2><b id="shareTitle"></b><button id="shareRetry" hidden></button></h2><small id="shareHelp"></small><div id="shareError" role="alert"></div><div id="shareList"></div></article>
+<article><h2 id="history"></h2>
+<details><summary id="changesTitle"></summary><div id="changes"></div></details>
+<details><summary id="eventsTitle"></summary><div id="events"></div></details>
+</article>
+</section>
+<section>
+<article><h2><b id="local"></b><button id="copy"></button></h2><div class="block" id="device"></div>
+<details id="storage"><summary id="storageTitle"></summary><small id="files" role="status"></small></details></article>
+<article><h2><b id="pairedTitle"></b><button id="add"></button></h2><div id="deviceError" role="alert"></div><div id="paired"></div></article>
+<article><h2><b id="lanTitle"></b><button id="discover"></button></h2><div id="found"></div></article>
+<article><h2 id="remote"></h2><div id="peers"></div></article>
+</section>
+</main>
+<dialog id="pair">
+<form id="deviceForm">
+<h2 id="formTitle"></h2>
+<div class="tabs" id="pairTabs" role="tablist">
+ <button type="button" role="tab" id="pairTabGeneral" data-tab="general" aria-selected="true"></button>
+ <button type="button" role="tab" id="pairTabSharing" data-tab="sharing" aria-selected="false"></button>
+ <button type="button" role="tab" id="pairTabAdvanced" data-tab="advanced" aria-selected="false"></button>
+</div>
+<div class="modal-body">
+ <div role="tabpanel" data-panel="general">
+  <div id="fields">
+   <label><span id="nameLabel"></span><input id="peerName" maxlength="80" required></label>
+   <label><span id="idLabel"></span><input id="peerId" required maxlength="36" spellcheck="false"></label>
+   <label><span id="addressLabel"></span><textarea id="addresses" required spellcheck="false" rows="3" placeholder="192.168.1.20:38641&#10;100.64.0.20:38641"></textarea></label>
+   <label class="check-row"><input type="checkbox" id="confirmed" required> <span id="checkLabel"></span></label>
+  </div>
+  <p id="prompt" class="muted"></p>
+  <div id="formError" role="alert"></div>
+ </div>
+ <div role="tabpanel" data-panel="sharing" hidden><div id="pairShareList"></div></div>
+ <div role="tabpanel" data-panel="advanced" hidden><div id="pairLanList"></div></div>
+</div>
+<nav><button id="cancel" type="button"></button><button id="accept" type="submit"></button></nav>
+</form>
+</dialog>
+<dialog id="libraryModal">
+<h2 id="libModalTitle"></h2>
+<div class="tabs" role="tablist">
+ <button type="button" role="tab" id="libTabGeneral" data-tab="general" aria-selected="true"></button>
+ <button type="button" role="tab" id="libTabSharing" data-tab="sharing" aria-selected="false"></button>
+ <button type="button" role="tab" id="libTabAdvanced" data-tab="advanced" aria-selected="false"></button>
+</div>
+<div class="modal-body">
+ <div role="tabpanel" data-panel="general">
+  <label><span id="libNameLabel"></span><input id="libNameInput" readonly><small id="libNameHint"></small></label>
+  <label><span id="libIdLabel"></span><div class="input-group"><input id="libIdInput" readonly><button type="button" id="libCopyId"></button></div><small id="libIdHint"></small></label>
+  <label><span id="libPathLabel"></span><input id="libPathInput" readonly><small id="libPathHint"></small></label>
+ </div>
+ <div role="tabpanel" data-panel="sharing" hidden><div id="libModalShares"></div></div>
+ <div role="tabpanel" data-panel="advanced" hidden><div id="libModalAdvanced" class="adv-grid"></div></div>
+</div>
+<nav><button id="libModalClose" type="button"></button></nav>
+</dialog>
+</body>
+</html>

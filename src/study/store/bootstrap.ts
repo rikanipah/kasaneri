@@ -1,6 +1,6 @@
 /** 学习子系统启动时的设置归一化与未登记卡片幂等补种事务。 */
-import { DEFAULT_SETTINGS, normalizeSettings, type StudySettings } from '../../core/settings';
-import type { Repository } from '../../data/database';
+import { legacyDisplayFields, DEFAULT_SETTINGS, normalizeSettings, type StudySettings } from '../../core/settings';
+import type { Repository } from '../../core/model';
 
 export function loadNormalizedStudySettings(repository: Repository): StudySettings {
   if (!repository.getSetting('dailyLimitValuesV1')) {
@@ -12,8 +12,10 @@ export function loadNormalizedStudySettings(repository: Repository): StudySettin
           )
           .run(path, path);
         repository
-          .query('UPDATE deck_settings SET overrides=json_set(overrides,?,NULL) WHERE json_extract(overrides,?)=0')
-          .run(path, path);
+          .query(
+            'UPDATE deck_settings SET overrides=json_set(overrides,?,NULL) WHERE json_valid(overrides) AND json_extract(overrides,?)=0 AND (?=0 OR folder_id IN (SELECT id FROM review_decks))',
+          )
+          .run(path, path, Number(repository.ascendingTodoPriority));
       }
       repository.setSetting('dailyLimitValuesV1', true);
     });
@@ -30,6 +32,7 @@ export function loadNormalizedStudySettings(repository: Repository): StudySettin
     settings.enableShortTerm = true;
     repository.setSetting('studySettings', settings);
   }
+  if (!repository.ascendingTodoPriority) Object.assign(settings, legacyDisplayFields(stored));
   return settings;
 }
 

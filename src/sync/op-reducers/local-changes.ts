@@ -28,11 +28,14 @@ export const LOCAL_CHANGE_ACTIONS: ReadonlySet<string> = new Set([
   'placeDirectCards',
   'undoDirectCards',
   'remove',
+  'removeSelection',
+  'setRetentionBatch',
   'undoCreation',
   'trashRestore',
   'trashPurge',
   'trashCleanup',
   'changeKind',
+  'undoChangeKind',
   'zoneCreateContainer',
   'zoneRenameContainer',
   'zoneMoveContainer',
@@ -67,9 +70,11 @@ export const LOCAL_CHANGE_ACTIONS: ReadonlySet<string> = new Set([
 
   'recordForgotten',
   'resetMemory',
+  'resetTodoMemory',
   'clearMemoryHistory',
   'reviewAgainDependents',
   'reviewGrade',
+  'gradeTreeReading',
   'reviewUndo',
   'setPriority',
   'setStudyEnabled',
@@ -82,11 +87,13 @@ export const LOCAL_CHANGE_ACTIONS: ReadonlySet<string> = new Set([
   'setCardHold',
   'pauseCard',
   'undoPauseCard',
+  'setTodoBuried',
   'setPushEnabled',
   'setReadingPosition',
   'readingUnqueue',
 
   'configSave',
+  'deckConfigSave',
 ]);
 
 export function isLocalChangeAction(action: string): boolean {

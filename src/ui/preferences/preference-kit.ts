@@ -2,12 +2,9 @@
  * 设置页的通用渲染件：提示段落与分组卡片。
  * 它们只生成 DOM，不读写设置状态，因此设置页各分区都可以直接复用。
  */
-export function preferenceHint(text: string): HTMLParagraphElement {
-  const paragraph = document.createElement('p');
-  paragraph.className = 'preference-hint';
-  paragraph.textContent = text;
-  return paragraph;
-}
+import { preferenceHint } from '../preference-hint';
+
+export { preferenceHint };
 
 export function createHint(host: () => HTMLElement): (text: string) => void {
   return (text: string) => {

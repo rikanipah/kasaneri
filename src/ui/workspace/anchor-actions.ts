@@ -1,14 +1,14 @@
 /** 锚点与高亮相关的右键菜单、重选范围及派生卡片交互逻辑。 */
+import { appendTextStyleMenu } from '../editor';
 import { t } from '../../core/i18n';
 import { anchorSpans } from '../../content/anchors';
 import { readLegacyDocument } from '../../core/attachment-document';
-import type { Anchor, Material } from '../../core/model';
+import type { Material } from '../../core/model';
 import type { Draft } from '../primitives';
-import type { RelationRequest } from '../../data/contracts';
-import { cardChoiceKind, cardChoiceLabel, cardChoiceRow } from '../primitives';
 import { applyMenuTone, markMenuTones, positionMenu as positionContextMenu, type MenuTone } from '../primitives';
 
 import type { AnchorActions, AnchorActionsDeps } from './anchor-actions-deps';
+import { renderAnchorContextMenu } from './anchor-menu';
 
 export type { AnchorActions, AnchorActionsDeps };
 
@@ -19,8 +19,7 @@ export function createAnchorActions(groupedDeps: AnchorActionsDeps): AnchorActio
     ...groupedDeps.views,
     ...groupedDeps.relations,
     refreshAnchors: groupedDeps.refresh.anchors,
-    refreshRelations: groupedDeps.refresh.relations,
-    refreshCounts: groupedDeps.refresh.counts,
+    emit: groupedDeps.refresh.emit,
     refreshMemory: groupedDeps.refresh.memory,
   };
   const menuElement = () => document.getElementById('context-menu') as HTMLElement;
@@ -75,184 +74,34 @@ export function createAnchorActions(groupedDeps: AnchorActionsDeps): AnchorActio
     ids: Array<{ id: string; prerequisite: boolean }>,
     section: 'question' | 'answer',
   ): void {
-    cancelReselection();
-    const draft = deps.current();
-    const editor = deps.editorFor(section);
-    if (!draft || !editor) return;
-    const menu = menuElement();
-    const actions = ({ id, prerequisite }: { id: string; prerequisite: boolean }) => {
-      menu.replaceChildren();
-      const directed = prerequisite || deps.isDirected(id);
-      menuItem(t('重新选择高亮区域'), () => reselectAnchor(draft, section, id, directed, prerequisite));
-      if (!prerequisite)
-        menuStep('转为关联卡片', () => {
-          menu.replaceChildren();
-          for (const [label, relation] of [
-            ['转为关联父卡', 'parent'],
-            ['转为关联同级卡', 'sibling'],
-            ['转为关联子卡', 'child'],
-          ] as const) {
-            menuItem(
-              t(label),
-              () =>
-                void deps.enqueue(async () => {
-                  if (deps.current() !== draft) return;
-                  await deps.save();
-                  const changed = await deps.request<boolean>('convertHighlight', {
-                    sourceId: draft.note.id,
-                    targetId: id,
-                    section,
-                    revision: draft.note.revision,
-                    relation,
-                    directed,
-                  });
-                  if (!changed) return;
-                  await Promise.all([deps.refreshAnchors(), deps.refreshRelations(), deps.refreshCounts()]);
-                }),
-              menu,
-              false,
-              label,
-            );
-          }
-          showMenu(menu, event);
-        });
-      const systemOnly = Boolean(deps.systemZone?.());
-      if (!directed && !systemOnly)
-        menuItem(t('同步至子卡片'), () => void deps.enqueue(() => syncAnchorToChild(draft, id)));
-      for (const [label, kind, tone] of [
-        ['加入关联树关联', 'related', 'related'],
-        ['加入关联树先修', 'prerequisite', 'prerequisite'],
-        ['加入关联树直属', 'memory', 'neutral'],
-      ] as const) {
-        if (systemOnly && kind !== 'related') continue;
-        menuStep(
-          label,
-          () => {
-            menu.replaceChildren();
-            for (const [direction, role] of [
-              ['父级', 'parent'],
-              ['同级', 'sibling'],
-              ['子级', 'child'],
-            ] as const) {
-              if (kind === 'prerequisite' && role === 'sibling') continue;
-              menuItem(
-                t(direction),
-                () =>
-                  void deps.enqueue(async () => {
-                    if (deps.current() !== draft) return;
-                    const focusId = deps.memoryFocus();
-                    if (!focusId || focusId === id) throw Error(t('请选择另一张卡片。'));
-                    await deps.save();
-                    if (kind === 'memory') {
-                      await deps.placeDirectCard(id, focusId, role);
-                      return;
-                    }
-                    const request: RelationRequest = deps.request;
-                    const changed = await request('addHighlightMemoryRelation', {
-                      sourceId: draft.note.id,
-                      focusId,
-                      targetId: id,
-                      section,
-                      kind,
-                      role,
-                    });
-                    if (changed) await deps.refreshMemory();
-                  }),
-              );
-            }
-            showMenu(menu, event);
-          },
-          tone,
-        );
-      }
-
-      menuItem(t('在关联树聚焦'), () => deps.focusInMemoryTree(id));
-
-      menuItem(
-        t('删除高亮'),
-        () =>
-          void deps.enqueue(async () => {
-            await deps.save();
-            const existing = (
-              await deps.request<Array<{ id: string; anchor: Anchor }>>('anchors', { id: draft.note.id })
-            ).find(
-              item =>
-                item.id === id &&
-                (item.anchor.section ?? 'question') === section &&
-                (prerequisite
-                  ? item.anchor.highlight === 'prerequisite'
-                  : directed
-                    ? item.anchor.highlight === 'related'
-                    : item.anchor.highlight !== 'prerequisite' && item.anchor.highlight !== 'related'),
-            )?.anchor;
-            await deps.request(
-              'removeHighlight',
-              directed ? { id, sourceId: draft.note.id, ...(prerequisite ? { prerequisite: true } : {}) } : { id },
-            );
-            if (existing) {
-              const start = existing.start ?? 0;
-              deps.recordUndo({
-                run: async applied => {
-                  await deps.save();
-                  const range = {
-                    from: start,
-                    to: start + existing.quote.length,
-                    section: existing.section ?? 'question',
-                  };
-                  if (directed)
-                    await deps.request('setDirectedHighlight', {
-                      ...range,
-                      sourceId: draft.note.id,
-                      targetId: id,
-                      revision: draft.note.revision,
-                      ...(prerequisite ? { prerequisite: true } : {}),
-                    });
-                  else
-                    await deps.request('setAnchor', {
-                      ...range,
-                      id,
-                      sourceId: draft.note.id,
-                      sourceRevision: draft.note.revision,
-                    });
-                  applied();
-                  await deps.refreshAnchors();
-                },
-              });
-            }
-            await deps.refreshAnchors();
-          }),
-        menu,
-        true,
-      );
-      showMenu(menu, event);
-    };
-
-    const showCardList = (list: Array<{ id: string; prerequisite: boolean }>) => {
-      menu.replaceChildren();
-      for (const [index, hit] of list.entries()) {
-        const { id, prerequisite } = hit;
-        if (index) menu.append(document.createElement('hr'));
-        const row = cardChoiceRow(prerequisite ? 'prerequisite' : deps.isDirected(id) ? 'related' : 'topic', '…');
-        row.button.onclick = () => actions(hit);
-        menu.append(row.button);
-        void deps
-          .request<Material | null>('get', { id })
-          .then(child => {
-            if (!child || !row.button.isConnected) return;
-            row.setKind(prerequisite ? 'prerequisite' : cardChoiceKind(child, deps.isDirected(id)));
-            row.setLabel(cardChoiceLabel(child));
-            showMenu(menu, event);
-          })
-          .catch(() => {});
-      }
-      showMenu(menu, event);
-    };
-
-    if (ids.length === 1) {
-      actions(ids[0]);
-      return;
-    }
-    showCardList(ids);
+    renderAnchorContextMenu(
+      {
+        menuElement,
+        cancelReselection,
+        showMenu,
+        menuItem,
+        menuStep,
+        reselectAnchor,
+        syncAnchorToChild,
+        current: deps.current,
+        editorFor: deps.editorFor,
+        isDirected: deps.isDirected,
+        enqueue: deps.enqueue,
+        save: deps.save,
+        request: deps.request,
+        emit: deps.emit,
+        systemZone: deps.systemZone,
+        memoryFocus: deps.memoryFocus,
+        placeDirectCard: deps.placeDirectCard,
+        refreshMemory: deps.refreshMemory,
+        focusInMemoryTree: deps.focusInMemoryTree,
+        recordUndo: deps.recordUndo,
+        refreshAnchors: deps.refreshAnchors,
+      },
+      event,
+      ids,
+      section,
+    );
   }
 
   function showPrerequisiteMenu(
@@ -292,6 +141,11 @@ export function createAnchorActions(groupedDeps: AnchorActionsDeps): AnchorActio
     const menu = menuElement();
     menu.replaceChildren();
     const systemOnly = Boolean(deps.systemZone?.());
+    menuItem(
+      t('添加阅读点'),
+      () => deps.editorFor(section)?.addReadingPointAt?.({ sourceFrom: from, sourceTo: to }),
+      menu,
+    );
     if (!systemOnly && draft.note.kind === 'cloze') {
       menuStep('添加先修卡片', () => showPrerequisiteMenu(draft, section, from, to, event), 'prerequisite');
     }
@@ -302,6 +156,8 @@ export function createAnchorActions(groupedDeps: AnchorActionsDeps): AnchorActio
       }
       menuStep('定向直属卡片', () => showDirectTargetMenu(draft, section, from, to, event));
     }
+    const view = deps.editorFor(section)?.view;
+    if (view) appendTextStyleMenu(menu, event, view);
     showMenu(menu, event);
   }
 
@@ -493,12 +349,12 @@ export function createAnchorActions(groupedDeps: AnchorActionsDeps): AnchorActio
         deps.forgetDraft(id);
         if (deps.current()?.note.id === id) await deps.open(id, undefined, true);
         await deps.browser.reloadEdit(id);
-        await deps.refreshCounts();
+        await deps.emit({ type: 'counts:invalidated' });
       },
     });
     await deps.browser.reloadEdit(id);
     if (deps.browser.visible()) void deps.browser.refresh();
-    await deps.refreshCounts();
+    await deps.emit({ type: 'counts:invalidated' });
   }
 
   return { cancelReselection, showAnchorMenu, showRelatedMenu, showSelectionAnchorMenu };

@@ -1,5 +1,5 @@
 import { getLocale, t } from '../../core/i18n';
-import { preferenceHint } from '../../ui/preferences';
+import { preferenceHint } from '../../ui/preference-hint';
 import { errorText } from '../../core/errors';
 
 /**
@@ -47,7 +47,8 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   );
   const status = preferenceHint(t('正在读取备份设置…'));
   backupCard.append(status);
-  const render = (state: any) => {
+  type BackupState = Awaited<ReturnType<typeof window.reading.backupStatus>>;
+  const render = (state: BackupState) => {
     const last = state.config.lastAt ? new Date(state.config.lastAt).toLocaleString(getLocale()) : t('从未');
     const keep = Number(state.config.keepLast || 0);
     const pruned = state.status?.pruned ? t('（刚清理 {0} 份旧备份）', state.status.pruned) : '';
@@ -81,7 +82,7 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   keepLast.type = 'number';
   keepLast.min = '0';
   keepLast.max = '3650';
-  const apply = async (patch: Record<string, unknown>) => {
+  const apply = async (patch: { enabled?: boolean; intervalHours?: number; keepLast?: number; folder?: string }) => {
     try {
       render(
         await window.reading.backupConfigure({
@@ -121,7 +122,7 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
     void (async () => {
       now.disabled = true;
       try {
-        const state: any = await window.reading.backupNow();
+        const state = await window.reading.backupNow();
         status.textContent = state.result?.ok
           ? t('已备份到：{0}', state.result.path)
           : t('备份失败：{0}', state.result?.error || state.status?.error || t('未知错误'));
@@ -137,7 +138,7 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   openFolder.onclick = () =>
     void (async () => {
       try {
-        const state: any = await window.reading.backupStatus();
+        const state = await window.reading.backupStatus();
         if (state.config.folder) await window.reading.request('openPath', { path: state.config.folder });
       } catch {}
     })();
@@ -145,7 +146,7 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   backupCard.append(actions);
   void (async () => {
     try {
-      const state: any = await window.reading.backupStatus();
+      const state = await window.reading.backupStatus();
       enable.checked = !!state.config.enabled;
       interval.value = String(state.config.intervalHours || 24);
       keepLast.value = String(state.config.keepLast == null ? 14 : state.config.keepLast);

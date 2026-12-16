@@ -19,6 +19,7 @@ const bridge: ReadingBridge = {
     }
     return ipcRenderer.invoke('reading:import-files', entries);
   },
+  saveTable: (format, text) => ipcRenderer.invoke('reading:save-table', format, text),
   importWebImage: source => ipcRenderer.invoke('reading:import-web-image', source),
   mediaUrl: id => 'reading-asset://local/' + id,
   windowAction: action => ipcRenderer.send('reading:window', action),
@@ -36,6 +37,10 @@ const bridge: ReadingBridge = {
   openStatisticsWindow: (folderId, tab) =>
     ipcRenderer.invoke('reading:statistics-window', { folderId: folderId ?? null, tab: tab ?? 'review' }),
   openGraphWindow: options => ipcRenderer.invoke('reading:graph-window', options ?? {}),
+  openSyncWindow: () => ipcRenderer.invoke('reading:sync-window'),
+  onSyncSettings: callback => {
+    ipcRenderer.on('reading:sync-settings', (_event, target) => callback(target === 'libraries' ? target : undefined));
+  },
   openReviewWindow: deckId => ipcRenderer.invoke('reading:review-window', deckId),
   openSystemWindow: folderId => ipcRenderer.invoke('reading:system-window', folderId),
   focusTodoCard: (cardId?: string | null) => ipcRenderer.invoke('reading:focus-todo-card', cardId ?? null),
@@ -47,6 +52,33 @@ const bridge: ReadingBridge = {
   },
   closeCardWindow: () => ipcRenderer.send('reading:card-window-close'),
   onCloseRequested: callback => ipcRenderer.on('reading:close-requested', () => callback()),
+  onSwitchSave: callback => {
+    ipcRenderer.on(
+      'reading:switch-save',
+      async (_event, token: string, phase: 'save' | 'verify' | 'cancel', allowPreferences?: boolean) => {
+        let ok = false;
+        try {
+          ok = await callback(token, phase, allowPreferences === true);
+        } catch {
+          ok = false;
+        } finally {
+          if (phase !== 'cancel') ipcRenderer.send('reading:switch-ready', token, phase, ok);
+        }
+      },
+    );
+  },
+  onCardMoveSave: callback => {
+    ipcRenderer.on('reading:card-move-save', async (_event, token: string, cards: string[] | null) => {
+      let ok = false;
+      try {
+        ok = await callback(token, cards);
+      } catch {
+        ok = false;
+      } finally {
+        if (cards) ipcRenderer.send('reading:card-move-saved', token, ok);
+      }
+    });
+  },
   confirmClose: () => ipcRenderer.send('reading:close-ready'),
   readEditorCard: (slot, id) => ipcRenderer.invoke('reading:editor-card', slot, id),
   setEditorCard: (slot, id) => ipcRenderer.send('reading:editor-active', slot, id),
@@ -86,6 +118,7 @@ const bridge: ReadingBridge = {
   librariesList: () => ipcRenderer.invoke('reading:libraries-list'),
   librariesCreate: (name, customPath) => ipcRenderer.invoke('reading:libraries-create', name, customPath),
   librariesOpenFolder: folderPath => ipcRenderer.invoke('reading:libraries-open-folder', folderPath),
+  librariesPreview: (id, name) => ipcRenderer.invoke('reading:libraries-preview', id, name),
   librariesRename: (id, name) => ipcRenderer.invoke('reading:libraries-rename', id, name),
   librariesSetSync: (id, enabled) => ipcRenderer.invoke('reading:libraries-set-sync', id, enabled),
   librariesRemove: id => ipcRenderer.invoke('reading:libraries-remove', id),
@@ -102,11 +135,14 @@ const bridge: ReadingBridge = {
   syncFullContent: () => ipcRenderer.invoke('sync:full-content'),
   syncStatus: (light?: boolean) => ipcRenderer.invoke('sync:status', { light: Boolean(light) }),
   syncTestPeer: address => ipcRenderer.invoke('sync:test-peer', address),
+  syncClearRatings: () => ipcRenderer.invoke('sync:clear-ratings'),
+  syncChooseRatings: input => ipcRenderer.invoke('sync:choose-ratings', input),
   syncConflicts: () => ipcRenderer.invoke('sync:conflicts'),
+  syncPointIssues: after => ipcRenderer.invoke('sync:point-issues', after),
   syncConflictHistory: () => ipcRenderer.invoke('sync:conflict-history'),
   syncResolveConflict: (file, choice) => ipcRenderer.invoke('sync:resolve-conflict', file, choice),
   syncChooseContent: (nodeId, heads, selected) => ipcRenderer.invoke('sync:choose-content', nodeId, heads, selected),
-  syncDiscardContent: nodeId => ipcRenderer.invoke('sync:discard-content', nodeId),
+  syncDiscardContent: (nodeId, heads) => ipcRenderer.invoke('sync:discard-content', nodeId, heads),
   syncResolveStructure: input => ipcRenderer.invoke('sync:resolve-structure', input),
   syncSettingsConflicts: () => ipcRenderer.invoke('sync:settings-conflicts'),
   syncResolveSettingsConflict: (key, choice) => ipcRenderer.invoke('sync:resolve-settings-conflict', key, choice),

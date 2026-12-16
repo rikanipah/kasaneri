@@ -65,7 +65,7 @@ test('整库保存与恢复：手动先修配置保留，跨链接的先修仍�
     db=new Repository(directory);
 
     const dependencies=new CardDependencies(db);
-    assert.equal(db.info().schemaVersion,46);
+    assert.equal(db.info().schemaVersion,47);
     assert.deepEqual(dependencies.list(parent.id),[],'父卡没有先修');
     assert.deepEqual(dependencies.list(legacyIgnore.id),[]);
     assert.equal(dependencies.list(bridge.id)[0].id,parent.id);
@@ -170,7 +170,7 @@ test('先修关系在待办和复习里都生效，撤销与待办暂停不动�
     dependencies.setOverride(urgent.id,prerequisite.id,'require');
     for(const dependent of [future,pending,paused])dependencies.setOverride(dependent.id,prerequisite.id,'require');
     const study=await StudyService.create(db,()=>now);
-    const unlock=study.config();await study.saveConfig({settings:{...unlock.settings,enableShortTerm:false,prerequisiteReviewDays:1},shortcuts:unlock.shortcuts});
+    const unlock=study.config();await study.saveConfig({settings:{...unlock.settings,enableShortTerm:false,prerequisiteReviewDays:1,buryNew:false,buryReview:false,buryLearning:false},shortcuts:unlock.shortcuts});
     for(const card of [prerequisite,urgent,future])study.setEnabled(card.id,true);
     study.setPushEnabled(paused.id,false);
     db.query('UPDATE review_cards SET stage=1 WHERE node_id=?').run(urgent.id);
@@ -224,7 +224,7 @@ test('先修与推送：未满足子卡的实体时间一致时，冲突保留�
     for(const child of children)seeded.setOverride(parent.id,child.id,'require');
     // 本用例按「天」推进时间，明确关掉 1.133 起默认启用的短期学习步骤
     const baseConfig=study.config();
-    await study.saveConfig({settings:{...baseConfig.settings,enableShortTerm:false,masteryReps:1},shortcuts:baseConfig.shortcuts});
+    await study.saveConfig({settings:{...baseConfig.settings,enableShortTerm:false,masteryReps:1,buryNew:false,buryReview:false,buryLearning:false},shortcuts:baseConfig.shortcuts});
     for(const card of [parent,...children])study.setEnabled(card.id,true);
     const state=id=>db.query('SELECT * FROM review_cards WHERE node_id=?').get(id);
     study.start();
@@ -441,7 +441,7 @@ test('real pause and enrollment keep review prerequisite aligned while leaving t
   const parent=ready(db,db.create({kind:'cloze',parentId:target.id,title:'Review parent'}).node);
   const todo=ready(db,db.create({kind:'topic',parentId:target.id,title:'Todo card'}).node);
   const service=await StudyService.create(db,()=>now),cfg=service.config();
-  await service.saveConfig({settings:{...cfg.settings,enableShortTerm:false,loadBalance:false,reviewFuzz:false},shortcuts:cfg.shortcuts});
+  await service.saveConfig({settings:{...cfg.settings,enableShortTerm:false,loadBalance:false,reviewFuzz:false,buryNew:false,buryReview:false,buryLearning:false},shortcuts:cfg.shortcuts});
   for(const card of [child,parent,todo])service.register(card.id);
   service.setEnabled(child.id,true);service.setEnabled(parent.id,true);
   service.setPrerequisite({id:parent.id,prerequisiteId:child.id,mode:'require'});

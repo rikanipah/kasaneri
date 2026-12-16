@@ -1,25 +1,101 @@
 /** 资料库导入导出与合库 IPC 注册。 */
-import { dialog, type IpcMain } from 'electron';
+
+import { lstatSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { dialog, type IpcMain, type WebContents } from 'electron';
 import { t } from '../../core/i18n';
-import { readLibraryRegistry, resolveLibraryPaths } from '../libraries';
+import type { LibraryEntry } from '../../core/model';
+import { sameExportScope, type ExportSelectionScope } from '../../data/transfer';
+import { checkedLibraryPaths, readLibraryRegistry } from '../libraries';
 import { exportLibraryPackage, extractLibraryPackage, importLibraryAsNew } from '../library-package';
+import { chooseExportParameters } from '../export-parameters';
+import { chooseImportParameters } from '../import-parameters';
 import { writeSnapshot } from '../snapshot';
 import type { WindowHost } from '../window-host';
+
+type CardMoveLease = { assertValid: () => void; release: () => void };
 
 export interface TransferIpcContext {
   stateDir: string;
   getPaths: () => { dataDir: string; libraryDir: string };
   windows: WindowHost;
-  withSnapshot: <T>(run: () => Promise<T>) => Promise<T>;
-  call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
+  locks: {
+    snapshot: <T>(run: () => Promise<T>) => Promise<T>;
+    target: <T>(id: string, run: () => Promise<T>) => Promise<T>;
+  };
+  services: {
+    call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
+    prepareCardMove: (owner: WebContents, cards: string[]) => Promise<CardMoveLease>;
+  };
   notifyLocalChange: (action: string) => void;
 }
 
 export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcContext): void {
-  const { stateDir, getPaths, windows, withSnapshot, call, notifyLocalChange } = ctx;
+  const { stateDir, getPaths, windows, locks, services, notifyLocalChange } = ctx;
+  const { call, prepareCardMove } = services;
+  const withSnapshot = locks.snapshot;
+
+  function verifySource(source: LibraryEntry) {
+    const registry = readLibraryRegistry(stateDir);
+    if (
+      registry.activeId !== source.id ||
+      !registry.libraries.some(item => item.id === source.id && item.sharedId === source.sharedId)
+    )
+      throw Error(t('资料库正在切换。'));
+    const { dataDir, libraryDir } = getPaths();
+    if (checkedLibraryPaths(dataDir, registry, source.id).libraryDir !== libraryDir) throw Error(t('资料库正在切换。'));
+    return registry;
+  }
+
+  function verifyTarget(source: LibraryEntry, target: LibraryEntry) {
+    const registry = verifySource(source);
+    if (
+      target.id === source.id ||
+      !registry.libraries.some(item => item.id === target.id && item.sharedId === target.sharedId)
+    )
+      throw Error(t('不能导出到当前正在打开的资料库。'));
+    return checkedLibraryPaths(getPaths().dataDir, registry, target.id);
+  }
+
+  function mergeCheckedTarget(
+    source: LibraryEntry,
+    target: LibraryEntry,
+    sourceLibraryDir: string,
+    libraryName: string,
+    adoptParameters: boolean,
+    move?: unknown,
+  ) {
+    const targetPaths = verifyTarget(source, target);
+    return call<{
+      removed?: number;
+      folderId: string;
+      folderTitle: string;
+      cards: number;
+      folders: number;
+      assets: number;
+      reviews: number;
+    }>('mergeIntoTargetLibrary', {
+      sourceLibraryDir,
+      targetLibraryDir: targetPaths.libraryDir,
+      libraryName,
+      adoptParameters,
+      move,
+    });
+  }
+
+  function mergeTarget(
+    source: LibraryEntry,
+    target: LibraryEntry,
+    sourceLibraryDir: string,
+    libraryName: string,
+    adoptParameters: boolean,
+  ) {
+    return locks.target(target.id, () =>
+      mergeCheckedTarget(source, target, sourceLibraryDir, libraryName, adoptParameters),
+    );
+  }
 
   ipcMain.handle('reading:libraries-export', async (event, target: unknown) => {
     const owner = windows.windowOf(event.sender);
@@ -39,7 +115,13 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
             })
           ).filePath;
     if (!destination) return { ok: false, cancelled: true };
-    const path = await withSnapshot(() => exportLibraryPackage(getPaths().libraryDir, libraryName, destination));
+    const include = await chooseExportParameters(owner);
+    if (include === null) return { ok: false, cancelled: true };
+    if (windows.windowOf(event.sender) !== owner) throw Error(t('无效请求。'));
+    const path = await withSnapshot(() => {
+      verifySource(active);
+      return exportLibraryPackage(getPaths().libraryDir, libraryName, destination, undefined, include);
+    });
     return { ok: true, path };
   });
 
@@ -48,29 +130,22 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
     if (!owner || !windows.isWorkspaceWindow(owner) || typeof targetLibraryId !== 'string' || !targetLibraryId.trim()) {
       throw Error(t('无效请求。'));
     }
-    const { dataDir, libraryDir } = getPaths();
+    const { libraryDir } = getPaths();
     const registry = readLibraryRegistry(stateDir);
     const active = registry.libraries.find(entry => entry.id === registry.activeId) ?? registry.libraries[0];
     const target = registry.libraries.find(entry => entry.id === targetLibraryId);
     if (!target) throw Error(t('找不到指定的资料库。'));
     if (target.id === registry.activeId) throw Error(t('不能导出到当前正在打开的资料库。'));
     const sourceName = active?.name || t('默认库');
-    const targetPaths = resolveLibraryPaths(dataDir, target);
+    verifyTarget(active, target);
+    const include = await chooseExportParameters(owner, target.name);
+    if (include === null) return { ok: false, cancelled: true };
+    if (windows.windowOf(event.sender) !== owner) throw Error(t('无效请求。'));
+    verifyTarget(active, target);
     const stage = await mkdtemp(join(tmpdir(), 'kn-lib-direct-'));
     try {
       const snapDir = await withSnapshot(() => writeSnapshot(libraryDir, stage));
-      const report = await call<{
-        folderId: string;
-        folderTitle: string;
-        cards: number;
-        folders: number;
-        assets: number;
-        reviews: number;
-      }>('mergeIntoTargetLibrary', {
-        sourceLibraryDir: join(snapDir, 'library'),
-        targetLibraryDir: targetPaths.libraryDir,
-        libraryName: sourceName,
-      });
+      const report = await mergeTarget(active, target, join(snapDir, 'library'), sourceName, include);
       return { ok: true, targetName: target.name, report };
     } finally {
       await rm(stage, { recursive: true, force: true }).catch(() => {});
@@ -78,7 +153,8 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
   });
 
   ipcMain.handle('reading:libraries-export-cards', async (event, rawOptions: unknown) => {
-    const owner = windows.windowOf(event.sender);
+    const sender = event.sender;
+    const owner = windows.windowOf(sender);
     if (!owner || !rawOptions || typeof rawOptions !== 'object') throw Error(t('无效请求。'));
     const opts = rawOptions as {
       ids?: unknown;
@@ -94,99 +170,178 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
     const target = opts.target === 'library' ? 'library' : opts.target === 'file' ? 'file' : null;
     if (!ids.length || !mode || !target) throw Error(t('无效请求。'));
 
-    const { dataDir } = getPaths();
     const registry = readLibraryRegistry(stateDir);
     const active = registry.libraries.find(entry => entry.id === registry.activeId) ?? registry.libraries[0];
     const sourceName = active?.name || t('默认库');
     let destinationFile = '';
-    let targetEntry: (typeof registry.libraries)[number] | undefined;
-
-    if (target === 'file') {
-      if (typeof opts.targetPath === 'string' && opts.targetPath.trim()) {
-        destinationFile = opts.targetPath.trim();
-      } else {
-        const safeBase = sourceName.replace(/[\\/:*?"<>|]/g, '_') + '-cards.kasaneri';
-        const picked = await dialog.showSaveDialog(owner, {
-          title: mode === 'move' ? t('移除导出为资料库文件') : t('保留导出为资料库文件'),
-          defaultPath: safeBase,
-          filters: [{ name: 'Kasaneri Library', extensions: ['kasaneri'] }],
-        });
-        if (picked.canceled || !picked.filePath) return { ok: false, cancelled: true };
-        destinationFile = picked.filePath;
-      }
-    } else {
-      const targetId = typeof opts.targetLibraryId === 'string' ? opts.targetLibraryId.trim() : '';
-      targetEntry = registry.libraries.find(entry => entry.id === targetId);
-      if (!targetEntry) throw Error(t('找不到指定的资料库。'));
-      if (targetEntry.id === registry.activeId) throw Error(t('不能导出到当前正在打开的资料库。'));
-    }
-
-    const stage = await mkdtemp(join(tmpdir(), 'kn-cards-export-'));
-    const stagedLibDir = join(stage, 'library');
+    let targetEntry: LibraryEntry | undefined;
+    let navigated = false;
+    const invalidate = () => {
+      navigated = true;
+    };
+    const verifyOwner = () => {
+      if (navigated || windows.windowOf(sender) !== owner) throw Error(t('无效请求。'));
+      verifySource(active);
+    };
+    if (mode === 'move') sender.on('did-start-loading', invalidate);
     try {
-      const staged = await call<{
-        cards: number;
-        folders: number;
-        assets: number;
-        reviews: number;
-        exportedCardIds: string[];
-        removableFolderIds: string[];
-      }>('exportCardsStage', { ids, targetLibraryDir: stagedLibDir });
-
-      let outPath: string | undefined;
-      let outTargetName: string | undefined;
-      let outCards = staged.cards;
-      let outFolders = staged.folders;
-      let outAssets = staged.assets;
-      let outReviews = staged.reviews;
-
       if (target === 'file') {
-        outPath = await exportLibraryPackage(stagedLibDir, sourceName, destinationFile);
+        if (typeof opts.targetPath === 'string' && opts.targetPath.trim()) {
+          destinationFile = opts.targetPath.trim();
+        } else {
+          const safeBase = sourceName.replace(/[\\/:*?"<>|]/g, '_') + '-cards.kasaneri';
+          const picked = await dialog.showSaveDialog(owner, {
+            title: mode === 'move' ? t('移除导出为资料库文件') : t('保留导出为资料库文件'),
+            defaultPath: safeBase,
+            filters: [{ name: 'Kasaneri Library', extensions: ['kasaneri'] }],
+          });
+          if (picked.canceled || !picked.filePath) return { ok: false, cancelled: true };
+          destinationFile = picked.filePath;
+        }
       } else {
-        const targetPaths = resolveLibraryPaths(dataDir, targetEntry!);
-        const merged = await call<{
-          folderId: string;
-          folderTitle: string;
-          cards: number;
-          folders: number;
-          assets: number;
-          reviews: number;
-        }>('mergeIntoTargetLibrary', {
-          sourceLibraryDir: stagedLibDir,
-          targetLibraryDir: targetPaths.libraryDir,
-          libraryName: sourceName,
-        });
-        outTargetName = targetEntry!.name;
-        outCards = merged.cards;
-        outFolders = merged.folders;
-        outAssets = merged.assets;
-        outReviews = merged.reviews;
+        const targetId = typeof opts.targetLibraryId === 'string' ? opts.targetLibraryId.trim() : '';
+        targetEntry = registry.libraries.find(entry => entry.id === targetId);
+        if (!targetEntry) throw Error(t('找不到指定的资料库。'));
+        if (targetEntry.id === registry.activeId) throw Error(t('不能导出到当前正在打开的资料库。'));
       }
 
-      let removedCount = 0;
-      if (mode === 'move') {
-        const removed = await call<{ removed: number }>('removeExportedCards', {
-          cardIds: staged.exportedCardIds,
-          folderIds: staged.removableFolderIds,
-        });
-        removedCount = removed.removed;
-        notifyLocalChange('removeExportedCards');
-        windows.broadcastMain('reading:node-removed', null, null);
-        windows.broadcastMain('reading:study-changed', false, true, true);
+      const choice = await chooseExportParameters(owner, targetEntry?.name);
+      if (choice === null) return { ok: false, cancelled: true };
+      verifyOwner();
+      const include = choice;
+      const preview = () => call<ExportSelectionScope>('exportCardsStage', { ids, previewRemoval: true });
+      async function exportCards(lease?: CardMoveLease, scope?: ExportSelectionScope) {
+        const verifyMove =
+          lease && scope
+            ? async () => {
+                verifyOwner();
+                lease.assertValid();
+                const observed = await preview();
+                verifyOwner();
+                lease.assertValid();
+                if (!sameExportScope(scope, observed))
+                  throw Error(t('移除导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
+              }
+            : undefined;
+        lease?.assertValid();
+        const stage = await mkdtemp(join(tmpdir(), 'kn-cards-export-'));
+        const stagedLibDir = join(stage, 'library');
+        try {
+          verifySource(active);
+          const destination =
+            targetEntry && mode === 'move'
+              ? {
+                  id: targetEntry.id,
+                  sharedId: targetEntry.sharedId,
+                  libraryDir: verifyTarget(active, targetEntry).libraryDir,
+                }
+              : undefined;
+          const source =
+            mode === 'move'
+              ? { id: active.id, sharedId: active.sharedId, libraryDir: getPaths().libraryDir, destination }
+              : null;
+          lease?.assertValid();
+          const staged = await call<
+            ExportSelectionScope & {
+              move?: unknown;
+              cards: number;
+              folders: number;
+              assets: number;
+              reviews: number;
+            }
+          >('exportCardsStage', { ids, targetLibraryDir: stagedLibDir, source, expectedScope: scope });
+          if (mode === 'move' && !staged.move) throw Error(t('无效请求。'));
+          verifySource(active);
+
+          let removedCount = 0;
+          let outPath: string | undefined;
+          let outTargetName: string | undefined;
+          let outCards = staged.cards;
+          let outFolders = staged.folders;
+          let outAssets = staged.assets;
+          let outReviews = staged.reviews;
+
+          if (target === 'file') {
+            outPath = await exportLibraryPackage(stagedLibDir, sourceName, destinationFile, verifyMove, include);
+          } else {
+            if (!targetEntry) throw Error(t('找不到指定的资料库。'));
+            if (verifyMove) await verifyMove();
+            const merged =
+              mode === 'move'
+                ? await mergeCheckedTarget(active, targetEntry, stagedLibDir, sourceName, include, staged.move)
+                : await mergeTarget(active, targetEntry, stagedLibDir, sourceName, include);
+            if (mode === 'move') {
+              if (typeof merged.removed !== 'number') throw Error(t('无效请求。'));
+              removedCount = merged.removed;
+            }
+            outTargetName = targetEntry.name;
+            outCards = merged.cards;
+            outFolders = merged.folders;
+            outAssets = merged.assets;
+            outReviews = merged.reviews;
+          }
+
+          if (mode === 'move') {
+            verifySource(active);
+            if (target === 'file') {
+              if (!outPath || !verifyMove) throw Error(t('无效请求。'));
+              try {
+                await verifyMove();
+              } catch (cause) {
+                // 文件发布与删源不是同一步；已写文件留给用户，不能误报成未导出。
+                throw Error(
+                  t('已导出到：{0}', outPath) +
+                    ' · ' +
+                    t('移除导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'),
+                  { cause },
+                );
+              }
+              const written = lstatSync(outPath, { bigint: true });
+              const stamp = [written.dev, written.ino, written.ctimeNs, written.mtimeNs, written.size].join(':');
+              const removed = await call<{ removed: number }>('removeExportedCards', {
+                cardIds: staged.exportedCardIds,
+                folderIds: staged.removableFolderIds,
+                move: staged.move,
+                file: { path: outPath, stamp },
+              });
+              removedCount = removed.removed;
+            }
+            notifyLocalChange('removeExportedCards');
+            windows.broadcastMain('reading:node-removed', null, null);
+            windows.broadcastMain('reading:study-changed', false, true, true);
+          }
+
+          return {
+            ok: true,
+            path: outPath,
+            targetName: outTargetName,
+            cards: outCards,
+            folders: outFolders,
+            assets: outAssets,
+            reviews: outReviews,
+            removed: removedCount,
+          };
+        } finally {
+          await rm(stage, { recursive: true, force: true }).catch(() => {});
+        }
       }
 
-      return {
-        ok: true,
-        path: outPath,
-        targetName: outTargetName,
-        cards: outCards,
-        folders: outFolders,
-        assets: outAssets,
-        reviews: outReviews,
-        removed: removedCount,
-      };
+      if (mode === 'keep') return await exportCards();
+      verifyOwner();
+      if (targetEntry) verifyTarget(active, targetEntry);
+      const scope = await preview();
+      verifyOwner();
+      // 编辑回执在队列外获取，目标库锁只包实际暂存与提交，不能相互等待。
+      const lease = await prepareCardMove(sender, scope.exportedCardIds);
+      try {
+        return await (targetEntry
+          ? locks.target(targetEntry.id, () => exportCards(lease, scope))
+          : withSnapshot(() => exportCards(lease, scope)));
+      } finally {
+        lease.release();
+      }
     } finally {
-      await rm(stage, { recursive: true, force: true }).catch(() => {});
+      if (mode === 'move') sender.off('did-start-loading', invalidate);
     }
   });
 
@@ -204,11 +359,14 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
             })
           ).filePaths[0];
     if (!filePath) return { ok: false, cancelled: true };
-    const imported = await importLibraryAsNew(stateDir, getPaths().dataDir, filePath);
+    const adoptParameters = await chooseImportParameters(owner);
+    if (adoptParameters === null) return { ok: false, cancelled: true };
+    const imported = await importLibraryAsNew(stateDir, getPaths().dataDir, filePath, undefined, adoptParameters);
     return { ok: true, ...imported };
   });
 
   ipcMain.handle('reading:libraries-import-merge', async (event, source: unknown) => {
+    const target = getPaths().libraryDir;
     const owner = windows.windowOf(event.sender);
     if (!owner || !windows.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
     const filePath =
@@ -222,8 +380,12 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
             })
           ).filePaths[0];
     if (!filePath) return { ok: false, cancelled: true };
+    const adoptParameters = await chooseImportParameters(owner);
+    if (adoptParameters === null) return { ok: false, cancelled: true };
     const extracted = await extractLibraryPackage(filePath);
     try {
+      if (getPaths().libraryDir !== target || windows.windowOf(event.sender) !== owner)
+        throw Error(t('资料库正在切换。'));
       const report = await call<{
         folderId: string;
         folderTitle: string;
@@ -234,6 +396,7 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
       }>('mergeLibrary', {
         sourceLibraryDir: extracted.libraryDir,
         libraryName: extracted.libraryName,
+        adoptParameters,
       });
       notifyLocalChange('mergeLibrary');
       setTimeout(() => {

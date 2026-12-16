@@ -28,16 +28,25 @@ export interface StudyActions {
     };
     output: Awaited<ReturnType<StudyService['saveDeckConfig']>>;
   };
-  optimizeDeckApply: { input: { folderId: string }; output: Awaited<ReturnType<typeof optimizeParameters>> };
+  optimizeDeckApply: {
+    input: { folderId: string | null };
+    output: Awaited<ReturnType<typeof optimizeParameters>>;
+  };
   setPrerequisite: {
     input: Parameters<StudyService['setPrerequisite']>[0];
     output: ReturnType<StudyService['setPrerequisite']>;
   };
   setPriority: {
-    input: { id: PriorityArgs[0]; priority: PriorityArgs[1]; reading?: PriorityArgs[2] };
+    input: {
+      id: PriorityArgs[0];
+      priority: PriorityArgs[1];
+      reading?: PriorityArgs[2];
+      priorityEvent?: PriorityArgs[3];
+    };
     output: ReturnType<StudyService['setPriority']>;
   };
-  setCardHold: { input: { id: HoldArgs[0]; hold: HoldArgs[1] }; output: ReturnType<StudyService['setHold']> };
+  setRetentionBatch: { input: { ids: string[]; hold: boolean; undoGroup?: string }; output: string | undefined };
+  setCardHold: { input: { id: HoldArgs[0]; hold: HoldArgs[1]; undoGroup?: string }; output: string | undefined };
   reviewStart: {
     input: {
       folderId?: Parameters<StudyService['startDeck']>[0] | null;
@@ -64,10 +73,14 @@ export interface StudyActions {
     output: ReturnType<StudyService['recordForgotten']>;
   };
   readingUnqueue: {
-    input: { id: Parameters<StudyService['unqueue']>[0] };
+    input: { id: string; sessionId: string };
     output: ReturnType<StudyService['unqueue']>;
   };
   reviewGrade: { input: Parameters<StudyService['grade']>[0]; output: ReturnType<StudyService['grade']> };
+  gradeTreeReading: {
+    input: Parameters<StudyService['gradeTreeReading']>[0];
+    output: ReturnType<StudyService['gradeTreeReading']>;
+  };
   reviewRefresh: { input: { mode: SessionMode } | undefined; output: ReturnType<StudyService['refresh']> };
   reviewUndo: {
     input: { eventId: string; sessionId?: string } | { sessionId: string };
@@ -94,10 +107,15 @@ export interface StudyActions {
     input: { id: EnableArgs[0]; enabled: EnableArgs[1]; memoryMode?: EnableArgs[2] };
     output: ReturnType<StudyService['setEnabled']>;
   };
+  previewStudyEnrollment: {
+    input: { ids: string[] };
+    output: ReturnType<StudyService['previewEnrollment']>;
+  };
   setStudyEnabledBatch: {
-    input: { ids: EnableBatchArgs[0]; enabled: EnableBatchArgs[1] };
+    input: { ids: EnableBatchArgs[0]; enabled: EnableBatchArgs[1]; decisions?: EnableBatchArgs[2] };
     output: ReturnType<StudyService['setEnabledBatch']>;
   };
+  setTodoBuried: { input: { id: string; buried: boolean; undoEventId?: string }; output: { eventId: string } };
   setPushEnabled: {
     input: { id: PushArgs[0]; enabled: PushArgs[1] };
     output: ReturnType<StudyService['setPushEnabled']>;
@@ -110,6 +128,10 @@ export interface StudyActions {
     input: { id: Parameters<StudyService['resetMemory']>[0] };
     output: ReturnType<StudyService['resetMemory']>;
   };
+  resetTodoMemory: {
+    input: { id: string } | { ids: string[] };
+    output: ReturnType<StudyService['resetTodo']> | ReturnType<StudyService['resetTodoBatch']>;
+  };
   clearMemoryHistory: {
     input: { id: Parameters<StudyService['clearMemoryHistory']>[0] };
     output: ReturnType<StudyService['clearMemoryHistory']>;
@@ -120,6 +142,8 @@ export interface StudyActions {
   };
 }
 export interface StudyRequest {
+  (action: 'resetTodoMemory', payload: { id: string }): Promise<ReturnType<StudyService['resetTodo']>>;
+  (action: 'resetTodoMemory', payload: { ids: string[] }): Promise<ReturnType<StudyService['resetTodoBatch']>>;
   (
     action: 'reviewRefresh',
     payload: { sessionId: Parameters<StudyService['refreshIfActive']>[0] },

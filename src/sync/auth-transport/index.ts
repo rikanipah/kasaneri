@@ -7,3 +7,5 @@ export * from './address-race';
 export * from './error-message';
 export * from './failure-kind';
 export * from './content-transport';
+export * from './point-transport';
+export { syncTraffic } from './traffic';

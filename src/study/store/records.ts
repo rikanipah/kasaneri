@@ -50,6 +50,7 @@ export interface FilteredClozeFilter {
 }
 
 export interface RawReviewCardRow {
+  eligible: number;
   node_id: string;
   review_deck_id: string;
   algorithm_version: string;

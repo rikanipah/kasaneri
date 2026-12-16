@@ -2,14 +2,23 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import type { Anchor, Asset, Material, NodeInput, SaveInput } from '../core/model';
-import type { StudySettings } from '../settings';
+import type {
+  Anchor,
+  Asset,
+  Material,
+  NodeInput,
+  NodeMetadata,
+  Repository as SqlRepository,
+  SaveInput,
+} from '../core/model';
+import type { StudySettings } from '../core/settings';
 import { SqlCore, isTransientOpenError, sleepSync } from './connection';
 import { flushFtsDirty } from './fts-sync';
-import { migrateLibrary } from './migrations';
+import { hasAscendingPriorityLayout, migrateLibrary } from './migrations';
 import {
   AssetRepository,
   CatalogRepository,
+  DeckSettingsSync,
   DirectoryRepository,
   NodeRepository,
   ReadingRepository,
@@ -25,11 +34,13 @@ export { metadataColumns, nodeColumns, treeColumns, treeMetadataColumns } from '
 const OPEN_RETRY_BUDGET_MS = 10_000;
 const OPEN_RETRY_DELAY_MS = 20;
 
-export class Repository {
+export class Repository implements SqlRepository {
+  readonly ascendingTodoPriority: boolean;
   private readonly sql: SqlCore;
   readonly nodes: NodeRepository;
   readonly assets: AssetRepository;
   readonly settings: SettingsRepository;
+  readonly deckSync = new DeckSettingsSync(this);
   readonly zones: ZoneContainersRepository;
   readonly catalog: CatalogRepository;
   readonly directory: DirectoryRepository;
@@ -51,9 +62,10 @@ export class Repository {
       try {
         core = new SqlCore(dataDir);
         this.sql = core;
-        this.nodes = new NodeRepository(core);
+        this.nodes = new NodeRepository(core, () => this.ascendingTodoPriority);
         this.assets = new AssetRepository(core, dataDir, this.trashDir);
         migrateLibrary(this);
+        this.ascendingTodoPriority = hasAscendingPriorityLayout(core.db);
         break;
       } catch (error) {
         try {
@@ -66,7 +78,7 @@ export class Repository {
       }
     }
 
-    this.settings = new SettingsRepository(this.sql);
+    this.settings = new SettingsRepository(this.sql, this.deckSync);
     this.zones = new ZoneContainersRepository(this.sql);
     this.catalog = new CatalogRepository(sql => this.query(sql));
     this.directory = new DirectoryRepository(this.sql);
@@ -119,20 +131,14 @@ export class Repository {
   writeSyncedNode = (node: NodeInput, current: Material | null, restore = false) =>
     this.nodes.writeSyncedNode(node, current, restore);
   resetStudyForKindChange = (id: string) => this.nodes.resetStudyForKindChange(id);
-  setNodeMetadata = (id: string, patch: { [key: string]: unknown }) => this.nodes.setNodeMetadata(id, patch);
+  setNodeMetadata = (id: string, patch: NodeMetadata) => this.nodes.setNodeMetadata(id, patch);
   create = (input: Parameters<NodeRepository['create']>[0], onCreated?: (node: Material) => void) =>
     this.nodes.create(input, onCreated);
   createImageOcclusionCard = (source: Material, title: string, content: string, anchor: Anchor) =>
     this.nodes.createImageOcclusionCard(source, title, content, anchor);
   uniqueCardTitle = (base: string, excludeId?: string) => this.nodes.uniqueCardTitle(base, excludeId);
   rename = (id: string, title: string) => this.nodes.rename(id, title);
-  move = (
-    id: string,
-    parentId: string | null,
-    restore?: { expectedParentId: string | null },
-    peerId?: string,
-    allowCardParent = false,
-  ) => this.nodes.move(id, parentId, restore, peerId, allowCardParent);
+  move = (...args: Parameters<NodeRepository['move']>) => this.nodes.move(...args);
   placeSiblings = (parentId: string | null, ids: string[], peerId: string, after: boolean) =>
     this.nodes.placeSiblings(parentId, ids, peerId, after);
   undoCreation = (id: string) => this.nodes.undoCreation(id);
@@ -142,13 +148,14 @@ export class Repository {
 
   removeSyncedNode = (node: Material) => this.trash.removeSyncedNode(node);
   remove = (id: string, mode?: 'single' | 'branch') => this.trash.remove(id, mode);
+  removeBatch = (ids: readonly string[], mode?: 'single' | 'branch') => this.trash.removeBatch(ids, mode);
   trashGet = (id: string) => this.trash.get(id);
   trashList = (limit?: number) => this.trash.list(limit);
   trashRestore = (id: string) => this.trash.restore(id);
   trashPurge = (id: string) => this.trash.purge(id);
   trashCleanup = (now?: number, retentionDays?: number) => this.trash.cleanup(now, retentionDays);
 
-  reviewDecks = () => this.zones.listContainers('review').map(({ id, title, parentId }) => ({ id, title, parentId }));
+  reviewDecks = () => this.directory.listReviewDecks();
 
   registerAsset = (asset: Asset) => this.assets.registerAsset(asset);
   getAsset = (id: string) => this.assets.getAsset(id);

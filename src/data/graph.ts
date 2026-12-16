@@ -1,4 +1,4 @@
-/** 查询体系区提取卡片的全局或局部关系图谱（体系嵌套、直属、关联、记忆父子）。 */
+/** 查询体系区提取卡片的全局或局部关系图谱（体系嵌套与手动关联）。 */
 import type { Repository } from './database';
 
 export interface GraphQuery {
@@ -19,7 +19,7 @@ export interface GraphNode {
 export interface GraphEdge {
   source: string;
   target: string;
-  kind: 'nested' | 'related' | 'memory';
+  kind: 'nested' | 'related';
 }
 
 export interface PackedGraphEdges {
@@ -38,8 +38,7 @@ export interface GraphPayload {
 
 const KIND_NESTED = 0;
 const KIND_RELATED = 1;
-const KIND_MEMORY = 2;
-const KIND_NAMES: Array<GraphEdge['kind']> = ['nested', 'related', 'memory'];
+const KIND_NAMES: Array<GraphEdge['kind']> = ['nested', 'related'];
 const PACKED_THRESHOLD = 50_000;
 
 function collectFolderSubtree(folders: Array<{ id: string; parentId: string | null }>, rootId: string): Set<string> {
@@ -74,7 +73,7 @@ function queryLocalNeighborhood(
   folders: Array<{ id: string; parentId: string | null; title: string }>,
 ): GraphPayload | null {
   const readNode = repository.query(`
-    SELECT n.id, n.title, n.parent_id AS todoParentId,
+    SELECT n.id, n.title,
            s.folder_id AS folderId, s.parent_card_id AS sysParentId
     FROM nodes n
     JOIN system_cards s ON s.node_id = n.id
@@ -84,7 +83,6 @@ function queryLocalNeighborhood(
     | {
         id: string;
         title: string;
-        todoParentId: string | null;
         folderId: string | null;
         sysParentId: string | null;
       }
@@ -96,7 +94,6 @@ function queryLocalNeighborhood(
     {
       id: string;
       title: string;
-      todoParentId: string | null;
       folderId: string | null;
       sysParentId: string | null;
     }
@@ -107,12 +104,12 @@ function queryLocalNeighborhood(
     SELECT sc.node_id AS id FROM system_cards sc JOIN nodes n ON n.id = sc.node_id
     WHERE sc.parent_card_id = ? AND n.deleted_at IS NULL AND n.kind = 'material'
   `);
-  const qTodoChildren = repository.query(`
-    SELECT n.id FROM nodes n JOIN system_cards sc ON sc.node_id = n.id
-    WHERE n.parent_id = ? AND sc.parent_card_id IS NULL AND n.deleted_at IS NULL AND n.kind = 'material'
-  `);
-  const qRelOut = repository.query(`SELECT child_id AS id FROM card_relations WHERE parent_id = ?`);
-  const qRelIn = repository.query(`SELECT parent_id AS id FROM card_relations WHERE child_id = ?`);
+  const qRelOut = repository.query(
+    `SELECT child_id AS id FROM card_relations WHERE parent_id = ? AND kind IN ('related','sibling')`,
+  );
+  const qRelIn = repository.query(
+    `SELECT parent_id AS id FROM card_relations WHERE child_id = ? AND kind IN ('related','sibling')`,
+  );
 
   for (let step = 0; step < depth && frontier.length; step++) {
     const next: string[] = [];
@@ -125,9 +122,8 @@ function queryLocalNeighborhood(
     };
     for (const cur of frontier) {
       const info = visited.get(cur)!;
-      addCandidate(info.sysParentId ? String(info.sysParentId) : info.todoParentId ? String(info.todoParentId) : null);
+      addCandidate(info.sysParentId);
       for (const r of qSysChildren.all(cur) as Array<{ id: string }>) addCandidate(String(r.id));
-      for (const r of qTodoChildren.all(cur) as Array<{ id: string }>) addCandidate(String(r.id));
       for (const r of qRelOut.all(cur) as Array<{ id: string }>) addCandidate(String(r.id));
       for (const r of qRelIn.all(cur) as Array<{ id: string }>) addCandidate(String(r.id));
     }
@@ -160,18 +156,18 @@ function queryLocalNeighborhood(
     nodeMap.get(target)!.degree += 1;
   };
   for (const [id, row] of visited) {
-    const parentId = row.sysParentId ? String(row.sysParentId) : row.todoParentId ? String(row.todoParentId) : null;
+    const parentId = row.sysParentId;
     if (parentId) pushEdge(parentId, id, 'nested');
   }
   const idsJson = JSON.stringify([...visited.keys()]);
   for (const row of repository
     .query(`
-    SELECT parent_id AS parentId, child_id AS childId, kind FROM card_relations
-    WHERE parent_id IN (SELECT value FROM json_each(?))
+    SELECT parent_id AS parentId, child_id AS childId FROM card_relations
+    WHERE kind IN ('related','sibling') AND parent_id IN (SELECT value FROM json_each(?))
       AND child_id IN (SELECT value FROM json_each(?))
   `)
-    .iterate(idsJson, idsJson) as Iterable<{ parentId: string; childId: string; kind: string }>) {
-    pushEdge(String(row.parentId), String(row.childId), row.kind === 'memory' ? 'memory' : 'related');
+    .iterate(idsJson, idsJson) as Iterable<{ parentId: string; childId: string }>) {
+    pushEdge(String(row.parentId), String(row.childId), 'related');
   }
   return { nodes: [...nodeMap.values()], edges, folders, centerId };
 }
@@ -194,12 +190,21 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
     title: String(row.title || ''),
   }));
 
-  if (scope === 'local' && centerId) {
-    const local = queryLocalNeighborhood(repository, centerId, depth, folders);
-    if (local) return local;
+  if (scope === 'local') {
+    if (centerId) {
+      const local = queryLocalNeighborhood(repository, centerId, depth, folders);
+      if (local) return local;
+    }
+    const first = repository
+      .query(
+        "SELECT n.id FROM nodes n JOIN system_cards s ON s.node_id=n.id WHERE n.deleted_at IS NULL AND n.kind='material' LIMIT 1",
+      )
+      .get();
+    const local = first && queryLocalNeighborhood(repository, String(first.id), depth, folders);
+    return local ?? { nodes: [], edges: [], folders, centerId: null };
   }
 
-  const allowedFolders = folderId && scope === 'global' ? collectFolderSubtree(folders, folderId) : null;
+  const allowedFolders = folderId ? collectFolderSubtree(folders, folderId) : null;
 
   const nodes: GraphNode[] = [];
   const nodeRowids: number[] = [];
@@ -214,7 +219,7 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
            pn.rowid AS parentRowid
     FROM nodes n
     JOIN system_cards s ON s.node_id = n.id
-    LEFT JOIN nodes pn ON pn.id = COALESCE(s.parent_card_id, n.parent_id)
+    LEFT JOIN nodes pn ON pn.id = s.parent_card_id
     WHERE n.deleted_at IS NULL AND n.kind = 'material'
   `)
     .iterate() as Iterable<{
@@ -293,25 +298,13 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
     pushPacked(u, v, KIND_NESTED);
   }
 
-  let siblingPairs: Set<number> | null = null;
-  const pushRelation = (u: number, v: number, k: number) => {
-    if (k === 2) {
-      pushPacked(u, v, KIND_MEMORY);
-    } else {
-      if (k === 3) {
-        if (!siblingPairs) siblingPairs = new Set<number>();
-        const a = u < v ? u : v,
-          b = u < v ? v : u;
-        const key = a * n + b;
-        if (siblingPairs.has(key)) return;
-        siblingPairs.add(key);
-      } else if (siblingPairs) {
-        const a = u < v ? u : v,
-          b = u < v ? v : u;
-        if (siblingPairs.has(a * n + b)) return;
-      }
-      pushPacked(u, v, KIND_RELATED);
-    }
+  // 同一对卡片可能同时有同级和定向关联，图谱只绘制一条无向关联线。
+  const relatedPairs = new Set<number>();
+  const pushRelation = (u: number, v: number) => {
+    const key = Math.min(u, v) * n + Math.max(u, v);
+    if (relatedPairs.has(key)) return;
+    relatedPairs.add(key);
+    pushPacked(u, v, KIND_RELATED);
   };
 
   if (n <= 400_000) {
@@ -319,32 +312,30 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
     for (let i = 0; i < n; i++) idToIndex.set(nodes[i].id, i);
     for (const row of repository
       .query(`
-      SELECT parent_id AS p, child_id AS c,
-             CASE WHEN kind='memory' THEN 2 WHEN kind='sibling' THEN 3 ELSE 1 END AS k
-      FROM card_relations
+      SELECT parent_id AS p, child_id AS c FROM card_relations WHERE kind IN ('related','sibling')
     `)
-      .iterate() as Iterable<{ p: string; c: string; k: number }>) {
+      .iterate() as Iterable<{ p: string; c: string }>) {
       const u = idToIndex.get(String(row.p));
       if (u === undefined) continue;
       const v = idToIndex.get(String(row.c));
       if (v === undefined || u === v) continue;
-      pushRelation(u, v, Number(row.k));
+      pushRelation(u, v);
     }
   } else {
     for (const row of repository
       .query(`
-      SELECT sn.rowid AS uRow, tn.rowid AS vRow,
-             CASE WHEN r.kind='memory' THEN 2 WHEN r.kind='sibling' THEN 3 ELSE 1 END AS k
+      SELECT sn.rowid AS uRow, tn.rowid AS vRow
       FROM card_relations r
       JOIN nodes sn ON sn.id = r.parent_id
       JOIN nodes tn ON tn.id = r.child_id
+      WHERE r.kind IN ('related','sibling')
     `)
-      .iterate() as Iterable<{ uRow: number; vRow: number; k: number }>) {
+      .iterate() as Iterable<{ uRow: number; vRow: number }>) {
       const u = lookupRowid(Number(row.uRow));
       if (u < 0) continue;
       const v = lookupRowid(Number(row.vRow));
       if (v < 0 || u === v) continue;
-      pushRelation(u, v, Number(row.k));
+      pushRelation(u, v);
     }
   }
 

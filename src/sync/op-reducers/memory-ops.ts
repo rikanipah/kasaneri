@@ -1,5 +1,6 @@
 /** 记录并规约关系、先修与分区容器同步事件。 */
 import { createHash } from 'node:crypto';
+import type { StatementSync } from 'node:sqlite';
 import { t } from '../../core/i18n';
 import {
   DEFAULT_REVIEW_DECK_ID,
@@ -11,34 +12,26 @@ import {
 import type { SyncOp } from './engine';
 import {
   containerExists,
-  deleteDependencyOverride,
+  relatedSlot,
   deleteMemoryEvents,
-  deleteRelatedRelation,
-  insertDependencyOverride,
   insertMemoryEvent,
-  insertMemoryRelation,
+  insertMemoryRows,
   isContainerLive,
-  isMaterialNode,
-  isMemoryRelationCycle,
-  isRetiredMemoryEvent,
+  latestSystemParentId,
   lastMemoryEventAt,
+  lastMemoryEventTimes,
   readActiveMemberships,
   readContainerParentRows,
   readContainerRemoval,
-  readDependencyOverride,
-  readDeletedEndpoint,
   readLatestMembershipPayload,
-  readLatestMemoryEvent,
-  readLatestRelationMemoryEvent,
   readMemoryEventIds,
   readMemoryEventsByIds,
   readRelatedRelation,
-  readSystemCardParent,
-  rememberDiscardedMemoryEvent,
+  projectSystemFolders,
+  systemParentFolder,
   rememberRetiredMemoryEvent,
   saveRelatedRelation,
   updateContainerParent,
-  writeRelatedRelation,
   writeReviewDeckId,
   writeSystemCardFolder,
   writeSystemCardParent,
@@ -47,24 +40,30 @@ import {
 } from '../store';
 
 /** 只用到 query：Repository（门面）与 SqlCore（低层连接）都能传进来。 */
-export type MemoryDb = { query: (sql: string) => any };
-
+export type MemoryDb = { query: (sql: string) => StatementSync };
 export const MEMORY_EVENT_PREFIX = 'memory:';
 export type MemoryScope = 'relation' | 'prerequisite' | ZoneScope | 'system_card_parent';
 type MemoryState = 'on' | 'off';
 
-export type MemoryEdge = {
-  scope: MemoryScope;
-
-  a: string;
-
-  b: string;
-  state: MemoryState;
-
-  payload: Record<string, unknown>;
+export type MemoryPayload = {
+  reverseSlot?: boolean;
+  containerId?: unknown;
+  position?: unknown;
+  title?: unknown;
+  parentId?: unknown;
+  sourceId?: unknown;
+  anchor?: unknown;
+  mode?: unknown;
+  relatedRole?: unknown;
+  kind?: unknown;
+  role?: unknown;
+  origin?: unknown;
+  dependentAnchor?: unknown;
+  prerequisiteAnchor?: unknown;
 };
+export type MemoryEdge = { scope: MemoryScope; a: string; b: string; state: MemoryState; payload: MemoryPayload };
 
-type MemoryRow = {
+export type MemoryRow = {
   event_id: string;
   scope: string;
   a_id: string;
@@ -98,16 +97,16 @@ type ZoneScope = ZoneContainerScope | ZoneMembershipScope;
 type ZoneTables = (typeof zoneScopes)[ZoneContainerScope];
 type Membership = { containerId: string; position?: number };
 
-function isZoneContainer(scope: unknown): scope is ZoneContainerScope {
+export function isZoneContainer(scope: unknown): scope is ZoneContainerScope {
   return scope === 'review_deck' || scope === 'system_folder';
 }
-function isZoneScope(scope: unknown): scope is ZoneScope {
+export function isZoneScope(scope: unknown): scope is ZoneScope {
   return isZoneContainer(scope) || scope === 'review_deck_card' || scope === 'system_card';
 }
-function isCardParentScope(scope: unknown): scope is 'system_card_parent' {
+export function isCardParentScope(scope: unknown): scope is 'system_card_parent' {
   return scope === 'system_card_parent';
 }
-function zoneTables(scope: ZoneScope): ZoneTables {
+export function zoneTables(scope: ZoneScope): ZoneTables {
   return isZoneContainer(scope)
     ? zoneScopes[scope]
     : scope === 'review_deck_card'
@@ -120,19 +119,13 @@ function validContainerId(tables: ZoneTables, value: unknown): value is string {
 function positionValue(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value);
 }
-function membershipPayload(tables: ZoneTables, payload: unknown): Membership | null {
+export function membershipPayload(tables: ZoneTables, payload: unknown): Membership | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
-  const { containerId, position } = payload as Record<string, unknown>;
+  const { containerId, position } = payload as MemoryPayload;
   if (!validContainerId(tables, containerId) || (position !== undefined && !positionValue(position))) return null;
   return { containerId, position };
 }
-function validZoneEdge(
-  scope: ZoneScope,
-  a: string,
-  b: string,
-  state: MemoryState,
-  payload: Record<string, unknown>,
-): boolean {
+function validZoneEdge(scope: ZoneScope, a: string, b: string, state: MemoryState, payload: MemoryPayload): boolean {
   const tables = zoneTables(scope);
   if (!isZoneContainer(scope))
     return b === '__membership__' && state === 'on' && membershipPayload(tables, payload) !== null;
@@ -148,8 +141,8 @@ function validZoneEdge(
   );
 }
 
-function resolveMembership(repository: MemoryDb, tables: ZoneTables, membership: Membership): Membership {
-  const exists = containerExists(repository, tables, membership.containerId);
+function resolveMembership(repository: MemoryDb, tables: ZoneTables, membership: Membership, at: number): Membership {
+  const exists = containerExists(repository, tables, membership.containerId, at);
   return { ...membership, containerId: exists ? membership.containerId : tables.defaultId };
 }
 
@@ -158,17 +151,17 @@ export function latestZoneMembership(repository: MemoryDb, scope: ZoneMembership
   if (!row) return null;
   const tables = zoneTables(scope);
   const membership = membershipPayload(tables, JSON.parse(row.payload));
-  return membership ? resolveMembership(repository, tables, membership) : null;
+  return membership ? resolveMembership(repository, tables, membership, row.updated_at) : null;
 }
 
-function writeZoneMembership(
+export function writeZoneMembership(
   repository: MemoryDb,
   tables: ZoneTables,
   id: string,
   membership: Membership,
   at: number,
 ): void {
-  const target = resolveMembership(repository, tables, membership);
+  const target = resolveMembership(repository, tables, membership, at);
   if (tables.membershipScope === 'system_card') {
     writeSystemCardFolder(repository, id, target.containerId, target.position ?? null, at);
   } else writeReviewDeckId(repository, id, target.containerId);
@@ -224,29 +217,47 @@ function reconcileContainerParents(repository: MemoryDb, scope: ZoneContainerSco
   }
 }
 
-function systemParentFormsCycle(repository: MemoryDb, childId: string, parentId: string): boolean {
-  const seen = new Set<string>([childId]);
-  let cur: string | null = parentId;
-  while (cur) {
-    if (seen.has(cur)) return true;
-    seen.add(cur);
-    const row = readSystemCardParent(repository, cur);
-    cur = row?.parent_card_id ? String(row.parent_card_id) : null;
-  }
-  return false;
+export function latestSystemCardParent(repository: MemoryDb, childId: string): { id: string; folderId: string } | null {
+  const id = latestSystemParentId(repository, childId);
+  if (!id) return null;
+  const folderId = systemParentFolder(repository, childId, id);
+  return folderId ? { id, folderId } : null;
 }
 
-function writeZoneCardParent(repository: MemoryDb, edge: MemoryEdge, _at: number): void {
-  if (edge.state === 'off') {
-    writeSystemCardParent(repository, edge.a, null);
-  } else {
-    const parent = isMaterialNode(repository, edge.b);
-    if (!parent || systemParentFormsCycle(repository, edge.a, edge.b)) throw Error(t('同步里的记忆关系无效。'));
-    writeSystemCardParent(repository, edge.a, edge.b);
-  }
+export function writeZoneCardParent(repository: MemoryDb, edge: MemoryEdge, _at: number): boolean {
+  if (edge.state === 'on' && !systemParentFolder(repository, edge.a, edge.b)) return false;
+  writeSystemCardParent(repository, edge.a, edge.state === 'off' ? null : edge.b);
+  return true;
 }
 
-function writeZoneContainer(repository: MemoryDb, edge: MemoryEdge & { scope: ZoneContainerScope }, at: number): void {
+/** 每页只登记变化的卡和恢复的文件夹；所有父边落定后，在同一事务内一次修复归属。 */
+export function systemCardProjection(repository: MemoryDb) {
+  const cards = new Set<string>();
+  const folders = new Set<string>();
+  return {
+    add(scope: MemoryScope, id: string) {
+      (scope === 'system_folder' ? folders : cards).add(id);
+    },
+    flush: () => projectSystemFolders(repository, cards, folders, DEFAULT_SYSTEM_FOLDER_ID),
+  };
+}
+
+export function projectSystemChange(
+  repository: MemoryDb,
+  edge: MemoryEdge,
+  batch?: ReturnType<typeof systemCardProjection>,
+): boolean {
+  const projection = batch ?? systemCardProjection(repository);
+  projection.add(edge.scope, edge.a);
+  return !batch && projection.flush();
+}
+
+export function writeZoneContainer(
+  repository: MemoryDb,
+  edge: MemoryEdge & { scope: ZoneContainerScope },
+  at: number,
+  batch?: ReturnType<typeof systemCardProjection>,
+): void {
   const tables = zoneTables(edge.scope);
   if (edge.state === 'off') {
     writeZoneContainerOff(repository, tables, edge.a, at);
@@ -254,7 +265,10 @@ function writeZoneContainer(repository: MemoryDb, edge: MemoryEdge & { scope: Zo
     const { title, position } = edge.payload;
     const wasLive = isContainerLive(repository, tables, edge.a);
     writeZoneContainerOn(repository, tables, edge.a, title as string, position as number, at);
-    if (!wasLive) restoreContainerMemberships(repository, edge.scope, tables, edge.a, at);
+    if (!wasLive) {
+      if (edge.scope === 'system_folder') projectSystemChange(repository, edge, batch);
+      else restoreContainerMemberships(repository, edge.scope, tables, edge.a, at);
+    }
   }
   reconcileContainerParents(repository, edge.scope);
 }
@@ -265,25 +279,60 @@ const eventId = (edge: MemoryEdge, at: number) =>
     .update(JSON.stringify([edge.scope, edge.a, edge.b, edge.state, edge.payload, at]))
     .digest('hex');
 
+function memoryKey(edge: MemoryEdge): [MemoryScope, string, string | undefined] {
+  return [edge.scope, edge.a, edge.scope === 'system_card_parent' ? undefined : edge.b];
+}
+
+function localEvent(edge: MemoryEdge, at: number, last: number): MemoryRow {
+  const stamp = Math.max(at, last + 1);
+  return {
+    event_id: eventId(edge, stamp),
+    scope: edge.scope,
+    a_id: edge.a,
+    b_id: edge.b,
+    state: edge.state,
+    payload: JSON.stringify(edge.payload),
+    updated_at: stamp,
+  };
+}
+
 export function recordMemoryEvent(repository: MemoryDb, edge: MemoryEdge, at = Date.now()): void {
-  const last = lastMemoryEventAt(
-    repository,
-    edge.scope,
-    edge.a,
-    edge.scope === 'system_card_parent' ? undefined : edge.b,
-  );
-  const stamp = Math.max(at, Number(last?.at ?? 0) + 1);
+  const last = lastMemoryEventAt(repository, ...memoryKey(edge));
+  const row = localEvent(edge, at, Number(last?.at ?? 0));
   insertMemoryEvent(
     repository,
-    eventId(edge, stamp),
-    edge.scope,
-    edge.a,
-    edge.b,
-    edge.state,
-    JSON.stringify(edge.payload),
-    stamp,
+    row.event_id,
+    row.scope,
+    row.a_id,
+    row.b_id,
+    row.state,
+    row.payload,
+    row.updated_at,
     at,
   );
+}
+
+/** 在调用方的事务内分批登记；同一批的重复边也按单项写入顺序递增时间。 */
+export function recordMemoryEvents(repository: MemoryDb, edges: Iterable<MemoryEdge>, at = Date.now()): void {
+  const batch: MemoryEdge[] = [];
+  const flush = () => {
+    const keys = batch.map(memoryKey);
+    const previous = lastMemoryEventTimes(repository, keys);
+    const latest = new Map<string, number>();
+    const rows = batch.map((edge, index) => {
+      const key = JSON.stringify(keys[index]);
+      const row = localEvent(edge, at, latest.get(key) ?? previous[index]);
+      latest.set(key, row.updated_at);
+      return row;
+    });
+    insertMemoryRows(repository, rows, at);
+    batch.length = 0;
+  };
+  for (const edge of edges) {
+    batch.push(edge);
+    if (batch.length === 128) flush();
+  }
+  if (batch.length) flush();
 }
 
 export function relatedRoleForOtherEnd(role: 'parent' | 'child' | 'sibling') {
@@ -294,6 +343,7 @@ export function recordRelatedRelation(repository: MemoryDb, a: string, b: string
   const row = readRelatedRelation(repository, a, b);
   if (!row) return;
   const payload: MemoryEdge['payload'] = { kind: 'related', role: row.role ?? null };
+  if (a > b) payload.reverseSlot = true;
   if (row.sourceId)
     Object.assign(payload, { sourceId: row.sourceId, anchor: row.anchor ? JSON.parse(String(row.anchor)) : null });
   recordMemoryEvent(repository, { scope: 'relation', a, b, state: 'on', payload });
@@ -306,9 +356,8 @@ export function saveRelatedHighlight(
   anchor: Anchor | null,
   role?: 'parent' | 'child' | 'sibling',
 ): void {
-  const [a, b] = [sourceId, targetId].sort();
+  const { a, b, role: canonicalRole } = relatedSlot(repository, sourceId, targetId, role);
   const encoded = anchor ? JSON.stringify(anchor) : null;
-  const canonicalRole = role && sourceId !== a ? relatedRoleForOtherEnd(role) : role;
   const changed = saveRelatedRelation(repository, a, b, sourceId, encoded, canonicalRole ?? null);
   if (changed) recordRelatedRelation(repository, a, b);
 }
@@ -360,11 +409,11 @@ function encodeMemoryEdge(row: MemoryRow): string {
   return JSON.stringify({ scope, a: String(row.a_id), b: String(row.b_id), state: row.state, payload });
 }
 
-function relationKind(payload: MemoryEdge['payload']): 'memory' | 'related' | 'sibling' {
+export function relationKind(payload: MemoryEdge['payload']): 'memory' | 'related' | 'sibling' {
   return payload.kind === 'related' || payload.kind === 'sibling' ? payload.kind : 'memory';
 }
 
-function parse(edge: unknown): MemoryEdge {
+export function parse(edge: unknown): MemoryEdge {
   if (!edge || typeof edge !== 'object') throw Error(t('同步里的记忆关系无效。'));
   const value = edge as Omit<Partial<MemoryEdge>, 'scope'> & { scope?: unknown };
   if (
@@ -381,7 +430,7 @@ function parse(edge: unknown): MemoryEdge {
     (value.state !== 'on' && value.state !== 'off')
   )
     throw Error(t('同步里的记忆关系无效。'));
-  const payload = value.payload && typeof value.payload === 'object' ? (value.payload as Record<string, unknown>) : {};
+  const payload = value.payload && typeof value.payload === 'object' ? (value.payload as MemoryPayload) : {};
   if (isCardParentScope(value.scope)) {
     if (value.state === 'off') return { scope: value.scope, a: value.a, b: value.b, state: 'off', payload: {} };
     return { scope: value.scope, a: value.a, b: value.b, state: 'on', payload: {} };
@@ -393,196 +442,10 @@ function parse(edge: unknown): MemoryEdge {
   if ((value.scope === 'sibling') !== (payload.kind === 'sibling')) throw Error(t('同步里的记忆关系无效。'));
   const scope = value.scope === 'sibling' ? 'relation' : value.scope;
   const [a, b] =
-    scope === 'relation' && relationKind(payload) !== 'memory' ? [value.a, value.b].sort() : [value.a, value.b];
+    scope === 'relation' &&
+    relationKind(payload) !== 'memory' &&
+    !(payload.kind === 'related' && payload.reverseSlot === true)
+      ? [value.a, value.b].sort()
+      : [value.a, value.b];
   return { scope, a, b, state: value.state, payload };
-}
-
-export function applyMemoryOp(
-  repository: MemoryDb & { transaction<T>(callback: () => T): T },
-  op: SyncOp,
-  onZoneApplied?: () => void,
-): 'applied' | 'skipped' {
-  if (isRetiredMemoryEvent(repository, op.id)) return 'skipped';
-  let edge: MemoryEdge;
-  try {
-    edge = parse(JSON.parse(op.afterState));
-  } catch {
-    return 'skipped';
-  }
-  const at = Math.max(0, Math.floor(Number(op.reviewedAt) || 0));
-  if (!Number.isSafeInteger(at) || !at) return 'skipped';
-  if (isCardParentScope(edge.scope)) {
-    try {
-      const applied = repository.transaction(() => {
-        const known = readLatestMemoryEvent(repository, edge.scope, edge.a) as
-          | Pick<MemoryRow, 'updated_at' | 'event_id'>
-          | undefined;
-        storeReceivedMemoryEvent(repository, op, edge, at);
-        if (known && (at < known.updated_at || (at === known.updated_at && op.id <= known.event_id))) return false;
-        writeZoneCardParent(repository, edge, at);
-        return true;
-      });
-      if (applied) onZoneApplied?.();
-      return applied ? 'applied' : 'skipped';
-    } catch {
-      return 'skipped';
-    }
-  }
-  if (isZoneScope(edge.scope)) {
-    const scope = edge.scope;
-    try {
-      const applied = repository.transaction(() => {
-        const known = readLatestMemoryEvent(repository, scope, edge.a, edge.b) as
-          | Pick<MemoryRow, 'updated_at' | 'event_id'>
-          | undefined;
-        storeReceivedMemoryEvent(repository, op, edge, at);
-        if (known && (at < known.updated_at || (at === known.updated_at && op.id <= known.event_id))) return false;
-        if (isZoneContainer(scope)) writeZoneContainer(repository, { ...edge, scope }, at);
-        else {
-          const tables = zoneTables(scope);
-          writeZoneMembership(repository, tables, edge.a, membershipPayload(tables, edge.payload)!, at);
-        }
-        return true;
-      });
-      if (!applied) return 'skipped';
-      onZoneApplied?.();
-      return 'applied';
-    } catch {
-      return 'skipped';
-    }
-  }
-  const known = readLatestRelationMemoryEvent(
-    repository,
-    edge.scope,
-    edge.a,
-    edge.b,
-    edge.scope === 'relation' ? relationKind(edge.payload) : null,
-  ) as Pick<MemoryRow, 'updated_at' | 'event_id'> | undefined;
-  if (known && (at < known.updated_at || (at === known.updated_at && op.id <= known.event_id))) {
-    storeReceivedMemoryEvent(repository, op, edge, at);
-    return 'skipped';
-  }
-  if (edge.state === 'on') {
-    const deleted = readDeletedEndpoint(repository, edge.a, edge.b);
-    if (deleted) {
-      rememberDiscardedMemoryEvent(repository, op.id, String(deleted.node_id));
-      return 'skipped';
-    }
-  }
-  try {
-    if (edge.scope === 'relation') writeRelation(repository, edge);
-    else writePrerequisite(repository, edge);
-  } catch {
-    return 'skipped';
-  }
-  storeReceivedMemoryEvent(repository, op, edge, at);
-  return 'applied';
-}
-
-function storeReceivedMemoryEvent(repository: MemoryDb, op: SyncOp, edge: MemoryEdge, at: number): void {
-  insertMemoryEvent(
-    repository,
-    op.id,
-    edge.scope,
-    edge.a,
-    edge.b,
-    edge.state,
-    JSON.stringify(edge.payload),
-    at,
-    Date.now(),
-  );
-}
-function writeRelation(repository: MemoryDb, edge: MemoryEdge): void {
-  const kind = relationKind(edge.payload);
-  const { a: parentId, b: childId } = edge;
-  if (edge.state === 'off') {
-    deleteRelatedRelation(repository, parentId, childId, kind);
-    return;
-  }
-  if (kind === 'related') {
-    const { role, sourceId, anchor } = edge.payload;
-    const hasAnchor = 'anchor' in edge.payload;
-    if (role !== undefined && role !== null && role !== 'parent' && role !== 'child' && role !== 'sibling')
-      throw Error(t('同步里的记忆关系无效。'));
-    if (
-      hasAnchor &&
-      ((sourceId !== parentId && sourceId !== childId) || (anchor !== null && !validRelatedAnchor(anchor)))
-    )
-      throw Error(t('同步里的记忆关系无效。'));
-    writeRelatedRelation(
-      repository,
-      parentId,
-      childId,
-      typeof sourceId === 'string' && hasAnchor ? sourceId : null,
-      hasAnchor && anchor !== null ? JSON.stringify(anchor) : null,
-      (role as string | null) ?? null,
-      Number(hasAnchor),
-      Number(hasAnchor),
-      Number(role !== undefined),
-    );
-    return;
-  }
-  if (kind === 'memory') {
-    if (isMemoryRelationCycle(repository, childId, parentId)) throw Error(t('同步里的记忆关系无效。'));
-  }
-  insertMemoryRelation(repository, parentId, childId, kind);
-}
-
-export function validRelatedAnchor(value: unknown, highlight: 'related' | 'prerequisite' = 'related'): value is Anchor {
-  if (!value || typeof value !== 'object') return false;
-  const anchor = value as Anchor;
-  return (
-    anchor.highlight === highlight &&
-    [anchor.quote, anchor.prefix, anchor.suffix].every(text => typeof text === 'string') &&
-    (anchor.start === undefined || (Number.isSafeInteger(anchor.start) && anchor.start! >= 0)) &&
-    (anchor.stamp === undefined || typeof anchor.stamp === 'string') &&
-    (anchor.section === undefined || ['question', 'answer'].includes(anchor.section)) &&
-    (anchor.ranges === undefined ||
-      (Array.isArray(anchor.ranges) &&
-        anchor.ranges.every(
-          range =>
-            range &&
-            Number.isSafeInteger(range.start) &&
-            Number.isSafeInteger(range.end) &&
-            range.start >= 0 &&
-            range.end >= range.start,
-        )))
-  );
-}
-
-export function recordPrerequisiteRelation(repository: MemoryDb, dependentId: string, prerequisiteId: string): void {
-  const row = readDependencyOverride(repository, dependentId, prerequisiteId);
-  if (!row) return;
-  const payload = {
-    mode: row.mode,
-    origin: row.origin,
-    dependentAnchor: row.dependentAnchor ? JSON.parse(String(row.dependentAnchor)) : null,
-    prerequisiteAnchor: row.prerequisiteAnchor ? JSON.parse(String(row.prerequisiteAnchor)) : null,
-  };
-  recordMemoryEvent(repository, { scope: 'prerequisite', a: dependentId, b: prerequisiteId, state: 'on', payload });
-}
-
-function writePrerequisite(repository: MemoryDb, edge: MemoryEdge): void {
-  if (edge.state === 'off') {
-    deleteDependencyOverride(repository, edge.b, edge.a);
-    return;
-  }
-  const mode = edge.payload.mode === 'ignore' ? 'ignore' : 'require';
-  const origin = edge.payload.origin === 'tree' ? 'tree' : 'manual';
-  const { dependentAnchor, prerequisiteAnchor } = edge.payload;
-  for (const anchor of [dependentAnchor, prerequisiteAnchor]) {
-    if (anchor !== undefined && anchor !== null && !validRelatedAnchor(anchor, 'prerequisite'))
-      throw Error(t('同步里的记忆关系无效。'));
-  }
-  insertDependencyOverride(
-    repository,
-    edge.b,
-    edge.a,
-    mode,
-    origin,
-    dependentAnchor ? JSON.stringify(dependentAnchor) : null,
-    prerequisiteAnchor ? JSON.stringify(prerequisiteAnchor) : null,
-    Number(dependentAnchor !== undefined),
-    Number(prerequisiteAnchor !== undefined),
-  );
 }

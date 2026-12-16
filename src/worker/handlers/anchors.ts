@@ -12,9 +12,13 @@ import {
   readOcclusionInput,
   readOcclusionUndo,
   readSaveInput,
+  savedOcclusionCards,
   signedHighlightMove,
+  validateOcclusionUndo,
 } from '../../data/contracts';
+import { saveImageOcclusion, undoImageOcclusion } from '../../data/image-occlusion';
 import { asStr, type WorkerActionHandler } from '../context';
+import { withReadingPointSave } from '../../sync/content-sync';
 
 export const ANCHOR_HANDLERS: { [key: string]: WorkerActionHandler } = {
   anchors: (ctx, _payload, body) => ctx.repository.anchors(asStr(body.id)),
@@ -52,9 +56,12 @@ export const ANCHOR_HANDLERS: { [key: string]: WorkerActionHandler } = {
     await ctx.study.hierarchyChanged();
     return result;
   },
-  save: (ctx, payload) => {
+  save: (ctx, payload, body) => {
     const input = readSaveInput(payload);
-    const result = ctx.repository.save(input);
+    const result =
+      body.readingPointChange === undefined
+        ? ctx.repository.save(input)
+        : withReadingPointSave(ctx.repository, input.id, () => ctx.repository.save(input), body.readingPointChange);
     ctx.study.register(input.id);
     ctx.study.invalidate();
     ctx.ops.scheduleFtsFlush();
@@ -62,10 +69,10 @@ export const ANCHOR_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   saveImageOcclusion: (ctx, payload) => {
     const input = readOcclusionInput(payload);
-    const undo = ctx.ops.data.saveOcclusion(input, id => ctx.study.register(id));
+    const undo = saveImageOcclusion(ctx.repository, input, id => ctx.study.register(id));
     const publication: ImageOcclusionPublication = {
       undo: { ...undo, sourceId: input.id, assetId: parseAssetEmbed(input.token)!.assetId },
-      saved: ctx.ops.data.savedOcclusionCards(undo.changes),
+      saved: savedOcclusionCards(ctx.repository, undo.changes),
       parents: undo.created.length ? [input.id] : [],
     };
     ctx.directory.invalidate();
@@ -74,10 +81,10 @@ export const ANCHOR_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   undoImageOcclusion: (ctx, payload) => {
     const undo = readOcclusionUndo(payload);
-    const parents = ctx.ops.data.validateOcclusionUndo(undo);
-    ctx.ops.data.undoOcclusion(undo);
+    const parents = validateOcclusionUndo(ctx.repository, undo);
+    undoImageOcclusion(ctx.repository, undo);
     const publication: ImageOcclusionPublication = {
-      saved: ctx.ops.data.savedOcclusionCards(undo.changes),
+      saved: savedOcclusionCards(ctx.repository, undo.changes),
       parents,
     };
     ctx.directory.invalidate();

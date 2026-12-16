@@ -13,10 +13,12 @@ export interface FolderCounts {
 export type DailySlots = { new: number; review: number; reading: number };
 
 export interface StudyItem {
+  ascendingTodoPriority?: boolean;
   id: string;
   token: string;
   kind: 'reading' | 'fsrs';
   isTest: boolean;
+  dismissed?: boolean;
   title: string;
   state: 'new' | 'learning' | 'review';
   priority: number;
@@ -78,7 +80,57 @@ export interface OptimizeRequest {
   enableShortTerm: boolean;
   currentWeights: number[] | null;
   evaluate?: boolean;
+  /** 仅只读优化动作显式启用，同批对比分数独立于旧健康检查。 */
+  compareTrainingSamples?: boolean;
+  includeDescendants?: boolean;
 }
+
+/** FSRS-6 时间切分健康检查启动门槛：按原生转换后的有效训练样本数判断。 */
+export const FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD = 300;
+
+export type OptimizationHealthStatus =
+  | 'passed'
+  | 'failed'
+  | 'skipped-low-samples'
+  | 'unsupported-model'
+  | 'error';
+
+export type OptimizeEligibility = 'adoptable' | 'confirm-required' | 'blocked';
+
+export type OptimizeReason =
+  | 'fit-improved'
+  | 'health-failed'
+  | 'no-improvement'
+  | 'comparison-unavailable'
+  | 'health-error';
+
+/** 同一批拟合改善与健康检查状态机的结构化结论。 */
+export interface OptimizeAssessment {
+  modelVersion: OptimizeRequest['modelVersion'];
+  trainingItemCount: number;
+  healthStatus: OptimizationHealthStatus;
+  healthChecked: boolean;
+  candidateLogLoss: number | null;
+  baselineLogLoss: number | null;
+  fitImproved: boolean;
+  eligibility: OptimizeEligibility;
+  reason: OptimizeReason;
+}
+
+export type TrainingSampleComparison =
+  | {
+      method: 'same-training-samples';
+      sampleCount: number;
+      status: 'compared';
+      current: { logLoss: number; rmseBins: number };
+      candidate: { logLoss: number; rmseBins: number };
+    }
+  | {
+      method: 'same-training-samples';
+      sampleCount: number;
+      status: 'not-compared';
+      reason: 'current-profile-unavailable' | 'model-mismatch' | 'invalid-weights' | 'evaluation-failed';
+    };
 
 export interface OptimizeResult {
   trainingItemCount: number;
@@ -88,4 +140,47 @@ export interface OptimizeResult {
   durationMs: number;
   evaluation: { logLoss: number; rmseBins: number } | null;
   currentEvaluation: { logLoss: number; rmseBins: number } | null;
+  comparison?: TrainingSampleComparison;
+  assessment?: OptimizeAssessment;
+  /** 仅批量写入动作返回：本组是否实际写入了牌组或全局默认配置。 */
+  applied?: boolean;
+}
+
+export interface DowngradedPrerequisiteUndo {
+  prerequisiteId: string;
+  dependentId: string;
+  origin: string;
+  dependentAnchor: string | null;
+  prerequisiteAnchor: string | null;
+  relatedParentId: string;
+  relatedChildId: string;
+  existedRelated: boolean;
+  previousRelatedRole: 'parent' | 'child' | 'sibling' | null;
+  previousRelatedSourceId: string | null;
+  previousRelatedAnchor: string | null;
+}
+
+export interface KindChangeUndoSnapshot {
+  id: string;
+  previousKind: 'topic' | 'material' | 'cloze';
+  afterKind: 'topic' | 'material' | 'cloze';
+  afterRevision: number;
+  previousAnchorHighlight: string | null;
+  mergedContent?: {
+    readingPointsHash?: string;
+    content: string;
+    answer: string;
+    documents?: {
+      content: { text: string; objects: Array<{ at: number; embed: unknown }> };
+      answer: { text: string; objects: Array<{ at: number; embed: unknown }> };
+    };
+  };
+  movedNodeAnchors: Array<{ childId: string; beforeAnchor: string }>;
+  movedRelatedAnchors: Array<{ parentId: string; childId: string; beforeAnchor: string }>;
+  downgradedPrerequisites: DowngradedPrerequisiteUndo[];
+  beforeSchedule: unknown;
+  afterSchedule: unknown;
+  todoTransitionId?: string;
+  holdEventId?: string;
+  clearEventId?: string | null;
 }

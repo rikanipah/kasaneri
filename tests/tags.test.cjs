@@ -3,13 +3,14 @@ const assert=require('node:assert/strict');
 const {tagLabel,tagFromLabel,splitTags}=require('../dist/storage-test.cjs');
 
 test('内部标签在界面上显示成中文，leech 保持原样',()=>{
-  assert.equal(tagLabel('hold'),'留存判定');
+  assert.equal(tagLabel('hold'),'留存判断');
   assert.equal(tagLabel('buried'),'已搁置');
   assert.equal(tagLabel('leech'),'leech','leech 不改名');
   assert.equal(tagLabel('自定义标签'),'自定义标签','普通标签原样显示');
 });
 
 test('输入中文标签名会映射回内部值',()=>{
+  assert.equal(tagFromLabel('留存判断'),'hold');
   assert.equal(tagFromLabel('留存判定'),'hold');
   assert.equal(tagFromLabel('已搁置'),'buried');
   assert.equal(tagFromLabel('leech'),'leech');

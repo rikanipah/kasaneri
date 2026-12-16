@@ -1,5 +1,7 @@
 /** 共享评分预览与最终排程计算，提交状态及评分日志。 */
+import { todoOrigin } from '../../core/todo-cycle';
 import type { Material } from '../../core/model';
+import { offsetStudyDayStart } from '../../core/study-day';
 import { profileKey } from '../../folders/decks';
 import { calculateSingleGrade, parseReviewCardState, previewCardGrades, stepTextToMs } from './fsrs-adapter';
 import type { DeckSchedulerPool } from './profile-pool';
@@ -15,7 +17,6 @@ export interface GradeRow {
   stage?: unknown;
   enabled?: unknown;
   due_at?: unknown;
-  [key: string]: unknown;
 }
 
 export interface GradeContext {
@@ -24,6 +25,7 @@ export interface GradeContext {
 }
 
 export interface FsrsGradeInput {
+  repeatState?: string;
   node: Material;
   before: GradeRow;
   rating: 1 | 2 | 3 | 4;
@@ -32,31 +34,40 @@ export interface FsrsGradeInput {
   details: object;
 }
 
-export function previewFsrsGrades(context: GradeContext, input: Pick<FsrsGradeInput, 'node' | 'before' | 'now'>) {
+export function previewFsrsGrades(
+  context: GradeContext,
+  input: Pick<FsrsGradeInput, 'node' | 'before' | 'now' | 'repeatState'>,
+  repeatAgain?: string,
+) {
   const reviewDeckId = String(input.before.review_deck_id);
   const profile = context.pool.getProfiles().resolve(reviewDeckId);
-  return previewCardGrades({
-    node: input.node,
-    reviewDeckId,
-    algorithmVersion: String(input.before.algorithm_version),
-    stateJson: String(input.before.state),
-    beforeLearningStep: Number(input.before.learning_step ?? 0),
-    now: input.now,
-    settings: context.pool.getSettings(),
-    profile,
-    scheduler: context.pool.schedulerForDeck(reviewDeckId),
-    reviewIntervalDays: (node, deckId, raw, minimum, maximum, now, reps) =>
-      context.pool.reviewIntervalDays(node, deckId, raw, minimum, maximum, now, reps),
-  });
+  return previewCardGrades(
+    {
+      repeatState: input.repeatState,
+      node: input.node,
+      reviewDeckId,
+      algorithmVersion: String(input.before.algorithm_version),
+      stateJson: String(input.before.state),
+      beforeLearningStep: Number(input.before.learning_step ?? 0),
+      now: input.now,
+      settings: context.pool.getSettings(),
+      profile,
+      scheduler: context.pool.schedulerForDeck(reviewDeckId),
+      reviewIntervalDays: (node, deckId, algorithmIntervalDays, minimumDays, maximumDays, now, reps) =>
+        context.pool.reviewIntervalDays(node, deckId, algorithmIntervalDays, minimumDays, maximumDays, now, reps),
+    },
+    repeatAgain,
+  );
 }
 
 export function calculateFsrsGrade(
   context: GradeContext,
-  input: Pick<FsrsGradeInput, 'node' | 'before' | 'rating' | 'now'>,
+  input: Pick<FsrsGradeInput, 'node' | 'before' | 'rating' | 'now' | 'repeatState'>,
 ) {
   const reviewDeckId = String(input.before.review_deck_id);
   const profile = context.pool.getProfiles().resolve(reviewDeckId);
   return calculateSingleGrade({
+    repeatState: input.repeatState,
     node: input.node,
     reviewDeckId,
     algorithmVersion: String(input.before.algorithm_version),
@@ -67,20 +78,23 @@ export function calculateFsrsGrade(
     settings: context.pool.getSettings(),
     profile,
     scheduler: context.pool.schedulerForDeck(reviewDeckId),
-    reviewIntervalDays: (node, deckId, raw, minimum, maximum, now, reps) =>
-      context.pool.reviewIntervalDays(node, deckId, raw, minimum, maximum, now, reps),
+    reviewIntervalDays: (node, deckId, algorithmIntervalDays, minimumDays, maximumDays, now, reps) =>
+      context.pool.reviewIntervalDays(node, deckId, algorithmIntervalDays, minimumDays, maximumDays, now, reps),
   });
 }
 
-export function applyFsrsGrade(context: GradeContext, input: FsrsGradeInput): void {
+export function applyFsrsGrade(context: GradeContext, input: FsrsGradeInput) {
   const { node, before, rating, now, eventId, details } = input;
   const reviewDeckId = String(before.review_deck_id);
   const profile = context.pool.getProfiles().resolve(reviewDeckId);
   const lapsesBefore = Number(parseReviewCardState(String(before.algorithm_version), String(before.state)).lapses ?? 0);
   const { scheduled, revlog } = calculateFsrsGrade(context, input);
   const version = 'ts-fsrs/6.0.0:' + (profile.fsrsVersion || 'FSRS-6');
+  const settings = context.pool.getSettings();
+  const waitDays = Math.max(0, Math.round(Number(settings.newCardWaitDays) || 0));
+  const pauseDueAt = offsetStudyDayStart(now, settings.dayStartHour, waitDays);
   context.pool.adjustLoadBalance(profileKey(profile), before.stage, before.enabled, before.due_at, -1);
-  const { reviewEnabled } = writeFsrsGradeResult(context.store.repository, {
+  const { reviewEnabled, pauseChange } = writeFsrsGradeResult(context.store.repository, {
     nodeId: node.id,
     reviewDeckId,
     profile,
@@ -97,7 +111,10 @@ export function applyFsrsGrade(context: GradeContext, input: FsrsGradeInput): vo
     lapsesBefore,
     lapsesAfter: scheduled.lapses,
     revlog,
-    details,
+    details: input.repeatState ? { ...details, shortTermRepeat: true } : details,
+    pauseDueAt,
+    pauseOrigin: todoOrigin(settings, true),
   });
   context.pool.adjustLoadBalance(profileKey(profile), scheduled.nextStage, reviewEnabled, scheduled.dueAtMs, 1);
+  return pauseChange;
 }

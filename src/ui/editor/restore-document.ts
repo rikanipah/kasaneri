@@ -2,10 +2,16 @@
 import { ChangeSet, Transaction } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import type { AttachmentDocument } from '../../core/attachment-document';
+import { restoreReadingPointsEffect, type ReadingPointMark } from './reading-points';
 import { setAttachmentObjects } from './attachments';
 
 /** 恢复附件文档：前缀/后缀 diff 只改差异段，滚动位置随之映射，历史不入栈。 */
-export function restoreDocument(view: EditorView, document: AttachmentDocument, caret?: number): void {
+export function restoreDocument(
+  view: EditorView,
+  document: AttachmentDocument,
+  caret?: number,
+  points?: readonly ReadingPointMark[],
+): void {
   const state = view.state,
     before = state.doc.toString(),
     after = document.text;
@@ -27,7 +33,11 @@ export function restoreDocument(view: EditorView, document: AttachmentDocument, 
   const transaction = state.update({
     changes: change,
     selection: caret === undefined ? state.selection.map(change) : { anchor: caret },
-    effects: [setAttachmentObjects.of(document.objects), ...(scroll ? [scroll] : [])],
+    effects: [
+      setAttachmentObjects.of(document.objects),
+      ...(scroll ? [scroll] : []),
+      ...(points ? [restoreReadingPointsEffect.of(points)] : []),
+    ],
     annotations: Transaction.addToHistory.of(false),
     userEvent: 'undo.workspace',
   });
