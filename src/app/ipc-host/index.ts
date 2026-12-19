@@ -148,6 +148,26 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
         windows.broadcastMain('reading:synced-content', true);
       return result;
     }
+    if (action === 'syncContentDelete') {
+      const result = await client.request<typeof action, T>(action, {
+        ...(payload as object),
+        protectedIds: [...protectedCards()],
+      });
+      if (!client.available) return result;
+      const { changed, editing, receipt } = result as {
+        changed: boolean;
+        editing: boolean;
+        receipt: { nodeId: string; status: string };
+      };
+      if (editing) {
+        if (waitingClient !== client) waitingForEditors = [];
+        waitingClient = client;
+        if (!waitingForEditors.includes(receipt.nodeId)) waitingForEditors.push(receipt.nodeId);
+        retryAfterEditing();
+      }
+      if (changed || receipt.status !== 'applied') windows.broadcastMain('reading:synced-content', changed);
+      return result;
+    }
     if (action !== 'syncContentApply') {
       const result = await client.request<typeof action, T>(action, payload);
       if (!client.available) return result;
@@ -275,6 +295,7 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
         isWorkspaceWindow: windows.isWorkspaceWindow,
         allWindows: windows.allWindows,
         openCardWindow: windows.openCardWindow,
+        prepareSnapshotRestore: windows.prepareSnapshotRestore,
         openPickerWindow: key =>
           windows.openChildWindow(
             key,

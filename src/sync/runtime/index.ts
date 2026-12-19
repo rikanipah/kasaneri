@@ -258,6 +258,7 @@ function createLibrarySession(deps: SyncDependencies, identity: ReturnType<typeo
     const snapshot = { ...state, status: { ...state.status } };
     await readSyncSettings(snapshot);
     if (!isCurrent()) return;
+    state.status.restoreChecks = snapshot.status.restoreChecks;
     const { config, deviceName, passphrase } = snapshot;
     Object.assign(state, { config, deviceName, passphrase });
     await startSyncServer(state);

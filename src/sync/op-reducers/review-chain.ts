@@ -28,7 +28,7 @@ function original(row: StudyChangeRow, operation: string) {
 }
 
 function evidence(
-  db: Repository,
+  db: { getSetting(key: `syncResolution:${string}` | `syncDecision:${string}`): unknown },
   id: string,
   records: { key: string; value: string }[],
   event: StudyChangeRow,
@@ -42,9 +42,10 @@ function evidence(
   const record = JSON.parse(saved.value),
     detail = record.detail;
   const meta = unpack(snapshot).details;
+  const key: `syncConflictRecord:${string}` = `syncConflictRecord:${record.file}`;
   if (
     !record.file ||
-    saved.key !== 'syncConflictRecord:' + record.file ||
+    saved.key !== key ||
     record.archived !== false ||
     record.at !== incoming.reviewedAt ||
     detail.nodeId !== id ||
@@ -59,15 +60,15 @@ function evidence(
     !equal(meta.todoShift, { previous: shift.previous, next: shift.previous }) ||
     !equal(detail.local, local) ||
     !equal(detail.incoming, incoming) ||
-    db.getSetting('syncResolution:' + record.file) ||
-    db.getSetting('syncDecision:' + JSON.stringify([local.id, incoming.id].sort()))
+    db.getSetting(`syncResolution:${record.file}`) ||
+    db.getSetting(`syncDecision:${JSON.stringify([local.id, incoming.id].sort())}`)
   )
     return;
-  return { key: saved.key, record, incoming, local };
+  return { key, record, incoming, local };
 }
 
 function newCardChain(
-  db: Repository,
+  db: Parameters<typeof readCardClearWatermark>[0],
   id: string,
   first: StudyChangeRow,
   pause: StudyChangeRow,
@@ -139,7 +140,16 @@ function newCardChain(
   return { joined, paused, after, shift, resume };
 }
 
-function plan(db: Repository, op: SyncOp) {
+type RejoinEvidence = Parameters<typeof evidence>[0] &
+  Parameters<typeof todoSnapshot>[0] &
+  Parameters<typeof recentCardOperations>[0] &
+  Parameters<typeof readCardClearWatermark>[0] &
+  Parameters<typeof readSchedule>[0] &
+  Parameters<typeof singlePendingRejoin>[0];
+
+type RestoreRejoin = RejoinEvidence & Parameters<typeof writeTodoShift>[0] & Parameters<typeof writeSchedule>[0];
+
+function plan(db: RejoinEvidence, op: SyncOp) {
   const id = op.nodeId,
     rows = recentCardOperations(db, id, 5).reverse();
   if (rows.length !== 5 || !rows.every(active)) return;
@@ -170,7 +180,14 @@ function plan(db: Repository, op: SyncOp) {
   return { after, resume, records: [left, right], first: late ? first.event_id : null, last: last.event_id };
 }
 
-export function replayDelayedEnrollment(db: Repository, op: SyncOp) {
+export function replayDelayedEnrollment(
+  db: RestoreRejoin &
+    Parameters<typeof markEffectiveEnrollment>[0] &
+    Parameters<typeof markRejoinReplay>[0] & {
+      setSetting(key: `syncConflictRecord:${string}`, value: { archived: true; reason: 'replayed-rejoin' }): void;
+    },
+  op: SyncOp,
+) {
   let result;
   try {
     result = plan(db, op);
@@ -189,7 +206,11 @@ export function replayDelayedEnrollment(db: Repository, op: SyncOp) {
 }
 
 // 旧版 021 缺少 pauseId。只允许本机明确采用对端，不能据此自动重放或恢复已过期的本机快照。
-function manualPlan(db: Repository, file: string, conflict: SyncConflict) {
+function manualPlan(
+  db: RejoinEvidence & Pick<Repository, 'ascendingTodoPriority'>,
+  file: string,
+  conflict: SyncConflict,
+) {
   const id = conflict.nodeId;
   if (!db.ascendingTodoPriority || conflict.local?.action !== 'snapshot' || conflict.incoming.action !== 'queue')
     return;
@@ -223,7 +244,11 @@ function manualPlan(db: Repository, file: string, conflict: SyncConflict) {
   return chain;
 }
 
-export function acceptLegacyRejoin(db: Repository, file: string, conflict: SyncConflict): boolean {
+export function acceptLegacyRejoin(
+  db: RestoreRejoin & Pick<Repository, 'ascendingTodoPriority'>,
+  file: string,
+  conflict: SyncConflict,
+): boolean {
   let chain;
   try {
     chain = manualPlan(db, file, conflict);
@@ -237,7 +262,7 @@ export function acceptLegacyRejoin(db: Repository, file: string, conflict: SyncC
 }
 
 // 旧版 210 缺少 pauseId。只证明已选再加入覆盖旧暂停，不执行排程，也不替暂停写选择。
-export function legacyPauseSuccessor(db: Repository, conflict: SyncConflict) {
+export function legacyPauseSuccessor(db: Pick<Repository, 'getNode'> & RejoinEvidence, conflict: SyncConflict) {
   const id = conflict.nodeId;
   if (
     conflict.local?.action !== 'snapshot' ||

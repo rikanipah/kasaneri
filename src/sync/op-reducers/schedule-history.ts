@@ -2,7 +2,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { t } from '../../core/i18n';
-import type { Repository } from '../../core/model';
 import { readStudyChangeRows } from '../store';
 import type { SyncOp } from './engine';
 import type { Schedule } from './schedule-state';
@@ -25,7 +24,7 @@ export function scheduleReverseId(id: string, eventId: string) {
 }
 
 export function historyPair(
-  db: Repository,
+  db: Parameters<typeof readStudyChangeRows>[0],
   session: string,
   op: SyncOp,
   details: Details,

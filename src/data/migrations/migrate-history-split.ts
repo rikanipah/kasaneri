@@ -207,8 +207,12 @@ const HISTORY_TRIGGERS = `
 
 `;
 
-function mainTableExists(repository: Repository, name: string): boolean {
-  return Boolean(repository.query("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?").get(name));
+const mainTable = "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?";
+type MainTableReader = {
+  readonly query: (sql: typeof mainTable) => Pick<ReturnType<Repository['query']>, 'get'>;
+};
+function mainTableExists(repository: MainTableReader, name: string): boolean {
+  return Boolean(repository.query(mainTable).get(name));
 }
 
 /**

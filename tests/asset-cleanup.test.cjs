@@ -1,12 +1,12 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createHash } = require('node:crypto');
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
 const { setImmediate: tick } = require('node:timers/promises');
 const { Worker } = require('node:worker_threads');
-const { DatabaseClient, Repository, mergeLibraryIntoRepository, removeExportedNodes, writeSnapshot, restoreSnapshot } = require('../dist/storage-test.cjs');
+const { DatabaseClient, Repository, exportLibraryPackage, mergeLibraryIntoRepository, removeExportedNodes, writeSnapshot, restoreSnapshot } = require('../dist/storage-test.cjs');
 
 function fixture(t) {
   const parent=resolve(tmpdir());
@@ -207,11 +207,79 @@ test('desktop worker actions clean only the chosen synthetic library', async t=>
   const client=new DatabaseClient(worker,()=>{});
   try{
     await client.ready;
-    await client.request('removeExportedCards',{cardIds:[first],folderIds:[]});
+    const stage=join(root,'export-stage');
+    const staged=await client.request('exportCardsStage',{
+      ids:[first],targetLibraryDir:stage,source:{id:'source',sharedId:'source-set',libraryDir:db.dataDir},
+    });
+    assert.ok(staged.move);
+    assert.deepEqual(staged.exportedCardIds,[first]);
+    const path=await exportLibraryPackage(stage,'Synthetic',join(root,'export.kasaneri'));
+    const written=lstatSync(path,{bigint:true});
+    const file={path,stamp:[written.dev,written.ino,written.ctimeNs,written.mtimeNs,written.size].join(':')};
+    const selection={cardIds:staged.exportedCardIds,folderIds:staged.removableFolderIds};
+    const request={...selection,move:staged.move,file};
+    const remove=payload=>client.request('removeExportedCards',payload);
+    const read=id=>client.request('get',{id});
+    const originals=await Promise.all([read(first),read(second)]);
+    assert.deepEqual(originals.map(x=>x.id),[first,second]);
+    const unchanged=async()=>{
+      assert.deepEqual(await Promise.all([read(first),read(second)]),originals);
+      assert.deepEqual(readFileSync(a.path),a.bytes);
+      assert.deepEqual(readFileSync(b.path),b.bytes);
+    };
+    const invalid=/Invalid request|无效请求/i;
+    for(const payload of [
+      selection,{...selection,file},{...selection,move:staged.move},
+      {...request,move:null},{...request,file:{}},{...request,file:{...file,stamp:' '}},
+      {...request,cardIds:[first,null]},{...request,folderIds:[false]},
+    ]){
+      await assert.rejects(remove(payload),invalid);
+      await unchanged();
+    }
+    const conflict=/原卡片未删除|original cards were not removed|No originals were removed/i;
+    for(const payload of [
+      {...request,move:{}},{...request,cardIds:[second]},
+      {...request,file:{...file,stamp:file.stamp+'0'}},{...request,file:{...file,path:join(root,'missing.kasaneri')}},
+    ]){
+      await assert.rejects(remove(payload),conflict);
+      await unchanged();
+    }
+    assert.equal((await remove(request)).removed,1);
+    assert.equal(await read(first),null);
+    assert.deepEqual(await read(second),originals[1]);
     assert.ok(!existsSync(a.path));
     assert.deepEqual(readFileSync(b.path),b.bytes);
     await client.request('remove',{id:second});
     await client.request('trashPurge',{id:second});
     assert.ok(!existsSync(b.path));
   }finally{await client.close();}
+});
+test('单文件历史单独持有附件，手动和自动清理均保留，恢复后可读',async t=>{
+ const {db}=fixture(t),a=asset(db,'snapshot');
+ const id=card(db,'原文',a.markup),other=card(db,a.markup);
+ db.save({id,revision:db.getNode(id).revision,content:'新版',answer:''});
+ db.remove(other);db.trashPurge(other);await drain(db);
+ assert.equal(db.assetUsage().unused,0);
+ assert.equal(db.trashUnusedAssets().moved,0);
+ assert.deepEqual(readFileSync(a.path),a.bytes);
+ assert.deepEqual(db.fileSnapshotRestore(db.fileSnapshotList()[0]),{changed:true});
+ assert.equal(db.getNode(id).answer,a.markup);
+ assert.deepEqual(readFileSync(a.path),a.bytes);
+});
+
+test('快照附件缺失或同尺寸损坏时不能覆盖现稿，补回后可重试',t=>{
+ const {db}=fixture(t),a=asset(db,'old-snapshot');
+ const id=card(db,a.markup);
+ db.save({id,revision:db.getNode(id).revision,content:'现稿',answer:''});
+ const [old]=db.fileSnapshotList();
+ const away=a.path+'.away';
+ renameSync(a.path,away);
+ assert.throws(()=>db.fileSnapshotRestore(old),/附件缺失/);
+ writeFileSync(a.path,Buffer.alloc(a.bytes.length));
+ assert.throws(()=>db.fileSnapshotRestore(old),/附件缺失/);
+ assert.equal(db.getNode(id).content,'现稿');
+ assert.equal(db.fileSnapshotList().length,1);
+ writeFileSync(a.path,a.bytes);
+ assert.deepEqual(db.fileSnapshotRestore(old),{changed:true});
+ assert.equal(db.getNode(id).content,a.markup);
 });

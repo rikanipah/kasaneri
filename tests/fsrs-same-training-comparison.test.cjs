@@ -13,7 +13,7 @@ const { DatabaseClient, DEFAULT_SETTINGS, optimizeParameters, Repository, StudyS
   require('../dist/storage-test.cjs');
 
 const specifier = '@open-spaced-repetition/binding';
-const native = require(specifier);
+
 const day = 86_400_000;
 const start = Date.UTC(2025, 1, 4, 11, 4, 20, 317);
 const cases = ['FSRS-6', 'FSRS-7'];
@@ -157,17 +157,17 @@ function traceBinding(context, overrides = {}) {
   return trace;
 }
 
-function compareIdentity(trace) {
+function compareIdentity(trace,version) {
   assert.equal(trace.converted.length, 1, '既有数据只转换一次');
   assert.equal(trace.trained.length, 1, '既有训练只运行一次');
-  assert.equal(trace.scored.length, 2, '两边各评分一次');
+  assert.equal(trace.scored.length, version==='FSRS-6' ? 0 : 2);
   for (const call of [...trace.scored, ...trace.trained]) {
     assert.equal(call.items, trace.converted[0].items);
     assert.equal(call.ids, trace.converted[0].cardIds);
   }
 }
 
-test('相同的产品默认向量，用真实原生同样本评分，两模型当前和候选均逐项相等', async context => {
+test('相同的产品默认向量，用同批样本评分，两模型当前和候选均逐项相等', async context => {
   for (const version of cases) {
     await context.test(version, async t => {
       const current = profile(version, { fsrsWeights: [] });
@@ -180,8 +180,8 @@ test('相同的产品默认向量，用真实原生同样本评分，两模型�
         assert.equal(result.comparison.method, 'same-training-samples');
         assert.equal(result.comparison.sampleCount, result.trainingItemCount);
         assert.equal(result.cardCount, 32);
-        compareIdentity(trace);
-        assert.deepEqual(trace.scored.map(score => score.weights), [weights, weights]);
+        compareIdentity(trace,version);
+        if(version==='FSRS-7') assert.deepEqual(trace.scored.map(score => score.weights), [weights, weights]);
         assert.deepEqual(result.comparison.current, result.comparison.candidate);
         assert.ok(Number.isFinite(result.comparison.current.logLoss));
         assert.ok(Number.isFinite(result.comparison.current.rmseBins));
@@ -208,17 +208,13 @@ test('真实训练得到不同权重，实际对打同一批；时间切分仍�
     assert.deepEqual(result.evaluation, oldHealth);
     assert.equal(result.currentEvaluation, null);
     assert.equal(result.comparison?.status, 'compared', JSON.stringify({ comparison: result.comparison, errors: trace.scored.map(x => x.error) }));
-    compareIdentity(trace);
-    assert.deepEqual(trace.scored[0].weights, await effective(current));
-    assert.notDeepEqual(trace.scored[0].weights, trace.scored[1].weights);
-    assert.notDeepEqual(result.comparison.current, result.comparison.candidate);
-    assert.deepEqual(result.comparison.current, new native.FSRSBinding(trace.scored[0].weights).evaluate(
-      trace.scored[0].items, trace.scored[0].ids,
-    ));
-    assert.deepEqual(result.comparison.candidate, new native.FSRSBinding(trace.scored[1].weights).evaluate(
-      trace.scored[1].items, trace.scored[1].ids,
-    ));
-    t.diagnostic('原生评分累计毫秒（不含训练）：' + trace.scored.map(item => item.elapsedMs.toFixed(3)).join('/'));
+    compareIdentity(trace,'FSRS-6');
+    assert.notDeepEqual(result.comparison.current,result.comparison.candidate);
+    const migrated=await effective(current);
+    const again=await optimizeParameters(db.repository, inputs('FSRS-6',{
+      comparisonProfile:profile('FSRS-6',{fsrsWeights:migrated}),
+    }));
+    assert.deepEqual(again.comparison.current,result.comparison.current);
   } finally { db.close(); }
 });
 
@@ -244,32 +240,32 @@ test('未启用时不评分；缺配置、选错模型和无效向量均不冒�
   } finally { db.close(); }
 });
 
-test('真实原生小样评分和模拟非有限结果均不丢掉训练结果', async context => {
-  for (const [name, cards, steps, override] of [
-    ['3 张卡 51 个训练样本：原生评分数据不足', 3, 18, {}],
-    ['评分返回非有限数', 32, 7, { nonfinite: true }],
-  ]) {
-    await context.test(name, async t => {
-      const trace = traceBinding(t, override);
-      const db = fixture(cards, steps);
-      try {
-        const result = await optimizeParameters(db.repository, inputs('FSRS-6', {
-          comparisonProfile: profile('FSRS-6'),
-        }));
-        assert.equal(result.trainingItemCount, cards * (steps - 1));
-        assert.equal(result.weights.length, 21);
-        assert.equal(result.comparison.status, 'not-compared');
-        assert.equal(result.comparison.reason, 'evaluation-failed');
-        assert.equal(trace.converted.length, 1);
-        assert.equal(trace.trained.length, 1);
-        assert.equal(trace.scored.length, 1);
-        if (cards === 3) {
-          assert.match(trace.scored[0].error, /NotEnoughData/i);
-          t.diagnostic(trace.scored[0].error);
-        }
-      } finally { db.close(); }
-    });
-  }
+test('FSRS-6 三张卡仍可比较全部 51 项，拟合持平不采用', async t => {
+  const weights=await effective(profile('FSRS-6',{fsrsWeights:[]}));
+  const trace=traceBinding(t,{train:()=>weights});
+  const db=fixture(3,18);
+  try {
+    const result=await optimizeParameters(db.repository,inputs('FSRS-6',{
+      comparisonProfile:profile('FSRS-6',{fsrsWeights:[]}),
+    }));
+    assert.equal(result.trainingItemCount,51);
+    assert.equal(result.comparison.status,'compared');
+    assert.deepEqual(result.comparison.current,result.comparison.candidate);
+    assert.equal(result.assessment.reason,'no-improvement');
+    compareIdentity(trace,'FSRS-6');
+  } finally {db.close();}
+});
+
+test('FSRS-7 原生评分非有限时保留候选但禁止采用',async t=>{
+  const trace=traceBinding(t,{nonfinite:true});
+  const db=fixture(32,7);
+  try {
+    const result=await optimizeParameters(db.repository,inputs('FSRS-7',{comparisonProfile:profile('FSRS-7',{fsrsWeights:[]})}));
+    assert.equal(result.weights.length,34);
+    assert.equal(result.comparison.reason,'evaluation-failed');
+    assert.equal(result.assessment.eligibility,'blocked');
+    assert.equal(trace.scored.length,1);
+  } finally {db.close();}
 });
 
 function history(repository) {
@@ -339,4 +335,43 @@ test('真实 Worker 只读请求：不启用不新增结果，启用取落盘牌
   try {
     assert.equal(history(repo), before);
   } finally { repo.close(); }
+});
+
+test('FSRS-6 首评低稳定度和分散首评历史按全部前缀打分', async t => {
+  for (const [cards, first, passes, oldLoss, newLoss, eligibility] of [
+    [96,1,0,0.7974997163,0.7417201996,'adoptable'],
+    [96,1,96,0.4782152474,0.5319367051,'blocked'],
+    [96,0,96,0.4994563460,0.4818346798,'adoptable'],
+  ]) {
+    await t.test('首评 ' + first + '，第二次通过 ' + passes, async () => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec(`
+          CREATE TABLE nodes(id TEXT PRIMARY KEY,kind TEXT,deleted_at INTEGER);
+          CREATE TABLE review_decks(id TEXT PRIMARY KEY,deleted_at INTEGER);
+          CREATE TABLE review_cards(node_id TEXT PRIMARY KEY,review_deck_id TEXT);
+          CREATE TABLE review_log(event_id TEXT PRIMARY KEY,node_id TEXT,reviewed_at INTEGER,rating INTEGER,before_state TEXT,details TEXT,undone_at INTEGER);
+          INSERT INTO review_decks VALUES('deck',NULL);
+        `);
+        const insert = db.prepare("INSERT INTO review_log VALUES(?,?,?,?,'null',?,NULL)");
+        for (let i=0;i<cards;i++) {
+          const id = 'id-' + i;
+          db.prepare("INSERT INTO nodes VALUES(?,'cloze',NULL)").run(id);
+          db.prepare("INSERT INTO review_cards VALUES(?,'deck')").run(id);
+          const ratings = [first || i%4+1, i<passes ? 3 : 1, i%5 ? 3 : 1];
+          for (const [j,offset] of [0,2,6].entries()) {
+            const at = start + offset*day + i*100;
+            insert.run(String(at),id,at,ratings[j],JSON.stringify({anki:{type:j ? 1 : 0,factor:2500,time:1200}}));
+          }
+        }
+        const result=await optimizeParameters({query:sql=>db.prepare(sql)},inputs('FSRS-6',{
+          comparisonProfile:profile('FSRS-6',{fsrsWeights:[]}),
+        }));
+        assert.equal(result.comparison.sampleCount,192);
+        assert.equal(result.assessment.eligibility,eligibility);
+        assert.ok(Math.abs(result.comparison.current.logLoss-oldLoss)<1e-6);
+        assert.ok(Math.abs(result.comparison.candidate.logLoss-newLoss)<1e-6);
+      } finally {db.close();}
+    });
+  }
 });

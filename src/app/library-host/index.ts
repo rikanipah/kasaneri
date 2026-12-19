@@ -24,8 +24,9 @@ import {
   setLibrarySyncEnabled,
 } from '../libraries';
 import { requireLibraryName } from '../library-identity';
-import { registerSnapshotIpc } from '../main-requests';
+import { registerRecovery } from './recovery';
 import { readStartupConfiguration, saveStartupConfiguration, showOnboarding } from '../onboarding';
+import { usesLibraryChooser } from '../paths';
 import { prepareLibraryStartup } from '../startup-library';
 import { prepareLibraryV48 } from '../open-library-v48';
 import { writeSnapshot } from '../snapshot';
@@ -74,6 +75,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   let switchInProgress = false;
   let backupService: ReturnType<typeof createBackupService> | undefined;
   let syncService: ReturnType<typeof createSyncService> | undefined;
+  let restoreChannel: ReturnType<typeof registerRecovery>;
   let snapshotQueue = Promise.resolve();
   let broadcastMainFn: (channel: string, ...args: unknown[]) => void = () => {};
 
@@ -90,7 +92,6 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   }
 
   async function bootDatabase(): Promise<void> {
-    await mkdir(dataDir, { recursive: true });
     await mkdir(libraryDir, { recursive: true });
     await prepareLibraryV48(libraryDir, join(stateDir, 'upgrade-snapshots'), trashDir);
     const worker = new Worker(join(baseDir, 'worker.cjs'), {
@@ -221,10 +222,20 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       return result;
     });
 
-    ipcMain.handle('reading:libraries-remove', (event, id: unknown) => {
-      if (!windows.isOurWindow(event.sender) || typeof id !== 'string') throw Error(t('无效请求。'));
-      return withTarget(id, async () => removeLibraryEntry(stateDir, dataDir, id));
-    });
+    ipcMain.handle(
+      'reading:libraries-remove',
+      (event, id: unknown, mode: unknown, sharedId: unknown, path: unknown) => {
+        if (
+          !windows.isOurWindow(event.sender) ||
+          typeof id !== 'string' ||
+          (mode !== 'detach' && mode !== 'delete') ||
+          typeof sharedId !== 'string' ||
+          (path !== undefined && typeof path !== 'string')
+        )
+          throw Error(t('无效请求。'));
+        return withTarget(id, async () => removeLibraryEntry(stateDir, dataDir, id, mode, { sharedId, path }));
+      },
+    );
 
     ipcMain.handle('reading:libraries-switch', async (event, id: unknown) => {
       if (!windows.isOurWindow(event.sender) || typeof id !== 'string') throw Error(t('无效请求。'));
@@ -314,38 +325,34 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     registerLibraryTransferIpc(ipcMain, {
       stateDir,
       getPaths: () => ({ dataDir, libraryDir }),
-      windows,
+      windows: {
+        windowOf: windows.windowOf,
+        isWorkspaceWindow: windows.isWorkspaceWindow,
+        getMainWindow: windows.getMainWindow,
+        broadcastMain: windows.broadcastMain,
+      },
       locks: { snapshot: withSnapshot, target: withTarget },
       services: { call, prepareCardMove },
       notifyLocalChange: action => syncService?.notifyLocalChange(action),
     });
 
-    registerSnapshotIpc({
+    restoreChannel = registerRecovery({
+      stateDir,
+      dataDir: () => dataDir,
+      windows,
       libraryDir: () => libraryDir,
-      windows: {
-        windowOf: windows.windowOf,
-        isWorkspaceWindow: windows.isWorkspaceWindow,
-        prepareSnapshotRestore: windows.prepareSnapshotRestore,
+      withSnapshot,
+      withTarget,
+      exportSnapshot,
+      pauseSync: async () => syncService?.suspend(readLibraryRegistry(stateDir).activeId),
+      resumeSync: async () => syncService?.loadSettings(),
+      isShuttingDown: () => shuttingDown,
+      setLibrarySwitching: value => {
+        librarySwitching = value;
       },
-      snapshot: {
-        withSnapshot,
-        exportSnapshot,
-        isShuttingDown: () => shuttingDown,
-        setLibrarySwitching: value => {
-          librarySwitching = value;
-        },
-      },
-      host: {
-        closeDatabase,
-        bootDatabase,
-        writeLog,
-        relaunch: () => {
-          setTimeout(() => {
-            app.relaunch();
-            app.exit(0);
-          }, 600);
-        },
-      },
+      closeDatabase,
+      bootDatabase,
+      writeLog,
     });
   }
 
@@ -358,7 +365,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       setNotifyLocalChange: (fn: (action: string) => void) => void;
     },
   ): Promise<boolean> {
-    const managedStartup = process.platform === 'win32' && !dataDirectoryOverride;
+    const managedStartup = usesLibraryChooser(process.platform, dataDirectoryOverride);
     const saved = managedStartup ? readStartupConfiguration(startupFile) : null;
     const prepared = await prepareLibraryStartup(
       stateDir,
@@ -395,6 +402,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       }
     })();
     const createdSyncService = createSyncService({
+      restore: restoreChannel,
       sharing: createSharingHost({
         stateDir,
         dataDir: () => dataDir,

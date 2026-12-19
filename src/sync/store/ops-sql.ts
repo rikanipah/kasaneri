@@ -1,6 +1,9 @@
 /** 同步操作存储：事件索引触发器、操作日志、排程读写与挂起队列 SQL。 */
-import { shareReview } from './history-export';
-export { readReviewLogRows, readReadingLogRows, readHistoryEventIds, readDiscardedEventIds } from './history-export';
+import type { DeltaTable } from './event-index-setup';
+
+export { installEventIndexDelta, installEventIndexRevision, installEventIndexTriggers } from './event-index-setup';
+export { readDiscardedEventIds, readHistoryEventIds, readReadingLogRows, readReviewLogRows } from './history-export';
+
 import type { StatementSync } from 'node:sqlite';
 
 import type {
@@ -34,6 +37,19 @@ export type ReviewScheduleRow = {
 };
 
 /** 只用 query 方法的数据库门面：Repository 与低层连接都可传入。 */
+// 导出事件只读取 SELECT 结果，不暴露执行写入的语句接口。
+export type EventRowsReader = { query: (sql: `SELECT ${string}`) => Pick<StatementSync, 'all'> };
+// 查询能力绑定到具体 SQL 和取数方式，不能执行任意语句或调用 run。
+export type ReadStatement<
+  SQL extends `SELECT ${string}` | `WITH ${string}` | 'PRAGMA main.data_version',
+  Method extends 'get' | 'all',
+> = {
+  readonly query: (sql: SQL) => Pick<StatementSync, Method>;
+};
+export type SelectReader<SQL extends `SELECT ${string}`, Method extends 'get' | 'all'> = ReadStatement<SQL, Method>;
+export type WriteStatement<SQL extends string> = {
+  readonly query: (sql: SQL) => Pick<StatementSync, 'run'>;
+};
 export type SqlQuery = { query: (sql: string) => StatementSync };
 
 export type DeltaRow = {
@@ -45,162 +61,117 @@ export type DeltaRow = {
   new_session: string | null;
 };
 
-export function isInTransaction(db: SqlQuery & { db: { isTransaction: boolean } }): boolean {
+export function isInTransaction(db: { readonly db: { readonly isTransaction: boolean } }): boolean {
   return db.db.isTransaction;
 }
 
-export function readDataVersion(db: SqlQuery): number {
-  return Number(db.query('PRAGMA main.data_version').get()!.data_version);
+const readDataVersionSql = 'PRAGMA main.data_version';
+export function readDataVersion(db: ReadStatement<typeof readDataVersionSql, 'get'>): number {
+  return Number(db.query(readDataVersionSql).get()!.data_version);
 }
 
-export function installEventIndexRevision(db: SqlQuery & { db: DatabaseSyncLike }): void {
-  db.db.exec(`
-    CREATE TEMP TABLE IF NOT EXISTS sync_event_index_revision(
-      history INTEGER NOT NULL,memory INTEGER NOT NULL,retired INTEGER NOT NULL);
-    INSERT INTO temp.sync_event_index_revision SELECT 0,0,0
-      WHERE NOT EXISTS(SELECT 1 FROM temp.sync_event_index_revision);
-  `);
-}
-
-export function installEventIndexDelta(db: SqlQuery & { db: DatabaseSyncLike }, delta: string): void {
-  db.db.exec(`
-    CREATE TEMP TABLE IF NOT EXISTS ${delta}(
-      seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      source TEXT NOT NULL,
-      old_id TEXT,
-      new_id TEXT,
-      old_session TEXT,
-      new_session TEXT);
-  `);
-}
-
-type DatabaseSyncLike = { exec(sql: string): void };
-
-type IndexColumn = {
-  source: string;
-  delta: string;
-  columns: string[];
-};
-
-/** 安装事件索引的版本计数与增量采集触发器：表结构变化时计数自增，编号变更时记入增量表。 */
-export function installEventIndexTriggers(
-  db: SqlQuery & { db: DatabaseSyncLike },
-  serial: number,
-  delta: string,
-  tables: Record<string, IndexColumn>,
-): void {
-  for (const [table, { source, delta: deltaSource, columns }] of Object.entries(tables)) {
-    const changed = columns.map(column => `NEW.${column} IS NOT OLD.${column}`).join(' OR ');
-    for (const action of ['INSERT', 'DELETE', 'UPDATE']) {
-      const condition = action === 'UPDATE' ? `WHEN ${changed}` : '';
-      db.db.exec(`
-        CREATE TEMP TRIGGER IF NOT EXISTS index_revision_${table}_${action}
-        AFTER ${action} ON ${table} ${condition} BEGIN
-          UPDATE sync_event_index_revision SET ${source}=${source}+1;
-        END;
-      `);
-
-      const sessionColumn = table === 'study_operations';
-      const review = table === 'review_log';
-      const visibleId = (scope: string) =>
-        review ? `CASE WHEN ${shareReview(scope + '.')} THEN ${scope}.event_id END` : `${scope}.event_id`;
-      const deltaCondition =
-        action === 'UPDATE'
-          ? `WHEN ${visibleId('NEW')} IS NOT ${visibleId('OLD')}${sessionColumn ? ' OR NEW.session_id IS NOT OLD.session_id' : ''}`
-          : '';
-      const values =
-        action === 'INSERT'
-          ? `NULL,${visibleId('NEW')},NULL,${sessionColumn ? 'NEW.session_id' : 'NULL'}`
-          : action === 'DELETE'
-            ? `${visibleId('OLD')},NULL,${sessionColumn ? 'OLD.session_id' : 'NULL'},NULL`
-            : `${visibleId('OLD')},${visibleId('NEW')},${sessionColumn ? 'OLD.session_id' : 'NULL'},${sessionColumn ? 'NEW.session_id' : 'NULL'}`;
-
-      db.db.exec(`
-        CREATE TEMP TRIGGER IF NOT EXISTS index_delta_${serial}_${table}_${action}
-        AFTER ${action} ON ${table} ${deltaCondition} BEGIN
-          INSERT INTO ${delta}(source,old_id,new_id,old_session,new_session)
-          VALUES('${deltaSource}',${values});
-        END;
-      `);
-    }
-  }
-}
-
-export function readEventIndexRevision(db: SqlQuery): { history: number; memory: number; retired: number } {
-  return db.query('SELECT history,memory,retired FROM temp.sync_event_index_revision').get() as {
+const readEventIndexRevisionSql = 'SELECT history,memory,retired FROM temp.sync_event_index_revision';
+export function readEventIndexRevision(db: SelectReader<typeof readEventIndexRevisionSql, 'get'>): {
+  history: number;
+  memory: number;
+  retired: number;
+} {
+  return db.query(readEventIndexRevisionSql).get() as {
     history: number;
     memory: number;
     retired: number;
   };
 }
 
-export function maxDeltaSeq(db: SqlQuery, delta: string): number {
-  return Number(
-    (db.query(`SELECT MAX(seq) AS seq FROM temp.${delta}`).get() as { seq: number | null } | undefined)?.seq ?? 0,
-  );
+const maxDeltaSeqSql = (delta: DeltaTable) => `SELECT MAX(seq) AS seq FROM temp.${delta}` as const;
+export function maxDeltaSeq(db: SelectReader<ReturnType<typeof maxDeltaSeqSql>, 'get'>, delta: DeltaTable): number {
+  return Number((db.query(maxDeltaSeqSql(delta)).get() as { seq: number | null } | undefined)?.seq ?? 0);
 }
 
-export function readDeltaRows(db: SqlQuery, delta: string, oldest: number): DeltaRow[] {
-  return db
-    .query(`SELECT seq,source,old_id,new_id,old_session,new_session
-      FROM temp.${delta} WHERE seq>? ORDER BY seq`)
-    .all(oldest) as DeltaRow[];
+const readDeltaRowsSql = (delta: DeltaTable) =>
+  `SELECT seq,source,old_id,new_id,old_session,new_session
+      FROM temp.${delta} WHERE seq>? ORDER BY seq` as const;
+export function readDeltaRows(
+  db: SelectReader<ReturnType<typeof readDeltaRowsSql>, 'all'>,
+  delta: DeltaTable,
+  oldest: number,
+): DeltaRow[] {
+  return db.query(readDeltaRowsSql(delta)).all(oldest) as DeltaRow[];
 }
 
-export function deleteDeltaRows(db: SqlQuery, delta: string, seq: number): void {
+export function deleteDeltaRows(
+  db: WriteStatement<`DELETE FROM temp.${DeltaTable} WHERE seq<=?`>,
+  delta: DeltaTable,
+  seq: number,
+): void {
   db.query(`DELETE FROM temp.${delta} WHERE seq<=?`).run(seq);
 }
 
-export function rememberDiscardedStudyEvent(db: SqlQuery, id: string, nodeId: string): void {
-  db.query(`INSERT OR IGNORE INTO sync_discarded_events(event_id,node_id)
+const rememberDiscardedStudyEventSql = `INSERT OR IGNORE INTO sync_discarded_events(event_id,node_id)
     SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM review_log WHERE event_id=?1)
       AND NOT EXISTS(SELECT 1 FROM reading_log WHERE event_id=?1)
-      AND NOT EXISTS(SELECT 1 FROM study_operations WHERE event_id=?1)`).run(id, nodeId);
+      AND NOT EXISTS(SELECT 1 FROM study_operations WHERE event_id=?1)`;
+export function rememberDiscardedStudyEvent(
+  db: WriteStatement<typeof rememberDiscardedStudyEventSql>,
+  id: string,
+  nodeId: string,
+): void {
+  db.query(rememberDiscardedStudyEventSql).run(id, nodeId);
 }
 
-export function deleteSetting(db: SqlQuery, key: string): void {
+export function deleteSetting<Key extends string>(
+  db: { readonly query: (sql: 'DELETE FROM settings WHERE key=?') => { run: (key: Key) => void } },
+  key: Key,
+): void {
   db.query('DELETE FROM settings WHERE key=?').run(key);
 }
 
-export function insertPendingOpSetting(db: SqlQuery, key: string, value: string): void {
-  db.query('INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)').run(key, value);
+const insertPendingSql = 'INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)';
+type PendingKey = `syncPendingOp:${string}`;
+export function insertPendingOpSetting(
+  db: { readonly query: (sql: typeof insertPendingSql) => { run(key: PendingKey, value: string): unknown } },
+  key: PendingKey,
+  value: string,
+): void {
+  db.query(insertPendingSql).run(key, value);
 }
 
+const readLatestLocalOpSql = (table: 'review_log' | 'reading_log') =>
+  `SELECT * FROM ${table}
+      WHERE node_id=? AND reviewed_at=? AND undone_at IS NULL AND event_id<>?
+      ORDER BY event_id DESC LIMIT 1` as const;
 export function readLatestLocalOp(
-  db: SqlQuery,
+  db: SelectReader<ReturnType<typeof readLatestLocalOpSql>, 'get'>,
   table: 'review_log' | 'reading_log',
   nodeId: string,
   localAt: number,
   opId: string,
 ): LatestLocalOpRow | undefined {
-  return db
-    .query(`SELECT * FROM ${table}
-      WHERE node_id=? AND reviewed_at=? AND undone_at IS NULL AND event_id<>?
-      ORDER BY event_id DESC LIMIT 1`)
-    .get(nodeId, localAt, opId) as LatestLocalOpRow | undefined;
+  return db.query(readLatestLocalOpSql(table)).get(nodeId, localAt, opId) as LatestLocalOpRow | undefined;
 }
 
-export function isNodeStudyReady(db: SqlQuery, table: 'review_cards' | 'reading_state', nodeId: string): boolean {
-  return Boolean(
-    db
-      .query(`SELECT 1 FROM nodes n JOIN ${table} s ON s.node_id=n.id
-      WHERE n.id=?`)
-      .get(nodeId),
-  );
+const isNodeStudyReadySql = (table: 'review_cards' | 'reading_state') =>
+  `SELECT 1 FROM nodes n JOIN ${table} s ON s.node_id=n.id
+      WHERE n.id=?` as const;
+export function isNodeStudyReady(
+  db: SelectReader<ReturnType<typeof isNodeStudyReadySql>, 'get'>,
+  table: 'review_cards' | 'reading_state',
+  nodeId: string,
+): boolean {
+  return Boolean(db.query(isNodeStudyReadySql(table)).get(nodeId));
 }
 
-export function isPurgedForSync(db: SqlQuery, nodeId: string): boolean {
-  return Boolean(
-    db
-      .query(`SELECT 1 FROM trash t WHERE t.node_id=? AND t.purged_at IS NOT NULL
+const isPurgedForSyncSql = `SELECT 1 FROM trash t WHERE t.node_id=? AND t.purged_at IS NOT NULL
       AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.id=t.node_id)
-      AND NOT EXISTS(SELECT 1 FROM sync_content_pending p WHERE p.node_id=t.node_id)`)
-      .get(nodeId),
-  );
+      AND NOT EXISTS(SELECT 1 FROM sync_content_pending p WHERE p.node_id=t.node_id)`;
+export function isPurgedForSync(db: SelectReader<typeof isPurgedForSyncSql, 'get'>, nodeId: string): boolean {
+  return Boolean(db.query(isPurgedForSyncSql).get(nodeId));
 }
 
+const insertReviewLogSql = `INSERT OR IGNORE INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details,undone_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`;
 export function insertReviewLog(
-  db: SqlQuery,
+  db: WriteStatement<typeof insertReviewLogSql>,
   eventId: string,
   nodeId: string,
   reviewedAt: number,
@@ -213,20 +184,24 @@ export function insertReviewLog(
 ): number {
   return Number(
     db
-      .query(`INSERT OR IGNORE INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details,undone_at)
-        VALUES(?,?,?,?,?,?,?,?,?)`)
+      .query(insertReviewLogSql)
       .run(eventId, nodeId, reviewedAt, rating, algorithmVersion, beforeState, afterState, details, undoneAt).changes,
   );
 }
 
-export function markReviewLogUndone(db: SqlQuery, eventId: string, undoneAt: number): number {
-  return Number(
-    db.query('UPDATE review_log SET undone_at=? WHERE event_id=? AND undone_at IS NULL').run(undoneAt, eventId).changes,
-  );
+const markReviewLogUndoneSql = 'UPDATE review_log SET undone_at=? WHERE event_id=? AND undone_at IS NULL';
+export function markReviewLogUndone(
+  db: WriteStatement<typeof markReviewLogUndoneSql>,
+  eventId: string,
+  undoneAt: number,
+): number {
+  return Number(db.query(markReviewLogUndoneSql).run(undoneAt, eventId).changes);
 }
 
+const insertReadingLogSql = `INSERT OR IGNORE INTO reading_log(event_id,node_id,reviewed_at,action,before_state,after_state,undone_at)
+        VALUES(?,?,?,?,?,?,?)`;
 export function insertReadingLog(
-  db: SqlQuery,
+  db: WriteStatement<typeof insertReadingLogSql>,
   eventId: string,
   nodeId: string,
   reviewedAt: number,
@@ -236,30 +211,30 @@ export function insertReadingLog(
   undoneAt: number | null,
 ): number {
   return Number(
-    db
-      .query(`INSERT OR IGNORE INTO reading_log(event_id,node_id,reviewed_at,action,before_state,after_state,undone_at)
-        VALUES(?,?,?,?,?,?,?)`)
-      .run(eventId, nodeId, reviewedAt, action, beforeState, afterState, undoneAt).changes,
+    db.query(insertReadingLogSql).run(eventId, nodeId, reviewedAt, action, beforeState, afterState, undoneAt).changes,
   );
 }
 
-export function markReadingLogUndone(db: SqlQuery, eventId: string, undoneAt: number): number {
-  return Number(
-    db.query('UPDATE reading_log SET undone_at=? WHERE event_id=? AND undone_at IS NULL').run(undoneAt, eventId)
-      .changes,
-  );
+const markReadingLogUndoneSql = 'UPDATE reading_log SET undone_at=? WHERE event_id=? AND undone_at IS NULL';
+export function markReadingLogUndone(
+  db: WriteStatement<typeof markReadingLogUndoneSql>,
+  eventId: string,
+  undoneAt: number,
+): number {
+  return Number(db.query(markReadingLogUndoneSql).run(undoneAt, eventId).changes);
 }
 
-export function readReviewCard(db: SqlQuery, nodeId: string): ReviewCardRow | undefined {
-  return db.query('SELECT * FROM review_cards WHERE node_id=?').get(nodeId) as ReviewCardRow | undefined;
+const readReviewCardSql = 'SELECT * FROM review_cards WHERE node_id=?';
+export function readReviewCard(
+  db: SelectReader<typeof readReviewCardSql, 'get'>,
+  nodeId: string,
+): ReviewCardRow | undefined {
+  return db.query(readReviewCardSql).get(nodeId) as ReviewCardRow | undefined;
 }
 
-export function setReviewCardEnabled(db: SqlQuery, nodeId: string, enabled: number): void {
-  db.query('UPDATE review_cards SET enabled=?,revision=revision+1 WHERE node_id=?').run(enabled, nodeId);
-}
-
+const updateReviewCardSql = `UPDATE review_cards SET state=?,stage=?,due_at=?,day_learning=?,learning_step=?,algorithm_version=?,revision=revision+1,updated_at=? WHERE node_id=?`;
 export function updateReviewCard(
-  db: SqlQuery,
+  db: WriteStatement<typeof updateReviewCardSql>,
   nodeId: string,
   state: string,
   stage: number,
@@ -271,42 +246,21 @@ export function updateReviewCard(
 ): boolean {
   return (
     db
-      .query(
-        `UPDATE review_cards SET state=?,stage=?,due_at=?,day_learning=?,learning_step=?,algorithm_version=?,revision=revision+1,updated_at=? WHERE node_id=?`,
-      )
+      .query(updateReviewCardSql)
       .run(state, stage, dueAt, dayLearning, learningStep, algorithmVersion, updatedAt, nodeId).changes === 1
   );
 }
 
-export function readReadingState(db: SqlQuery, nodeId: string): ReadingStateRow | undefined {
+export function readReadingState(
+  db: SelectReader<'SELECT * FROM reading_state WHERE node_id=?', 'get'>,
+  nodeId: string,
+): ReadingStateRow | undefined {
   return db.query('SELECT * FROM reading_state WHERE node_id=?').get(nodeId) as ReadingStateRow | undefined;
 }
 
-export function setReadingStateEnabled(db: SqlQuery, nodeId: string, enabled: number, dueAt: number): void {
-  db.query('UPDATE reading_state SET enabled=?,due_at=?,revision=revision+1 WHERE node_id=?').run(
-    enabled,
-    dueAt,
-    nodeId,
-  );
-}
-
-export function updateReadingProgress(
-  db: SqlQuery,
-  nodeId: string,
-  intervalMs: number,
-  reps: number,
-  lastReadAt: number | null,
-): void {
-  db.query('UPDATE reading_state SET interval_ms=?,reps=?,last_read_at=? WHERE node_id=?').run(
-    intervalMs,
-    reps,
-    lastReadAt,
-    nodeId,
-  );
-}
-
+const updateReadingStateSql = `UPDATE reading_state SET due_at=?,interval_ms=?,reps=?,last_read_at=?,enabled=?,reading_position=COALESCE(?,reading_position),revision=revision+1 WHERE node_id=?`;
 export function updateReadingState(
-  db: SqlQuery,
+  db: WriteStatement<typeof updateReadingStateSql>,
   nodeId: string,
   dueAt: number,
   intervalMs: number,
@@ -315,24 +269,22 @@ export function updateReadingState(
   enabled: number,
   readingPosition: number | null,
 ): void {
-  db.query(
-    `UPDATE reading_state SET due_at=?,interval_ms=?,reps=?,last_read_at=?,enabled=?,reading_position=COALESCE(?,reading_position),revision=revision+1 WHERE node_id=?`,
-  ).run(dueAt, intervalMs, reps, lastReadAt, enabled, readingPosition, nodeId);
+  db.query(updateReadingStateSql).run(dueAt, intervalMs, reps, lastReadAt, enabled, readingPosition, nodeId);
 }
 
-export function deleteDiscardedPendingSettings(db: SqlQuery): Array<{ id: string; node_id: string }> {
-  return db
-    .query(`DELETE FROM settings WHERE key GLOB 'syncPendingOp:*'
+const deleteDiscardedPendingSettingsSql = `DELETE FROM settings WHERE key GLOB 'syncPendingOp:*'
       AND (value->>'kind'<>'memory' OR value->>'afterState'->>'scope'='system_card_parent')
       AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.id=json_extract(value,'$.nodeId'))
       AND EXISTS(SELECT 1 FROM trash t WHERE t.node_id=json_extract(value,'$.nodeId') AND t.purged_at IS NOT NULL)
       AND NOT EXISTS(SELECT 1 FROM sync_content_pending p WHERE p.node_id=json_extract(value,'$.nodeId'))
-      RETURNING substr(key,15) AS id,json_extract(value,'$.nodeId') AS node_id`)
-    .all() as Array<{ id: string; node_id: string }>;
+      RETURNING substr(key,15) AS id,json_extract(value,'$.nodeId') AS node_id`;
+export function deleteDiscardedPendingSettings(db: {
+  readonly query: (sql: typeof deleteDiscardedPendingSettingsSql) => Pick<StatementSync, 'all'>;
+}): Array<{ id: string; node_id: string }> {
+  return db.query(deleteDiscardedPendingSettingsSql).all() as Array<{ id: string; node_id: string }>;
 }
 
-export function readPendingSyncOps(db: SqlQuery): Array<{ value: string }> {
-  const sql = `SELECT p.value FROM settings p LEFT JOIN nodes n ON n.id=p.value->>'nodeId'
+const pendingSql = `SELECT p.value FROM settings p LEFT JOIN nodes n ON n.id=p.value->>'nodeId'
     WHERE p.key GLOB 'syncPendingOp:*' AND CASE p.value->>'kind'
       WHEN 'memory' THEN CASE WHEN p.value->>'afterState'->>'scope' IN ('relation','sibling','prerequisite') THEN
         (n.id IS NOT NULL AND EXISTS(SELECT 1 FROM nodes WHERE id=p.value->>'afterState'->>'b'))
@@ -352,39 +304,47 @@ export function readPendingSyncOps(db: SqlQuery): Array<{ value: string }> {
       WHEN 'fsrs' THEN EXISTS(SELECT 1 FROM review_cards WHERE node_id=n.id)
       ELSE EXISTS(SELECT 1 FROM reading_state WHERE node_id=n.id) END
     ORDER BY json_extract(p.value,'$.reviewedAt'),p.rowid LIMIT 5000`;
-  return db.query(sql).all() as Array<{ value: string }>;
+export function readPendingSyncOps(db: SelectReader<typeof pendingSql, 'all'>): Array<{ value: string }> {
+  return db.query(pendingSql).all() as Array<{ value: string }>;
 }
 
-export function readReadingScheduleRow(db: SqlQuery, id: string): ReadingScheduleRow | undefined {
-  return db
-    .query(`SELECT enabled,due_at,interval_ms,reps,last_read_at FROM reading_state
-      WHERE node_id=?`)
-    .get(id) as ReadingScheduleRow | undefined;
+const readReadingScheduleRowSql = `SELECT enabled,due_at,interval_ms,reps,last_read_at FROM reading_state
+      WHERE node_id=?`;
+export function readReadingScheduleRow(
+  db: SelectReader<typeof readReadingScheduleRowSql, 'get'>,
+  id: string,
+): ReadingScheduleRow | undefined {
+  return db.query(readReadingScheduleRowSql).get(id) as ReadingScheduleRow | undefined;
 }
 
-export function readReviewScheduleRow(db: SqlQuery, id: string): ReviewScheduleRow | undefined {
-  return db
-    .query('SELECT enabled,due_at,stage,state,algorithm_version,day_learning FROM review_cards WHERE node_id=?')
-    .get(id) as ReviewScheduleRow | undefined;
+const readReviewScheduleRowSql =
+  'SELECT enabled,due_at,stage,state,algorithm_version,day_learning FROM review_cards WHERE node_id=?';
+export function readReviewScheduleRow(
+  db: SelectReader<typeof readReviewScheduleRowSql, 'get'>,
+  id: string,
+): ReviewScheduleRow | undefined {
+  return db.query(readReviewScheduleRowSql).get(id) as ReviewScheduleRow | undefined;
 }
 
-export function hasNodeTag(db: SqlQuery, id: string, name: string): boolean {
-  return Boolean(db.query('SELECT 1 FROM node_tags WHERE node_id=? AND tag=?').get(id, name));
+const hasNodeTagSql = 'SELECT 1 FROM node_tags WHERE node_id=? AND tag=?';
+export function hasNodeTag(db: SelectReader<typeof hasNodeTagSql, 'get'>, id: string, name: string): boolean {
+  return Boolean(db.query(hasNodeTagSql).get(id, name));
 }
 
+const readDayLearningSql = 'SELECT day_learning FROM review_cards WHERE node_id=? AND stage=? AND state=?';
 export function readDayLearning(
-  db: SqlQuery,
+  db: SelectReader<typeof readDayLearningSql, 'get'>,
   id: string,
   stage: number,
   state: string,
 ): { day_learning: number } | undefined {
-  return db
-    .query('SELECT day_learning FROM review_cards WHERE node_id=? AND stage=? AND state=?')
-    .get(id, stage, state) as { day_learning: number } | undefined;
+  return db.query(readDayLearningSql).get(id, stage, state) as { day_learning: number } | undefined;
 }
 
+const writeReviewCardScheduleSql =
+  'UPDATE review_cards SET enabled=?,due_at=?,stage=?,day_learning=?,learning_step=?,state=?,algorithm_version=?,updated_at=?,revision=revision+1 WHERE node_id=?';
 export function writeReviewCardSchedule(
-  db: SqlQuery,
+  db: WriteStatement<typeof writeReviewCardScheduleSql>,
   id: string,
   enabled: number,
   dueAt: number,
@@ -395,13 +355,23 @@ export function writeReviewCardSchedule(
   algorithmVersion: string,
   updatedAt: number,
 ): void {
-  db.query(
-    'UPDATE review_cards SET enabled=?,due_at=?,stage=?,day_learning=?,learning_step=?,state=?,algorithm_version=?,updated_at=?,revision=revision+1 WHERE node_id=?',
-  ).run(enabled, dueAt, stage, dayLearning, learningStep, state, algorithmVersion, updatedAt, id);
+  db.query(writeReviewCardScheduleSql).run(
+    enabled,
+    dueAt,
+    stage,
+    dayLearning,
+    learningStep,
+    state,
+    algorithmVersion,
+    updatedAt,
+    id,
+  );
 }
 
+const writeReadingScheduleSql =
+  'UPDATE reading_state SET enabled=?,due_at=?,interval_ms=?,reps=?,last_read_at=?,revision=revision+1 WHERE node_id=?';
 export function writeReadingSchedule(
-  db: SqlQuery,
+  db: WriteStatement<typeof writeReadingScheduleSql>,
   id: string,
   enabled: number,
   dueAt: number,
@@ -409,20 +379,14 @@ export function writeReadingSchedule(
   reps: number,
   lastReadAt: number | null,
 ): void {
-  db.query(
-    'UPDATE reading_state SET enabled=?,due_at=?,interval_ms=?,reps=?,last_read_at=?,revision=revision+1 WHERE node_id=?',
-  ).run(enabled, dueAt, intervalMs, reps, lastReadAt, id);
+  db.query(writeReadingScheduleSql).run(enabled, dueAt, intervalMs, reps, lastReadAt, id);
 }
 
-/** 写入或清除状态标签；on 为 undefined 时保持不动。 */
-export function setNodeTag(db: SqlQuery, id: string, name: string, on: boolean | undefined): void {
-  if (on === undefined) return;
-  if (on) db.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)').run(id, name);
-  else db.query('DELETE FROM node_tags WHERE node_id=? AND tag=?').run(id, name);
-}
-
+/** 按事件身份去重，只有新写入的操作需要继续登记。 */
+const insertStudyOperationSql = `INSERT OR IGNORE INTO study_operations
+      (event_id,session_id,node_id,kind,reviewed_at,before_state,after_state) VALUES(?,?,?,?,?,?,?)`;
 export function insertStudyOperation(
-  db: SqlQuery,
+  db: WriteStatement<typeof insertStudyOperationSql>,
   eventId: string,
   sessionId: string,
   nodeId: string,
@@ -431,20 +395,22 @@ export function insertStudyOperation(
   afterState: string,
 ): boolean {
   const inserted = db
-    .query(`INSERT OR IGNORE INTO study_operations
-      (event_id,session_id,node_id,kind,reviewed_at,before_state,after_state) VALUES(?,?,?,?,?,?,?)`)
+    .query(insertStudyOperationSql)
     .run(eventId, sessionId, nodeId, 'schedule', reviewedAt, beforeState, afterState).changes;
   return inserted > 0;
 }
 
-export function readStudyChangeRows(db: SqlQuery, sessionId: string, ids: string[]): StudyChangeRow[] {
-  return db
-    .query(`SELECT * FROM study_operations WHERE session_id=? AND event_id IN(SELECT value FROM json_each(?))`)
-    .all(sessionId, JSON.stringify(ids)) as StudyChangeRow[];
+const readStudyChangeRowsSql = `SELECT * FROM study_operations WHERE session_id=? AND event_id IN(SELECT value FROM json_each(?))`;
+export function readStudyChangeRows(
+  db: SelectReader<typeof readStudyChangeRowsSql, 'all'>,
+  sessionId: string,
+  ids: string[],
+): StudyChangeRow[] {
+  return db.query(readStudyChangeRowsSql).all(sessionId, JSON.stringify(ids)) as StudyChangeRow[];
 }
 
 export function markUndoTarget(
-  db: SqlQuery,
+  db: WriteStatement<`UPDATE ${'review_log' | 'reading_log'} SET undone_at=? WHERE event_id=? AND node_id=?`>,
   table: 'review_log' | 'reading_log',
   targetId: string,
   nodeId: string,
@@ -455,17 +421,23 @@ export function markUndoTarget(
   );
 }
 
-export function markStudyOperationUndone(db: SqlQuery, targetId: string, nodeId: string, value: number | null): void {
-  db.query('UPDATE study_operations SET undone_at=? WHERE event_id=? AND node_id=?').run(value, targetId, nodeId);
+const markStudyOperationUndoneSql = 'UPDATE study_operations SET undone_at=? WHERE event_id=? AND node_id=?';
+export function markStudyOperationUndone(
+  db: WriteStatement<typeof markStudyOperationUndoneSql>,
+  targetId: string,
+  nodeId: string,
+  value: number | null,
+): void {
+  db.query(markStudyOperationUndoneSql).run(value, targetId, nodeId);
 }
 
+const readUndoneAtSql = (table: 'review_log' | 'reading_log') =>
+  `SELECT undone_at FROM ${table} WHERE event_id=? AND node_id=?` as const;
 export function readUndoneAt(
-  db: SqlQuery,
+  db: SelectReader<ReturnType<typeof readUndoneAtSql>, 'get'>,
   table: 'review_log' | 'reading_log',
   eventId: string,
   nodeId: string,
 ): { undone_at: number | null } | undefined {
-  return db.query(`SELECT undone_at FROM ${table} WHERE event_id=? AND node_id=?`).get(eventId, nodeId) as
-    | { undone_at: number | null }
-    | undefined;
+  return db.query(readUndoneAtSql(table)).get(eventId, nodeId) as { undone_at: number | null } | undefined;
 }

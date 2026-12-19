@@ -157,14 +157,16 @@ export class RichWidget extends WidgetType {
     const math = this.math;
     if (math) {
       const selectBody = () => {
-        if (view.state.readOnly) return;
-        let base = math.from;
-        if (wrapper.isConnected) {
-          try {
-            const livePos = view.posAtDOM(wrapper);
-            if (livePos >= 0) base = livePos + (math.leadOffset ?? 0);
-          } catch {}
+        if (view.state.readOnly || !wrapper.isConnected) return;
+        let base: number;
+        try {
+          const livePos = view.posAtDOM(wrapper);
+          // 展开源码后，块预览挂在闭合标记之后；折叠时挂件替换整个区间，起点可能含缩进或引用。
+          base = math.editing ? livePos - this.value.length : livePos + (math.leadOffset ?? 0);
+        } catch {
+          return;
         }
+        if (base < 0 || view.state.sliceDoc(base, base + this.value.length) !== this.value) return;
         const delimiter = this.value.startsWith('\\') || this.value.startsWith('$$') ? 2 : 1;
         view.dispatch({
           selection: { anchor: base + delimiter, head: base + this.value.length - delimiter },
@@ -201,11 +203,13 @@ export class RichWidget extends WidgetType {
     const rows = dom.querySelector('table')?.rows;
     if (!rows?.length) return null;
     const first = pos === 0;
-    if (!first && this.editable) {
+    if (this.editable) {
       const grid = dom.querySelector('table')!.getBoundingClientRect();
-      const left = dom.getBoundingClientRect().left;
-      const top = grid.bottom + 6;
-      return { left, right: left, top, bottom: top + (parseFloat(getComputedStyle(dom).lineHeight) || 20) };
+      const { left, top, bottom } = dom.getBoundingClientRect();
+      const height = parseFloat(getComputedStyle(dom).lineHeight) || 20;
+      const gap = Math.max(grid.top - top, bottom - grid.bottom);
+      const y = first ? grid.top - gap - height : grid.bottom + gap;
+      return { left, right: left, top: y, bottom: y + height };
     }
     const cells = rows[first ? 0 : rows.length - 1].cells;
     const cell = cells[first ? 0 : cells.length - 1];

@@ -95,7 +95,12 @@ export function bindBrowserFooter(host: BrowserFooterHost): void {
         return;
       const ids = nodes.map(node => node.id);
       host.runAction(async () => {
-        if (await host.resetTodo(ids)) await host.reload();
+        const query = host.element('browser-query') as HTMLInputElement;
+        const before = query.value;
+        if (!(await host.resetTodo(ids))) return;
+        await host.reload();
+        // 确认框关闭后可能回到搜索框。让紧接着的撤销作用于本批，保留等待期间的新输入。
+        if (query.ownerDocument.activeElement === query && query.value === before) reset.focus({ preventScroll: true });
       });
     };
   host.element('browser-retention').onclick = () => {
@@ -289,7 +294,7 @@ export function mountBrowserShell(host: HTMLElement): void {
       <div id="browser-retention-alert" role="alert" hidden>${t('所选卡片中包含处于留存判断的卡片，无法执行此操作。请分开选择。')}</div>
       <div class="browser-footer"><button id="browser-refresh">${t('刷新')}</button><button id="browser-add">${t('添加卡片')}</button>
         <button id="browser-enabled" disabled>${t('暂停')}</button><button id="browser-resume" hidden>${t('加入 / 恢复')}</button>
-        <button type="button" id="browser-reset-todo" disabled hidden>${t('重置待办…')}</button>
+        <button type="button" id="browser-reset-todo" disabled hidden>${t('重置卡片待办数据…')}</button>
         <button type="button" id="browser-retention" disabled>${t('留存判断')}</button>
         <button id="browser-move" disabled>${t('移至…')}</button><button id="browser-export" disabled hidden>${t('导出…')}</button><button id="browser-delete" class="danger" disabled>${t('删除')}</button>
         <span id="browser-selection" class="browser-hint" aria-live="polite"></span></div>`;

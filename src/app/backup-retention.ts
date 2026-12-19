@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { t } from '../core/i18n';
-import type { LibraryEntry } from '../core/model';
-import { isSnapshotName, snapshotsToPrune } from '../core/snapshot-retention';
+import type { BackupConfig, LibraryEntry } from '../core/model';
+import { expiredSnapshots, isSnapshotName, snapshotsToPrune } from '../core/snapshot-retention';
 import { validSharedId } from './library-identity';
 
 export type BackupIdentity = Pick<LibraryEntry, 'id' | 'sharedId'>;
@@ -51,7 +51,7 @@ async function isOwned(root: string, name: string) {
 export async function retainBackup(
   root: string,
   path: string,
-  keepLast: number,
+  { keepDays, keepLast }: Pick<BackupConfig, 'keepDays' | 'keepLast'>,
   current: () => boolean,
 ): Promise<number> {
   const name = basename(path);
@@ -63,11 +63,11 @@ export async function retainBackup(
   )
     throw Error(t('资料库身份不一致，请检查原目录和副本。'));
   await writeFile(marker(root, name), '', { flag: 'wx' });
-  if (!(keepLast > 0) || !current()) return 0;
+  if (!((keepDays ?? keepLast) > 0) || !current()) return 0;
   const names = (await readdir(root, { withFileTypes: true }))
     .filter(entry => entry.isDirectory() && isSnapshotName(entry.name))
     .map(entry => entry.name);
-  if (names.length <= keepLast) return 0;
+  if (keepDays === undefined && names.length <= keepLast) return 0;
 
   const owned: string[] = [];
   for (let index = 0; index < names.length; index += 16) {
@@ -76,7 +76,7 @@ export async function retainBackup(
     const valid = await Promise.all(batch.map(candidate => isOwned(root, candidate)));
     owned.push(...batch.filter((_, i) => valid[i]));
   }
-  const expired = snapshotsToPrune(owned, keepLast);
+  const expired = keepDays === undefined ? snapshotsToPrune(owned, keepLast) : expiredSnapshots(owned, name, keepDays);
   if (!owned.includes(name) || expired.includes(name)) return 0;
   let pruned = 0;
   for (const candidate of expired) {

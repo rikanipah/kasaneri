@@ -335,7 +335,15 @@ export function applyUndoOp(
     (shortTarget(host.env, session)?.id === nodeId ||
       (host.matchesMode(node, session, row) && !host.env.cacheHub.blockedIds().has(nodeId)))
   ) {
+    // 计数失效不会清空已取出的候选。撤销时放回同一会话中尚未作答的卡，
+    // 下次取卡仍按当前先修、停用、搁置、到期和额度重新校验。
+    if (session.id === event.session_id && session.current && session.current !== nodeId) {
+      const next = session.current;
+      session.queue = session.queue.filter(id => id !== nodeId && id !== next);
+      session.queue.unshift(next);
+    }
     session.current = nodeId;
+    session.shownAt = now;
     session.token = randomUUID();
     return host.snapshotSession(session);
   }

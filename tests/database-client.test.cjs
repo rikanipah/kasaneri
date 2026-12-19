@@ -349,7 +349,7 @@ test('the worker trains from eligible review snapshots with the saved cutoff and
   assert.equal(direct.reviewCount,104);
   assert.equal(direct.trainingItemCount,samples(eligible.flat(),5));
   assert.equal(direct.applied,false);
-  assert.equal(direct.assessment?.reason,'comparison-unavailable');
+  assert.equal(direct.assessment?.reason,'no-improvement');
   assert.deepEqual((await client.request('deckConfig',{folderId:parent.id})).effective.fsrsWeights,[]);
   const limitedInput={...input,includeDescendants:false,maxRows:52};
   const limited=await client.request('optimizeDeck',limitedInput);
@@ -732,4 +732,17 @@ test('batch undo IPC presents the distinct total in both languages without addin
       await assert.rejects(invoke(batch),e=>e===reason);
     }
   }
+});
+
+test('Worker 仅接受已登记动作，拒绝继承名称和未知动作后仍能正常读取', async t=>{
+ const {mkdtempSync,rmSync}=require('node:fs'),{tmpdir}=require('node:os'),{join,resolve}=require('node:path');
+ const root=mkdtempSync(join(tmpdir(),'worker-actions-'));
+ const worker=new Worker(resolve('dist/worker.cjs'),{workerData:{libraryDir:join(root,'library'),trashDir:join(root,'trash')}});
+ const client=new DatabaseClient(worker,()=>{});
+ t.after(async()=>{try{await client.close()}finally{rmSync(root,{recursive:true,force:true,maxRetries:3})}});
+ await client.ready;
+ const initial=await client.request('folders');
+ for(const name of ['toString','constructor','missingAction'])
+   await assert.rejects(client.request(name,{}),/无效的数据操作|Invalid data operation/i);
+ assert.deepEqual(await client.request('folders'),initial);
 });

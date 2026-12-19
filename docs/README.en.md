@@ -24,7 +24,7 @@ Kasaneri separates the learning workflow into **three independent window zones (
 - **Review Zone**: Built around the FSRS spaced-repetition algorithm, pushing prepared test cards for **both understanding and review**. Whenever a logical chain breaks down—or a test card still needs editing and fleshing out—you can return to the To-do zone to keep working through it until the logic clicks.
 - **System Zone**: An **intuitive space for organizing and querying knowledge**. It connects extract cards and related cards through the System tree and Relation tree into a browsable tree/graph structure for quick reference and overview.
 
-See [CODE.md](CODE.md) for the code structure and [PERFORMANCE.md](PERFORMANCE.md) for performance benchmarks and tests. This project uses the MIT license; the full text is in [LICENSE](../LICENSE) at the repository root.
+See [CODE.md](development/CODE.md) for the code structure and [PERFORMANCE.md](testing/PERFORMANCE.md) for performance benchmarks and tests. This project uses the MIT license; the full text is in [LICENSE](../LICENSE) at the repository root.
 
 ## Why I made this
 

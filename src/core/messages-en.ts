@@ -1,4 +1,5 @@
 /** English messages shared by the app, its windows, and the library worker. */
+import { backupEnglish } from './messages-backup-en';
 import { editorEnglish } from './messages-editor-en';
 import { syncEnglish } from './messages-sync-en';
 import { statisticsEnglish } from './messages-statistics-en';
@@ -6,6 +7,7 @@ import { todoEnglish } from './messages-todo-en';
 export const english: Readonly<Record<string, string>> = {
   ...syncEnglish,
   ...editorEnglish,
+  ...backupEnglish,
   ...todoEnglish,
   ...statisticsEnglish,
   '返回该卡片': 'Return to this card',
@@ -37,7 +39,8 @@ export const english: Readonly<Record<string, string>> = {
   '原因未知': 'Unknown reason',
   '本机时钟比 {0} 快 {1} 秒': 'This device is {1}s ahead of {0}',
   '本机时钟比 {0} 慢 {1} 秒': 'This device is {1}s behind {0}',
-  '，已超过 {0} 分钟的同步容差，本轮同步已暂停：请在两台机器上开启自动校时（Windows：设置 → 时间和语言 → 自动设置时间；Linux：sudo timedatectl set-ntp true）。': ', which exceeds the {0}-minute sync tolerance; this round is paused. Turn on automatic time sync on both machines (Windows: Settings → Time & language → Set time automatically; Linux: sudo timedatectl set-ntp true).',
+  '，已超过 {0} 分钟的同步容差，本轮同步已暂停：请在两台机器上开启自动校时（Windows：设置 → 时间和语言 → 自动设置时间；Linux：sudo timedatectl set-ntp true）。':
+    ', which exceeds the {0}-minute sync tolerance; this round is paused. Turn on automatic time sync on both machines (Windows: Settings → Time & language → Set time automatically; Linux: sudo timedatectl set-ntp true).',
   '对端的卡片版本索引已重建，请再同步一次。': "The peer's card version index was rebuilt. Sync again.",
   '处理': 'Resolve',
   '批量处理中…': 'Resolving in bulk…',
@@ -98,9 +101,11 @@ export const english: Readonly<Record<string, string>> = {
   '资料库进程已退出（{0}）。': 'The library worker exited ({0}).',
   '资料库正在关闭。': 'The library is closing.',
   'Kasaneri 遇到问题': 'Kasaneri encountered a problem',
-  '程序内部出现异常，已写入日志：\n{0}\n\n{1}\n\n可以继续使用；如果反复出现，请把日志发给我。': 'An internal error occurred. The details were written to the log:\n{0}\n\n{1}\n\nYou can continue using Kasaneri. If the problem recurs, share the log with the developer.',
+  '程序内部出现异常，已写入日志：\n{0}\n\n{1}\n\n可以继续使用；如果反复出现，请把日志发给我。':
+    'An internal error occurred. The details were written to the log:\n{0}\n\n{1}\n\nYou can continue using Kasaneri. If the problem recurs, share the log with the developer.',
   '资料库正在切换。': 'The library is switching.',
-  '有窗口未完成保存，未切换资料库。请检查草稿后重试。': 'A window did not finish saving. The library was not switched. Check your drafts and try again.',
+  '有窗口未完成保存，未切换资料库。请检查草稿后重试。':
+    'A window did not finish saving. The library was not switched. Check your drafts and try again.',
   '资料库暂不可用。': 'The library is temporarily unavailable.',
   '同步写回重试': 'Retry applying synchronized content',
   '无效的卡片请求。': 'Invalid card request.',
@@ -108,7 +113,8 @@ export const english: Readonly<Record<string, string>> = {
   '无效的本机状态请求。': 'Invalid local UI state request.',
   '选择 Anki 导出包文件夹': 'Choose the Anki export folder',
   '选择 Anki collection.media 文件夹': 'Choose the Anki collection.media folder',
-  '无法读取网页图片，请下载后拖入或复制图片后粘贴。': 'Could not read the web image. Download it and drag it in, or copy and paste the image.',
+  '无法读取网页图片，请下载后拖入或复制图片后粘贴。':
+    'Could not read the web image. Download it and drag it in, or copy and paste the image.',
   '符合待办条件': 'Eligible for to-do',
   '今日待办可出': 'Available today after limits',
   '转为关联卡片': 'Convert to related card',
@@ -116,7 +122,8 @@ export const english: Readonly<Record<string, string>> = {
   '转为关联同级卡': 'Convert to related sibling',
   '转为关联子卡': 'Convert to related child',
   '高亮已变化，请重新选择。': 'The highlight has changed. Select it again.',
-  '两张卡已有反向高亮，请先移除该高亮。': 'These cards already have a highlight in the opposite direction. Remove it first.',
+  '两张卡已有反向高亮，请先移除该高亮。':
+    'These cards already have a highlight in the opposite direction. Remove it first.',
   '目标卡片已不在所选直属范围。': 'The target card is no longer in the selected directory scope.',
   '加入关联树关联': 'Add to relationship tree as related',
   '加入关联树先修': 'Add to relationship tree as a prerequisite',
@@ -138,7 +145,8 @@ export const english: Readonly<Record<string, string>> = {
   '新建体系文件夹': 'New system folder',
   '删除体系文件夹': 'Delete system folder',
   '删除牌组': 'Delete deck',
-  '删除「{0}」及其子级容器，将其中的卡片移至默认容器？': 'Delete “{0}” and its subfolders and move their cards to the default container?',
+  '删除「{0}」及其子级容器，将其中的卡片移至默认容器？':
+    'Delete “{0}” and its subfolders and move their cards to the default container?',
   '牌组设置': 'Deck settings',
   '重命名': 'Rename',
   '没有匹配的容器': 'No matching destinations',
@@ -151,7 +159,8 @@ export const english: Readonly<Record<string, string>> = {
   '选择快照保存位置': 'Choose where to save the snapshot',
   '选择快照文件夹（含 manifest.json）': 'Choose the snapshot folder containing manifest.json',
   '重新打开原资料库': 'Reopen the original library',
-  '导入失败，原资料库已保留。请重启程序。': 'Import failed. The original library is intact. Restart Kasaneri to reopen it.',
+  '导入失败，原资料库已保留。请重启程序。':
+    'Import failed. The original library is intact. Restart Kasaneri to reopen it.',
   '找不到上次使用的资料库：{0}': 'The last used library could not be found: {0}',
   '选择备份文件夹': 'Choose a backup folder',
   '程序启动失败': 'Kasaneri could not start',
@@ -168,7 +177,8 @@ export const english: Readonly<Record<string, string>> = {
   '不是本程序的快照。': 'This is not a Kasaneri snapshot.',
   '快照缺少资料库文件。': 'The snapshot is missing its library file.',
   '快照校验失败（sha256 不匹配）。': 'Snapshot verification failed (SHA-256 mismatch).',
-  '无法自动恢复原资料库。原资料库保存在 {0}': 'The original library could not be restored automatically. It is available at {0}',
+  '无法自动恢复原资料库。原资料库保存在 {0}':
+    'The original library could not be restored automatically. It is available at {0}',
   '未找到终端组件（node-pty），请重新安装程序。': 'The terminal component (node-pty) is missing. Reinstall Kasaneri.',
   '未命名': 'Untitled',
   '默认': 'Default',
@@ -245,8 +255,10 @@ export const english: Readonly<Record<string, string>> = {
   '请保留 Escape 和 Tab 用于界面导航。': 'Escape and Tab are reserved for navigation.',
   '快捷键重复：{0} 与 {1}': 'Conflicting shortcuts: {0} and {1}',
   '留存判断': 'On hold',
-  '所选卡片中包含处于留存判断的卡片，无法执行此操作。请分开选择。': 'Selected cards include cards on hold. This action cannot be performed. Please select them separately.',
-  '所选卡片均处于留存判断，请先取消留存判断后再执行此操作。': 'All selected cards are on hold. Remove the hold first before performing this action.',
+  '所选卡片中包含处于留存判断的卡片，无法执行此操作。请分开选择。':
+    'Selected cards include cards on hold. This action cannot be performed. Please select them separately.',
+  '所选卡片均处于留存判断，请先取消留存判断后再执行此操作。':
+    'All selected cards are on hold. Remove the hold first before performing this action.',
   '已搁置': 'Buried',
   '卡片或所属文件夹不存在。': 'The card or its folder could not be found.',
   '名称不能为空。': 'The name cannot be empty.',
@@ -610,8 +622,8 @@ export const english: Readonly<Record<string, string>> = {
   '已记录一次遗忘，可按 Ctrl+Z 撤销。': 'Lapse recorded. Press Ctrl+Z to undo.',
   '清空记忆记录…': 'Clear memory history…',
   '清空记忆记录': 'Clear memory history',
-  '清除「{0}」的排程和历史记录，优先度恢复为 5？此操作不能撤销。':
-    'Clear scheduling data and history for “{0}” and reset priority to 5? This cannot be undone.',
+  '清除「{0}」的排程和历史记录，优先度恢复为默认值？此操作不能撤销。':
+    'Clear scheduling data and history for “{0}” and reset priority to its default? This cannot be undone.',
   '已清空评价记录，这张卡按新卡进入复习。': 'Memory history cleared. The card is queued as a new card.',
   '运行启动命令': 'Run launch command',
   '设置启动命令…': 'Set launch command…',
@@ -661,7 +673,8 @@ export const english: Readonly<Record<string, string>> = {
   '保留删除': 'Keep deleted',
   '重建卡片': 'Rebuild card',
   '容器已有内容，无法撤销新建。': 'The container has contents and cannot be removed by undo.',
-  '？冲突卡片会写入删除版本。Ctrl+Z 仅恢复移入垃圾桶的卡片。': '? Conflicted cards will receive a deletion version. Ctrl+Z restores only cards moved to Trash.',
+  '？冲突卡片会写入删除版本。Ctrl+Z 仅恢复移入垃圾桶的卡片。':
+    '? Conflicted cards will receive a deletion version. Ctrl+Z restores only cards moved to Trash.',
   '？删除后可 Ctrl+Z 撤销。': '? Press Ctrl+Z to undo after deletion.',
   '已删除 {0} 张卡片。': 'Deleted {0} cards.',
   '已删除 {0} 张卡片，可按 Ctrl+Z 撤销。': 'Deleted {0} cards. Press Ctrl+Z to undo.',
@@ -670,7 +683,8 @@ export const english: Readonly<Record<string, string>> = {
   '展开待办树': 'Expand To-do Tree',
   '收起待办树': 'Collapse To-do Tree',
   '已搁置到下一个日切点': 'Buried until the next day starts',
-  '已加入留存判断：先放进暂存点，之后可在浏览卡片里取消或删除。': 'Card put on hold. Remove the hold or delete it later in the Card Browser.',
+  '已加入留存判断：先放进暂存点，之后可在浏览卡片里取消或删除。':
+    'Card put on hold. Remove the hold or delete it later in the Card Browser.',
   '已取消留存判断：卡片回到待办/复习流程。': 'Hold removed. The card can appear in To-do or Review again.',
   '已撤销：卡片回到留存判断。': 'Undone. The card is back on hold.',
   '提取（问答卡）': 'Extract (question and answer)',
@@ -930,9 +944,12 @@ export const english: Readonly<Record<string, string>> = {
   '遗忘': 'Lapses',
   '记忆难点（leech）阈值': 'Leech threshold',
   '记忆难点（leech）处理': 'Leech action',
-  '搁置新卡阶段的直接先修父卡至下一学习日': 'Bury direct prerequisite parents in the new-card stage until the next study day',
-  '搁置复习阶段的直接先修父卡至下一学习日': 'Bury direct prerequisite parents in the review stage until the next study day',
-  '搁置学习中的直接先修父卡至下一学习日': 'Bury direct prerequisite parents in the learning stage until the next study day',
+  '搁置新卡阶段的直接先修父卡至下一学习日':
+    'Bury direct prerequisite parents in the new-card stage until the next study day',
+  '搁置复习阶段的直接先修父卡至下一学习日':
+    'Bury direct prerequisite parents in the review stage until the next study day',
+  '搁置学习中的直接先修父卡至下一学习日':
+    'Bury direct prerequisite parents in the learning stage until the next study day',
   '暂停卡片': 'Suspend card',
   '只加 leech 标签': 'Tag only',
   '记忆先修间隔（天）': 'Memory prerequisite interval (days)',
@@ -966,8 +983,10 @@ export const english: Readonly<Record<string, string>> = {
   '默认启用：新卡按「初学间隔」按分钟再出现，走完才转成复习卡；关闭后新卡第一次回答就直接转成复习卡。关闭不会重置已有记忆状态。':
     'Enabled by default. Learning steps bring a new card back after the configured minutes. Disabling fixed steps lets FSRS set its schedule from the first rating and preserves existing memory states.',
   '更改参数后重新计算到期日': 'Reschedule when parameters change',
-  '到期日重排由「默认复习」统一控制。需要重排时，保存前会先显示预览。': 'Default review settings control rescheduling for all decks. You can preview any due date changes before saving.',
-  '默认关闭。开启后，保存影响排程的 FSRS 参数前会先预览到期日变化。取消会放弃本次修改。': 'Off by default. Preview due date changes before saving FSRS settings that affect scheduling. Cancel to discard the changes.',
+  '到期日重排由「默认复习」统一控制。需要重排时，保存前会先显示预览。':
+    'Default review settings control rescheduling for all decks. You can preview any due date changes before saving.',
+  '默认关闭。开启后，保存影响排程的 FSRS 参数前会先预览到期日变化。取消会放弃本次修改。':
+    'Off by default. Preview due date changes before saving FSRS settings that affect scheduling. Cancel to discard the changes.',
   '负载均衡': 'Load balancing',
   '启用负载均衡': 'Enable load balancing',
   '复习卡的下次到期日会在 fuzz 区间内按「到期量少」加权挑一天，把未来每天的到期量摊平；间隔超过 90 天的卡片也参与均衡。这只影响下次到期日，不改变今天已到期的卡和今天的出卡顺序。':
@@ -1039,7 +1058,8 @@ export const english: Readonly<Record<string, string>> = {
   '按牌组查看（{0}）': 'Show details by deck ({0})',
   '重排到期日预览': 'Preview due date changes',
   '涉及 {0} 个牌组，按实际到期学习日统计。': 'Affected decks: {0}. Counts use actual due days.',
-  '到期数量不等于可出卡数量。先修未解锁、搁置等仍会限制出卡。': 'Some due cards may be unavailable because they are locked by prerequisites, buried or otherwise restricted.',
+  '到期数量不等于可出卡数量。先修未解锁、搁置等仍会限制出卡。':
+    'Some due cards may be unavailable because they are locked by prerequisites, buried or otherwise restricted.',
   '保存并重排': 'Save and reschedule',
   '重新预览': 'Preview again',
   '已填入优化参数，检查后点“保存设置”生效（保存前不影响现有复习排程）。':
@@ -1090,6 +1110,7 @@ export const english: Readonly<Record<string, string>> = {
   '「稍后」固定延期（天）': 'Fixed Later delay (days)',
   '填 0 时沿用间隔增长。填正数时按固定天数延期，保留原阅读间隔和次数。':
     'Use 0 to let the interval grow. A positive value delays the next reading by that many days and keeps the previous interval and reading count.',
+  '归零后的默认优先度（1 低，10 高）': 'Default priority after clearing history (1 low, 10 high)',
   '默认优先级（1 高，9 低）': 'Default priority (1 high, 9 low)',
   '高低优先级的待办权重比': 'To-do weight ratio for high and low priorities',
   '当前项目 · {0}': 'Current item · {0}',
@@ -1161,24 +1182,6 @@ export const english: Readonly<Record<string, string>> = {
   '移除': 'Remove',
   '对端地址': 'Peer address',
   '设备名（如：笔记本）': 'Device name (for example, Laptop)',
-  '自动备份 = 定时把 data\\library 的完整快照导出到你选的文件夹（内容与「导出快照」一致：数据库 + 附件 + 缓存）。建议放到另一块磁盘或网盘同步目录。':
-    'Automatic backups export a full snapshot of the database, attachments, and cache to the folder you choose. You can select a separate disk or a cloud-synced folder.',
-  '正在读取备份设置…': 'Loading backup settings…',
-  '从未': 'Never',
-  '文件夹：{0} · 间隔 {1} 小时 · 上次备份 {2} · 保留 {3}{4}{5}{6}':
-    'Folder: {0} · Every {1} h · Last backup: {2} · Keep: {3}{4}{5}{6}',
-  '启用自动备份': 'Enable automatic backups',
-  '间隔（小时）': 'Interval (hours)',
-  '保留份数（0 = 不清理）': 'Snapshots to keep (0 keeps all)',
-  '选择文件夹…': 'Choose folder…',
-  '立即备份': 'Back up now',
-  '已备份到：{0}': 'Backed up to: {0}',
-  '备份失败：{0}': 'Backup failed: {0}',
-  '打开备份文件夹': 'Open backup folder',
-  '备份文件是普通文件夹（Kasaneri-快照-<时间>），可以直接拷贝到另一台机器用「导入快照」恢复。':
-    'Each backup is a snapshot folder. You can copy it to another machine and select it with Import snapshot.',
-  '「保留份数」= 备份文件夹里最多留几份快照，超出时自动删最旧的；只删带 manifest.json 的快照目录，同文件夹里的其他内容不动。填 0 表示不清理。':
-    'The retention limit removes the oldest snapshot folders that contain manifest.json. Other files in the backup folder are kept. Use 0 to keep every snapshot.',
   '用快捷键 Alt+A 新建主题、且没有选中卡片时，会直接创建在下面选定的「默认文件夹」里；选「跟随当前选中」则用待办树里选中的文件夹。':
     'Alt+A creates a topic in the default folder selected below when no card is selected. To use the folder selected in the To-do Tree, choose Use current selection.',
   '默认文件夹': 'Default folder',
@@ -1186,19 +1189,6 @@ export const english: Readonly<Record<string, string>> = {
   '新建主题的默认文件夹': 'Default folder for new topics',
   '「移至…」：右键任意卡片/文件夹 →「移至…」，输入或用 ↑↓ 选父级目录（输入框里可用 / 逐级定位，例如 Anime/1），回车即移动，之后待办树会自动展开并选中这张卡片。':
     'Right-click a card or folder and choose Move to…. Type or use ↑↓ to select a parent folder. Use / to navigate each level, for example Anime/1. Press Enter to move the item and locate it in the To-do Tree.',
-  '删除的卡片先放进垃圾桶，可以恢复或彻底删除。超过保留天数后自动永久删除；启动时与每 6 小时检查一次。':
-    'Deleted cards go to Trash, where you can restore them or delete them permanently. Kasaneri removes expired items at startup and checks again every six hours.',
-  '垃圾桶保留天数': 'Days to keep items in Trash',
-  '当前垃圾桶': 'Current Trash',
-  '正在统计…': 'Counting…',
-  '打开垃圾桶': 'Open Trash',
-  '立即清理': 'Clean up now',
-  '共 ': 'Total: ',
-  ' 项，最早的删除于 ': ' items · Oldest deletion: ',
-  '垃圾桶是空的。': 'Trash is empty.',
-  '清理完成：永久删除 {0} 项。': 'Cleanup complete. Permanently deleted items: {0}.',
-  '「撤销删除」在正文没有可撤销编辑时可用 Ctrl+Z，或在垃圾桶里手动恢复。彻底删除会连同复习记录一起删除，不可恢复。':
-    'When the editor has no text edits to undo, Ctrl+Z restores the last deleted item. Items can also be restored from Trash. Permanent deletion includes the item’s review history.',
   '一、常用操作': 'Common tasks',
   '复习检测卡': 'Review test cards',
   '空格显示答案，再按 1/2/3/4 评价：1 重来、2 困难、3 良好、4 简单。':
@@ -1269,8 +1259,8 @@ export const english: Readonly<Record<string, string>> = {
   '数据与备份': 'Data and backups',
   '整个资料库就是一个文件夹：library.sqlite（SQLite，WAL）、assets（附件按 sha256 去重）、cache（可重建的图片预览）。':
     'A library is a folder with library.sqlite (SQLite in WAL mode), assets (attachments deduplicated by SHA-256), and cache (rebuildable image previews).',
-  '自动快照默认保留最近 14 份，也能做一份不退出程序的在线快照。':
-    'Automatic snapshots keep the latest 14 by default. You can also export a snapshot while Kasaneri is running.',
+  '自动快照默认保留 7 天，也能做一份不退出程序的在线快照。':
+    'Automatic snapshots are kept for 7 days by default. You can also export a snapshot while Kasaneri is running.',
   '状态徽标': 'Status badges',
   '新卡 / 学习中 / 复习：FSRS 的正常状态。': 'New, Learning, and Review are FSRS states.',
   '待办中：在待办队列里等阅读；未完成：检测卡还缺内容，不参与排程。':
@@ -1468,8 +1458,8 @@ export const english: Readonly<Record<string, string>> = {
   '彻底删除「{0}」？内容与复习记录都会被删除，无法恢复。':
     'Permanently delete “{0}” and its review history? This cannot be undone.',
   '已彻底删除「{0}」。': 'Permanently deleted “{0}”.',
-  '自动清理：超过保留天数后永久删除（保留天数在 设置 → 垃圾桶 里调整）。':
-    'Expired items are permanently deleted. Change the retention period under Settings → Trash.',
+  '自动清理：超过保留天数后永久删除（保留天数在 设置 → 快照与回收站 里调整）。':
+    'Expired items are permanently deleted. Change the retention period under Settings → Snapshots & Trash.',
   '加载更多…': 'Load more…',
   '折叠': 'Collapse',
   '展开': 'Expand',
@@ -1921,11 +1911,17 @@ export const english: Readonly<Record<string, string>> = {
   '新建资料库': 'New library',
   '重命名当前资料库…': 'Rename current library…',
   '重命名资料库': 'Rename library',
-  '删除其他资料库…': 'Delete another library…',
-  '选择要删除的资料库': 'Choose library to delete',
-  '删除资料库': 'Delete library',
-  '确定彻底删除资料库「{0}」及其全部卡片与附件？此操作不可撤销。':
-    'Permanently delete library "{0}" and all of its cards and attachments? This cannot be undone.',
+  '选择资料库': 'Choose a library',
+  '管理其他资料库…': 'Manage other libraries…',
+  '从列表移除': 'Remove from list',
+  '彻底删除资料库': 'Permanently delete library',
+  '彻底删除本机资料库「{0}」的卡片、历史、附件和同步记录？独立备份会保留。此操作不可撤销。':
+    'Permanently delete the cards, history, attachments and sync records in “{0}” on this device? Separate backups will remain. This cannot be undone.',
+  '从本机列表移除「{0}」？所有文件都会保留，以后可以重新打开。':
+    'Remove “{0}” from this device’s list? All files will be kept. You can reopen the library later.',
+  '已从列表移除「{0}」，文件已保留。': 'Removed “{0}” from the list. All files were kept.',
+  '已移出列表，但本地文件未清理完毕，请检查「{0}」。':
+    'Removed from the list, but some local files remain. Check “{0}”.',
   '已删除资料库「{0}」。': 'Deleted library "{0}".',
   '资料库文件格式无效。': 'Invalid library package format.',
   '资料库文件结构损坏。': 'Corrupted library package structure.',

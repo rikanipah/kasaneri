@@ -18,7 +18,10 @@ import { memoryEventIds, retiredMemoryEventIds } from './memory-ops';
 import { studyChangePrefix, studyChangeSession } from './study-changes';
 import { prioritySession } from './priority-history';
 
-function collectScheduleIds(repository: Repository, includeStudyChanges: boolean): string[] {
+function collectScheduleIds(
+  repository: Parameters<typeof readHistoryEventIds>[0],
+  includeStudyChanges: boolean,
+): string[] {
   return readHistoryEventIds(repository, includeStudyChanges, studyChangeSession);
 }
 
@@ -30,7 +33,10 @@ function mergeEventIds(history: string[], memory: string[], includeStudyChanges:
   return [...ids];
 }
 
-export function collectSyncIds(repository: Repository, includeStudyChanges = false): string[] {
+export function collectSyncIds(
+  repository: Parameters<typeof readHistoryEventIds>[0] & Parameters<typeof memoryEventIds>[0],
+  includeStudyChanges = false,
+): string[] {
   const history = collectScheduleIds(repository, includeStudyChanges);
   return mergeEventIds(history, memoryEventIds(repository), includeStudyChanges);
 }
@@ -41,21 +47,9 @@ export function createEventIndexReader(repository: Repository) {
   installEventIndexRevision(repository);
 
   const serial = ++eventReaderSerial;
-  const delta = `sync_event_delta_${serial}`;
+  const delta = `sync_event_delta_${serial}` as const;
   installEventIndexDelta(repository, delta);
-  const indexColumns = {
-    review_log: { source: 'history', delta: 'history', columns: ['event_id', 'reviewed_at'] },
-    reading_log: { source: 'history', delta: 'history', columns: ['event_id', 'reviewed_at'] },
-    study_operations: {
-      source: 'history',
-      delta: 'study',
-      columns: ['event_id', 'session_id', 'reviewed_at', 'rowid'],
-    },
-    memory_events: { source: 'memory', delta: 'memory', columns: ['event_id'] },
-    retired_memory_events: { source: 'retired', delta: 'retired', columns: ['event_id'] },
-    sync_discarded_events: { source: 'retired', delta: 'discarded', columns: ['event_id'] },
-  };
-  installEventIndexTriggers(repository, serial, delta, indexColumns);
+  installEventIndexTriggers(repository, serial, delta);
 
   type Source = { version: number; ids: string[] };
   type Listing = { ids: string[]; retiredIds?: string[] };

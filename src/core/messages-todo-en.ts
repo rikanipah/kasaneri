@@ -33,8 +33,7 @@ export const todoEnglish = {
     'Using the default review schedule for easy days. Uncheck to customize to-dos separately.',
   '待办重置确认设置无效。': 'Invalid to-do reset confirmation settings.',
   '重置单张卡片的待办数据前确认': 'Confirm before resetting to-do data for one card',
-  '批量重置待办数据前确认': 'Confirm before resetting to-do data for multiple cards',
-  '重置待办…': 'Reset to-do data…',
+  '批量重置卡片待办数据前确认': 'Confirm before resetting to-do data for multiple cards',
   '将选中的 {0} 张卡片重置为新待办？保留优先度、历史记录与复习状态。':
     'Reset {0} selected cards to new to-dos? Priority, history and review status will be preserved.',
   '历史记录': 'History',

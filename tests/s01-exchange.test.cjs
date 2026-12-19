@@ -4,7 +4,7 @@ const fs=require('node:fs'),{resolve,join}=require('node:path'),{tmpdir}=require
 const {openLibraryV48,StudyService,DatabaseClient,createSyncHttpServer,createSyncRequestVerifier,
  runSyncWithPeer,collectClearMarkers,collectClearDecisions,collectSyncOps}=require('../dist/storage-test.cjs');
 const secret='loopback-only-30',version='0.9.0';
-async function prepare(t,extras=true){
+async function prepare(t,extras=true,sequence='once'){
  const root=fs.mkdtempSync(join(tmpdir(),'exchange-')),left=join(root,'A'),right=join(root,'B'),active=new Set();
  t.after(async()=>{for(const c of active)await c.close();fs.rmSync(root,{recursive:true,force:true})});
  let now=Date.now()-5*86400000;
@@ -22,7 +22,23 @@ async function prepare(t,extras=true){
   s.grade({sessionId,token:item.token,revision:item.revision,rating});s.stop('cards');return item.token;
  }
  const old=grade(a,4);a.close();fs.cpSync(left,right,{recursive:true});
- const before=await open(left);now+=1000;before.s.clearMemoryHistory(id);before.close();
+ const before=await open(left);now+=1000;
+ async function setDefault(s,defaultPriority){
+   const {settings,shortcuts}=s.config();
+   await s.saveConfig({settings:{...settings,defaultPriority},shortcuts});
+ }
+ if(sequence==='custom')await setDefault(before.s,8);
+ before.s.clearMemoryHistory(id);
+ const [first] = collectClearMarkers(before.db);
+ before.close();
+ if (sequence !== 'once') {
+   const next = await open(left);
+   if (sequence === 'graded') grade(next, 3);
+   now += 1000;
+   if(sequence==='custom')await setDefault(next.s,10);
+   next.s.clearMemoryHistory(id);
+   next.close();
+ }
  const b=await open(right);now+=5000;
  const ids=extras?[grade(b,2),grade(b,3)]:[];b.close();
  async function worker(libraryDir){
@@ -49,10 +65,10 @@ async function prepare(t,extras=true){
   } finally {server.closeAllConnections();await new Promise(r=>server.close(r))}
   assert.deepEqual(errors,[]);
  }
- return {A,B,id,ids,old,sync,finish:async()=>{await A.close();await B.close();return [await open(left),await open(right)]}};
+ return {A,B,id,ids,old,first,sync,finish:async()=>{await A.close();await B.close();return [await open(left),await open(right)]}};
 }
-for(const choice of ['keep','discard'])test('S01 signed HTTP '+choice+' across two workers with offline ratings and reversed reconnect',async t=>{
- const {A,B,id,sync,ids,old,finish}=await prepare(t);
+for(const sequence of ['once','repeat'])for(const choice of ['keep','discard'])test('S01 signed HTTP '+sequence+' '+choice+' across two workers with offline ratings and reversed reconnect',async t=>{
+ const {A,B,id,sync,ids,old,finish}=await prepare(t,true,sequence);
  await sync(choice==='discard');
  const [group]=await A.call('syncClearRatings');
  assert.equal(group?.count,2);assert.ok(group.canKeep);
@@ -100,8 +116,8 @@ test('S01 a new post-clear rating waits for the decision on the offline peer',as
    assert.equal(db.sync.pendingSyncCounts().clearPending,0);
  }
 });
-test('S01 mismatched digest and extra local rating cannot authorize clearing',async t=>{
- const {A,B,id,ids,sync,finish}=await prepare(t);
+for(const sequence of ['once','repeat'])test('S01 '+sequence+' mismatched digest and extra local rating cannot authorize clearing',async t=>{
+ const {A,B,id,ids,sync,finish}=await prepare(t,true,sequence);
  await sync();
  const [group]=await A.call('syncClearRatings');
  await A.call('syncChooseRatings',{cardId:id,choice:'discard',token:group.token});
@@ -134,4 +150,116 @@ test('S01 failed marker persistence rolls back and older clear leaves only its d
  assert.equal(applyClearMarkers(b.db,markers).applied,0);
  assert.equal(b.db.sync.pendingSyncCounts().clearDisputes,0);
  assert.equal(collectClearMarkers(b.db).length,1);
+});
+
+// 两次清除之间没有新增事件时，未见前一次清除的库也要能核对共同历史。
+for (const reverse of [false, true]) {
+  test('连续清除与离线同源库双向重连，旧编号不回流，先发端反转 ' + reverse, async t => {
+    const { id, old, sync, finish, first } = await prepare(t, false, 'repeat');
+    await sync(reverse);
+    await sync(!reverse);
+    await sync(reverse);
+    const [a, b] = await finish();
+    const [marker] = collectClearMarkers(a.db);
+    assert.equal(marker.previous, first.clearId);
+    assert.ok(marker.continuity);
+    assert.deepEqual(collectClearMarkers(b.db), [marker]);
+    const { applyClearMarkers } = require('../dist/storage-test.cjs');
+    for (const { db } of [a, b]) {
+      assert.equal(db.query('SELECT count(*) n FROM review_log WHERE node_id=?').get(id).n, 0);
+      assert.deepEqual(collectSyncOps(db, [old]), []);
+      assert.equal(db.query('SELECT count(*) n FROM study_operations WHERE node_id=?').get(id).n, 1);
+      assert.match(db.getSetting('clearMarker:' + first.clearId), /^[a-f0-9]{64}$/);
+      assert.equal(db.getSetting('clearOriginHash:' + first.clearId), null);
+      assert.doesNotMatch(JSON.stringify(marker), /stability|difficulty|before_state|after_state/);
+      assert.deepEqual(applyClearMarkers(db, [first]), { applied: 0, deferred: 0, disputed: 0 });
+      assert.equal(db.sync.pendingSyncCounts().clearPending, 0);
+      assert.equal(db.sync.pendingSyncCounts().clearDisputes, 0);
+    }
+  });
+}
+
+test('漏收上一次清除后，另一端新增的评价保持待决，不被连续清除覆盖', async t => {
+  const { id, old, sync, finish, ids } = await prepare(t, true, 'repeat');
+  await sync();
+  await sync(true);
+  const [a, b] = await finish();
+  assert.equal(collectClearMarkers(b.db).length, 0);
+  assert.equal(b.db.sync.pendingSyncCounts().clearPending, 1);
+  assert.deepEqual(b.db.query('SELECT event_id FROM review_log WHERE node_id=? ORDER BY rowid').all(id)
+    .map(row => row.event_id), [old, ...ids]);
+  assert.equal(a.db.query('SELECT count(*) n FROM review_log WHERE node_id=?').get(id).n, 0);
+});
+
+test('连续清除之间有新评价时，不生成跳过上一次清除的凭据', async t => {
+  const { sync, finish } = await prepare(t, false, 'graded');
+  await sync();
+  const [a, b] = await finish();
+  assert.equal(collectClearMarkers(a.db)[0].continuity, undefined);
+  assert.equal(collectClearMarkers(b.db).length, 0);
+  assert.equal(b.db.query('SELECT count(*) n FROM review_log').get().n, 1);
+});
+
+test('清除摘要与卡片、代次、时间及接收库历史绑定，缺失或变动时不执行', async t => {
+  const { id, finish, first } = await prepare(t, false, 'repeat');
+  const [a, b] = await finish();
+  const [marker] = collectClearMarkers(a.db);
+  const { applyClearMarkers } = require('../dist/storage-test.cjs');
+  assert.ok(marker.continuity);
+  const { continuity, ...legacy } = marker;
+  for (const other of [legacy, { ...marker, at: marker.at + 1 }, { ...marker, digest: 'a'.repeat(64) },
+    { ...marker, continuity: { ...continuity, receipt: 'a'.repeat(64) } },
+    { ...marker, continuity: { ...continuity, proof: 'a'.repeat(64) } }]) {
+    assert.throws(() => b.db.transaction(() => {
+      assert.equal(applyClearMarkers(b.db, [other]).applied, 0);
+      assert.equal(b.db.query('SELECT count(*) n FROM review_log').get().n, 1);
+      throw Error('回滚本次合成输入');
+    }), /回滚本次合成输入/);
+  }
+  b.db.db.exec("CREATE TRIGGER reject_receipt BEFORE INSERT ON settings WHEN NEW.key='clearMarker:" +
+    first.clearId + "' BEGIN SELECT RAISE(IGNORE); END");
+  assert.throws(() => applyClearMarkers(b.db, [marker]));
+  b.db.db.exec('DROP TRIGGER reject_receipt');
+  assert.equal(b.db.query('SELECT count(*) n FROM review_log').get().n, 1);
+  assert.equal(collectClearMarkers(b.db).length, 0);
+  assert.equal(applyClearMarkers(b.db, [first]).applied, 1);
+  assert.equal(applyClearMarkers(b.db, [marker]).applied, 1);
+  assert.equal(collectClearMarkers(b.db)[0].cardId, id);
+  assert.deepEqual(applyClearMarkers(b.db, [legacy]), { applied: 0, deferred: 0, disputed: 0 });
+});
+
+
+test('连续清除收到矛盾凭据或待决分支时保留本地历史，旧端缺字段后补发可以核对', async t => {
+  const { finish, first, old } = await prepare(t, false, 'repeat');
+  const [a, b] = await finish();
+  const { applyClearMarkers } = require('../dist/storage-test.cjs');
+  const [marker] = collectClearMarkers(a.db);
+  const { continuity, ...legacy } = marker;
+  const conflicting = { ...marker, continuity: { ...continuity, proof: 'b'.repeat(64) } };
+  const sibling = { ...first, clearId: 'clear:' + require('node:crypto').randomUUID() };
+  for (const packets of [[[conflicting, marker]], [[conflicting], [marker]], [[sibling], [marker]]]) {
+    assert.throws(() => b.db.transaction(() => {
+      for (const items of packets) assert.equal(applyClearMarkers(b.db, items).applied, 0);
+      assert.deepEqual(collectClearMarkers(b.db), []);
+      assert.equal(b.db.query('SELECT event_id FROM review_log').get().event_id, old);
+      throw Error('回滚待决分支');
+    }), /回滚待决分支/);
+  }
+  assert.equal(applyClearMarkers(b.db, [legacy]).deferred, 1);
+  assert.equal(applyClearMarkers(b.db, [marker]).applied, 1);
+  assert.deepEqual(collectClearMarkers(b.db), [marker]);
+  assert.equal(b.db.sync.pendingSyncCounts().clearPending, 0);
+});
+
+test('两次归零间修改默认优先度，漏收第一次的离线端按最后一次恢复为 10',async t=>{
+ const {id,sync,finish,first}=await prepare(t,false,'custom');
+ assert.equal(first.resetPriority,8);
+ await sync();await sync(true);
+ for(const {db} of await finish()){
+   assert.equal(db.getNode(id).priority,10);
+   const [marker]=collectClearMarkers(db);
+   assert.equal(marker.resetPriority,10);
+   assert.ok(marker.continuity);
+   assert.equal(db.sync.pendingSyncCounts().clearPending,0);
+ }
 });

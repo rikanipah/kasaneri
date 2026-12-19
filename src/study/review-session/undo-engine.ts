@@ -40,11 +40,17 @@ function scheduleKeysDiffer(
 
 export const againChildBatch = 'again-children:';
 
-export function findUndoableOperation(repository: Repository, requestedId: string): StudyOperationRow | undefined {
+export function findUndoableOperation(
+  repository: Parameters<typeof getUndoableStudyOperation>[0],
+  requestedId: string,
+): StudyOperationRow | undefined {
   return getUndoableStudyOperation(repository, requestedId, againChildBatch);
 }
 
-export function childOperations(repository: Repository, eventId: string): StudyOperationRow[] {
+export function childOperations(
+  repository: Parameters<typeof queryChildStudyOperations>[0],
+  eventId: string,
+): StudyOperationRow[] {
   return queryChildStudyOperations(repository, againChildBatch + eventId);
 }
 
@@ -68,8 +74,11 @@ export function restoreOperation(repository: Repository, event: StudyOperationRo
     (!fsrs && node.kind === 'cloze' && getScheduleTableRow(repository, 'review_cards', node.id)?.enabled)
   )
     throw Error(t('卡片类型或推送方式已改变，无法撤销此次复习。'));
-  if (!fsrs && after._pendingGrade !== undefined &&
-      !isDeepStrictEqual(repository.getSetting('readingPendingGrade:' + node.id) ?? null, after._pendingGrade))
+  if (
+    !fsrs &&
+    after._pendingGrade !== undefined &&
+    !isDeepStrictEqual(repository.getSetting('readingPendingGrade:' + node.id) ?? null, after._pendingGrade)
+  )
     throw Error(t('推送状态之后已改变，无法撤销此次复习。'));
   if (event.kind === 'fsrs' && after._push) {
     if (
@@ -94,8 +103,10 @@ export function restoreOperation(repository: Repository, event: StudyOperationRo
       : ['due_at', 'interval_ms', 'reps', 'last_read_at', 'enabled'];
   if (scheduleKeysDiffer(current, after, keys)) throw Error(t('这张卡片之后又修改了排程，无法撤销。'));
   const previousSchedule = readSchedule(repository, node.id)!;
-  const todoBefore = repository.ascendingTodoPriority && !fsrs && before._pendingGrade
-    ? takeTodoSnapshot(repository,node.id) : undefined;
+  const todoBefore =
+    repository.ascendingTodoPriority && !fsrs && before._pendingGrade
+      ? takeTodoSnapshot(repository, node.id)
+      : undefined;
   const undoneLog = restoreOperationRows(repository, {
     fsrs,
     nodeId: node.id,
@@ -131,11 +142,20 @@ export function restoreOperation(repository: Repository, event: StudyOperationRo
         });
     }
   if (undoneLog) touchSyncOp(repository, fsrs ? 'review' : 'reading', String(event.event_id));
-  recordStudyChange(repository, node.id, now, previousSchedule, readSchedule(repository, node.id)!, {
-    id: String(event.event_id),
-    kind: fsrs ? 'fsrs' : 'reading',
-    at: now,
-  }, undefined, todoBefore ? {todoBefore} : undefined);
+  recordStudyChange(
+    repository,
+    node.id,
+    now,
+    previousSchedule,
+    readSchedule(repository, node.id)!,
+    {
+      id: String(event.event_id),
+      kind: fsrs ? 'fsrs' : 'reading',
+      at: now,
+    },
+    undefined,
+    todoBefore ? { todoBefore } : undefined,
+  );
 }
 
 export function runUndoPause(
@@ -163,7 +183,11 @@ export function runUndoPause(
   return stale;
 }
 
-export function runUndoBury(repository: Repository, now: () => number, { id, before, after, eventId }: BuryChange): void {
+export function runUndoBury(
+  repository: Repository,
+  now: () => number,
+  { id, before, after, eventId }: BuryChange,
+): void {
   repository.transaction(() => {
     const current = readSchedule(repository, id);
     // 清除不可逆：只有产生于清除之后的搁置操作可以回退。
@@ -182,13 +206,16 @@ export function runUndoBury(repository: Repository, now: () => number, { id, bef
   });
 }
 
-export function listAgainCandidates(repository: Repository, prereqIds: string[]): AgainChildCandidate[] {
+export function listAgainCandidates(
+  repository: Parameters<typeof queryAgainCandidates>[0],
+  prereqIds: string[],
+): AgainChildCandidate[] {
   if (!prereqIds.length) return [];
   return queryAgainCandidates(repository, prereqIds);
 }
 
 export function resolveCheckedAgainChildren(
-  repository: Repository,
+  repository: Parameters<typeof listAgainCandidates>[0] & { readonly getNode: (id: string) => Material | null },
   prereqIds: string[],
   selection: AgainChildSelection[],
   stateRow: (node: Material) => StudyRow | undefined,
@@ -216,7 +243,13 @@ export function dispatchStudyUndo(
   review: UndoSessionTarget,
   reading: {
     getSession(): { readonly id: string; readonly history: readonly string[] } | null;
-    applyUndo(eventId: string, nodeId: string, eventSessionId: string, source: 'tree' | 'push', restore: () => void): StudySnapshot | null;
+    applyUndo(
+      eventId: string,
+      nodeId: string,
+      eventSessionId: string,
+      source: 'tree' | 'push',
+      restore: () => void,
+    ): StudySnapshot | null;
   },
   selected: { getSession(): { readonly id: string; readonly history: readonly string[] } | null } | undefined,
   requestedId?: string,
@@ -229,7 +262,13 @@ export function dispatchStudyUndo(
   if (!event) throw Error(t('没有可撤销的复习。'));
   if (sessionId && event.session_id !== sessionId) throw Error(t('复习会话已改变。'));
   if (event.kind === 'fsrs') return review.applyUndo(event, sessionId);
-  return reading.applyUndo(String(event.event_id), String(event.node_id), String(event.session_id), readingEventSource(repository, event.event_id), () => {
-    restoreOperation(repository, event, now());
-  });
+  return reading.applyUndo(
+    String(event.event_id),
+    String(event.node_id),
+    String(event.session_id),
+    readingEventSource(repository, event.event_id),
+    () => {
+      restoreOperation(repository, event, now());
+    },
+  );
 }

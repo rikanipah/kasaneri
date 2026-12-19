@@ -17,7 +17,7 @@ function samePrefix(a: AttachmentDocument, b: AttachmentDocument, n: number) {
 }
 
 export function planReadingPointMove(
-  db: Repository,
+  db: Pick<Repository, 'getSetting' | 'getNode' | 'setSetting'> & Parameters<typeof deleteSetting>[0],
   id: string,
   target: CardContent,
   previous: () => string | undefined,

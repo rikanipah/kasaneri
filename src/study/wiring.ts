@@ -330,7 +330,8 @@ export function createStudySubsystems(repository: Repository, settings: StudySet
       undoBurySchedule: (change, message) => store.undoBurySchedule(now, change, message),
     },
     queue: {
-      candidates: (folderId, deferred) => analytics.readingCandidates(folderId, deferred),
+      candidates: (folderId, deferred, probeOtherThan) =>
+        analytics.readingCandidates(folderId, deferred, probeOtherThan),
       sessionCounts: folderId => analytics.readingSessionCounts(folderId),
       hasReadingQuota: (session, folderId, dueAt) =>
         analytics.hasQuotaFor({ mode: 'reading', folderId: session.folderId }, folderId, 1, dueAt, 0),

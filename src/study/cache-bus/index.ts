@@ -2,7 +2,6 @@
 import type { PrerequisiteChange, PrerequisiteState } from '../../core/model';
 import type { Repository } from '../../core/model';
 import type { DeckSchedulerPool } from '../deck-scheduler';
-import type { StudyStore } from '../store';
 import { CountsCache } from './counts-cache';
 import { DependencyCache } from './dependency-cache';
 import { type InvalidationTopic, StudyInvalidationBus } from './invalidation-bus';
@@ -28,8 +27,9 @@ export class StudyCacheHub<TReviewCounts = unknown> {
 
   constructor(
     repository: Repository,
-    store: StudyStore,
-    private readonly pool: DeckSchedulerPool,
+    store: ConstructorParameters<typeof DependencyCache>[1],
+    private readonly pool: ConstructorParameters<typeof DependencyCache>[2] &
+      Readonly<Pick<DeckSchedulerPool, 'invalidateLoadBalancer'>>,
     now: () => number = () => Date.now(),
   ) {
     this.dependencies = new DependencyCache(repository, store, pool, this.bus, now);

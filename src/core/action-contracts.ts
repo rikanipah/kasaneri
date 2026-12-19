@@ -192,6 +192,8 @@ export const ACTION_NAMES = [
   'optimizeBatchDraft',
   'optimizeBatch',
   'optimizeDeckApply',
+  'fileSnapshotList',
+  'fileSnapshotRestore',
   'trashList',
   'trashRestore',
   'trashPurge',
@@ -238,6 +240,7 @@ export interface NodeActionContracts {
       parentId?: string | null;
       cursor?: { position: number; id: string } | null;
       limit?: number;
+      reviewTreeContinuation?: true;
     };
     output: ChildrenPage;
   };
@@ -255,11 +258,11 @@ export interface NodeActionContracts {
   zoneRemoveContainer: { input: { zone: ZoneKind; id: string }; output: ZoneContainerRemoval | null };
   zoneRestoreContainer: {
     input: { zone: ZoneKind; snapshot: ZoneContainerRemoval };
-    output: boolean;
+    output: undefined;
   };
   zoneMoveCards: {
-    input: { zone: ZoneKind; ids: string[]; containerId: string; position?: number | null };
-    output: number;
+    input: { zone: ZoneKind; cardIds: string[]; containerId: string; peerId?: string | null; after?: boolean };
+    output: undefined;
   };
   get: { input: { id: string }; output: Material | null };
   removalRoots: { input: { ids: string[] }; output: { selected: number; roots: TreeNode[] } };
@@ -384,6 +387,21 @@ export interface SyncActionContracts {
 
 export type SyncOpAction = keyof SyncActionContracts;
 
+// 这些动作已完成输入和输出收口，不能再通过宽泛重载跳过调用检查。
+export type StrictAction =
+  | 'fileSnapshotList'
+  | 'fileSnapshotRestore'
+  | SyncOpAction
+  | 'openDiary'
+  | 'zoneRestoreContainer'
+  | 'zoneMoveCards'
+  | 'setCardHold'
+  | 'setRetentionBatch'
+  | 'pauseCard'
+  | 'undoPauseCard'
+  | 'buryCard'
+  | 'undoBuryCard';
+
 export interface SyncOpRequest {
   (action: 'syncOpIndex', payload?: { readOnly?: false }): Promise<string>;
   <K extends keyof SyncActionContracts>(
@@ -407,6 +425,11 @@ export interface HostActionContracts {
   assetTrashList: { input: undefined; output: Array<Asset & { deletedAt: number }> };
   assetRestore: { input: { id: string }; output: boolean };
   assetPurge: { input: { id: string }; output: boolean };
+  fileSnapshotList: {
+    input: { limit?: number } | undefined;
+    output: Array<{ id: string; nodeId: string; title: string; preview: string; createdAt: number; revision: number }>;
+  };
+  fileSnapshotRestore: { input: { id: string; nodeId: string; revision: number }; output: { changed: boolean } };
   trashList: {
     input: { limit?: number } | undefined;
     output: Array<{ id: string; title: string; kind: NodeKind; deletedAt: number }>;
@@ -470,5 +493,5 @@ export interface BridgeRequest {
       ? [payload?: CoreActionContracts[K]['input']]
       : [payload: CoreActionContracts[K]['input']]
   ): Promise<CoreActionContracts[K]['output']>;
-  <T = unknown>(action: Exclude<ActionName, SyncOpAction>, payload?: unknown): Promise<T>;
+  <T = unknown>(action: Exclude<ActionName, StrictAction>, payload?: unknown): Promise<T>;
 }

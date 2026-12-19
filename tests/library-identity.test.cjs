@@ -145,3 +145,52 @@ test('旧库 total 迁移预览不移动、改名或新建目标', t => {
   assert.equal(require('node:fs').existsSync(plan.target),false);
   assert.deepEqual(readLibraryRegistry(state),old);
 });
+
+test('移除后按共享身份恢复关闭选择，移位、重启和再次登记均不串用同名新库', t => {
+  const {root,data,state,file} = setup(t);
+  const first = createLibraryEntry(state,data,'Mirror',root).created;
+  const sqlite = join(first.path,'library','library.sqlite');
+  writeFileSync(sqlite,'fixture');
+  const marker = join(first.path,'.kasaneri-identity.json');
+  const original = readFileSync(marker,'utf8');
+  setLibrarySyncEnabled(state,first.id,false);
+  removeLibraryEntry(state,data,first.id);
+  assert.equal(readFileSync(marker,'utf8'),original);
+  const moved = join(root,'Moved');
+  renameSync(first.path,moved);
+  const other = createLibraryEntry(state,data,'Mirror',root).created;
+  assert.notEqual(other.sharedId,first.sharedId);
+  assert.notEqual(other.syncEnabled,false);
+  setActiveLibrary(state,other.id);
+  const restored = registerLibraryAtPath(state,data,join(moved,'library'),undefined,true).entry;
+  assert.notEqual(restored.id,first.id);
+  assert.equal(restored.sharedId,first.sharedId);
+  assert.equal(restored.syncEnabled,false);
+  assert.equal(readLibraryRegistry(state).libraries.find(x=>x.id===restored.id).syncEnabled,false);
+  assert.equal(JSON.parse(readFileSync(file,'utf8')).detachedSyncOff,undefined);
+  setLibrarySyncEnabled(state,restored.id,true);
+  removeLibraryEntry(state,data,restored.id);
+  assert.notEqual(registerLibraryAtPath(state,data,moved,undefined,true).entry.syncEnabled,false);
+});
+
+test('多个关闭的共享身份分别生效，损坏的关闭清单不被覆盖', t => {
+  const {root,data,state,file} = setup(t);
+  const entries = ['One','Two'].map(name => createLibraryEntry(state,data,name,root).created);
+  for (const entry of entries) {
+    writeFileSync(join(entry.path,'library','library.sqlite'),'fixture');
+    setLibrarySyncEnabled(state,entry.id,false);
+    removeLibraryEntry(state,data,entry.id);
+  }
+  const saved = readFileSync(file,'utf8');
+  for (const bad of [null, 'bad', ['bad'], [JSON.parse(saved).libraries[0].sharedId]]) {
+    const text = JSON.stringify({...JSON.parse(saved),detachedSyncOff:bad});
+    writeFileSync(file,text);
+    assert.throws(()=>registerLibraryAtPath(state,data,entries[0].path,undefined,true));
+    assert.equal(readFileSync(file,'utf8'),text);
+  }
+  writeFileSync(file,saved);
+  assert.equal(registerLibraryAtPath(state,data,entries[0].path,undefined,true).entry.syncEnabled,false);
+  const second = createLibraryEntry(state,data,'Reinvited',root,entries[1].sharedId);
+  assert.equal(second.created.syncEnabled,true);
+  assert.equal(second.registry.libraries.find(item=>item.id===second.created.id).syncEnabled,true);
+});

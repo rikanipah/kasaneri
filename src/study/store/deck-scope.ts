@@ -8,13 +8,13 @@ export const inDeckOn = (col: string) => `${col} IN(WITH RECURSIVE decks(id) AS(
 export const inDeck = inDeckOn('n.folder_id');
 export const unlocked = 'n.id NOT IN(SELECT value FROM json_each(?))';
 
-export function unlockedFilter(
-  blockedJson: string,
-  idColumn = 'n.id',
-): { cte: string; clause: string; args: string[] } {
+const blockedCte = 'WITH blocked_ids(id) AS (SELECT value FROM json_each(?)) ';
+export type StudyLock = { cte: '' | typeof blockedCte; clause: string; args: string[] };
+
+export function unlockedFilter(blockedJson: string, idColumn = 'n.id'): StudyLock {
   if (blockedJson === '[]') return { cte: '', clause: '1=1', args: [] };
   return {
-    cte: 'WITH blocked_ids(id) AS (SELECT value FROM json_each(?)) ',
+    cte: blockedCte,
     clause: `NOT EXISTS(SELECT 1 FROM blocked_ids b WHERE b.id=${idColumn})`,
     args: [blockedJson],
   };
@@ -35,7 +35,9 @@ export const inReviewDeck = `r.review_deck_id IN(WITH RECURSIVE decks(id) AS(
   SELECT id FROM review_decks WHERE id=? AND deleted_at IS NULL
   UNION ALL SELECT c.id FROM review_decks c JOIN decks p ON c.parent_id=p.id WHERE c.deleted_at IS NULL
 ) SELECT id FROM decks)`;
-export const reviewDeckScope = (deckId: string | null) =>
+export const reviewDeckScope = (
+  deckId: string | null,
+): { filter: '' | `AND ${typeof inReviewDeck}`; args: string[] } =>
   deckId ? { filter: `AND ${inReviewDeck}`, args: [deckId] } : { filter: '', args: [] };
 
 export function studyScope(mode: 'cards' | 'reading', folderId: string | null) {

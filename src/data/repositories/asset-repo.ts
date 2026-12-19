@@ -1,4 +1,5 @@
 /** 管理资料库附件的登记、使用统计与回收站中的文件状态。 */
+import { excludeCacheReferences } from './cache-references';
 import { t } from '../../core/i18n';
 import {
   constants,
@@ -18,6 +19,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname, extname, join } from 'node:path';
 import type { Asset } from '../../core/model';
 import type { SqlCore } from '../connection';
+
+/** 旧库尚未生成本机快照时不访问其关联表。 */
+export function hasSnapshotAssets(sql: Pick<SqlCore, 'query'>): boolean {
+  return !!sql.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='local_snapshot_assets'").get();
+}
 
 type TrashedAsset = Asset & { trashedAt: number; trashName: string };
 type TrashMove = { entry: TrashedAsset; sourcePath: string; reuse: boolean };
@@ -103,8 +109,12 @@ export function extractNodeAssetIds(
   return [...ids];
 }
 
+type NodeAssetWrite =
+  | 'DELETE FROM node_assets WHERE node_id=?'
+  | 'INSERT OR IGNORE INTO node_assets(node_id,asset_id) VALUES(?,?)';
+
 export function syncNodeAssets(
-  sql: SqlCore,
+  sql: { query(text: NodeAssetWrite): Pick<ReturnType<SqlCore['query']>, 'run'> },
   nodeId: string,
   body: { content: string; answer: string; content_objects: string; answer_objects: string },
 ): void {
@@ -132,6 +142,42 @@ export class AssetRepository {
     return this.sql
       .query('SELECT id,filename,mime,size,relative_path AS relativePath FROM assets WHERE id=?')
       .get(id) as Asset | null;
+  }
+
+  // 只确认本机能重新提供的缓存。保守保留全部历史版本，包括未应用的分支。
+  cacheCandidates(ids: unknown): string[] {
+    if (!Array.isArray(ids) || ids.length > 64 || !ids.every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)))
+      return [];
+    return this.sql.transaction(() => {
+      if (this.readJson(this.journal) !== undefined) return [];
+      const free = new Set<string>(ids);
+      for (const entry of this.readManifest()) free.delete(entry.id);
+      for (const id of free) {
+        const asset = this.getAsset(id);
+        if (
+          !asset ||
+          !/^([a-f0-9]{64})(\.[a-z0-9.]{1,11})?$/i.test(asset.relativePath) ||
+          !asset.relativePath.startsWith(id) ||
+          this.sql
+            .query(
+              'SELECT 1 FROM node_assets WHERE asset_id=? UNION ALL SELECT 1 FROM local_snapshot_assets WHERE asset_id=? LIMIT 1',
+            )
+            .get(id, id)
+        )
+          free.delete(id);
+      }
+      if (!free.size) return [];
+      if (!excludeCacheReferences(this.sql, free)) return [];
+      for (const id of free) this.verifySnapshotAsset(id);
+      return [...free];
+    });
+  }
+
+  verifySnapshotAsset(id: string): void {
+    const entry = this.getAsset(id);
+    if (!entry) throw Error(t('附件缺失'));
+    const file = this.assetFile(entry.relativePath);
+    if (fileSize(file) !== entry.size || hashFile(file) !== id) throw Error(t('附件缺失'));
   }
 
   private get trashFolder() {
@@ -278,38 +324,42 @@ export class AssetRepository {
     return this.readManifest();
   }
 
-  assetUsage(limit = 200) {
+  private usage(limit: number) {
+    const snapshots = hasSnapshotAssets(this.sql);
+    // 汇总表已计入卡片引用，只补算仅由本机快照持有的不同附件。
     const summary = this.sql
       .query(`SELECT total_count,total_bytes,total_count-ref_count AS unused_count,total_bytes-ref_bytes AS unused_bytes
       FROM asset_totals WHERE id=1`)
       .get()!;
+    const held = snapshots
+      ? this.sql
+          .query(`SELECT count(*) AS n,coalesce(sum(size),0) AS bytes FROM assets a
+          WHERE a.id IN (SELECT asset_id FROM local_snapshot_assets)
+          AND NOT EXISTS(SELECT 1 FROM node_assets WHERE asset_id=a.id)`)
+          .get()
+      : undefined;
     const rows = this.sql
       .query(`SELECT a.id,a.filename,a.mime,a.size,a.relative_path AS relativePath FROM assets a
       WHERE NOT EXISTS(SELECT 1 FROM node_assets na WHERE na.asset_id=a.id)
+      ${snapshots ? 'AND NOT EXISTS(SELECT 1 FROM local_snapshot_assets WHERE asset_id=a.id)' : ''}
       ORDER BY a.size DESC,a.filename LIMIT ?`)
       .all(limit) as Asset[];
-    const trashedItems = this.trashedAssets();
     return {
       count: Number(summary.total_count),
       bytes: Number(summary.total_bytes),
-      unused: Number(summary.unused_count),
-      unusedBytes: Number(summary.unused_bytes),
+      unused: Number(summary.unused_count) - Number(held?.n ?? 0),
+      unusedBytes: Number(summary.unused_bytes) - Number(held?.bytes ?? 0),
       items: rows,
-      trashed: trashedItems.length,
-      trashedItems,
     };
   }
+  assetUsage(limit = 200) {
+    const usage = this.usage(limit);
+    const trashedItems = this.trashedAssets();
+    return { ...usage, trashed: trashedItems.length, trashedItems };
+  }
   unusedAssets(limit = 200) {
-    const rows = this.sql
-      .query(`SELECT a.id,a.filename,a.mime,a.size,a.relative_path AS relativePath FROM assets a
-      WHERE NOT EXISTS(SELECT 1 FROM node_assets na WHERE na.asset_id=a.id)
-      ORDER BY a.size DESC,a.filename LIMIT ?`)
-      .all(limit) as Asset[];
-    const summary = this.sql
-      .query(`SELECT total_count-ref_count AS unused_count,total_bytes-ref_bytes AS unused_bytes
-      FROM asset_totals WHERE id=1`)
-      .get()!;
-    return { total: Number(summary.unused_count), bytes: Number(summary.unused_bytes), items: rows };
+    const { unused, unusedBytes, items } = this.usage(limit);
+    return { total: unused, bytes: unusedBytes, items };
   }
   trashUnusedAssets() {
     const entries = this.readAssetTrash();
@@ -408,7 +458,10 @@ export class AssetRepository {
   }
   private checkAssetPurge(entry: TrashedAsset): void {
     const { id } = entry;
-    const referenced = this.sql.query('SELECT 1 FROM node_assets WHERE asset_id=? LIMIT 1').get(id);
+    const referenced =
+      this.sql.query('SELECT 1 FROM node_assets WHERE asset_id=? LIMIT 1').get(id) ||
+      (hasSnapshotAssets(this.sql) &&
+        this.sql.query('SELECT 1 FROM local_snapshot_assets WHERE asset_id=? LIMIT 1').get(id));
     const active = this.getAsset(id);
     if (referenced && (!active || !sameFile(this.assetFile(active.relativePath), this.archiveFile(entry))))
       throw Error(t('附件仍被卡片引用，请先恢复。'));

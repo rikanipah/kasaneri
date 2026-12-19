@@ -10,15 +10,35 @@ import {
 } from '../../data/contracts';
 import { imagePreview } from '../../data/image-preview';
 import { importAsset } from '../../data/transfer';
-import { asStr, type WorkerActionHandler } from '../context';
+import { asStr, type WorkerAccess, type WorkerHandlers, type WorkerActionHandler } from '../context';
 import { withReadingPointSave } from '../../sync/content-sync';
 import { invalidStudyRequest } from '../../data/contracts';
 
-export const SETTINGS_HANDLERS: { [key: string]: WorkerActionHandler } = {
+type SettingActions = {
+  settingGet: WorkerActionHandler<{
+    readonly repository: { getSetting(key: ReturnType<typeof readSettingRead>['key']): unknown };
+  }>;
+  settingSet: WorkerActionHandler<
+    WorkerAccess<{ points: 'save' }> & {
+      readonly repository: { setSetting(key: ReturnType<typeof readSettingWrite>['key'], value: unknown): void };
+    }
+  >;
+};
+
+export const SETTINGS_HANDLERS: SettingActions &
+  WorkerHandlers<{
+    asset: { repository: 'getAsset' };
+    preview: { repository: 'getAsset' | 'dataDir' };
+    assetUsage: { repository: 'assetUsage' | 'dataDir' };
+    assetTrashUnused: { repository: 'trashUnusedAssets' };
+    assetTrashList: { repository: 'trashedAssets' };
+    assetRestore: { repository: 'restoreAsset' };
+    assetPurge: { repository: 'purgeTrashedAsset' };
+    close: { ops: 'close' };
+  }> & { importAsset: WorkerActionHandler<{ readonly repository: Parameters<typeof importAsset>[0] }> } = {
   settingGet: (ctx, payload) => ctx.repository.getSetting(readSettingRead(payload).key),
   settingSet: (ctx, payload, body) => {
     const input = readSettingWrite(payload);
-    if (/^(syncPointHistoryV1|kindPointMove):/.test(input.key)) invalidStudyRequest();
     if (input.key === 'diaryFolder') {
       const { value } = input;
       if (!value || typeof value !== 'object' || Array.isArray(value) || !('folderId' in value)) invalidStudyRequest();

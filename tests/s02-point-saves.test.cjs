@@ -88,18 +88,32 @@ test('WorkspaceEditor 写入中再次改名逐次核对前态，删除正文和�
   const calls=[];
   let release;
   const waiting=new Promise(done=>{release=done});
-  const ui=new WorkspaceEditor(element(),{
-    onSaved(){},onReadingPointsChanged(){},onAutosave(){},onChange(){},
-    request:async(name,input)=>{
-      calls.push(name);
-      if(calls.length===1)await waiting;
-      return act(name,input);
+  const host=element(),splits=[];
+  let refreshes=0;
+  const ui=new WorkspaceEditor(host,{
+    drafts:{
+      onSaved(){},onAutosave(){},onChange(){},
+      request:async(name,input)=>{
+        calls.push(name);
+        if(calls.length===1)await waiting;
+        return act(name,input);
+      },
     },
+    view:{writeSplit:input=>splits.push(input)},
+    outline:{refresh:()=>refreshes++},
+    navigation:{},selection:{},attachments:{},
   });
   ui.mount({note:db.getNode(id),readingPoints:null},{presentation:()=>({})});
+  const rule=host.children[0].children[0].children.find(el=>el.className==='card-rule');
+  rule.onkeydown({key:'ArrowDown',preventDefault(){}});
+  assert.deepEqual(splits,[{key:'cardSplit:'+id,value:55}]);
+  assert.deepEqual(calls,[]);
   const back=ui.editors.answer;
+  back.options.onStructureChange();
+  assert.equal(refreshes,1);
   back.points=mark('first');
   back.options.onReadingPointsChanged();
+  assert.equal(refreshes,2);
   const saving=ui.save();
   back.points=mark('second');
   back.options.onReadingPointsChanged();

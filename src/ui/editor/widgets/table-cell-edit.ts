@@ -3,7 +3,7 @@ import { encodeRich, newCell, parseGrid, richRow } from './table-enhanced';
 import { beginEditorInput } from '../write-hold';
 import { isolateHistory } from '@codemirror/commands';
 import type { EditorView } from '@codemirror/view';
-import { tableAt, tableRows } from './table-source';
+import { focusTableParagraph, tableAt, tableRows } from './table-source';
 import { pasteCellText } from './table-clipboard';
 import { readCell } from './table-cell-text';
 import { appendRow } from './table-column';
@@ -312,11 +312,7 @@ export function openTableCell(
           finish('commit');
           if (index < 0 || index >= rows.length * width) {
             const current = tableAt(view.state, sourceFrom);
-            if (current) {
-              const pos = index < 0 ? Math.max(0, current.from - 1) : Math.min(view.state.doc.length, current.to + 1);
-              view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
-              view.focus();
-            }
+            if (current) focusTableParagraph(view, current, index < 0 ? -1 : 1);
           } else {
             const row = Math.floor(index / width),
               col = index % width;

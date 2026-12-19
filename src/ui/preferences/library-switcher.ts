@@ -245,45 +245,58 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps): void {
       })();
     });
 
-    const deletable = current.libraries.filter(entry => entry.id !== 'default' && entry.id !== current.activeId);
-    if (deletable.length) {
-      addItem(
-        t('删除其他资料库…'),
-        () => {
-          menu.replaceChildren();
-          const subTitle = document.createElement('div');
-          subTitle.className = 'context-menu-title';
-          subTitle.textContent = t('选择要删除的资料库');
-          menu.append(subTitle);
-          for (const entry of deletable) {
-            addItem(
-              entry.name,
-              () => {
-                void (async () => {
-                  const ok = await ask(
-                    t('删除资料库'),
-                    '',
-                    t('确定彻底删除资料库「{0}」及其全部卡片与附件？此操作不可撤销。', entry.name),
-                  );
-                  if (ok === null) return;
+    const others = current.libraries.filter(
+      entry => entry.id !== current.activeId && (entry.id !== 'default' || entry.layout === 'named'),
+    );
+    const showChoices = (heading: string, populate: () => void) => {
+      menu.replaceChildren();
+      const title = document.createElement('div');
+      title.className = 'context-menu-title';
+      title.textContent = heading;
+      menu.append(title);
+      populate();
+      const rect = button.getBoundingClientRect();
+      button.setAttribute('aria-expanded', 'true');
+      positionMenu(menu, new MouseEvent('click', { clientX: rect.left, clientY: rect.bottom + 2 }));
+    };
+    if (others.length)
+      addItem(t('管理其他资料库…'), () =>
+        showChoices(t('选择资料库'), () => {
+          for (const entry of others)
+            addItem(entry.name, () =>
+              showChoices(entry.name, () => {
+                const confirm = async (mode: 'detach' | 'delete') => {
+                  const erase = mode === 'delete';
+                  const label = erase ? t('彻底删除资料库') : t('从列表移除');
+                  const detail = erase
+                    ? t('彻底删除本机资料库「{0}」的卡片、历史、附件和同步记录？独立备份会保留。此操作不可撤销。', entry.name)
+                    : t('从本机列表移除「{0}」？所有文件都会保留，以后可以重新打开。', entry.name);
+                  if (
+                    (await ask(label, '', entry.path ? detail + '\n' + entry.path : detail, {
+                      acceptLabel: erase ? t('彻底删除') : label,
+                    })) === null
+                  )
+                    return;
                   try {
-                    registry = await window.reading.librariesRemove(entry.id);
+                    registry = await window.reading.librariesRemove(entry.id, mode, entry.sharedId, entry.path);
                     renderButton();
-                    message(t('已删除资料库「{0}」。', entry.name));
+                    message(
+                      erase
+                        ? t('已删除资料库「{0}」。', entry.name)
+                        : t('已从列表移除「{0}」，文件已保留。', entry.name),
+                    );
                   } catch (error) {
+                    await refresh();
                     message(error instanceof Error ? error.message : String(error));
                   }
-                })();
-              },
-              { danger: true },
+                };
+                addItem(t('从列表移除'), () => void confirm('detach'));
+                if (entry.layout === 'named')
+                  addItem(t('彻底删除资料库'), () => void confirm('delete'), { danger: true });
+              }),
             );
-          }
-          const rect = button.getBoundingClientRect();
-          positionMenu(menu, new MouseEvent('click', { clientX: rect.left, clientY: rect.bottom + 2 }));
-        },
-        { danger: true },
+        }),
       );
-    }
 
     const rect = button.getBoundingClientRect();
     button.setAttribute('aria-expanded', 'true');

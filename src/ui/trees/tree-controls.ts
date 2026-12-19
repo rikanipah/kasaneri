@@ -54,11 +54,9 @@ export type TreeFilterType = TreeType | 'all';
 const naturalName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 const typeOrder: Record<NodeKind, number> = { folder: 0, topic: 1, material: 2, cloze: 3 };
 
-export function sortTreeRows<T extends { id?: string; title: string; kind: NodeKind }>(
-  rows: readonly T[],
-  pinnedId?: string | null,
-  hasChildren?: (row: T) => boolean,
-): T[] {
+export function sortTreeRows<
+  T extends { id?: string; title: string; kind: NodeKind; branchTime?: number; hasChildren?: boolean },
+>(rows: readonly T[], pinnedId?: string | null, order: 'name' | 'recent' | 'browser' = 'name'): T[] {
   return [...rows].sort((a, b) => {
     if (pinnedId) {
       const pinned = Number(b.id === pinnedId) - Number(a.id === pinnedId);
@@ -66,10 +64,16 @@ export function sortTreeRows<T extends { id?: string; title: string; kind: NodeK
     }
     const folders = Number(b.kind === 'folder') - Number(a.kind === 'folder');
     if (folders) return folders;
-    const branches = hasChildren ? Number(hasChildren(b)) - Number(hasChildren(a)) : 0;
-    if (branches) return branches;
-    const typeDiff = typeOrder[a.kind] - typeOrder[b.kind];
-    if (typeDiff) return typeDiff;
+    if (order === 'browser') {
+      const branches = Number(!!b.hasChildren) - Number(!!a.hasChildren);
+      if (branches) return branches;
+      const typeDiff = typeOrder[a.kind] - typeOrder[b.kind];
+      if (typeDiff) return typeDiff;
+    }
+    if (order === 'recent' && a.kind !== 'folder') {
+      const diff = (b.branchTime ?? 0) - (a.branchTime ?? 0);
+      if (diff) return diff;
+    }
     return naturalName.compare(a.title, b.title);
   });
 }

@@ -160,8 +160,8 @@ export function bindAppChromeAndBoot(groupedDeps: AppBootDeps): void {
   window.addEventListener('error', event => deps.message(event.message));
   window.addEventListener('unhandledrejection', event => deps.message(String(event.reason?.message || event.reason)));
 
-  $('study-pause').onclick = () => deps.session.pauseCard();
-  $('study-pause-review').onclick = () => deps.session.pauseReview();
+  $('study-pause').onclick = () => deps.session.toggleRetentionHold();
+  $('study-pause-review').onclick = () => deps.session.pauseReviewToTodo();
   $('study-bury').onclick = () => deps.session.bury();
   $('study-undo').onclick = deps.undoLatest;
   $('study-priority').onclick = () =>

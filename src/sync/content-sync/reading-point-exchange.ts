@@ -25,8 +25,8 @@ type Confirmation = { revision: number; raw: unknown };
 const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const isHash = (s: unknown) => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
 const validId = (s: unknown) => typeof s === 'string' && s === s.trim() && s.length > 0 && s.length <= 128;
-const pointKey = (id: string) => 'cardReadingPoints:' + id;
-const historyKey = (id: string) => 'syncPointHistoryV1:' + id;
+const pointKey = (id: string) => `cardReadingPoints:${id}` as const;
+const historyKey = (id: string) => `syncPointHistoryV1:${id}` as const;
 
 function check(condition: unknown): asserts condition {
   if (!condition) throw Error(t('阅读点数据或版本无效，已保留原值。'));
@@ -76,18 +76,31 @@ function parse(card: string, raw: unknown): PointEvent {
   const normalized = make(card, e.point, e.document, e.parent, value);
   check(e.event === normalized.event);
   if (e.binding !== undefined) {
-    check(isHash(e.binding?.document) && binding(e.event, e.binding.document).checksum === e.binding.checksum);
-    normalized.binding = binding(e.event, e.binding.document);
+    check(isHash(e.binding?.document));
+    const expected = binding(e.event, e.binding.document);
+    check(expected.checksum === e.binding.checksum);
+    normalized.binding = expected;
   }
   return normalized;
 }
 
+type PointKey = ReturnType<typeof pointKey>;
+type HistoryKey = ReturnType<typeof historyKey>;
+type PointReader = {
+  getSetting(key: PointKey | HistoryKey): unknown;
+  getNode(id: string): Readonly<Pick<Material, 'kind' | 'revision' | 'content' | 'answer' | 'documents'>> | null;
+};
+type LedgerWriter = PointReader & { setSetting(key: HistoryKey, value: Ledger): void };
+type PointWriter = { setSetting(key: PointKey, value: unknown): void };
+type PointStore = LedgerWriter & PointWriter & Pick<Repository, 'transaction'>;
+type PointTransfer = Parameters<typeof hasPendingNode>[0] & Pick<Repository, 'transaction'>;
+
 function exchange(
-  db: Repository,
+  db: LedgerWriter,
   id: string,
   incoming: unknown,
   confirmation?: Confirmation,
-  recordOnly = false,
+  applyTo?: PointWriter,
   protectedCard = false,
   awaitingContent = false,
 ) {
@@ -126,7 +139,7 @@ function exchange(
       const before = shown.get(point);
       const value = points.get(point) ?? null;
       check(!value || fits(value, node));
-      if (before && sha(before.value) === sha(value)) continue;
+      if (before && JSON.stringify(before.value) === JSON.stringify(value)) continue;
       const next = make(id, point, doc, before?.event ?? null, value);
       events.set(next.event, next);
       shown.set(point, next);
@@ -166,18 +179,18 @@ function exchange(
       deferred.push(point);
       continue;
     }
-    if (recordOnly) continue;
+    if (!applyTo) continue;
     if (e.value) points.set(point, e.value);
     else points.delete(point);
     shown.set(point, e);
     applied.push(point);
   }
-  if (applied.length) {
+  if (applyTo && applied.length) {
     const changed = new Set(applied);
     const list = [...points.values()].map(p => (changed.has(p.id) ? p : originals.get(p.id)));
     const value = raw == null || Array.isArray(raw) ? list : { ...raw, points: list };
     check(list.length <= 200 && JSON.stringify(value).length <= 65536);
-    db.setSetting(pointKey(id), value);
+    applyTo.setSetting(pointKey(id), value);
   }
   const ledger: Ledger = {
     events: [...events.values()].map(e => {
@@ -190,23 +203,32 @@ function exchange(
     shown: [...shown.values()].map(e => e.event),
     document: ready ? doc : (prior?.document ?? null),
   };
-  if (events.size > 2048 || Buffer.byteLength(JSON.stringify(ledger)) > 1024 * 1024)
+  // 复用限额检查的序列化结果。跨端事件与绑定仍逐条验摘要。
+  const encoded = JSON.stringify(ledger);
+  if (events.size > 2048 || Buffer.byteLength(encoded) > 1024 * 1024)
     throw Error(t('阅读点同步历史超过限制，未保存此次修改。请保留当前窗口并先备份资料。'));
-  if ((events.size || prior) && sha(prior) !== sha(ledger)) db.setSetting(historyKey(id), ledger);
+  if ((events.size || prior) && JSON.stringify(prior) !== encoded) db.setSetting(historyKey(id), ledger);
   return { applied, deferred, conflicts, events: ledger.events, needsDocumentCheck: !ready };
 }
 
-export function exchangeReadingPoints(db: Repository, id: string, incoming: unknown = [], protectedCard = false) {
-  return db.transaction(() => exchange(db, id, incoming, undefined, false, protectedCard, hasPendingNode(db, id)));
+export function exchangeReadingPoints(
+  db: PointStore & PointTransfer,
+  id: string,
+  incoming: unknown = [],
+  protectedCard = false,
+) {
+  return db.transaction(() => exchange(db, id, incoming, undefined, db, protectedCard, hasPendingNode(db, id)));
 }
 
 /** 只登记已保存的本机点。导出不能在背后应用等待中的远端改动。 */
-export function exportReadingPointEvents(db: Repository, id: string, protectedCard: boolean) {
-  return db.transaction(() => exchange(db, id, [], undefined, true, protectedCard || hasPendingNode(db, id)).events);
+export function exportReadingPointEvents(db: LedgerWriter & PointTransfer, id: string, protectedCard: boolean) {
+  return db.transaction(
+    () => exchange(db, id, [], undefined, undefined, protectedCard || hasPendingNode(db, id)).events,
+  );
 }
 
 /** 普通编辑导致旧坐标失效时，只有同一点唯一后继链才能证明移位或删除。 */
-export function planPointEdit(db: Repository, id: string, target: CardContent): false | (() => void) {
+export function planPointEdit(db: LedgerWriter & PointWriter, id: string, target: CardContent): false | (() => void) {
   const node = db.getNode(id);
   const history = db.getSetting(historyKey(id)) as Ledger | null;
   if (!node || node.kind !== target.kind || !history || history.document !== documentId(node)) return false;
@@ -271,21 +293,31 @@ export function planPointEdit(db: Repository, id: string, target: CardContent): 
 }
 
 /** 原改型已记录前态。撤销先由原业务检查卡片版本、清除代次及点位摘要，再记录其结果。 */
-export function withReadingPointUndo<T>(db: Repository, id: string, undo: () => T): T {
+export function withReadingPointUndo<T>(
+  db: LedgerWriter & Pick<Repository, 'transaction'>,
+  id: string,
+  undo: () => T,
+): T {
   return db.transaction(() => {
     const result = undo();
     const raw = db.getSetting(pointKey(id));
     if (raw != null || db.getSetting(historyKey(id))) {
       const node = db.getNode(id);
       check(node);
-      exchange(db, id, [], { revision: node.revision, raw }, true);
+      exchange(db, id, [], { revision: node.revision, raw });
     }
     return result;
   });
 }
 
 /** 保存前后只记录本机变化。禁止在用户写入中顺带应用未确认的远端事件。 */
-export function withReadingPointSave<T>(db: Repository, id: string, write: () => T, patch?: unknown): T {
+export function withReadingPointSave<T>(
+  db: PointStore,
+  id: string,
+  write: () => T,
+  patch?: unknown,
+  cardRevision?: number,
+): T {
   return db.transaction(() => {
     const key = pointKey(id);
     const before = db.getSetting(key);
@@ -298,13 +330,16 @@ export function withReadingPointSave<T>(db: Repository, id: string, write: () =>
       check(update && typeof update === 'object' && (update.preserve === true || Array.isArray(update.value)));
       // 旧端未带基线时仅接受首次添加，绝不能盲写已有列表或覆盖墓碑。
       const first = update.revision === undefined && update.before === undefined && before == null && !prior;
-      check(
-        first ||
-          (update.revision === node.revision && update.before !== undefined && sha(before) === sha(update.before)),
-      );
+      if (!first) {
+        check(update.before !== undefined && sha(before) === sha(update.before));
+        // 只有正文和阅读点共同基于同一旧修订时才提示卡片冲突。单独的阅读点错误仍按原规则拦截。
+        if (cardRevision !== undefined && update.revision === cardRevision && cardRevision !== node.revision)
+          throw Error(t('这篇卡片已在其他位置修改。当前编辑仍在窗口里，请复制内容后重新打开。'));
+        check(update.revision === node.revision);
+      }
     }
     if (update?.preserve === true && before == null && !prior) return write();
-    const captured = exchange(db, id, [], undefined, true);
+    const captured = exchange(db, id, []);
     check(!captured.needsDocumentCheck);
     const result = write();
     if (update && update.preserve !== true) {
@@ -317,7 +352,7 @@ export function withReadingPointSave<T>(db: Repository, id: string, write: () =>
     }
     const current = db.getNode(id);
     check(current);
-    exchange(db, id, [], { revision: current.revision, raw: db.getSetting(key) }, true);
+    exchange(db, id, [], { revision: current.revision, raw: db.getSetting(key) });
     return result;
   });
 }

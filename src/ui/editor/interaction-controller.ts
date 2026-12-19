@@ -11,7 +11,7 @@ import {
 } from '@codemirror/view';
 import { history, historyField, historyKeymap, invertedEffects, undoDepth } from '@codemirror/commands';
 import { defaultKeymap } from '@codemirror/commands';
-import { separateTableParagraph } from './widgets/table-source';
+import { separateBlockParagraph } from './block-paragraph';
 import { t } from '../../core/i18n';
 import type { AttachmentDocument } from '../../core/attachment-document';
 import type { Asset } from '../../core/model';
@@ -96,7 +96,7 @@ export class InteractionController {
           : [],
       ),
       EditorState.transactionFilter.of(tr =>
-        separateTableParagraph(tr, state => state.field(this.host.blockField()).decos),
+        separateBlockParagraph(tr, state => state.field(this.host.blockField()).decos),
       ),
       EditorView.atomicRanges.of(view =>
         view.state.field(this.host.blockField()).decos.update({

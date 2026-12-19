@@ -8,6 +8,7 @@ export * from './ids';
 export * from './nodes';
 export * from './point-issues';
 export * from './relations';
+export * from './restore-checks';
 export * from './repository';
 export * from './requests';
 export * from './study';

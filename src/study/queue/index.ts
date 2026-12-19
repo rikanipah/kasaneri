@@ -3,7 +3,8 @@ import { assembleReviewPriorityQueue } from '../../core/priority-queue';
 import { isReviewDeckId } from '../../core/model';
 import type { ExtendedSchedulerCard } from '../deck-scheduler';
 import { dailySlots, type QuotaContext, quotaChain } from './quota';
-import type { DailySlots } from '../../core/model';
+import type { ReviewSettings, StudySettings } from '../../core/settings';
+import type { DailySlots, FolderInfo } from '../../core/model';
 import { scheduledIntervalDays } from '../../core/study-day';
 import {
   relativeOverdueRate,
@@ -18,6 +19,7 @@ import {
   queryQueueCountsByDeck,
   queryReviewCandidateDetails,
   type QueueCandidateRow,
+  type QueueReader,
   reviewDeckScope,
   unlockedFilter,
 } from '../store';
@@ -87,18 +89,53 @@ function prioritizePrerequisites(repository: QueueContext['repository'], ids: st
   return ordered;
 }
 
-export interface QueueContext extends QuotaContext {
-  blockedJson(): string;
+interface CandidateContext extends QuotaContext {
+  readonly repository: QueueReader;
+  readonly blockedJson: () => string;
+}
 
-  card(row: Row): ExtendedSchedulerCard;
+interface QueueOrderContext {
+  readonly settings: Readonly<
+    Pick<
+      StudySettings,
+      | 'dayStartHour'
+      | 'directoryDispersion'
+      | 'newCardGatherOrder'
+      | 'newOrder'
+      | 'reviewOrder'
+      | 'interdayLearningMix'
+      | 'newReviewOrder'
+    >
+  >;
+  readonly profiles: {
+    readonly folders: ReadonlyMap<string, Readonly<Pick<FolderInfo, 'parentId' | 'title'>>>;
+    readonly resolve: (id: string) => Readonly<Pick<ReviewSettings, 'maximumInterval'>>;
+  };
+  readonly card: (row: Readonly<Pick<Row, 'algorithm_version' | 'state'>>) => Readonly<ExtendedSchedulerCard>;
 
-  deckScheduler(folderId: string): {
-    chrono: { difference(a: Date, b: Date): number };
-    model: { forgettingCurve(card: ExtendedSchedulerCard, elapsed: number): number };
+  readonly deckScheduler: (folderId: string) => {
+    readonly chrono: { readonly difference: (a: Date, b: Date) => number };
+    readonly model: { readonly forgettingCurve: (card: Readonly<ExtendedSchedulerCard>, elapsed: number) => number };
   };
 }
 
-export function reviewQueueCounts(context: QuotaContext, blocked: string, learnAheadMs: number) {
+// 8 项只读能力。候选阶段用库、配额设置、牌组、时间、会话及锁定集合；排序再用卡状态和调度器。
+// 两个阶段各自接收窄接口，不在候选循环中复制配置或包装服务。
+export interface QueueContext extends CandidateContext, Pick<QueueOrderContext, 'card' | 'deckScheduler'> {
+  readonly settings: QuotaContext['settings'] & QueueOrderContext['settings'];
+  readonly profiles: Readonly<Pick<QuotaContext['profiles'], 'hasReadingLimitOverride'>> & {
+    readonly folders: QueueOrderContext['profiles']['folders'];
+    readonly resolve: (
+      id: string | null,
+    ) => ReturnType<QuotaContext['profiles']['resolve']> & ReturnType<QueueOrderContext['profiles']['resolve']>;
+  };
+}
+
+export function reviewQueueCounts(
+  context: Pick<QuotaContext, 'repository' | 'now' | 'active'>,
+  blocked: string,
+  learnAheadMs: number,
+) {
   const now = context.now(),
     folderId = context.active().folderId;
   const scope =
@@ -146,18 +183,22 @@ export function interleave<T>(review: T[], fresh: T[]): T[] {
 }
 
 export function buildQueue(context: QueueContext): string[] {
-  const { repository, settings, profiles } = context;
-  const session = context.active(),
-    now = context.now(),
-    at = new Date(now),
-    blocked = context.blockedJson();
+  const session = context.active();
+  const now = context.now();
+  const limited = collectCandidates(context, session.folderId, now);
+  const parsedStates = loadCandidateDetails(context.repository, limited);
+  const arranged = orderCandidates(context, limited, parsedStates, now);
+  return prioritizePrerequisites(context.repository, arranged);
+}
+
+function collectCandidates(context: CandidateContext, folderId: string | null, now: number): Row[] {
+  const { repository, settings } = context;
+  const blocked = context.blockedJson();
   const slots = dailySlots(context);
   const limited: Row[] = [];
   const lock = unlockedFilter(blocked, 'r.node_id');
   const cardScope =
-    !session.folderId || isReviewDeckId(session.folderId)
-      ? reviewDeckScope(session.folderId)
-      : deckScopeOn('r.folder_id', session.folderId);
+    !folderId || isReviewDeckId(folderId) ? reviewDeckScope(folderId) : deckScopeOn('r.folder_id', folderId);
   const stageStreams = [[1, 3], [2], [0]] as const;
   outer: for (const stages of stageStreams) {
     const iter = iterateReviewStageCandidates(repository, lock, cardScope, stages, now);
@@ -177,6 +218,10 @@ export function buildQueue(context: QueueContext): string[] {
       if (limited.length === 500) break outer;
     }
   }
+  return limited;
+}
+
+function loadCandidateDetails(repository: QueueReader, limited: Row[]) {
   const parsedStates = new Map<string, ReviewIntervalStateLike>();
   if (limited.length) {
     const detailMap = new Map<string, Row>(
@@ -203,6 +248,17 @@ export function buildQueue(context: QueueContext): string[] {
       }
     }
   }
+  return parsedStates;
+}
+
+function orderCandidates(
+  context: QueueOrderContext,
+  limited: readonly Readonly<Row>[],
+  parsedStates: ReadonlyMap<string, ReviewIntervalStateLike>,
+  now: number,
+): string[] {
+  const { settings, profiles } = context;
+  const at = new Date(now);
   const retrievabilityOf = new Map<string, number>();
   const lastReviewOf = new Map<string, number>();
   const ordered = assembleReviewPriorityQueue(
@@ -401,5 +457,5 @@ export function buildQueue(context: QueueContext): string[] {
       : order === 'reviewFirst'
         ? [...groups.learning, ...groups.review, ...groups.fresh]
         : [...groups.learning, ...interleave(groups.review, groups.fresh)];
-  return prioritizePrerequisites(repository, arranged);
+  return arranged;
 }

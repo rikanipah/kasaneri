@@ -50,6 +50,7 @@ export interface ZoneContainerRemoval {
 }
 
 export type TreeNode = {
+  branchTime?: number;
   id: string;
   parentId: string | null;
   folderId: string | null;

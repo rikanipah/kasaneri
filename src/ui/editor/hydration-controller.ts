@@ -70,7 +70,11 @@ export function createInlineDecorationPlugin(host: ViewportDecorationHost): View
   return ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
+      private rendered: EditorView['viewport'];
+      private checkFrame = 0;
+
       constructor(view: EditorView) {
+        this.rendered = view.viewport;
         this.decorations = buildViewportDecorations(
           host.decorationInput(view.state),
           view.visibleRanges,
@@ -79,6 +83,7 @@ export function createInlineDecorationPlugin(host: ViewportDecorationHost): View
         hydrateViewport(view, host);
       }
       update(update: import('@codemirror/view').ViewUpdate) {
+        this.rendered = update.view.viewport;
         const structural = update.transactions.some(hasStructuralEffect);
         const hydrated = update.transactions.some(hasHydrateEffect);
         const treeChanged = update.transactions.some(
@@ -101,8 +106,32 @@ export function createInlineDecorationPlugin(host: ViewportDecorationHost): View
           hydrateViewport(update.view, host);
         }
       }
+
+      // 从整屏块直接跳到另一整屏块时，两边的可见文字范围都可能为空。
+      // 等滚动测量结束，只有插件未收到新视口时才补一次不改文档和选区的更新。
+      checkBlockJump(view: EditorView) {
+        if (this.checkFrame || view.visibleRanges.length) return;
+        this.checkFrame = requestAnimationFrame(() => {
+          this.checkFrame = 0;
+          if (host.destroyed || view.composing || view.visibleRanges.length) return;
+          const { from, to } = view.viewport;
+          if (from !== this.rendered.from || to !== this.rendered.to)
+            view.dispatch({ annotations: Transaction.addToHistory.of(false) });
+        });
+      }
+
+      destroy() {
+        if (this.checkFrame) cancelAnimationFrame(this.checkFrame);
+      }
     },
-    { decorations: plugin => plugin.decorations },
+    {
+      decorations: plugin => plugin.decorations,
+      eventObservers: {
+        scroll(_event, view) {
+          this.checkBlockJump(view);
+        },
+      },
+    },
   );
 }
 

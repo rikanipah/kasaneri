@@ -1,8 +1,7 @@
 /** 建立可筛选的目录投影，查询树分支及可见路径。 */
 import { assertHoldBatchAllowed } from '../core/hold-guard';
 import { t } from '../core/i18n';
-import type { ChildrenPage, DirectoryBranch, TreeNode } from '../core/model';
-import type { DomainRepository } from '../core/model';
+import type { ChildrenPage, DirectoryBranch, DomainRepository, TreeNode } from '../core/model';
 export type DirectoryType = 'topic' | 'material' | 'cloze';
 
 const DIRECTORY_TYPES: DirectoryType[] = ['topic', 'material', 'cloze'];
@@ -55,11 +54,28 @@ function mergeOrdered(left: ProjectedEntry[], right: ProjectedEntry[]): Projecte
   return merged;
 }
 
+type ProjectionQuery =
+  | 'hasAnyHoldCard'
+  | 'loadNodeRows'
+  | 'listFolderSkeletonRows'
+  | 'iterateFolderCards'
+  | 'folderHasCardKinds'
+  | 'listTreeNodesByIds'
+  | 'branchTimes'
+  | 'iterateAllTreeNodes'
+  | 'listActiveCardHoldState'
+  | 'removalRoots'
+  | 'getTreeNode';
+
+interface ProjectionReader extends Pick<DomainRepository, 'children' | 'path'> {
+  readonly directory: Readonly<Pick<DomainRepository['directory'], ProjectionQuery>>;
+}
+
 export class DirectoryProjection {
   private skeletons = new Map<string, FolderSkeleton>();
   private folders = new Map<string, FolderCards>();
   private rows = new Map<string, NodeRow | null>();
-  constructor(private repository: DomainRepository) {}
+  constructor(private readonly repository: ProjectionReader) {}
 
   invalidate() {
     this.skeletons.clear();
@@ -231,7 +247,22 @@ export class DirectoryProjection {
     return this.repository.directory.folderHasCardKinds(folderId, types);
   }
 
+  private withTimes(items: TreeNode[]) {
+    const cards = items.filter(node => node.kind !== 'folder');
+    if (!cards.length) return;
+    const times = this.repository.directory.branchTimes(cards.map(node => node.id));
+    for (const node of cards) node.branchTime = times.get(node.id);
+  }
+
   children(
+    input: { parentId?: string | null; cursor?: ChildrenPage['cursor']; limit?: number; types?: DirectoryType[] } = {},
+  ): ChildrenPage {
+    const page = this.page(input);
+    this.withTimes(page.items);
+    return page;
+  }
+
+  private page(
     input: { parentId?: string | null; cursor?: ChildrenPage['cursor']; limit?: number; types?: DirectoryType[] } = {},
   ): ChildrenPage {
     const filter = this.normalize(input.types);
@@ -282,6 +313,12 @@ export class DirectoryProjection {
   }
 
   branches(types?: DirectoryType[], maxNodes?: number): DirectoryBranch[] {
+    const groups = this.groups(types, maxNodes);
+    this.withTimes(groups.flatMap(group => group.items));
+    return groups;
+  }
+
+  private groups(types?: DirectoryType[], maxNodes?: number): DirectoryBranch[] {
     const cap =
       typeof maxNodes === 'number' && Number.isFinite(maxNodes) && maxNodes > 0 ? Math.floor(maxNodes) : Infinity;
     const filter = this.normalize(types);

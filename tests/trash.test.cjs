@@ -3,7 +3,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {mkdtempSync,mkdirSync,readdirSync}=require('node:fs'),os=require('node:os');
 const {join,resolve}=require('node:path');
-const {Repository,StudyService}=require('../dist/storage-test.cjs');
+const {Repository,StudyService,normalizeSettings}=require('../dist/storage-test.cjs');
 
 function repo(){
  const directory=mkdtempSync(join(os.tmpdir(),'trash-'));
@@ -282,5 +282,39 @@ test('删除恢复沿用原队列开关，覆盖同步删除、子树、旧条�
   const cleared=state();
   db.remove(id);db.trashRestore(id);
   assert.equal(logs(),0);assert.equal(state(),cleared);assert.deepEqual(flags(),[1,0]);assert.ok(!snapshot());
+ }finally{db.close();}
+});
+
+test('默认回收站按完整七天过期，保留旧库显式配置',()=>{
+ const db=repo();try{
+  assert.equal(normalizeSettings({}).trashRetentionDays,7);
+  assert.equal(normalizeSettings({trashRetentionDays:30}).trashRetentionDays,30);
+  const card=db.create({parentId:db.ensureDefaultFolder(),kind:'topic',title:'七天边界'}).node;
+  db.remove(card.id);
+  const end=Number(db.trashGet(card.id).deletedAt)+7*86400000;
+  assert.equal(db.trashCleanup(end-1).purged,0);
+  assert.ok(db.trashGet(card.id));
+  assert.equal(db.trashCleanup(end).purged,1);
+  assert.equal(db.trashCleanup(end).purged,0);
+ }finally{db.close();}
+});
+
+test('自动清理到期记录失败时保留回收站快照，解除阻塞后再次清理',t=>{
+ const db=repo();try{
+  const card=db.create({parentId:db.ensureDefaultFolder(),kind:'topic',title:'保留副本'}).node;
+  db.remove(card.id);
+  const files=()=>readdirSync(db.trashDir).filter(name=>name.endsWith('-'+card.id+'.md'));
+  assert.equal(files().length,1);
+  db.db.exec('CREATE TABLE keep_trash(node_id TEXT REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED)');
+  db.query('INSERT INTO keep_trash(node_id) VALUES(?)').run(card.id);
+  const end=Number(db.trashGet(card.id).deletedAt)+8*86400000;
+  const errors=t.mock.method(console,'error',()=>{});
+  assert.equal(db.trashCleanup(end).purged,0);
+  assert.equal(errors.mock.calls[0].arguments[0],'[trash-cleanup-purge]');
+  assert.ok(db.trashGet(card.id));
+  assert.equal(files().length,1);
+  db.db.exec('DROP TABLE keep_trash');
+  assert.equal(db.trashCleanup(end).purged,1);
+  assert.equal(files().length,0);
  }finally{db.close();}
 });

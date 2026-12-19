@@ -32,6 +32,7 @@ function fixture(t) {
       assert.equal(payload.key, 'backupSettings');
       if (type === 'settingGet') return opts.read();
       assert.equal(type, 'settingSet');
+      if (opts.rejectSave) throw Error('save failed');
       records.set(opts.selected.id, { ...payload.value });
     }
   });
@@ -73,8 +74,8 @@ test('同一备份父目录：两库轮流保留各自的快照，切回后均�
   await f.load(1);
   const fresh = f.call('status');
   assert.equal(fresh.config.folder, join(f.root, 'backups'));
-  assert.deepEqual([fresh.config.enabled, fresh.config.intervalHours, fresh.config.lastAt, fresh.config.keepLast],
-    [true, 24, 0, 14]);
+  assert.deepEqual([fresh.config.enabled, fresh.config.intervalHours, fresh.config.lastAt, fresh.config.keepDays],
+    [true, 24, 0, 7]);
   assert.deepEqual(fresh.status, { at: 0, error: '', path: '' });
   await f.load(1, 2);
   const b1 = await f.backup();
@@ -239,4 +240,81 @@ test('读取设置失败时不按默认值清理或覆盖原策略，显式选�
   assert.ok(existsSync(first.path));
   await f.call('configure', { enabled: false, folder: f.folder, keepLast: 1 });
   assert.equal((await f.backup()).pruned, 1);
+});
+
+function atTime(f, start) {
+  let time = Date.parse(start);
+  f.opts.write = async destination => {
+    const stamp = new Date(time).toISOString().replace(/[:.]/g, '-');
+    const path = join(destination, 'Kasaneri-快照-' + stamp + '-' + randomUUID().slice(0, 8));
+    mkdirSync(path);
+    writeFileSync(join(path, 'manifest.json'), '{}');
+    return path;
+  };
+  return async elapsed => {
+    time = Date.parse(start) + elapsed;
+    return f.backup();
+  };
+}
+
+test('整库备份跨午夜且超过十四份时保留整七天，满期才清理', async t => {
+  const f = fixture(t);
+  await f.load(0);
+  const take = atTime(f, '2026-12-31T23:59:59.000+08:00');
+  const first = await take(0);
+  for (let i = 1; i <= 16; i++) assert.equal((await take(i * 1000)).pruned, 0);
+  await f.load(0);
+  assert.equal(f.call('status').config.keepDays, 7);
+  assert.equal((await take(7 * 86400000 - 1)).pruned, 0);
+  assert.ok(existsSync(first.path));
+  assert.equal((await take(7 * 86400000)).pruned, 1);
+  assert.ok(!existsSync(first.path));
+});
+
+test('旧份数保留到显式改天数，重开后按完整二十四小时执行', async t => {
+  const f = fixture(t);
+  await f.load(0, 3);
+  await f.load(0);
+  await f.call('configure', { enabled: false, intervalHours: 5 });
+  assert.equal(f.call('status').config.keepLast, 3);
+  assert.equal(f.call('status').config.keepDays, undefined);
+  const take = atTime(f, '2024-02-29T23:59:59Z');
+  const first = await take(0);
+  await f.call('configure', { enabled: false, keepDays: 1 });
+  await f.load(0);
+  assert.equal(f.call('status').config.keepDays, 1);
+  assert.equal((await take(86400000 - 1)).pruned, 0);
+  assert.equal((await take(86400000)).pruned, 1);
+  assert.ok(!existsSync(first.path));
+});
+
+test('旧版不清理、零天、时钟回拨及非法输入不会误删', async t => {
+  const f = fixture(t);
+  await f.load(0, 0);
+  await f.load(0);
+  const take = atTime(f, '2026-01-01T12:00:00Z');
+  const first = await take(0);
+  assert.equal((await take(10 * 86400000)).pruned, 0);
+  await f.call('configure', { enabled: false, keepDays: 0 });
+  assert.equal((await take(20 * 86400000)).pruned, 0);
+  for (const keepDays of [1.1, -1, 3651, '1', null]) {
+    await assert.rejects(f.call('configure', { keepDays }));
+    assert.equal(f.call('status').config.keepDays, 0);
+  }
+  await f.call('configure', { enabled: false, keepDays: 1 });
+  assert.equal((await take(15 * 86400000)).pruned, 0);
+  assert.ok(existsSync(first.path));
+});
+
+test('缩短期限写入失败后仍沿用原保留设置', async t => {
+  const f = fixture(t);
+  await f.load(0);
+  const take = atTime(f, '2026-02-01T00:00:00Z');
+  const first = await take(0);
+  f.opts.rejectSave = true;
+  await assert.rejects(f.call('configure', { keepDays: 1 }), /save failed/);
+  f.opts.rejectSave = false;
+  assert.equal(f.call('status').config.keepDays, 7);
+  assert.equal((await take(2 * 86400000)).pruned, 0);
+  assert.ok(existsSync(first.path));
 });

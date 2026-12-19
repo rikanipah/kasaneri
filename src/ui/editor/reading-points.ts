@@ -218,7 +218,8 @@ export function readingPointExtension(
       }))
     : readingPointField;
   const changes = onChange
-    ? EditorView.updateListener.of(({ startState, state }) => {
+    ? EditorView.updateListener.of(({ startState, state, transactions = [] }) => {
+        if (transactions.some(tr => tr.isUserEvent('select.attachmentMode'))) return;
         const points = listReadingPoints(state);
         if (points !== listReadingPoints(startState)) onChange(points);
       })

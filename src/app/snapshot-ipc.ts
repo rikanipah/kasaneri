@@ -1,0 +1,138 @@
+/** 整库导入导出与窗口冻结、同步暂停、失败恢复。 */
+import { dialog, ipcMain } from 'electron';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { t } from '../core/i18n';
+import type { WindowHost } from './window-host';
+import { distributeRestore, type ReceivedRestore } from './restore-distribution';
+import { restoreSnapshot, saveBeforeRestore } from './snapshot';
+
+export interface SnapshotIpcDeps {
+  libraryDir: () => string;
+  sharedId: () => string;
+  windows: Pick<WindowHost, 'windowOf' | 'isWorkspaceWindow' | 'prepareSnapshotRestore'>;
+  snapshot: {
+    withSnapshot: <T>(run: () => Promise<T>) => Promise<T>;
+    exportSnapshot: (destination: string) => Promise<string>;
+    pauseSync: () => Promise<void>;
+    resumeSync: () => Promise<void>;
+    isShuttingDown: () => boolean;
+    setLibrarySwitching: (value: boolean) => void;
+  };
+  host: {
+    closeDatabase: () => Promise<void>;
+    bootDatabase: () => Promise<void>;
+    writeLog: (context: string, error: unknown) => void;
+    relaunch: () => void;
+  };
+}
+
+export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
+  const deps = {
+    libraryDir: groupedDeps.libraryDir,
+    ...groupedDeps.windows,
+    ...groupedDeps.snapshot,
+    ...groupedDeps.host,
+  };
+  ipcMain.handle('reading:snapshot:export', async (event, payload: unknown) => {
+    const owner = deps.windowOf(event.sender);
+    if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
+    const destination =
+      typeof payload === 'string' && payload
+        ? payload
+        : (
+            await dialog.showOpenDialog(owner, {
+              title: t('选择快照保存位置'),
+              properties: ['openDirectory', 'createDirectory'],
+            })
+          ).filePaths[0];
+    if (!destination) return { ok: false, cancelled: true };
+    return { ok: true, path: await deps.exportSnapshot(destination) };
+  });
+  async function restore(sender: Electron.WebContents, payload: unknown, received?: ReceivedRestore) {
+    const sharedId = groupedDeps.sharedId();
+    if (received && received.offer.sharedId !== sharedId) throw Error(t('共享状态已改变，请刷新。'));
+    const owner = deps.windowOf(sender);
+    if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
+    const target = deps.libraryDir();
+    let navigated = false;
+    const invalidate = () => {
+      navigated = true;
+    };
+    const assertTarget = () => {
+      if (navigated || deps.isShuttingDown() || deps.libraryDir() !== target || groupedDeps.sharedId() !== sharedId)
+        throw Error(t('资料库正在关闭或重启。'));
+    };
+    sender.on('did-start-loading', invalidate);
+    let cancel: (() => void) | undefined;
+    let restored = false;
+    try {
+      const source =
+        typeof payload === 'string' && payload
+          ? payload
+          : (
+              await dialog.showOpenDialog(owner, {
+                title: t('选择快照文件夹（含 manifest.json）'),
+                properties: ['openDirectory'],
+              })
+            ).filePaths[0];
+      if (!source) return { ok: false, cancelled: true };
+      assertTarget();
+      if (deps.windowOf(sender) !== owner) throw Error(t('无效请求。'));
+      // 不在快照队列内等窗口保存；窗口可能已有一个需要该队列的任务。
+      const lease = await deps.prepareSnapshotRestore(owner);
+      cancel = lease.cancel;
+      return await deps.withSnapshot(async () => {
+        assertTarget();
+        lease.assertValid();
+        let closing = false;
+        try {
+          received?.check();
+          await deps.pauseSync();
+          assertTarget();
+          lease.assertValid();
+          await restoreSnapshot(
+            source,
+            target,
+            async () => {
+              assertTarget();
+              lease.assertValid();
+              deps.setLibrarySwitching(true);
+              closing = true;
+              await deps.closeDatabase();
+              assertTarget();
+              lease.assertValid();
+              await saveBeforeRestore(target);
+              assertTarget();
+              lease.assertValid();
+            },
+            distributeRestore(sharedId, received),
+          );
+          restored = true;
+        } catch (error) {
+          if (closing && !deps.isShuttingDown() && existsSync(join(target, 'library.sqlite'))) {
+            try {
+              await deps.bootDatabase();
+              deps.setLibrarySwitching(false);
+            } catch (reason) {
+              deps.writeLog(t('重新打开原资料库'), reason);
+              throw Error(t('导入失败，原资料库已保留。请重启程序。'), { cause: error });
+            }
+          }
+          if (!deps.isShuttingDown() && (!closing || existsSync(join(target, 'library.sqlite'))))
+            await deps.resumeSync();
+          throw error;
+        }
+        // 成功后旧窗口仍冻结，直到正常重启；恢复不走切库的关闭副窗／重载路径。
+        if (!deps.isShuttingDown()) deps.relaunch();
+        return { ok: true };
+      });
+    } finally {
+      if (!restored) cancel?.();
+      sender.off('did-start-loading', invalidate);
+    }
+  }
+  ipcMain.handle('reading:snapshot:import', (event, payload: unknown) => restore(event.sender, payload));
+  return (owner: Electron.BrowserWindow, received: ReceivedRestore) =>
+    restore(owner.webContents, received.folder, received);
+}

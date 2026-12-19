@@ -20,6 +20,7 @@ const state = load('runtime/state-store', { '../auth-transport': {}, './device-p
 const resolve = load('conflicts/resolve-conflict', { '../op-reducers': {}, './conflict-store': {} });
 const files = load('conflicts/conflict-files', { './resolve-conflict': resolve, './conflict-store': {} });
 const session = load('runtime/session-data', {
+  './restore-checks': load('runtime/restore-checks', { '../auth-transport': {}, './share-book': {} }),
   '../auth-transport': { normalizePeers: () => [] }, '../conflicts': files, './state-store': state,
 });
 

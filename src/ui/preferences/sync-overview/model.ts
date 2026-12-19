@@ -45,11 +45,25 @@ export function libraryRows(snapshot: SyncState, shares: LibraryShare[], now = D
     const lastOk = current ? snapshot.status.lastOk : row?.lastOk;
     const paused = row?.paused ?? (row?.phase === 'paused' && !snapshot.paused);
     const pending = invites.has(entry.sharedId) && !accepted.has(entry.sharedId);
-    const badge = libraryStatus({ snapshot, row, current, entry, conflicts, pending, now });
+    const checks = snapshot.status.restoreChecks;
+    const restore = current && checks?.sharedId === entry.sharedId ? checks : undefined;
+    const devices = restore
+      ? shares.flatMap(s => {
+          if (s.sharedId !== entry.sharedId || s.status !== 'accepted' || s.queued) return [];
+          const check = restore.peers.find(c => c.deviceId === s.deviceId && c.inviteId === s.inviteId);
+          return restore.generation || check ? [{ deviceId: s.deviceId, check }] : [];
+        })
+      : [];
+    let badge = libraryStatus({ snapshot, row, current, entry, conflicts, pending, now });
+    if (badge.state !== 'off' && badge.state !== 'running') {
+      if (devices.some(d => d.check?.matched === false)) badge = status('warning', t('部分设备的恢复记录不同'));
+      else if (badge.state === 'ok' && devices.some(d => !d.check)) badge = status('warning', t('待核对恢复记录'));
+    }
     return {
       entry,
       current,
       badge,
+      restoreDevices: devices,
       lastOk,
       conflicts,
       paused: !!paused,

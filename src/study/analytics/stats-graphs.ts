@@ -371,7 +371,9 @@ export function computeAnkiStats(
       else todayDetail.learnCount += cnt;
     }
 
-    const dayOffset = studyDayInterval(todayStart, at, hour);
+    // Anki 仅在复习次数与耗时图中把日切首秒归给前一天。
+    // SQL 拆开每个 15 分钟桶的首秒，回看一秒只会在学习日边界改变归日。
+    const dayOffset = studyDayInterval(todayStart, row.firstSecond ? at - 1000 : at, hour);
     const dayKey = String(dayOffset);
     const countBucket = reviewCounts[dayKey] || (reviewCounts[dayKey] = emptyReviewDay());
     const timeBucket = reviewTimes[dayKey] || (reviewTimes[dayKey] = emptyReviewDay());

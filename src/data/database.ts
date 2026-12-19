@@ -2,20 +2,15 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import type {
-  Anchor,
-  Asset,
-  Material,
-  NodeInput,
-  NodeMetadata,
-  Repository as SqlRepository,
-  SaveInput,
-} from '../core/model';
+import type { Anchor, Asset, Material, NodeInput, NodeMetadata, Repository as Store, SaveInput } from '../core/model';
 import type { StudySettings } from '../core/settings';
 import { SqlCore, isTransientOpenError, sleepSync } from './connection';
 import { flushFtsDirty } from './fts-sync';
 import { hasAscendingPriorityLayout, migrateLibrary } from './migrations';
 import {
+  installSnapshots,
+  listSnapshots,
+  restoreSnapshot,
   AssetRepository,
   CatalogRepository,
   DeckSettingsSync,
@@ -34,7 +29,7 @@ export { metadataColumns, nodeColumns, treeColumns, treeMetadataColumns } from '
 const OPEN_RETRY_BUDGET_MS = 10_000;
 const OPEN_RETRY_DELAY_MS = 20;
 
-export class Repository implements SqlRepository {
+export class Repository implements Store {
   readonly ascendingTodoPriority: boolean;
   private readonly sql: SqlCore;
   readonly nodes: NodeRepository;
@@ -48,26 +43,28 @@ export class Repository implements SqlRepository {
   readonly sync: SyncRepository;
   readonly trashDir: string;
   readonly trash: TrashStore;
+  readonly dataDir: string;
 
-  constructor(
-    readonly dataDir: string,
-    trashDir?: string,
-  ) {
-    this.trashDir = trashDir || join(dataDir, '..', 'trash');
+  constructor(source: string | SqlCore, trashDir?: string) {
+    this.dataDir = typeof source === 'string' ? source : source.dataDir;
+    this.trashDir = trashDir || join(this.dataDir, '..', 'trash');
     mkdirSync(this.trashDir, { recursive: true });
 
     const deadline = Date.now() + OPEN_RETRY_BUDGET_MS;
     for (;;) {
       let core: SqlCore | undefined;
       try {
-        core = new SqlCore(dataDir);
+        core = typeof source === 'string' ? new SqlCore(source) : source;
         this.sql = core;
         this.nodes = new NodeRepository(core, () => this.ascendingTodoPriority);
-        this.assets = new AssetRepository(core, dataDir, this.trashDir);
+        this.assets = new AssetRepository(core, this.dataDir, this.trashDir);
         migrateLibrary(this);
+        installSnapshots(core);
         this.ascendingTodoPriority = hasAscendingPriorityLayout(core.db);
         break;
       } catch (error) {
+        // 已加锁的连接由升级入口回滚和释放，不能换连接重试。
+        if (typeof source !== 'string') throw error;
         try {
           core?.close();
         } catch {
@@ -95,6 +92,9 @@ export class Repository implements SqlRepository {
   }
   transaction<T>(fn: () => T): T {
     return this.sql.transaction(fn);
+  }
+  onRollback(cleanup: () => void): void {
+    this.sql.onRollback(cleanup);
   }
   flushFtsDirty(limit?: number): number {
     return flushFtsDirty(this.sql, limit);
@@ -150,6 +150,9 @@ export class Repository implements SqlRepository {
   remove = (id: string, mode?: 'single' | 'branch') => this.trash.remove(id, mode);
   removeBatch = (ids: readonly string[], mode?: 'single' | 'branch') => this.trash.removeBatch(ids, mode);
   trashGet = (id: string) => this.trash.get(id);
+  fileSnapshotList = (limit?: number) => listSnapshots(this.sql, limit);
+  fileSnapshotRestore = (input: Parameters<typeof restoreSnapshot>[1]) =>
+    restoreSnapshot(this.sql, input, this.save, this.assets);
   trashList = (limit?: number) => this.trash.list(limit);
   trashRestore = (id: string) => this.trash.restore(id);
   trashPurge = (id: string) => this.trash.purge(id);
@@ -159,6 +162,7 @@ export class Repository implements SqlRepository {
 
   registerAsset = (asset: Asset) => this.assets.registerAsset(asset);
   getAsset = (id: string) => this.assets.getAsset(id);
+  cacheCandidates = (ids: unknown) => this.assets.cacheCandidates(ids);
   assetUsage = (limit = 200) => this.assets.assetUsage(limit);
   unusedAssets = (limit = 200) => this.assets.unusedAssets(limit);
   trashUnusedAssets = () => this.assets.trashUnusedAssets();

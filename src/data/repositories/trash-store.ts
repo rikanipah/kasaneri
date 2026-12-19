@@ -6,6 +6,7 @@ import { projectStoredDocuments, type StoredDocuments } from '../../content/docu
 import { assertHoldBatchAllowed } from '../../core/hold-guard';
 import { t } from '../../core/i18n';
 import type { Material } from '../../core/model';
+import { DEFAULT_SETTINGS } from '../../core/settings';
 import type { Repository } from '../database';
 import { ftsIndexDelete } from '../fts-sync';
 import { AssetCleanup } from './asset-cleanup';
@@ -420,6 +421,7 @@ export class TrashStore {
       const queued = this.orphanAssets.capture(ids);
       for (const target of targets) {
         this.repository.query('DELETE FROM settings WHERE key=?').run(promotionKey(target));
+        this.repository.query('DELETE FROM settings WHERE key=?').run('syncContentEditChoice:' + target);
         ftsIndexDelete(this.repository, target);
         this.repository.query('DELETE FROM nodes WHERE id=?').run(target);
       }
@@ -440,7 +442,7 @@ export class TrashStore {
       }).unref();
   }
 
-  cleanup(now = Date.now(), retentionDays = 30): { purged: number } {
+  cleanup(now = Date.now(), retentionDays = DEFAULT_SETTINGS.trashRetentionDays): { purged: number } {
     const day = 86400000,
       cutoff = now - Math.max(1, retentionDays) * day;
     const expired = this.repository
@@ -448,17 +450,20 @@ export class TrashStore {
       WHERE n.deleted_at IS NOT NULL AND t.restored_at IS NULL AND t.purged_at IS NULL AND t.deleted_at<=?`)
       .all(cutoff) as Array<{ nodeId: string }>;
     let purged = 0;
+    let failed = false;
     for (const item of expired) {
       try {
         this.purge(item.nodeId);
         purged++;
       } catch (error) {
+        failed = true;
         console.error('[trash-cleanup-purge]', item.nodeId, error);
       }
     }
 
     this.orphanAssets.retry();
-    this.pruneTrashFiles(cutoff);
+    // 清理事务未提交时，按修改时间扫描会误删仍可恢复的快照。
+    if (!failed && !this.repository.db.isTransaction) this.pruneTrashFiles(cutoff);
     return { purged };
   }
 }

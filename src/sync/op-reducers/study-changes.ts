@@ -93,7 +93,7 @@ function store(
 }
 
 function makeChange(
-  db: Repository,
+  db: Parameters<typeof burialOrder>[0],
   nodeId: string,
   at: number,
   before: Schedule,
@@ -157,8 +157,14 @@ export function recordStudyChange(
   return op.id;
 }
 
+type UndoReader = Parameters<typeof localClearId>[0] &
+  Parameters<typeof localScheduleEvent>[0] &
+  Parameters<typeof takeTodoSnapshot>[0] & {
+    getNode(id: string): Pick<NonNullable<ReturnType<Repository['getNode']>>, 'priority'> | null;
+  };
+
 /** 本地撤销同时校验清除周期、操作顺序和原始快照，拒绝旧请求借用新事件身份。 */
-export function scheduleUndoStatus(db: Repository, id: string, eventId: string | undefined, before: Schedule, after: Schedule, todoBurial = false) {
+export function scheduleUndoStatus(db: UndoReader, id: string, eventId: string | undefined, before: Schedule, after: Schedule, todoBurial = false) {
   const clear = localClearId(db, id);
   if (!eventId) return clear ? 'cleared' : 'conflict';
   const row = localScheduleEvent(db, id, eventId);
@@ -174,7 +180,7 @@ export function scheduleUndoStatus(db: Repository, id: string, eventId: string |
   return { priorPriority: value.priorPriority, batch: value.batch } as LocalUndo;
 }
 
-export function assertScheduleUndo(db: Repository, id: string, eventId: string | undefined, before: Schedule, after: Schedule) {
+export function assertScheduleUndo(db: UndoReader, id: string, eventId: string | undefined, before: Schedule, after: Schedule) {
   const status = scheduleUndoStatus(db, id, eventId, before, after);
   if (status === 'cleared') throw Error(t('卡片已清除算法数据，旧请求已失效。'));
   if (status === 'conflict' || status.batch) throw Error(t('卡片的排程已变化，无法撤销。'));
@@ -206,7 +212,7 @@ export function recordClearChange(db: Repository, id: string, at: number): void 
   if (!insertClearOperation(db, studyClearPrefix + randomUUID(), id, at)) throw Error(t('资料库完整性校验失败。'));
 }
 
-export function studyChangeRows(db: Repository, ids: string[]) {
+export function studyChangeRows(db: Parameters<typeof readStudyChangeRows>[0], ids: string[]) {
   return readStudyChangeRows(db, studyChangeSession, ids);
 }
 

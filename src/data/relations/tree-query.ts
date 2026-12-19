@@ -9,28 +9,13 @@ import type {
 import { hasDirectedRelations, relatedRoleForOtherEnd } from '../../sync/op-reducers';
 import type { Repository } from '../database';
 
-const notHold = (alias: string) =>
-  `NOT EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=${alias}.id AND ht.tag='hold')`;
+const notHold = <T extends string>(alias: T) =>
+  `NOT EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=${alias}.id AND ht.tag='hold')` as const;
 
-export function buildRelationTree(repository: Repository, id: string, branch?: MemoryBranch): MemoryTreeSnapshot {
-  const current = repository
-    .query(`SELECT id,title,kind FROM nodes n
-      WHERE n.id=? AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}`)
-    .get(id) as { id: string; title: string; kind: MemoryTreeLink['kind'] } | undefined;
-  if (!current) return { roots: [], cards: [], rows: [], prerequisites: [] };
-  if (branch === 'memory') return buildDirectoryTree(repository, current);
-  const asciiFold = (value: string) => value.replace(/[A-Z]/g, ch => ch.toLowerCase());
-  const compareLinks = (a: MemoryTreeLink, b: MemoryTreeLink) => {
-    const fa = asciiFold(a.title),
-      fb = asciiFold(b.title);
-    if (fa !== fb) return fa < fb ? -1 : 1;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  };
-  const legacyEdges = !branch && !hasDirectedRelations(repository);
-  const edgeRows = !legacyEdges
-    ? []
-    : (repository
-        .query(`
+const currentCard = `SELECT id,title,kind FROM nodes n
+      WHERE n.id=? AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}` as const;
+
+const legacyChildren = `
       WITH RECURSIVE up(id,depth) AS (
         SELECT ?,0
         UNION
@@ -54,8 +39,89 @@ export function buildRelationTree(repository: Repository, id: string, branch?: M
       JOIN nodes c ON c.id=r.child_id AND c.deleted_at IS NULL AND c.kind<>'folder' AND ${notHold('c')}
       WHERE r.kind='memory'
       ORDER BY c.title COLLATE NOCASE,c.id
-    `)
-        .all(id) as Array<{
+    ` as const;
+
+const relatedCards = `
+      SELECT other.id,other.title,other.kind,r.parent_id AS firstId,r.related_role AS canonicalRole FROM card_relations r
+      JOIN nodes other ON other.id=CASE WHEN r.parent_id=? THEN r.child_id ELSE r.parent_id END
+      WHERE r.kind='related' AND (r.parent_id=? OR r.child_id=?)
+        AND other.deleted_at IS NULL AND other.kind<>'folder' AND ${notHold('other')}
+      ORDER BY other.title COLLATE NOCASE,other.id` as const;
+
+const requiredCards = `
+      SELECT n.id,n.title,n.kind,o.dependent_id=? AS requires
+      FROM card_dependency_overrides o
+      JOIN nodes n ON n.id=CASE WHEN o.dependent_id=? THEN o.prerequisite_id ELSE o.dependent_id END
+      WHERE o.mode='require' AND (o.dependent_id=? OR o.prerequisite_id=?)
+        AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}
+      ORDER BY n.title COLLATE NOCASE,n.id` as const;
+
+const siblingsSql = `
+      SELECT n.id,n.title,n.kind FROM card_relations r
+      JOIN nodes n ON n.id=CASE WHEN r.parent_id=? THEN r.child_id ELSE r.parent_id END
+      WHERE r.kind='sibling' AND (r.parent_id=? OR r.child_id=?)
+        AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}
+      ORDER BY n.title COLLATE NOCASE,n.id` as const;
+
+const extraChildren = `
+        SELECT r.parent_id AS parentId,n.id,n.title,n.kind
+        FROM card_relations r JOIN nodes n ON n.id=r.child_id
+        WHERE r.kind='memory' AND r.parent_id IN(SELECT value FROM json_each(?))
+          AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}
+        ORDER BY n.title COLLATE NOCASE,n.id
+      ` as const;
+
+const directoryCards = `
+      WITH RECURSIVE descendants(id,title,kind,parentId,depth,visible) AS (
+        SELECT n.id,n.title,n.kind,n.parent_id,1,${notHold('n')}
+        FROM nodes n WHERE n.parent_id=? AND n.deleted_at IS NULL AND n.kind<>'folder'
+        UNION ALL
+        SELECT n.id,n.title,n.kind,CASE WHEN d.visible THEN d.id ELSE d.parentId END,d.depth+d.visible,${notHold('n')}
+        FROM descendants d JOIN nodes n ON n.parent_id=d.id
+        WHERE n.deleted_at IS NULL AND n.kind<>'folder'
+      )
+      SELECT id,title,kind,parentId,depth,'child' AS role FROM descendants WHERE visible
+      UNION ALL
+      SELECT n.id,n.title,n.kind,NULL,0,'sibling' FROM nodes n JOIN nodes c ON c.id=?
+      WHERE ? AND n.parent_id=c.parent_id AND n.id<>c.id AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}
+      ORDER BY depth,title COLLATE NOCASE,id
+    ` as const;
+
+type Read = ReturnType<Repository['query']>;
+type DirectoryReader = Pick<Repository, 'path'> & {
+  readonly directory: Pick<Repository['directory'], 'listActiveCardHoldState'>;
+  query(sql: typeof directoryCards): Pick<Read, 'all'>;
+};
+type TreeReader = DirectoryReader &
+  Parameters<typeof hasDirectedRelations>[0] & {
+    query(sql: typeof currentCard): Pick<Read, 'get'>;
+    query(
+      sql:
+        | typeof legacyChildren
+        | typeof relatedCards
+        | typeof requiredCards
+        | typeof siblingsSql
+        | typeof extraChildren,
+    ): Pick<Read, 'all'>;
+  };
+
+export function buildRelationTree(repository: TreeReader, id: string, branch?: MemoryBranch): MemoryTreeSnapshot {
+  const current = repository.query(currentCard).get(id) as
+    | { id: string; title: string; kind: MemoryTreeLink['kind'] }
+    | undefined;
+  if (!current) return { roots: [], cards: [], rows: [], prerequisites: [] };
+  if (branch === 'memory') return buildDirectoryTree(repository, current);
+  const asciiFold = (value: string) => value.replace(/[A-Z]/g, ch => ch.toLowerCase());
+  const compareLinks = (a: MemoryTreeLink, b: MemoryTreeLink) => {
+    const fa = asciiFold(a.title),
+      fb = asciiFold(b.title);
+    if (fa !== fb) return fa < fb ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  };
+  const legacyEdges = !branch && !hasDirectedRelations(repository);
+  const edgeRows = !legacyEdges
+    ? []
+    : (repository.query(legacyChildren).all(id) as Array<{
         parentId: string;
         parentTitle: string;
         parentKind: MemoryTreeLink['kind'];
@@ -84,14 +150,9 @@ export function buildRelationTree(repository: Repository, id: string, branch?: M
   const relatedRows =
     branch && branch !== 'related'
       ? []
-      : (repository
-          .query(`
-      SELECT other.id,other.title,other.kind,r.parent_id AS firstId,r.related_role AS canonicalRole FROM card_relations r
-      JOIN nodes other ON other.id=CASE WHEN r.parent_id=? THEN r.child_id ELSE r.parent_id END
-      WHERE r.kind='related' AND (r.parent_id=? OR r.child_id=?)
-        AND other.deleted_at IS NULL AND other.kind<>'folder' AND ${notHold('other')}
-      ORDER BY other.title COLLATE NOCASE,other.id`)
-          .all(id, id, id) as Array<MemoryTreeLink & { firstId: string; canonicalRole: RelationRole | null }>);
+      : (repository.query(relatedCards).all(id, id, id) as Array<
+          MemoryTreeLink & { firstId: string; canonicalRole: RelationRole | null }
+        >);
   const related = relatedRows.map(({ firstId, canonicalRole, ...card }) => ({
     firstId,
     ...card,
@@ -100,15 +161,7 @@ export function buildRelationTree(repository: Repository, id: string, branch?: M
   const dependencies =
     branch && branch !== 'prerequisite'
       ? []
-      : (repository
-          .query(`
-      SELECT n.id,n.title,n.kind,o.dependent_id=? AS requires
-      FROM card_dependency_overrides o
-      JOIN nodes n ON n.id=CASE WHEN o.dependent_id=? THEN o.prerequisite_id ELSE o.dependent_id END
-      WHERE o.mode='require' AND (o.dependent_id=? OR o.prerequisite_id=?)
-        AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}
-      ORDER BY n.title COLLATE NOCASE,n.id`)
-          .all(id, id, id, id) as Array<MemoryTreeLink & { requires: number }>);
+      : (repository.query(requiredCards).all(id, id, id, id) as Array<MemoryTreeLink & { requires: number }>);
   if (branch === 'related' || branch === 'prerequisite') {
     const links: MemoryTreeRowItem[] =
       branch === 'related'
@@ -162,14 +215,7 @@ export function buildRelationTree(repository: Repository, id: string, branch?: M
   const parentIds = new Set(directParents.map(card => card.id));
   const childIds = new Set(directChildren.map(card => card.id));
   const sharedParents = directParents.flatMap(parent => childrenOf(parent.id));
-  const explicitSiblings = repository
-    .query(`
-      SELECT n.id,n.title,n.kind FROM card_relations r
-      JOIN nodes n ON n.id=CASE WHEN r.parent_id=? THEN r.child_id ELSE r.parent_id END
-      WHERE r.kind='sibling' AND (r.parent_id=? OR r.child_id=?)
-        AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}
-      ORDER BY n.title COLLATE NOCASE,n.id`)
-    .all(id, id, id) as MemoryTreeLink[];
+  const explicitSiblings = repository.query(siblingsSql).all(id, id, id) as MemoryTreeLink[];
   const siblings = [...sharedParents, ...explicitSiblings].filter(
     card => card.id !== id && !parentIds.has(card.id) && !childIds.has(card.id),
   );
@@ -286,15 +332,9 @@ export function buildRelationTree(repository: Repository, id: string, branch?: M
   addMissing(related, 'related', focusDepth);
   const extraIds = [...new Set(rows.map(row => row.id).filter(cardId => !loadedChildren.has(cardId)))];
   if (legacyEdges && extraIds.length) {
-    const extraRows = repository
-      .query(`
-        SELECT r.parent_id AS parentId,n.id,n.title,n.kind
-        FROM card_relations r JOIN nodes n ON n.id=r.child_id
-        WHERE r.kind='memory' AND r.parent_id IN(SELECT value FROM json_each(?))
-          AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}
-        ORDER BY n.title COLLATE NOCASE,n.id
-      `)
-      .all(JSON.stringify(extraIds)) as Array<MemoryTreeLink & { parentId: string }>;
+    const extraRows = repository.query(extraChildren).all(JSON.stringify(extraIds)) as Array<
+      MemoryTreeLink & { parentId: string }
+    >;
     for (const { parentId, ...child } of extraRows) {
       const list = childrenMap.get(parentId) ?? [];
       list.push(child);
@@ -321,28 +361,12 @@ export function buildRelationTree(repository: Repository, id: string, branch?: M
   };
 }
 
-function buildDirectoryTree(repository: Repository, current: MemoryTreeLink): MemoryTreeSnapshot {
+function buildDirectoryTree(repository: DirectoryReader, current: MemoryTreeLink): MemoryTreeSnapshot {
   const id = current.id;
   const rawAncestors = repository.path(id).filter(node => node.kind !== 'folder' && node.id !== id);
   const ancestorHold = repository.directory.listActiveCardHoldState(rawAncestors.map(node => node.id)).holdIds;
   const ancestors = rawAncestors.filter(node => !ancestorHold.has(node.id));
-  const relatives = repository
-    .query(`
-      WITH RECURSIVE descendants(id,title,kind,parentId,depth,visible) AS (
-        SELECT n.id,n.title,n.kind,n.parent_id,1,${notHold('n')}
-        FROM nodes n WHERE n.parent_id=? AND n.deleted_at IS NULL AND n.kind<>'folder'
-        UNION ALL
-        SELECT n.id,n.title,n.kind,CASE WHEN d.visible THEN d.id ELSE d.parentId END,d.depth+d.visible,${notHold('n')}
-        FROM descendants d JOIN nodes n ON n.parent_id=d.id
-        WHERE n.deleted_at IS NULL AND n.kind<>'folder'
-      )
-      SELECT id,title,kind,parentId,depth,'child' AS role FROM descendants WHERE visible
-      UNION ALL
-      SELECT n.id,n.title,n.kind,NULL,0,'sibling' FROM nodes n JOIN nodes c ON c.id=?
-      WHERE ? AND n.parent_id=c.parent_id AND n.id<>c.id AND n.deleted_at IS NULL AND n.kind<>'folder' AND ${notHold('n')}
-      ORDER BY depth,title COLLATE NOCASE,id
-    `)
-    .all(id, id, Number(ancestors.length > 0)) as Array<
+  const relatives = repository.query(directoryCards).all(id, id, Number(ancestors.length > 0)) as Array<
     MemoryTreeLink & { parentId: string | null; depth: number; role: 'child' | 'sibling' }
   >;
   const row = (

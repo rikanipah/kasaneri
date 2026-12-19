@@ -85,7 +85,7 @@ export class StudyAnalytics {
     return {
       store,
       pool,
-      cacheHub: cacheHub as StudyCacheHub<unknown>,
+      cacheHub,
       now: () => now(),
       learnAheadMs: () => learnAheadMs(),
     };
@@ -163,6 +163,7 @@ export class StudyAnalytics {
   }
 
   statistics(input: Parameters<typeof statistics>[1] = {}) {
+    if (input.query?.trim()) this.env.store.repository.flushFtsDirty();
     return statistics(this.statsContext(), input);
   }
 
@@ -177,6 +178,7 @@ export class StudyAnalytics {
       dailySlots(this.quotaContext(getActive), 'all'),
       this.env.cacheHub.counts.getLastStats()!.direct,
     );
+    if (input.query?.trim()) this.env.store.repository.flushFtsDirty();
     const result = readingStatistics(context, input);
     return {
       ...result,
@@ -248,7 +250,7 @@ export class StudyAnalytics {
     };
   }
 
-  readingCandidates(folderId: string | null, deferred?: ReadonlySet<string>): string[] {
+  readingCandidates(folderId: string | null, deferred?: ReadonlySet<string>, probeOtherThan?: string): string[] {
     const { store, pool, now } = this.env;
     const settings = pool.getSettings();
     const quotaContext = this.quotaContext(() => ({ mode: 'reading', folderId }));
@@ -262,6 +264,7 @@ export class StudyAnalytics {
       },
       folderId,
       deferred,
+      probeOtherThan,
     );
   }
 }

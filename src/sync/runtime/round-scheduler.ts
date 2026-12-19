@@ -1,9 +1,18 @@
 /** 同步回合调度：唤醒与定时触发、多对端重试、指数退避和状态收尾。 */
 import { t } from '../../core/i18n';
 import type { SyncPeer } from '../auth-transport';
-import { failureKind, firstReachable, LAN_ANNOUNCE_TTL_MS, syncErrorMessage, syncPeerPost } from '../auth-transport';
+import { recordRestoreCheck } from './restore-checks';
+import {
+  pullRestore,
+  RESTORE_BLOCKED,
+  failureKind,
+  firstReachable,
+  LAN_ANNOUNCE_TTL_MS,
+  syncErrorMessage,
+  syncPeerPost,
+} from '../auth-transport';
 import { type ChangePush, createChangePush, isLocalChangeAction } from '../op-reducers';
-import { sharedPeers, shareRoute } from './library-sharing';
+import { sharedPeers, shareRoute, validGrant } from './library-sharing';
 import { type PeerSyncContext, runSyncWithPeer } from './peer-protocol';
 
 import {
@@ -57,6 +66,8 @@ function peerContext(state: RuntimeState): PeerSyncContext {
   };
 }
 
+class RestoreQueued extends Error {}
+
 async function syncWithPeer(
   state: RuntimeState,
   base: string,
@@ -64,7 +75,35 @@ async function syncWithPeer(
   onConnect: () => void,
   expectedId?: string,
 ): Promise<{ deviceId: string }> {
-  return runSyncWithPeer(peerContext(state), base, signal, onConnect, expectedId, shareRoute(state, expectedId));
+  const route = shareRoute(state, expectedId);
+  try {
+    const result = await runSyncWithPeer(peerContext(state), base, signal, onConnect, expectedId, route);
+    if (route && !signal.aborted && result.deviceId === route.targetId)
+      recordRestoreCheck(state, route.targetId, route.inviteId, true);
+    return result;
+  } catch (error) {
+    if (route && !signal.aborted && (error as { status?: number; path?: string })?.status === RESTORE_BLOCKED) {
+      recordRestoreCheck(state, route.targetId, route.inviteId, false);
+      const { restore, getVersion, call } = state.deps;
+      if (restore && (error as { path?: string }).path === '/sync/ping') {
+        const secret = state.passphrase;
+        const queued = await pullRestore(restore.receive, route, base, secret, getVersion(), call, signal, commit => {
+          // 关库期间原会话自身已停用，提交前仍需复核配对关系和原邀请。
+          if (commit) {
+            if (!validGrant(state, state.sharedId, { ...route, deviceId: route.targetId, targetId: route.deviceId }))
+              throw Error(t('共享状态已改变，请刷新。'));
+            return;
+          }
+          signal.throwIfAborted();
+          const grant = shareRoute(state, expectedId);
+          if (!grant || grant.inviteId !== route.inviteId || secret !== state.passphrase)
+            throw Error(t('共享状态已改变，请刷新。'));
+        });
+        if (queued) throw new RestoreQueued();
+      }
+    }
+    throw error;
+  }
 }
 
 const transient = (error: unknown) => {
@@ -316,6 +355,7 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
             record(peer.address, name, true, '');
             break;
           } catch (error) {
+            if (error instanceof RestoreQueued) return;
             if (signal.aborted) break;
             recordPeerError(peer, error, startedAt);
           }

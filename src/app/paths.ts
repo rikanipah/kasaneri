@@ -4,15 +4,24 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 export function defaultDataDirectory(appDirectory: string): string {
-  if (process.platform === 'linux') {
-    const share = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
-    for (const name of ['kasaneri', 'leafloop', 'incremental-reading']) {
-      const data = join(share, name);
-      if (existsSync(join(data, 'library', 'library.sqlite')) || existsSync(join(data, 'library.sqlite'))) return data;
-    }
-    return join(share, 'kasaneri');
+  return process.platform === 'linux'
+    ? linuxDataDirectory(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'))
+    : join(appDirectory, 'data');
+}
+
+export function linuxDataDirectory(share: string): string {
+  const primary = join(share, 'kasaneri');
+  // 已有登记后只按原路径启动，不能用另一个旧目录替换失踪库。
+  if (existsSync(join(share, 'state', 'libraries.json'))) return primary;
+  for (const name of ['kasaneri', 'leafloop', 'incremental-reading']) {
+    const data = join(share, name);
+    if (existsSync(join(data, 'library', 'library.sqlite')) || existsSync(join(data, 'library.sqlite'))) return data;
   }
-  return join(appDirectory, 'data');
+  return primary;
+}
+
+export function usesLibraryChooser(platform: NodeJS.Platform, override: string | undefined) {
+  return !override && (platform === 'win32' || platform === 'linux');
 }
 
 export function migrateStateFiles(dataDir: string, stateDir: string): void {

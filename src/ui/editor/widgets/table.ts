@@ -5,7 +5,7 @@ import type { EditorView } from '@codemirror/view';
 import { activeEditors, commitActiveCell, liveTableFrom, openCells, renderTable, type CellPoint } from './table-dom';
 import { layouts } from './table-layout';
 import { pasteTableSelection, quoteField } from './table-clipboard';
-import { tableAt, tableRows } from './table-source';
+import { focusTableParagraph, tableAt, tableRows } from './table-source';
 import { tableControls, tableFlushers } from './table-controls';
 import { openTableCell } from './table-cell-edit';
 import { showTableMenu } from './table-menu';
@@ -94,9 +94,8 @@ export function editRenderedTable(
       const current = renderTable(view, from);
       const table = tableAt(view.state, from);
       const grid = current?.querySelector('table')?.getBoundingClientRect();
-      if (table && grid && event.clientY >= grid.bottom) {
-        view.dispatch({ selection: { anchor: Math.min(table.to + 1, view.state.doc.length) }, scrollIntoView: true });
-        view.focus();
+      if (table && grid && (event.clientY >= grid.bottom || event.clientY < grid.top)) {
+        focusTableParagraph(view, table, event.clientY < grid.top ? -1 : 1);
         return;
       }
       current?.focus({ preventScroll: true });

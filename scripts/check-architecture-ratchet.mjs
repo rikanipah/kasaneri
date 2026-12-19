@@ -76,57 +76,237 @@ function walkTs(dir) {
   return results;
 }
 
-function countDepsMembers(text, openBraceIndex) {
-  let i = openBraceIndex;
-  let depth = 1;
-  let paren = 0;
-  let members = 0;
-  let inLine = false;
-  while (i < text.length && depth > 0) {
-    const ch = text[i];
-    if (ch === '(') paren++;
-    else if (ch === ')' && paren > 0) paren--;
-    else if (ch === '{') depth++;
-    else if (ch === '}') depth--;
-    else if (depth === 1 && paren === 0 && (ch === ';' || ch === '\n')) {
-      inLine = false;
-    } else if (depth === 1 && paren === 0 && !inLine && !/\s/.test(ch)) {
-      if (text.slice(i, i + 2) === '//') {
-        while (i < text.length && text[i] !== '\n') i++;
-        continue;
-      }
-      members++;
-      inLine = true;
+// 用独立的只读 TS 项目解析候选文件及其导入，不加载用户配置或生成构建产物。
+const dependencyFiles = new Map();
+async function checkDependencyGroups() {
+  if (!dependencyFiles.size) return;
+  const { API } = await import('typescript/unstable/sync');
+  const { SyntaxKind: K } = await import('typescript/unstable/ast');
+  const configFile = path.join(root, 'ratchet.virtual.json');
+  const project = JSON.stringify({
+    files: [...dependencyFiles.keys()],
+    compilerOptions: { module: 'Node16', target: 'ES2022', strict: true, types: [], noEmit: true },
+  });
+  const api = new API({ fs: { readFile: name => (path.resolve(name) === configFile ? project : undefined) } });
+  try {
+    const snapshot = api.updateSnapshot({ openProjects: [configFile] });
+    const { program, checker } = snapshot.getProjects()[0];
+    for (const [file, rel] of dependencyFiles) {
+      const source = program.getSourceFile(file);
+      if (!source) throw Error('无法解析依赖声明：' + rel);
+      inspectGroups(source, rel, K, checker);
     }
-    i++;
+    snapshot.dispose();
+  } finally {
+    api.close();
   }
-  return members;
 }
 
-function findOversizedSubgroups(text, openBraceIndex) {
-  const over = [];
-  let i = openBraceIndex;
-  let depth = 1;
-  let paren = 0;
-  let propName = '';
-  while (i < text.length && depth > 0) {
-    const ch = text[i];
-    if (ch === '(') paren++;
-    else if (ch === ')' && paren > 0) paren--;
-    else if (ch === '{') {
-      depth++;
-      if (depth === 2 && paren === 0) {
-        const members = countDepsMembers(text, i + 1);
-        if (members > MAX_SUBGROUP_FIELDS) over.push({ prop: propName.replace(/[:?].*$/, '').trim(), members });
+// 按实际可见的接口展开跨文件引用。只数本项目公开成员，排除标准库、DOM、第三方和私有实现。
+function resolvedGroups(checker, name, K, key) {
+  const groups = new Map();
+  const variants = type => {
+    if (!type) return [];
+    if (type.isUnionType()) return type.getTypes().flatMap(variants);
+    return type.isObjectType() || type.isIntersectionType() ? [type] : [];
+  };
+  // 映射类型重命名生成的可访问键可能没有独立声明。不能因为缺失声明丢掉整组能力。
+  const isPublic = symbol =>
+    (!symbol.declarations.length && !symbol.name.startsWith('__@') && !symbol.name.startsWith('#')) ||
+    symbol.declarations.some(handle => {
+      const rel = path.relative(src, handle.path);
+      if (
+        path.isAbsolute(rel) ||
+        rel.startsWith('..') ||
+        rel.split(path.sep).some(part => ['vendor', 'node_modules'].includes(part))
+      )
+        return false;
+      const node = handle.resolve();
+      return (
+        node &&
+        node.name?.kind !== K.PrivateIdentifier &&
+        !node.modifiers?.some(mod => mod.kind === K.PrivateKeyword || mod.kind === K.ProtectedKeyword)
+      );
+    });
+  const properties = type => checker.getPropertiesOfType(type).filter(isPublic);
+  const record = (key, count) => groups.set(key, Math.max(count, groups.get(key) ?? 0));
+  const warnings = new Set();
+  const mutators = /^(erase|delete|write|insert|update|remove|save|setSetting|drop|exec|reset|clear|commit)$/;
+  for (const type of variants(checker.getTypeAtLocation(name))) {
+    const siblings = [];
+    const fields = properties(type);
+    record('', fields.length);
+    if (!fields.length) continue;
+    const values = checker.getTypeOfSymbol(fields);
+    for (const [index, field] of fields.entries()) {
+      for (const nested of variants(values[index])) {
+        const members = properties(nested);
+        if (!members.length) continue;
+        if (members.length <= MAX_SUBGROUP_FIELDS) {
+          const signatures = checker.getTypeOfSymbol(members);
+          const methods = members.filter((_, i) =>
+            variants(signatures[i]).some(v => checker.getSignaturesOfType(v, 0).length),
+          );
+          if (!methods.length) continue;
+          const readonly = field.declarations.some(d => {
+            const node = d.resolve();
+            return (
+              node?.modifiers?.some(m => m.kind === K.ReadonlyKeyword) || node?.type?.typeName?.text === 'Readonly'
+            );
+          });
+          const writes = methods.map(m => m.name).filter(n => mutators.test(n));
+          if (readonly && writes.length)
+            warnings.add(`${key}.${field.name} 只读引用仍含写方法 ${writes.join('、')}，核对授权范围`);
+          // 同一分支中两个小组的方法高度重叠时提示复核，不合并互斥分支，也不据此判定违规。
+          const names = new Set(methods.map(m => m.name));
+          for (const other of siblings) {
+            if (field.name === other.name || names.size + other.names.size <= MAX_SUBGROUP_FIELDS) continue;
+            const overlap = [...names].filter(n => other.names.has(n)).length;
+            if (overlap * 2 >= Math.max(names.size, other.names.size))
+              warnings.add(`${key} 子组 ${other.name} / ${field.name} 共享 ${overlap} 个方法，核对分组职责`);
+          }
+          siblings.push({ name: field.name, names });
+          continue;
+        }
+        // 纯数据快照不按跨文件回调组告警；方法、可调用属性或 setter 才构成此处的审查信号。
+        const callable =
+          members.some(item =>
+            item.declarations.some(d => [K.MethodDeclaration, K.MethodSignature, K.SetAccessor].includes(d.kind)),
+          ) ||
+          checker
+            .getTypeOfSymbol(members)
+            .some(value => variants(value).some(v => checker.getSignaturesOfType(v, 0).length));
+        if (callable) record(field.name, members.length);
       }
-    } else if (ch === '}') depth--;
-    else if (depth === 1 && paren === 0) {
-      if (ch === '\n' || ch === ';') propName = '';
-      else propName += ch;
     }
-    i++;
   }
-  return over;
+  for (const message of warnings) console.warn(`依赖权限待审查：${message}`);
+  return groups;
+}
+
+function inspectGroups(source, rel, K, checker) {
+  // 同一作用域的接口、别名和交叉类型按实际成员展开，Readonly 仍保留方法调用能力。
+  function inspectScope(scope, outer) {
+    const declarations = new Map();
+    for (const node of scope.statements) {
+      if (![K.InterfaceDeclaration, K.TypeAliasDeclaration].includes(node.kind)) continue;
+      const name = node.name.text;
+      if (!declarations.has(name)) declarations.set(name, []);
+      declarations.get(name).push(node);
+    }
+    const local = new Map([...outer, ...declarations]);
+    const unique = fields => {
+      const result = new Map();
+      for (const field of fields) {
+        const key = field.name?.text ?? field;
+        if (!result.has(key) || field.kind === K.SetAccessor) result.set(key, field);
+      }
+      return [...result.values()];
+    };
+    // 同一分支内按名称合并成员，联合分支分开检查，避免较短分支藏有宽接口。
+    const combine = sets =>
+      sets.reduce((prior, next) => prior.flatMap(left => next.map(right => unique([...left, ...right]))), [[]]);
+    function branches(node, seen = new Set(), inline = false) {
+      if (!node || seen.has(node)) return [[]];
+      const next = new Set(seen).add(node);
+      const expand = part => branches(part, next, inline);
+      if (Array.isArray(node)) return combine(node.map(expand));
+      switch (node.kind) {
+        case K.TypeLiteral:
+          return [unique(node.members)];
+        case K.InterfaceDeclaration:
+          return combine([
+            [unique(node.members)],
+            ...(node.heritageClauses ?? []).flatMap(clause =>
+              clause.types.map(base => expand(local.get(base.expression.text))),
+            ),
+          ]);
+        case K.TypeAliasDeclaration:
+        case K.ParenthesizedType:
+          return expand(node.type);
+        case K.IntersectionType:
+          return inline ? node.types.flatMap(expand) : combine(node.types.map(expand));
+        case K.UnionType:
+          return node.types.flatMap(expand);
+        case K.TypeReference: {
+          const name = node.typeName.text;
+          const [base, keys] = node.typeArguments ?? [];
+          if ((name === 'Pick' || name === 'Omit') && keys) {
+            const selected = keys.kind === K.UnionType ? keys.types : [keys];
+            if (!selected.every(key => key.kind === K.LiteralType && key.literal.text !== undefined)) return [[]];
+            const names = new Set(selected.map(key => key.literal.text));
+            return expand(base).map(fields => {
+              if (name === 'Omit') return fields.filter(field => !names.has(field.name?.text));
+              const picked = fields.filter(field => names.has(field.name?.text));
+              if (inline) return picked;
+              // 外部基类型不可见时仍可统计显式选出的键。
+              return [...names].map(text => picked.find(field => field.name?.text === text) ?? { name: { text } });
+            });
+          }
+          if (name === 'Readonly') {
+            // Readonly<T> 去掉 setter 写权限，readonly ref: T 仅禁止替换引用。
+            return expand(base).map(fields =>
+              fields.map(field => (field.kind === K.SetAccessor ? { name: field.name } : field)),
+            );
+          }
+          if (name === 'Partial' || name === 'Required') return expand(base);
+          return inline ? [[]] : expand(local.get(name));
+        }
+        default:
+          return [[]];
+      }
+    }
+    const largest = groups => Math.max(0, ...groups.map(group => group.length));
+    for (const [name, nodes] of declarations) {
+      if (!/(Deps|Context)$/.test(name)) continue;
+      const key = `${rel}#${name}`;
+      const limit = DEPS_WHITELIST[key] ?? MAX_DEPS_FIELDS;
+      const variants = branches(nodes);
+      // 原有直接声明仍受硬上限约束；引用和组合扩展的权限单独列出。
+      const direct = Math.max(
+        ...nodes.map(node => {
+          if (node.kind === K.InterfaceDeclaration) return node.members.length;
+          const type = node.type;
+          const literals = type.kind === K.UnionType ? type.types : [type.types?.[0] ?? type];
+          return Math.max(...literals.map(item => (item.kind === K.TypeLiteral ? item.members.length : 0)));
+        }),
+      );
+      const resolved = resolvedGroups(checker, nodes[0].name, K, key);
+      const total = Math.max(largest(variants), resolved.get('') ?? 0);
+      resolved.delete('');
+      if (direct > limit) problems.push(`回调袋成员数超标：${key} 实际 ${direct} > 上限 ${limit}`);
+      else if (total > limit)
+        console.warn(`依赖权限待审查：${key} 展开后 ${total} 项 > ${limit}，核对职责和依赖必要性`);
+      for (const member of new Set(variants.flat())) {
+        const type = member.type;
+        if (!type) continue;
+        const group = `${key}.${member.name?.text ?? '?'}`;
+        const inner = type.kind === K.FunctionType ? type.type : type;
+        const nested = branches(inner);
+        if (member.modifiers?.some(mod => mod.kind === K.ReadonlyKeyword)) {
+          for (const field of new Set(nested.flat())) {
+            if (field.kind === K.SetAccessor)
+              console.warn(`依赖权限待审查：${group} 只读引用仍可通过 setter 写入 ${field.name.text}`);
+          }
+        }
+        const prop = member.name?.text ?? '?';
+        const count = Math.max(largest(nested), resolved.get(prop) ?? 0);
+        const inline = largest(branches(inner, new Set(), true));
+        if (inline > MAX_SUBGROUP_FIELDS) {
+          problems.push(`回调袋二层子组成员数超标：${group} 实际 ${inline} > 上限 ${MAX_SUBGROUP_FIELDS}`);
+          resolved.delete(prop);
+        } else if (count > MAX_SUBGROUP_FIELDS) resolved.set(prop, count);
+      }
+      for (const [prop, count] of resolved)
+        console.warn(`依赖权限待审查：${key}.${prop} 展开后 ${count} 项 > ${MAX_SUBGROUP_FIELDS}，核对分组及写权限`);
+    }
+    function visit(child) {
+      if (child.kind === K.Block || child.kind === K.ModuleBlock) inspectScope(child, local);
+      else child.forEachChild(visit);
+    }
+    scope.forEachChild(visit);
+  }
+  inspectScope(source, new Map());
 }
 
 // 分级只用于说明审查要求，不替代文件硬上限或门面限额。
@@ -201,19 +381,7 @@ for (const file of walkTs(src)) {
     problems.push(`双重断言(as unknown as)超出棘轮上限：${rel} 实际 ${doubleCastCount} > 上限 ${doubleCastBudget}`);
   }
 
-  for (const match of text.matchAll(/(?:interface|type)\s+(\w+(?:Deps|Context))\s*(?:=\s*)?\{/g)) {
-    const name = match[1];
-    const braceEnd = match.index + match[0].length;
-    const members = countDepsMembers(text, braceEnd);
-    const key = `${rel}#${name}`;
-    const limit = DEPS_WHITELIST[key] ?? MAX_DEPS_FIELDS;
-    if (members > limit) {
-      problems.push(`回调袋成员数超标：${key} 实际 ${members} > 上限 ${limit}`);
-    }
-    for (const sub of findOversizedSubgroups(text, braceEnd)) {
-      problems.push(`回调袋二层子组(${sub.prop})成员数超标：${key} 实际 ${sub.members} > 上限 ${MAX_SUBGROUP_FIELDS}`);
-    }
-  }
+  if (/(Deps|Context)\b/.test(text)) dependencyFiles.set(file, rel);
 
   const lineCount = text.split('\n').length;
   const maxFileLines = LEGACY_LARGE_FILES[rel] ?? NEW_FILE_MAX_LINES;
@@ -227,6 +395,8 @@ for (const file of walkTs(src)) {
     problems.push(`缺少文件顶部职责注释：${rel}`);
   }
 }
+
+await checkDependencyGroups();
 
 for (const [rel, maxLines] of Object.entries(FACADE_MAX_LINES)) {
   const full = path.join(root, rel);

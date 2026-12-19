@@ -198,7 +198,11 @@ export class ReviewSessionMachine {
 
   private queueContext(session: ReviewSessionState): QueueContext {
     return {
-      ...this.quotaContext(session),
+      settings: this.env.pool.getSettings(),
+      profiles: this.env.pool.getProfiles(),
+      now: () => this.env.now(),
+      active: () => session,
+      repository: this.env.store.repository,
       blockedJson: () => this.env.cacheHub.blockedJson(),
       card: row => parseReviewCardState(String(row.algorithm_version), String(row.state)),
       deckScheduler: id => this.env.pool.schedulerForDeck(id),
@@ -343,6 +347,7 @@ export class ReviewSessionMachine {
     const shown = computeReviewSessionCounts(
       this.quotaContext(session),
       this.env.analytics.statsContext(),
+      this.env.cacheHub.counts,
       session.folderId,
       blocked.json,
       this.learnAheadMs(),
@@ -367,7 +372,7 @@ export class ReviewSessionMachine {
   private previewGrades(node: Material, row: GradeRow, now: number) {
     const member = this.session?.wholeShortTerm?.members.get(node.id);
     return previewFsrsGrades(
-      this.gradeContext(),
+      { pool: this.env.pool },
       { node, before: row, now, repeatState: member?.returnState },
       member?.state,
     ).map(({ scheduled }, idx) => ({

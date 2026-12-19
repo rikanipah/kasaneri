@@ -1,4 +1,5 @@
-/** 对同一批已转换训练样本用同一种原生评分方法作只读对比。 */
+/** 对同一批已转换训练样本用同一种评分方法作只读对比。 */
+import { compareFsrs6 } from './fsrs6-comparison';
 import type { OptimizeRequest, TrainingSampleComparison } from '../../core/model';
 import type { ReviewSettings } from '../../core/settings';
 import { DeckSchedulerPool } from '../deck-scheduler';
@@ -43,6 +44,14 @@ export async function compareTrainingSamples(
     // 用工程实际的牌组调度器解析默认值、兼容旧向量及候选生效值，不在此维护第二套参数。
     const current = await DeckSchedulerPool.createScheduler(profile);
     const candidate = await DeckSchedulerPool.createScheduler({ ...profile, fsrsWeights: candidateWeights });
+    if (version === 'FSRS-6') {
+      const weights = Array.from(current.model.config.weights);
+      const next = Array.from(candidate.model.config.weights);
+      if ([weights, next].some(w => w.length !== 21 || !w.every(Number.isFinite)))
+        return unavailable('invalid-weights');
+      const scores = compareFsrs6(sample, weights, next, profile.enableShortTerm);
+      return { ...context, status: 'compared', ...scores };
+    }
     const score = (weights: ArrayLike<number>): Score => {
       const effective = Array.from(weights);
       if (!finiteWeights(version, effective)) throw Error('Invalid effective FSRS weights');

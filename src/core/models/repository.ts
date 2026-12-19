@@ -43,10 +43,17 @@ export type ReadingAncestorRow = {
   position?: number;
 };
 
-/** 旧完成记录可仅由阅读日志证明，缺失及冲突也可能在找到排程事件前判定。 */
+/** event 指向实际查到的排程事件。stop 是旧停推，复习暂停转待办由待办初值的 paused 标记。 */
 export type HoldEvidence =
-  | { status: 'review' | 'todo' | 'disabled' | 'stop' | 'invalid'; event: string }
-  | { status: 'completed' | 'conflict' | 'missing'; event?: string };
+  | { status: 'review'; event: string }
+  | { status: 'todo'; event: string }
+  | { status: 'disabled'; event: string }
+  | { status: 'stop'; event: string }
+  | { status: 'invalid'; event: string }
+  // 旧完成记录可仅由阅读日志证明，缺失及冲突也可能在找到排程事件前判定。
+  | { status: 'completed'; event?: string }
+  | { status: 'conflict'; event?: string }
+  | { status: 'missing'; event?: string };
 
 /** 命中与留存标签由 SQLite 返回，子项存在性由过滤树组装时确定。 */
 export type CatalogTreeRow = Omit<CatalogTreeNode, 'hold' | 'hasChildren'> & { hold: 0 | 1; matched: 0 | 1 };
@@ -207,6 +214,7 @@ export interface Repository {
     }>;
     folderHasCardKinds(folderId: string, types: string[]): boolean;
     listTreeNodesByIds(ids: string[]): TreeNode[];
+    branchTimes(ids: string[]): Map<string, number>;
     iterateAllTreeNodes(): Iterable<TreeNode>;
     removalRoots(ids: string[]): Array<TreeNode & { isRoot: number }>;
     getTreeNode(id: string): TreeNode | undefined;

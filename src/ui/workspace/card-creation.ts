@@ -1,7 +1,7 @@
 /** 卡片摘录与新建父卡协调逻辑。 */
 import { t } from '../../core/i18n';
 import { projectDocument, type AttachmentDocument } from '../../core/attachment-document';
-import type { DirectoryMoveRequest, Material, StudySnapshot, TrashRequest, TreeNode } from '../../core/model';
+import type { Material, StudySnapshot, TrashRequest, TreeNode } from '../../core/model';
 import type { Draft } from '../primitives';
 import type { UndoEntry } from '../primitives';
 import {
@@ -14,7 +14,6 @@ import {
 export interface CardCreationDeps {
   services: {
     request: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
-    directoryMove: DirectoryMoveRequest;
     trashRequest: TrashRequest;
     enqueue: (action: () => Promise<void>) => Promise<void>;
     save: () => Promise<void>;
@@ -162,7 +161,6 @@ export function createCardCreators(groupedDeps: CardCreationDeps) {
       deps.recordUndo({
         run: async applied => {
           await deps.save();
-          await deps.directoryMove('restoreMove', { id: cardId, parentId, expectedParentId: created.id });
           const undone = (await deps.trashRequest('undoCreation', { id: created.id })) as {
             parentId: string | null;
             study?: StudySnapshot;

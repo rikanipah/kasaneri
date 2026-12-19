@@ -5,7 +5,7 @@ import { attachmentField } from './attachments';
 import { paintMathSelection } from './widgets';
 import type { AttachmentDocument } from '../../core/attachment-document';
 import { projectDocument } from '../../core/attachment-document';
-import { listReadingPoints } from './reading-points';
+import { sourceAttachments, storedPoints, packed } from './source-attachments';
 import { mergeTextAnchorEdits, type TextAnchorEdit, type TextPointEdit } from '../primitives';
 
 export interface ChangeEmitHost {
@@ -75,7 +75,7 @@ export function handleViewUpdate(update: ViewUpdate, host: ChangeEmitHost, deliv
   )
     host.onStructureChange?.();
 
-  if (update.transactions.some(tr => tr.isUserEvent('undo.workspace'))) return;
+  if (update.transactions.some(tr => tr.isUserEvent('undo.workspace') || tr.isUserEvent('select.attachmentMode'))) return;
   const objects = update.state.field(attachmentField);
   if (update.docChanged || objects !== update.startState.field(attachmentField)) {
     host.beforeChange?.();
@@ -83,13 +83,13 @@ export function handleViewUpdate(update: ViewUpdate, host: ChangeEmitHost, deliv
     const composing = update.view.composing || update.transactions.some(tr => tr.isUserEvent('input.type.compose'));
     const anchors = mergeTextAnchorEdits(update.transactions.flatMap(tr => host.anchorEditsFor(tr)));
     const doc = update.state.doc;
-    const before = listReadingPoints(update.startState),
-      after = listReadingPoints(update.state);
+    const before = storedPoints(update.startState),
+      after = storedPoints(update.state);
     const points = before.length || after.length ? { before, after } : undefined;
     const compositionId = composing ? crypto.randomUUID() : undefined;
     const emit = () => {
       // 使用该事务的不可变文档；后续附件、撤销或重挂载不能篡改待派发内容。
-      const document = { text: doc.toString(), objects };
+      const document = update.state.facet(sourceAttachments) ? packed(doc.toString()) : { text: doc.toString(), objects };
       host.onChange(projectDocument(document), typing, document, compositionId, anchors, points);
     };
     if (doc.length > 200_000 && typing && !objects.length && !composing && !anchors.length && !points) {

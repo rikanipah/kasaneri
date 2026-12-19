@@ -252,7 +252,7 @@ export function renderGlobalReadingTab(
   field(t('新卡片首次推送等待时间（天）'), 'newCardWaitDays', 'number', undefined, [0, 3650, 1]);
   field(t('新卡片排序基准间隔（天）'), 'newCardSortBaseDays', 'number', undefined, [1, 36500, 1]);
   hint(t('待办暂停与 leech 自动暂停从触发当天按新卡片进入待办排程，等待时间决定首次到期日，排序基准间隔用于相对逾期率。'));
-  if(!host.ascendingTodoPriority)field(t('默认优先级（1 高，9 低）'), 'defaultPriority', 'number', undefined, [1, 9, 1]);
+  field(host.ascendingTodoPriority ? t('归零后的默认优先度（1 低，10 高）') : t('默认优先级（1 高，9 低）'), 'defaultPriority', 'number', undefined, [1, host.ascendingTodoPriority ? 10 : 9, 1]);
   if (host.ascendingTodoPriority) {
     section(t('待办轻松日'));
     field(t('待办间隔抖动'), 'readingFuzz', 'checkbox');

@@ -137,6 +137,20 @@ test('Anki-aligned statistics compute today, backlog forecast, calendar, counts,
     assert.equal(readingStats.todayDetail.readCount,1);
     assert.equal(Object.values(readingStats.calendar).reduce((s,n)=>s+n,0),1);
     assert.ok(Array.isArray(readingStats.folders)&&readingStats.folders.length>=1);
+
+    // 用真实连接验证报表计算。索引刷新和过期状态维护已在上面的正常调用完成。
+    const changes=()=>repository.query('SELECT total_changes() AS n').get().n;
+    const before=changes();
+    repository.db.exec('PRAGMA query_only=ON');
+    try{
+      assert.equal(service.statistics({folderId:folder.id,span:'all'}).todayDetail.answerCount,stats.todayDetail.answerCount);
+      assert.equal(service.readingStatistics({folderId:folder.id}).todayDetail.readCount,1);
+      assert.equal(service.cardInfo({id:freshCard.id}).id,freshCard.id);
+      assert.equal(changes(),before);
+      assert.equal(repository.query('PRAGMA query_only').get().query_only,1);
+    }finally{
+      repository.db.exec('PRAGMA query_only=OFF');
+    }
   }finally{
     repository.close();
     rmSync(dir,{recursive:true,force:true});

@@ -14,20 +14,6 @@ export function fromRow(row: StoredVersion): ContentVersion {
   };
 }
 
-export const watchedColumns = [
-  'kind',
-  'parent_id',
-  'source_id',
-  'title',
-  'content',
-  'answer',
-  'content_objects',
-  'answer_objects',
-  'anchor',
-  'position',
-  'priority',
-  'deleted_at',
-];
 export function versionIdBatch(ids: readonly string[]): string {
   if (!Array.isArray(ids) || ids.length > CONTENT_BATCH_SIZE || !ids.every(isVersionId)) {
     throw Error(t('卡片版本编号批次无效。'));

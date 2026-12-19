@@ -1,17 +1,33 @@
-import { t } from '../core/i18n';
-import { isReviewDeckId, isSystemFolderId } from '../core/model';
-import type { CatalogCursor, CatalogPage, CatalogQuery, CatalogStatus, NodeKind } from '../core/model';
-import type { DomainRepository } from '../core/model';
-import { boundedCount, listRows, materializedCount, type CatalogSort, type CountPlan } from './query';
-import { buildWhere, stateExpr, from, SORT_KEYS, STATUS_VALUES } from './where';
-
 /**
  * 浏览卡片的查询入口：校验参数 → 拼 WHERE（where.ts）→ 取总数与行（query.ts）。
  * 界面只跟这个类打交道，不直接拼 SQL。
  */
+import { t } from '../core/i18n';
+import { isReviewDeckId, isSystemFolderId } from '../core/model';
+import type { CatalogCursor, CatalogPage, CatalogQuery, CatalogStatus, NodeKind } from '../core/model';
+import type { Material } from '../core/model';
+import {
+  boundedCount,
+  listRows,
+  materializedCount,
+  type CatalogReader,
+  type CatalogSort,
+  type CountPlan,
+} from './query';
+import { buildWhere, stateExpr, from, SORT_KEYS, STATUS_VALUES } from './where';
+
+interface CatalogAccess
+  extends CatalogReader<
+    'blockedJson' | 'treeRows' | 'materializedCount' | 'boundedCount' | 'listIds' | 'listRowsByIds'
+  > {
+  getSetting(key: 'studySettings'): unknown;
+  getNode(id: string): Pick<Material, 'id' | 'parentId'> | null;
+  flushFtsDirty(limit: 64): number;
+}
+
 export class CardCatalog {
   constructor(
-    private repository: DomainRepository,
+    private readonly repository: CatalogAccess,
     private now: () => number = Date.now,
   ) {}
 

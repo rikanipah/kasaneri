@@ -42,10 +42,14 @@ function identity(item: Decision) {
 }
 
 function waitingKey(item: Decision) {
-  return 'clearRatingWaiting:' + identity(item) + ':' + item.choice;
+  return `clearRatingWaiting:${identity(item)}:${item.choice}` as const;
 }
 
-export function collectClearDecisions(db: Repository): Decision[] {
+export function collectClearDecisions(
+  db: Readonly<Pick<Repository, 'ascendingTodoPriority'>> &
+    Parameters<typeof readClearExchange>[0] &
+    Parameters<typeof localClearId>[0],
+): Decision[] {
   if (!db.ascendingTodoPriority) return [];
   const result: Decision[] = [];
   for (const row of readClearExchange(db, 'clearRatingExchange:')) {
@@ -56,7 +60,7 @@ export function collectClearDecisions(db: Repository): Decision[] {
   return result;
 }
 
-function incomingBatches(db: Repository, input: Decision[]) {
+function incomingBatches(db: Parameters<typeof readClearExchange>[0], input: Decision[]) {
   const batches = new Map<string, Map<Decision['choice'], Decision>>();
   const append = (item: Decision) => {
     const key = identity(item);
@@ -74,13 +78,18 @@ function incomingBatches(db: Repository, input: Decision[]) {
 }
 
 /** 上层只可用无反选的待补凭据做旧基线核对；该列表不能单独作为清除授权。 */
-export function pendingClearDecisions(db: Repository): Decision[] {
+export function pendingClearDecisions(
+  db: Readonly<Pick<Repository, 'ascendingTodoPriority'>> &
+    Parameters<typeof readClearExchange>[0] & {
+      getSetting(key: `clearRatingDispute:${string}` | `clearRatingExchange:${string}`): unknown;
+    },
+): Decision[] {
   if (!db.ascendingTodoPriority) return [];
   const result: Decision[] = [];
   for (const batch of incomingBatches(db, []).values()) {
     if (batch.size !== 1) continue;
     const [item] = batch.values();
-    if (!db.getSetting('clearRatingDispute:' + item.digest) && !db.getSetting('clearRatingExchange:' + item.digest))
+    if (!db.getSetting(`clearRatingDispute:${item.digest}`) && !db.getSetting(`clearRatingExchange:${item.digest}`))
       result.push(item);
   }
   return result;
@@ -99,7 +108,7 @@ export function applyClearDecisions(db: Repository, items: unknown, replay: Repl
       const settled = db.getSetting('clearRatingExchange:' + digest);
       const known = settled ? decision(settled) : null;
       if (known && identity(known) !== key) throw invalid();
-      const disputeKey = 'clearRatingDispute:' + digest;
+      const disputeKey = `clearRatingDispute:${digest}` as const;
       const conflict = db.getSetting(disputeKey);
       if (conflict || batch.size > 1 || (known && known.choice !== choice)) {
         if (
@@ -139,8 +148,8 @@ export function settleMatchedDecision(db: Repository, raw: unknown, evidence: re
     !staged ||
     waitingKey(decision(staged)) !== wait ||
     db.getSetting(other) ||
-    db.getSetting('clearRatingDispute:' + item.digest) ||
-    db.getSetting('clearRatingExchange:' + item.digest)
+    db.getSetting(`clearRatingDispute:${item.digest}`) ||
+    db.getSetting(`clearRatingExchange:${item.digest}`)
   )
     throw invalid();
   resolveRetiredRatings(db, item, evidence, replay);

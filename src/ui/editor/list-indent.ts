@@ -2,10 +2,26 @@
  * 以 Markdown 列表项为缩进单位，保留子树和续行。只改前导空格及序号，正文锚点随原文映射。
  */
 import { syntaxTree } from '@codemirror/language';
+import { insertNewlineContinueMarkupCommand } from '@codemirror/lang-markdown';
 import { EditorSelection } from '@codemirror/state';
 import { isolateHistory } from '@codemirror/commands';
 import type { EditorView } from '@codemirror/view';
 import type { SyntaxNode } from '@lezer/common';
+
+const exitListLevel = insertNewlineContinueMarkupCommand({ nonTightLists: false });
+
+/** 空任务直接退出一层，避免第二项按默认规则转为松散列表。其他回车仍由 Markdown 处理。 */
+export function exitEmptyTask(view: EditorView): boolean {
+  const { state } = view;
+  const { main, ranges } = state.selection;
+  if (state.readOnly || view.composing || ranges.length !== 1 || !main.empty) return false;
+  const line = state.doc.lineAt(main.head);
+  if (main.head !== line.to || !/[-+*] {1,4}\[[ xX]\] +$/.test(line.text)) return false;
+  const marker = syntaxTree(state).resolveInner(line.from + line.text.lastIndexOf(']'), -1);
+  const item = marker.parent?.parent;
+  if (marker.name !== 'TaskMarker' || item?.name !== 'ListItem' || item.parent?.name !== 'BulletList') return false;
+  return exitListLevel(view);
+}
 
 export function indentList(view: EditorView, out = false): boolean {
   const { state } = view,

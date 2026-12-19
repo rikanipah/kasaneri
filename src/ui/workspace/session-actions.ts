@@ -1,4 +1,4 @@
-/** 学习会话的加入复习、搁置、留存判定与待办暂停异步动作。 */
+/** 学习会话的加入复习、搁置、留存判断与待办暂停异步动作。 */
 import { t } from '../../core/i18n';
 import type { StudyRequest, StudySnapshot } from '../../core/model';
 import { canGradeTreeReading, resolveEnrollmentMemory } from '../primitives';
@@ -194,13 +194,18 @@ export function pauseSessionReview(host: SessionActionHost): void {
       revision: item.revision,
     });
     host.study = next;
+    const refreshFlags = async () => {
+      const flags = await host.studyRequest('nodeStudy', { id: item.id });
+      if (flags) host.deps.state.patchCardFlags(item.id, flags);
+      return flags;
+    };
     host.deps.services.recordUndo({
       cardId: item.id,
       run: async applied => {
         const restored = await host.studyRequest('undoPauseCard', { change, sessionId });
         applied();
         host.study = restored;
-        host.deps.state.patchCardFlags(item.id, { reviewEnabled: true, pushEnabled: true });
+        const flags = await refreshFlags();
         if (host.study) {
           await host.present();
           host.deps.views.tree().reveal(item.id);
@@ -209,13 +214,15 @@ export function pauseSessionReview(host: SessionActionHost): void {
         }
         host.deps.ui.applyCardBadge();
         host.deps.services.message(
-          host.study?.pauseUndoStale
-            ? t('卡片期间已有新的排程变化，未覆盖新状态；已按当前状态保持待办暂停。')
-            : t('已撤销：卡片恢复暂停前的排程。'),
+          !restored?.pauseUndoStale && flags?.reviewEnabled
+            ? t('已撤销：卡片恢复暂停前的排程。')
+            : flags?.pushEnabled && !flags.reviewEnabled && !flags.hold
+              ? t('卡片期间已有新的排程变化，未覆盖新状态；已按当前状态保持待办暂停。')
+              : t('卡片的排程已变化，无法撤销。'),
         );
       },
     });
-    host.deps.state.patchCardFlags(item.id, { reviewEnabled: false, pushEnabled: true });
+    await refreshFlags();
 
     await host.present();
     host.deps.ui.applyCardBadge();

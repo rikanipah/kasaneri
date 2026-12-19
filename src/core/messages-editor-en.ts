@@ -35,6 +35,8 @@ export const editorEnglish = {
     'Check rows, columns and attachments in source mode before converting this table.',
   '固定表头': 'Pin header row',
   '取消固定表头': 'Unpin header row',
+  '均分列宽': 'Distribute columns evenly',
+  '适应页面宽度': 'Fit to page width',
   '恢复自动列宽': 'Reset column widths',
   '粘贴 {0} 行 {1} 列将覆盖 {2} 个非空单元格，是否继续？':
     'Paste {0} rows by {1} columns and overwrite {2} non-empty cells?',

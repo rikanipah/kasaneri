@@ -24,7 +24,6 @@ export interface StatisticsInput {
 
 export function statistics(context: StatsContext, input: StatisticsInput = {}) {
   const repository = context.store.repository;
-  if (input.query && input.query.trim()) repository.flushFtsDirty();
   const now = context.now(),
     days = Math.max(7, Math.min(366, Math.floor(Number(input.days) || 30))),
     from = offsetStudyDayStart(now, context.pool.getSettings().dayStartHour, 1 - days),
@@ -77,7 +76,6 @@ export function statistics(context: StatsContext, input: StatisticsInput = {}) {
 export function readingStatistics(context: StatsContext, input: StatisticsInput = {}) {
   const repository = context.store.repository;
   const profiles = context.pool.getProfiles();
-  if (input.query && input.query.trim()) repository.flushFtsDirty();
   const now = context.now(),
     hour = context.pool.getSettings().dayStartHour;
   const span = input.span === 'all' ? 'all' : 'year';

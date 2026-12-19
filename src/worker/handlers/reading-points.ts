@@ -7,7 +7,7 @@ import {
   type PointEvent,
 } from '../../sync/content-sync';
 import { readingPointCardIds } from '../../sync/store';
-import type { WorkerActionHandler } from '../context';
+import type { WorkerHandlers } from '../context';
 
 type PointItem = { id: string; events: PointEvent[] };
 const limit = 64;
@@ -21,7 +21,11 @@ function protectedCards(raw: unknown) {
   return new Set<string>(raw);
 }
 
-export const READING_POINT_HANDLERS: { [key: string]: WorkerActionHandler } = {
+export const READING_POINT_HANDLERS: WorkerHandlers<{
+  syncPointIssues: { points: 'issues' };
+  syncPointsExport: { points: 'export' };
+  syncPointsReceive: { points: 'receive' };
+}> = {
   syncPointIssues: (ctx, _payload, body) => {
     if (body.after === null) return listReadingPointIssues(ctx.repository);
     const cursor = body.after as { cardId?: unknown; pointId?: unknown };

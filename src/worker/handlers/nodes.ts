@@ -11,11 +11,66 @@ import {
   studyRecord,
   validStudyId,
 } from '../../data/contracts';
-import { writeDirectoryMove } from '../../data/directory-moves';
+import type { writeDirectoryMove } from '../../data/directory-moves';
 import type { DirectoryProjection } from '../../folders/directory';
-import { asStr, type WorkerActionHandler } from '../context';
+import { asStr, type WorkerHandlers, type WorkerActionHandler, type WorkerAccess } from '../context';
 
-export const NODE_HANDLERS: { [key: string]: WorkerActionHandler } = {
+type SeedFlag = { readonly repository: { setSetting(key: 'studySeededV3', value: true): void } };
+type CardKey = `${'highlights' | 'cardSplit' | 'cardReadingPoints' | 'cardViewState'}:${string}`;
+type CardContext = WorkerAccess<{
+  repository: 'getNodeForEditor' | 'anchors';
+  study: 'nodeState';
+}> & { readonly repository: { getSetting(key: CardKey): unknown } };
+type DiaryContext = WorkerAccess<{
+  repository: 'transaction' | 'getNode' | 'create';
+  nodes: 'diaryChild';
+  study: 'register' | 'hierarchyChanged';
+  directory: 'invalidate';
+  ops: 'scheduleFtsFlush';
+}> &
+  SeedFlag & { readonly repository: { getSetting(key: 'diaryFolder'): unknown } };
+type Creation = WorkerAccess<{
+  repository: 'uniqueCardTitle' | 'transaction';
+  study: 'register' | 'recordDirectExcerpt' | 'invalidate';
+  directory: 'invalidate';
+  ops: 'scheduleFtsFlush';
+}> &
+  SeedFlag;
+type CreateContext = Creation &
+  WorkerAccess<{
+    repository: 'getNode' | 'create' | 'move';
+    study: 'verifyReading' | 'hierarchyChanged' | 'refresh';
+    relations: 'addPrerequisite';
+  }>;
+type ChildContext = Creation & WorkerAccess<{ relations: 'createChild' }>;
+type MoveAction = Parameters<typeof writeDirectoryMove>[1];
+type MoveContext<A extends MoveAction> = WorkerAccess<{ directory: 'invalidate'; study: 'hierarchyChanged' }> & {
+  readonly ops: { readonly writeDirectoryMove: (action: A, payload: unknown) => ReturnType<typeof writeDirectoryMove> };
+};
+export const NODE_HANDLERS: WorkerHandlers<{
+  info: { repository: 'info' };
+  children: { directory: 'children' };
+  directoryBranches: { directory: 'branches' };
+  directoryPath: { directory: 'path' };
+  folders: { repository: 'folders' };
+  get: { repository: 'getNode' };
+  removalRoots: { directory: 'removalRoots' };
+  path: { repository: 'path' };
+  rename: { repository: 'getNode' | 'rename'; study: 'invalidate' | 'hierarchyChanged'; directory: 'invalidate' };
+  search: { repository: 'search' };
+  cardTags: { nodes: 'cardTags' };
+  leechCount: { study: 'leechLapses' };
+  addCardTag: { repository: 'transaction'; study: 'setCardTag'; directory: 'invalidate' };
+  removeCardTag: { study: 'setCardTag'; directory: 'invalidate' };
+  nodeMetadata: { repository: 'setNodeMetadata' };
+  folderCounts: { study: 'folderCounts' | 'folderCountSummary' };
+  reviewDeckCounts: { study: 'reviewDeckCounts' };
+}> & {
+  create: WorkerActionHandler<CreateContext>;
+  createMemoryChild: WorkerActionHandler<ChildContext>;
+  openCard: WorkerActionHandler<CardContext>;
+  openDiary: WorkerActionHandler<DiaryContext>;
+} & { [A in MoveAction]: WorkerActionHandler<MoveContext<A>> } = {
   info: ctx => ctx.repository.info(),
   children: (ctx, _payload, body) => ctx.directory.children(body as Parameters<DirectoryProjection['children']>[0]),
   directoryBranches: (ctx, _payload, body) =>
@@ -54,11 +109,11 @@ export const NODE_HANDLERS: { [key: string]: WorkerActionHandler } = {
     return {
       note: opened,
       anchors,
-      highlights: ctx.repository.getSetting('highlights:' + openId) ?? null,
-      cardSplit: ctx.repository.getSetting('cardSplit:' + openId) ?? null,
+      highlights: ctx.repository.getSetting(`highlights:${openId}`) ?? null,
+      cardSplit: ctx.repository.getSetting(`cardSplit:${openId}`) ?? null,
       flags: ctx.study.nodeState(openId),
-      readingPoints: ctx.repository.getSetting('cardReadingPoints:' + openId) ?? null,
-      viewState: ctx.repository.getSetting('cardViewState:' + openId) ?? null,
+      readingPoints: ctx.repository.getSetting(`cardReadingPoints:${openId}`) ?? null,
+      viewState: ctx.repository.getSetting(`cardViewState:${openId}`) ?? null,
     };
   },
   path: (ctx, _payload, body) => ctx.repository.path(asStr(body.id)),
@@ -92,8 +147,25 @@ export const NODE_HANDLERS: { [key: string]: WorkerActionHandler } = {
     }
     return result;
   },
-  create: async (ctx, payload) => createNode(ctx, payload, false),
-  createMemoryChild: async (ctx, payload) => createNode(ctx, payload, true),
+  create: async (ctx, payload) => createNode(ctx, payload),
+  createMemoryChild: async (ctx, payload) => {
+    const input = readCreateMemoryChild(payload);
+    const trimmed = input.title.trim();
+    const title = trimmed ? ctx.repository.uniqueCardTitle(trimmed) : undefined;
+    let sourceScheduleChanged = false;
+    const created = ctx.repository.transaction(() => {
+      const created = ctx.relations.createChild(input.id, title ?? input.title, input.kind);
+      ctx.study.register(created.node.id);
+      ctx.study.register(input.id);
+      sourceScheduleChanged = ctx.study.recordDirectExcerpt(input.id, created.node.id);
+      ctx.repository.setSetting('studySeededV3', true);
+      return created;
+    });
+    ctx.directory.invalidate();
+    if (sourceScheduleChanged) ctx.study.invalidate(false);
+    ctx.ops.scheduleFtsFlush();
+    return created;
+  },
   rename: async (ctx, payload) => {
     const input = readRenameRequest(payload);
     const folder = ctx.repository.getNode(input.id)?.kind === 'folder';
@@ -165,24 +237,17 @@ export const NODE_HANDLERS: { [key: string]: WorkerActionHandler } = {
   reviewDeckCounts: ctx => ctx.study.reviewDeckCounts(),
 };
 
-async function createNode(ctx: Parameters<WorkerActionHandler>[0], payload: unknown, memoryChild: boolean) {
-  const createInput = !memoryChild ? readCreateRequest(payload) : undefined;
-  const memoryInput = memoryChild ? readCreateMemoryChild(payload) : undefined;
+async function createNode(ctx: CreateContext, payload: unknown) {
+  const createInput = readCreateRequest(payload);
   const explicitCreateTitle =
-    createInput?.kind !== 'folder' && createInput?.title?.trim()
+    createInput.kind !== 'folder' && createInput.title?.trim()
       ? ctx.repository.uniqueCardTitle(createInput.title.trim())
       : undefined;
-  const explicitMemoryTitle = memoryInput?.title?.trim()
-    ? ctx.repository.uniqueCardTitle(memoryInput.title.trim())
-    : undefined;
-  const prerequisite = createInput?.prerequisite;
-  const wrapId = createInput?.wrapId;
-  const readingSession = createInput?.readingSession;
+  const { prerequisite, wrapId, readingSession } = createInput;
   let sourceScheduleChanged = false;
   const created = ctx.repository.transaction(() => {
     const directSourceId = (() => {
-      if (memoryInput) return memoryInput.id;
-      if (!createInput || createInput.kind === 'folder') return null;
+      if (createInput.kind === 'folder') return null;
       if (createInput.sourceId) return createInput.sourceId;
       if (createInput.wrapId) return createInput.wrapId;
       if (createInput.parentId) {
@@ -198,7 +263,7 @@ async function createNode(ctx: Parameters<WorkerActionHandler>[0], payload: unkn
     if (prerequisite !== undefined) {
       if (prerequisite !== 'child' && prerequisite !== 'parent') throw Error(t('先修设置无效。'));
       if (
-        createInput?.kind !== 'cloze' ||
+        createInput.kind !== 'cloze' ||
         typeof createInput.sourceId !== 'string' ||
         ctx.repository.getNode(createInput.sourceId)?.kind !== 'cloze'
       )
@@ -212,9 +277,9 @@ async function createNode(ctx: Parameters<WorkerActionHandler>[0], payload: unkn
       )
         throw Error(t('选区无效。'));
     }
-    const created = createInput
-      ? ctx.repository.create(explicitCreateTitle ? { ...createInput, title: explicitCreateTitle } : createInput)
-      : ctx.relations.createChild(memoryInput!.id, explicitMemoryTitle ?? memoryInput!.title, memoryInput!.kind);
+    const created = ctx.repository.create(
+      explicitCreateTitle ? { ...createInput, title: explicitCreateTitle } : createInput,
+    );
     if (wrapId !== undefined) {
       const wrapped = typeof wrapId === 'string' ? ctx.repository.getNode(wrapId) : null;
       if (
@@ -231,7 +296,7 @@ async function createNode(ctx: Parameters<WorkerActionHandler>[0], payload: unkn
       ctx.study.register(directSourceId);
       sourceScheduleChanged = ctx.study.recordDirectExcerpt(directSourceId, created.node.id);
     }
-    if (prerequisite && createInput?.sourceId)
+    if (prerequisite && createInput.sourceId)
       ctx.relations.addPrerequisite(createInput.sourceId, created.node.id, prerequisite);
     ctx.repository.setSetting('studySeededV3', true);
     return created;
@@ -244,12 +309,8 @@ async function createNode(ctx: Parameters<WorkerActionHandler>[0], payload: unkn
   return study ? { ...created, study } : created;
 }
 
-async function moveNode(
-  ctx: Parameters<WorkerActionHandler>[0],
-  action: Parameters<typeof writeDirectoryMove>[1],
-  payload: unknown,
-) {
-  const change = writeDirectoryMove(ctx.repository, action, payload);
+async function moveNode<A extends MoveAction>(ctx: MoveContext<A>, action: NoInfer<A>, payload: unknown) {
+  const change = ctx.ops.writeDirectoryMove(action, payload);
   if (change.affectedParents.length) {
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();

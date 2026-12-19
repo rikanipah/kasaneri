@@ -11,6 +11,7 @@ import {
 } from '../../core/model';
 import {
   DEFAULT_SETTINGS,
+  isLegacyDeckSetting,
   normalizeReviewOverrides,
   isCompatibleFsrsPair,
   type ReviewSettings,
@@ -39,6 +40,17 @@ function normalized(value: unknown) {
   )
     throw Error(t('牌组复习设置无效。'));
   return fields;
+}
+
+/** 仅兼容本机旧行。全局待办额度和搁置开关不属于牌组，传入快照仍须逐字段严格校验。 */
+function storedOverrides(text: string, first: boolean) {
+  const value: unknown = JSON.parse(text);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(t('牌组复习设置无效。'));
+  const entries = Object.entries(value);
+  const active = entries.filter(([key]) => !isLegacyDeckSetting(key));
+  // 仅有废弃键的旧行没有可同步的覆盖，不把它解释为用户显式清空。
+  if (first && entries.length && !active.length) return undefined;
+  return normalized(Object.fromEntries(active));
 }
 
 function checked(raw: unknown): SettingsSnapshot {
@@ -138,7 +150,8 @@ export class DeckSettingsSync {
     const prev = raw === null ? null : checked(raw);
     if (prev && prev.key !== KEY + id) throw Error(t('牌组复习设置无效。'));
     if (!row && !prev && !this.db.getSetting(RESET + id)) return null;
-    const value = row ? normalized(JSON.parse(String(row.overrides))) : null;
+    const value = row ? storedOverrides(String(row.overrides), !prev) : null;
+    if (value === undefined) return null;
     const valueHash = settingsHash(value);
     if (prev?.valueHash === valueHash) return prev;
     const next: SettingsSnapshot = {

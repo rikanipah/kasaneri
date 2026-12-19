@@ -13,12 +13,19 @@ import type { SyncConflict, SyncOp } from '../../sync/op-reducers';
 import { isConflictFile } from '../../sync/conflicts';
 import { id, invalid, nonNegInt, optId, record } from './primitives';
 
+import {
+  isWorkerSettingRead,
+  isWorkerSettingWrite,
+  type WorkerReadKey,
+  type WorkerWriteKey,
+} from '../../core/setting-access';
+
 export interface SettingRead {
-  key: string;
+  key: WorkerReadKey;
 }
 
 export interface SettingWrite {
-  key: string;
+  key: WorkerWriteKey;
   value: unknown;
 }
 
@@ -28,18 +35,16 @@ export interface SyncSettingsSave {
   name: string;
 }
 
-const KEY_PATTERN = /^[A-Za-z0-9:._-]{1,160}$/u;
-
 export function readSettingRead(input: unknown): SettingRead {
   const key = record(input).key;
-  if (typeof key !== 'string' || !KEY_PATTERN.test(key)) invalid();
+  if (!isWorkerSettingRead(key)) invalid();
   return { key };
 }
 
 export function readSettingWrite(input: unknown): SettingWrite {
   const value = record(input),
     key = value.key;
-  if (typeof key !== 'string' || !KEY_PATTERN.test(key) || value.value === undefined) invalid();
+  if (!isWorkerSettingWrite(key) || value.value === undefined) invalid();
   let serialized: string | undefined;
   try {
     serialized = JSON.stringify(value.value);

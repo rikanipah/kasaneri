@@ -8,7 +8,7 @@ const oldCardCreateItems = ['新建主题卡片', '新建检测卡片', '新建�
 const createCardGroup = '新建…卡片';
 const tools = ['运行启动命令', '设置启动命令…', '内嵌终端'];
 const burial = '搁置／取消搁置';
-const review = ['卡片信息', '记录一次遗忘', '重置待办数据…', '重置卡片复习数据…', '清除卡片算法数据…'];
+const review = ['卡片信息', '记录一次遗忘', '重置卡片待办数据…', '重置卡片复习数据…', '归零卡片所有算法历史…'];
 const folders = [
   ...common,
   '新建子文件夹',
@@ -25,7 +25,7 @@ const cards = (kind: string) => [
   '转换为…',
   '添加先修卡片',
   '添加关联卡片',
-  ...(kind === '检测卡' ? review : ['卡片信息', '重置待办数据…']),
+  ...(kind === '检测卡' ? review : ['卡片信息', '重置卡片待办数据…']),
   ...tools,
   ...(kind === '检测卡' ? ['加入／暂停复习'] : []),
   burial,
@@ -80,7 +80,8 @@ function layout(kind: MenuKind): Layout {
   const groupedCreate = defaults.includes(createCardGroup);
 
   const currentId = (id: string) => {
-    if (id === '重置卡片待办数据…') return '重置待办数据…';
+    if (id === '清除卡片算法数据…') return '归零卡片所有算法历史…';
+    if (id === '重置待办数据…') return '重置卡片待办数据…';
     if (id === '搁置／恢复待办') return burial;
     if (id === '新建关联卡片') return '添加关联卡片';
     if (kind === 'relation' && id === '定向关联卡片') return '定向直属卡片';

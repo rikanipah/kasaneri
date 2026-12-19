@@ -29,14 +29,17 @@ import {
   queryReviewCountsByDeck,
   queryReviewCountsByFolder,
   queryReviewDeckTotals,
+  type StatisticsReader,
   type StudyStore,
 } from '../store';
 import { parseSchedule, studyChangeSession, type Schedule } from '../../sync/op-reducers';
 
 export interface StatsContext {
-  store: StudyStore;
-  pool: DeckSchedulerPool;
-  cacheHub: StudyCacheHub<unknown>;
+  readonly store: Pick<StudyStore, 'getReviewDeckId' | 'countActiveLapses'> & {
+    readonly repository: StatisticsReader & Pick<StudyStore['repository'], 'getNode' | 'path'>;
+  };
+  readonly pool: Pick<DeckSchedulerPool, 'getProfiles' | 'getSettings' | 'schedulerForDeck' | 'resolveDeck'>;
+  readonly cacheHub: Pick<StudyCacheHub<unknown>, 'prerequisites' | 'blockedJson'>;
   now(): number;
   learnAheadMs(): number;
 }
@@ -214,14 +217,14 @@ export function scheduleEventLabel(
   details: { action?: string; operation?: unknown; reset?: unknown },
   everReviewed: boolean,
 ): string {
-  if (details?.operation === 'reset-todo') return t('重置待办数据');
+  if (details?.operation === 'reset-todo') return t('重置卡片待办数据');
   if (!!before.hold !== !!after.hold) return after.hold ? t('留存判断') : t('取消留存判断');
   if (!!before.buried !== !!after.buried) return after.buried ? t('搁置') : t('取消搁置');
   if (details?.action === 'tags') {
     return t('状态变更');
   }
   if (details?.operation === 'reset-review-data' || details?.operation === 'reset-review') return t('重置卡片复习数据');
-  if (details?.operation === 'clear-algorithm-data') return t('清除卡片算法数据');
+  if (details?.operation === 'clear-algorithm-data') return t('归零卡片所有算法历史');
   const reviewBefore = Number(before.review?.enabled || 0),
     reviewAfter = Number(after.review?.enabled || 0);
   const readBefore = Number(before.reading.enabled || 0),
@@ -291,7 +294,7 @@ export function cardInfo(context: StatsContext, input: CardInfoInput) {
               ? t('制卡后待评价')
               : t('修改优先度')
             : source === 'clear'
-              ? t('清除卡片算法数据')
+              ? t('归零卡片所有算法历史')
               : action === 'read'
                 ? t('读完')
                 : action === 'later'

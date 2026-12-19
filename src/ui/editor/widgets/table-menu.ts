@@ -162,6 +162,8 @@ export function showTableMenu(
     addEnhancedActions(view, table, wrapper, rowIndex, column, preference);
     if (layout) {
       preference(layout.pinned() ? t('取消固定表头') : t('固定表头'), layout.toggle);
+      if (width > 1) preference(t('均分列宽'), layout.equalize);
+      preference(t('适应页面宽度'), layout.fit);
       if (layout.custom()) preference(t('恢复自动列宽'), layout.reset);
     }
     const save = (format: 'html' | 'md') => {

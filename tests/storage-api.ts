@@ -291,6 +291,7 @@ export {
 } from '../src/sync/op-reducers';
 export { summarizeReschedulePreview } from '../src/core/reschedule-preview';
 
+export { openWithBackupV48 } from '../src/data/open-v48';
 export { openLibraryV48, prepareLibraryV48 } from '../src/app/open-library-v48';
 
 import { resolveClearRatings as chooseClearRatings } from '../src/sync/op-reducers';
@@ -309,5 +310,17 @@ export { collectClearDecisions } from '../src/sync/op-reducers';
 export function applyClearDecisions(db: Parameters<typeof receiveClearDecisions>[0], items: unknown) {
   return receiveClearDecisions(db, items, replayClearedRatings);
 }
+export { linuxDataDirectory, usesLibraryChooser } from '../src/app/paths';
 export { onboardingDefaults, validateLibraryChoice, prepareLibraryStartup } from '../src/app/startup-library';
 export { pullReadingPoints } from '../src/sync/auth-transport';
+export { rankedTodo } from '../src/reading/queue/ranked';
+export {
+  fsrs6Float32ForgettingCurve,
+  fsrs6Float32NextInterval,
+  fsrs6Float32Step,
+  wrapFsrs6Scheduler,
+} from '../src/core/fsrs6-f32';
+export { complexImageMarkers } from '../src/core/complex-image-markers';
+
+export { createRestoreChannel, distributeRestore } from '../src/app/restore-distribution';
+export { saveBeforeRestore } from '../src/app/snapshot';

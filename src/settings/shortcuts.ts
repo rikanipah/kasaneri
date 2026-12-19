@@ -26,7 +26,6 @@ export type CommandId =
   | 'navBack'
   | 'navForward'
   | 'editCard'
-  | 'stopCard'
   | 'undoReview'
   | 'search'
   | 'cardTags'

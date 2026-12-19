@@ -16,9 +16,42 @@ import {
   validStudyId,
 } from '../../data/contracts';
 import { listRequiredPrerequisitesForIds, type CardRelations } from '../../data/relations';
-import { asStr, type WorkerActionHandler, type WorkerRuntimeContext } from '../context';
+import { asStr, type WorkerHandlers, type WorkerAccess, type WorkerActionHandler } from '../context';
 
-function addPrerequisiteParent(ctx: WorkerRuntimeContext, parentId: string, childId: string): boolean {
+type RelationAccess = {
+  cardRelations: { relations: 'list' };
+  memoryTree: { relations: 'tree'; study: 'prerequisites' };
+  searchRelatedCards: { relations: 'search' };
+  searchPrerequisites: { relations: 'search' };
+  setPrerequisite: { study: 'setPrerequisite' };
+  addRelatedCard: { relations: 'addRelated' };
+  addMemoryChild: {
+    relations: 'addMemoryChild';
+    repository: 'transaction' | 'getNode';
+    study: 'invalidate' | 'setPrerequisite';
+  };
+  addHighlightMemoryRelation: { relations: 'addHighlightMemoryRelation'; study: 'invalidate' };
+  addMemoryPrerequisites: { relations: 'addPrerequisite'; repository: 'transaction'; study: 'invalidate' };
+  moveMemoryChild: { relations: 'moveMemoryChild'; study: 'invalidate' };
+  dropMemoryChild: { relations: 'dropMemoryChild'; study: 'invalidate' };
+  dropMemoryParent: { relations: 'dropMemoryParent'; study: 'invalidate' };
+  relateMemoryCards: {
+    relations: 'addMemoryRelation' | 'dropMemoryChild' | 'dropMemoryParent' | 'dropMemorySibling';
+    repository: 'transaction';
+    study: 'invalidate';
+  };
+  restoreMemoryEdges: { relations: 'restoreMemoryEdges'; repository: 'transaction'; study: 'invalidate' };
+  memoryEdges: { relations: 'memoryEdges' };
+  restoreCardRelations: { relations: 'restore'; repository: 'transaction'; study: 'invalidate' | 'setPrerequisite' };
+  removeAllCardRelations: { relations: 'removeAll'; study: 'invalidate' };
+  removeCardRelation: { relations: 'remove'; study: 'invalidate' };
+};
+
+function addPrerequisiteParent(
+  ctx: WorkerAccess<{ repository: 'getNode'; relations: 'addMemoryChild'; study: 'setPrerequisite' }>,
+  parentId: string,
+  childId: string,
+): boolean {
   if (parentId === childId) throw Error(t('请选择另一张检测卡片。'));
   const parent = ctx.repository.getNode(parentId);
   const child = ctx.repository.getNode(childId);
@@ -28,7 +61,15 @@ function addPrerequisiteParent(ctx: WorkerRuntimeContext, parentId: string, chil
   return true;
 }
 
-export const RELATION_HANDLERS: { [key: string]: WorkerActionHandler } = {
+type RemoveCurrentAccess = WorkerAccess<{
+  relations: 'removeCurrent';
+  repository: 'transaction';
+  study: 'invalidate' | 'setPrerequisite';
+}> & { readonly repository: Parameters<typeof listRequiredPrerequisitesForIds>[0] };
+
+export const RELATION_HANDLERS: WorkerHandlers<RelationAccess> & {
+  removeCurrentCardRelations: WorkerActionHandler<RemoveCurrentAccess>;
+} = {
   cardRelations: (ctx, _payload, body) => ctx.relations.list(asStr(body.id)),
   memoryTree: (ctx, payload, body) => {
     const branch = body.branch;

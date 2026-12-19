@@ -1,8 +1,12 @@
 /** Anki 卡片状态构建与复习历史日志导入辅助函数。 */
 import { createHash } from 'node:crypto';
-import type { SQLOutputValue } from 'node:sqlite';
+import type { SQLOutputValue, StatementSync } from 'node:sqlite';
 import { appendSyncOp } from '../../sync/op-reducers';
-import type { Repository } from '../database';
+import {
+  type AnkiTrainingContextQuery,
+  type AnkiTrainingContextTarget,
+  annotateAnkiTrainingContext,
+} from './anki-training-context';
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -56,25 +60,34 @@ export function buildImportedAnkiCardState(
   };
 }
 
+const insertLogSql =
+  'INSERT OR IGNORE INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details) VALUES(?,?,?,?,?,?,?,?)';
+const rawLogSql = `INSERT INTO anki_review_log(source_key,review_id,card_id,node_id,reviewed_at,raw)
+     VALUES(?,?,?,?,?,?) ON CONFLICT(source_key,review_id) DO UPDATE SET node_id=COALESCE(anki_review_log.node_id,excluded.node_id)`;
+type HistoryTarget = AnkiTrainingContextTarget &
+  Parameters<typeof appendSyncOp>[0] & {
+    query(
+      sql: typeof rawLogSql | typeof insertLogSql | AnkiTrainingContextQuery,
+    ): Pick<StatementSync, 'all' | 'get' | 'run'>;
+  };
+
 export function importAnkiRevlogs(
-  repository: Repository,
+  repository: HistoryTarget,
   sourceKey: string,
   revRows: Row[],
   cardIdMap: Map<string, string>,
   existing: Map<string, string>,
 ): number {
-  const rawLog = repository.query(
-    `INSERT INTO anki_review_log(source_key,review_id,card_id,node_id,reviewed_at,raw)
-     VALUES(?,?,?,?,?,?) ON CONFLICT(source_key,review_id) DO UPDATE SET node_id=COALESCE(anki_review_log.node_id,excluded.node_id)`,
-  );
-  const insertLog = repository.query(
-    'INSERT OR IGNORE INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details) VALUES(?,?,?,?,?,?,?,?)',
-  );
+  const rawLog = repository.query(rawLogSql);
+  const insertLog = repository.query(insertLogSql);
   let imported = 0;
+  const insertedEvents: string[] = [];
+  const affectedNodes = new Set<string>();
   for (const r of revRows) {
     const cid = String(r.cid);
     const nodeId = cardIdMap.get(cid) || existing.get(`card:${cid}`) || null;
     rawLog.run(sourceKey, String(r.id), cid, nodeId, Number(r.id), JSON.stringify(r));
+    if (nodeId) affectedNodes.add(nodeId);
     if (nodeId && Number(r.ease) >= 1 && Number(r.ease) <= 4) {
       const eventId = `anki:${createHash('sha256').update(`${sourceKey}:${r.id}`).digest('hex')}`;
       if (
@@ -89,10 +102,12 @@ export function importAnkiRevlogs(
           JSON.stringify({ sourceKey, anki: r }),
         ).changes
       ) {
-        appendSyncOp(repository, 'review', eventId);
+        insertedEvents.push(eventId);
         imported += 1;
       }
     }
   }
+  if (affectedNodes.size) annotateAnkiTrainingContext(repository, [...affectedNodes]);
+  for (const eventId of insertedEvents) appendSyncOp(repository, 'review', eventId);
   return imported;
 }

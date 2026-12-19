@@ -2,9 +2,22 @@
 import type { StatementSync } from 'node:sqlite';
 import type { CatalogTreeRow } from '../../core/model';
 
+type CatalogCount =
+  | `SELECT COALESCE(SUM(t.total),0) n FROM node_kind_totals t${string}`
+  | `SELECT count(*) n FROM (SELECT 1 FROM nodes n${string} LIMIT ?)`;
+type CatalogRows =
+  | `SELECT n.id AS id${string}`
+  | `SELECT n.id,n.title,n.kind,n.folder_id AS folderId,${string}`
+  | `WITH RECURSIVE hits(id) AS (${string} ORDER BY n.position,n.id`;
+
+interface CatalogQuery {
+  (sql: CatalogCount): Pick<StatementSync, 'get'>;
+  (sql: CatalogRows): Pick<StatementSync, 'all'>;
+}
+
 export class CatalogRepository {
   blockedJson?: () => string;
-  constructor(private readonly query: (sql: string) => StatementSync) {}
+  constructor(private readonly query: CatalogQuery) {}
 
   materializedCount(kinds: string[], folderId?: string | null, containerIdsSql?: string): number {
     const kindSql = kinds.length ? ` AND t.kind IN(${kinds.map(() => '?').join(',')})` : '';

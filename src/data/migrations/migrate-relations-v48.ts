@@ -1,4 +1,5 @@
 /** 旧父子边转手动关联。只在统一备份之后由升级事务显式调用。 */
+import { publishConvertedRelations } from './converted-relations';
 import type { Repository } from '../../core/model';
 import { validRelatedAnchor, hasDirectedRelations } from '../../sync/op-reducers';
 
@@ -66,6 +67,7 @@ export function migrateRelationsV48(db: Repository) {
     db.db.exec('DROP TABLE card_relations; ALTER TABLE relations_next RENAME TO card_relations;');
     for (const row of schema) db.db.exec(String(row.sql));
     if (db.query('PRAGMA foreign_key_check(card_relations)').get()) throw Error('关联升级完整性校验失败。');
+    publishConvertedRelations(db);
     return true;
   });
 }

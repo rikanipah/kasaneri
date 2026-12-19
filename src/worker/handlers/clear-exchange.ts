@@ -23,7 +23,7 @@ function matchOffline(db: Repository) {
   let applied = 0;
   for (const proof of pendingClearDecisions(db)) {
     const { cardId, clearId, digest, count } = proof;
-    const ids = pendingExtraReviews(db, cardId, clearId);
+    const ids = pendingExtraReviews(db, cardId, clearId, count);
     if (!ids || ids.length !== count) continue;
     const evidence = [];
     for (let i = 0; i < ids.length; i += 5000) {

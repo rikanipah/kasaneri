@@ -61,7 +61,7 @@ export function createUndoBridge(groupedDeps: UndoBridgeDeps) {
   };
   const recordUndo = (entry: UndoEntry) => deps.undoStack.push(entry);
 
-  /** 清除卡片算法数据后按卡片整体失效撤销项：清除不可逆，旧撤销不得再写回。 */
+  /** 归零卡片所有算法历史后按卡片整体失效撤销项：清除不可逆，旧撤销不得再写回。 */
   function dropCardUndo(cardId: string): number {
     return deps.undoStack.dropCard?.(cardId) ?? 0;
   }

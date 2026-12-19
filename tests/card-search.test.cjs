@@ -259,3 +259,20 @@ test('浏览搜索：正常评分后的未来卡不算搁置，搁置查询与�
     db.close();
   }
 });
+
+test('单词检索保留字面符号、标题优先、分词和前缀限制', t=>{
+  const dir=library();
+  const db=new Repository(dir);
+  t.after(()=>{db.close();require('node:fs').rmSync(require('node:path').dirname(dir),{recursive:true,maxRetries:3})});
+  const parentId=db.create({kind:'folder',title:'单词'}).node.id;
+  const add=(title,content='')=>db.create({kind:'material',parentId,title,content}).node.id;
+  const infix=add('z %_ab');
+  const head=add('%_ab xyz');
+  const exact=add('%_Ab');
+  const body=add('xyz', '%_ab');
+  add('xxab');
+  const ids=q=>db.search(q).map(x=>x.id);
+  assert.deepEqual(ids('@T %_ab'), [exact,head,infix,body]);
+  assert.deepEqual(ids('%_ab xyz'), [head,body]);
+  assert.deepEqual(ids('@J %_ab'), []);
+});

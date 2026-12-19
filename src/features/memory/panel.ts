@@ -200,12 +200,9 @@ export class CardRelationsPanel {
       for (const card of cards) card.children = prepare(card.children);
       const visible = cards.filter(card => this.types.includes(card.item.kind));
       const byItem = new Map(visible.map(card => [card.item, card]));
-      const sorted = sortTreeRows(
-        visible.map(card => card.item),
-        null,
-        item => !!byItem.get(item)?.children.length,
-      ).map(item => byItem.get(item)!);
-      return [...sorted, ...cards.filter(card => !byItem.has(card.item)).flatMap(card => card.children)];
+      const promoted = cards.filter(card => !byItem.has(card.item)).flatMap(card => card.children);
+      for (const child of promoted) if ('item' in child) byItem.set(child.item, child);
+      return sortTreeRows([...byItem.keys()]).map(item => byItem.get(item)!);
     };
     for (const heading of groups.values()) heading.children = prepare(heading.children);
     return [...groups.values()];

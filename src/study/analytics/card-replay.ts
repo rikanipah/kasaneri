@@ -2,7 +2,7 @@
 import type { CardCurvePoint } from '../../core/model';
 import { learnedDates, missingFastTrack, validLearnedMemory, memoryTime } from '../../core/memory-gap';
 import { studyDayInterval, studyHistoryCutoff } from '../../core/study-day';
-import { cardReplayRows, type ReplayRow } from '../store';
+import { cardReplayRows, isSingleAnkiHistory, type ReplayRow } from '../store';
 import type { StatsContext } from './stats';
 
 type Evaluation = Pick<CardCurvePoint, 'id' | 'at' | 'rating'>;
@@ -63,6 +63,8 @@ export function replayCardHistory(
   let memory: Memory | null = null;
   let lastAt = 0;
   let count = 0;
+  let singleImport: boolean | undefined;
+  let afterAnkiReview = false;
   let pending: { point: CardCurvePoint; state: Memory } | undefined;
 
   function finish(at: number) {
@@ -94,11 +96,23 @@ export function replayCardHistory(
     if (!wanted.size) break;
     const before = readState(row.prior);
     const reset = before?.reps === 0 && before.state === 0 && before.lastReviewAt == null;
+    // 同一导入卡在复习后重新初学时重建记忆，连续初学步骤仍属于同一段。
+    const newLearning =
+      version === 'FSRS-6' &&
+      !cutoff &&
+      memory !== null &&
+      row.eligible === 1 &&
+      afterAnkiReview &&
+      row.algorithm === 'anki:historical' &&
+      row.anki === 0 &&
+      (singleImport ??= isSingleAnkiHistory(context.store.repository, nodeId));
+    afterAnkiReview = row.algorithm === 'anki:historical' && (row.anki === 1 || row.anki === 2 || row.anki === 3);
     const previous = memoryTime(before?.lastReviewAt);
     // 截止日是有意截断，显示游标不是。真实重置开始一条新的记忆链。
-    if (reset) {
+    if (reset || newLearning) {
       memory = null;
-      count = lastAt = 0;
+      lastAt = 0;
+      if (reset) count = 0;
     }
     // 只允许忽略能证实在截止日之前的前驱。以其累计次数为基准，同毫秒丢记录也能识别。
     if (!lastAt && cutoff && previous < cutoff && before && Number.isSafeInteger(before.reps)) {

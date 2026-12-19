@@ -6,6 +6,8 @@ import type { ShareRoute } from '../../core/model';
 import { isTodoPriorityScale } from '../../core/priority-queue';
 import type { SyncFailureKind } from '../auth-transport';
 import {
+  libraryDeclaration,
+  restoreNotice,
   fetchCauseDetail,
   pullContentVersions,
   syncReadingPoints,
@@ -166,15 +168,15 @@ export async function runSyncWithPeer(
   const localVersion = ctx.identity.getVersion();
   if (ctx.identity.requirePriorityScale && !ctx.identity.passphrase)
     throw Error(t('请先启用当前库同步并设置两端相同的同步口令。'));
-  const priorityScale = ctx.identity.requirePriorityScale ? await ctx.state.call('syncPriorityScale') : undefined;
+  const declaration = ctx.identity.requirePriorityScale ? await libraryDeclaration(ctx.state.call) : undefined;
+  const priorityScale = declaration?.priorityScale;
   if (ctx.identity.requirePriorityScale && (!localVersion || !isTodoPriorityScale(priorityScale)))
     throw Error(t('已暂停') + ' · priorityScale');
   signal.throwIfAborted();
   const send = syncPeerPost(base, ctx.identity.passphrase, expectedId);
   const post = (path: string, body: unknown, deadline = AbortSignal.timeout(path === '/sync/ping' ? 10000 : 45000)) => {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw Error(t('无效请求。'));
-    // 两个声明随已有资料库路由及每次业务请求一起验签，不复用别的库或旧回合的结果。
-    const data = ctx.identity.requirePriorityScale ? { ...body, version: localVersion, priorityScale } : body;
+    const data = declaration ? { ...body, version: localVersion, ...declaration } : body;
     return send(path, share ? { share, data } : data, AbortSignal.any([signal, deadline]));
   };
 
@@ -189,6 +191,7 @@ export async function runSyncWithPeer(
   });
   signal.throwIfAborted();
   if (expectedId && ping.deviceId !== expectedId) throw Error(t('设备标识与对端不匹配，已拒绝连接。'));
+  if (ping.restoreGeneration !== declaration?.restoreGeneration) throw Error(restoreNotice());
   const peerVersion = typeof ping.version === 'string' ? ping.version : '';
   const peerBuild = parseBuildIdentity(ping.build);
   if (peerBuild) ctx.status.peerBuilds[base] = peerBuild;

@@ -4,9 +4,14 @@ import { contextMenuPreferences } from './context-menu-settings';
 import { renderSync, SyncPanelState } from '../../features/sync';
 import { createHint, createSection } from './preference-kit';
 import { t } from '../../core/i18n';
+import { renderFileSnapshots, backupKeywords } from './file-snapshots';
 import { renderBackup } from '../../features/backup';
 import { openAttachmentManager, renderTrash } from '../../features/trash';
-import { renderReviewSettings, type ReviewOptimizeState, type ReviewSettingsHelpers } from '../../features/review-settings';
+import {
+  renderReviewSettings,
+  type ReviewOptimizeState,
+  type ReviewSettingsHelpers,
+} from '../../features/review-settings';
 import {
   DAILY_LIMIT_KEYS,
   REVIEW_KEYS,
@@ -130,7 +135,7 @@ export class PreferencesDialog {
     }
     this.saved = structuredClone(configuration);
     this.draft = structuredClone(configuration);
-    this.tab = tab;
+    this.tab = tab === 'trash' ? 'backup' : tab;
     this.node = node;
     this.priority = node?.priority?.toString() ?? '';
     this.savedDeck = null;
@@ -172,7 +177,7 @@ export class PreferencesDialog {
     const SHELL: Array<[string, string, PreferenceTab[]]> = this.deck
       ? [[t('设置'), '', ['general', 'review']]]
       : [
-          [t('选项'), '', ['appearance', 'general', 'review', 'reading', 'files', 'sync', 'backup', 'trash']],
+          [t('选项'), '', ['appearance', 'general', 'review', 'reading', 'files', 'sync', 'backup']],
           [t('其它'), '', ['shortcuts', 'contextMenu']],
         ];
     const LABELS: { [key in PreferenceTab]: string } = {
@@ -182,7 +187,7 @@ export class PreferencesDialog {
       reading: t(this.deck ? '待办设置' : '默认待办'),
       files: t('文件管理'),
       sync: t('同步'),
-      backup: t('备份与导入'),
+      backup: t('快照与回收站'),
       trash: t('垃圾桶'),
       shortcuts: t('快捷键'),
       contextMenu: t('右键菜单'),
@@ -208,6 +213,7 @@ export class PreferencesDialog {
         button.dataset.tab = key;
         button.className = 'preference-nav-item';
         button.textContent = LABELS[key];
+        button.dataset.search = (LABELS[key] + (key === 'backup' ? backupKeywords() : '')).toLowerCase();
         button.classList.toggle('is-active', key === this.tab);
         button.onclick = () => {
           const version = ++this.viewVersion;
@@ -229,7 +235,7 @@ export class PreferencesDialog {
     search.oninput = () => {
       const keyword = search.value.trim().toLowerCase();
       for (const item of navList.querySelectorAll<HTMLButtonElement>('.preference-nav-item'))
-        item.hidden = !!keyword && !item.textContent!.toLowerCase().includes(keyword);
+        item.hidden = !item.dataset.search?.includes(keyword);
     };
     nav.append(search, navList);
     const body = document.createElement('div');
@@ -351,7 +357,6 @@ export class PreferencesDialog {
           hint,
           field,
           openAttachmentManager,
-          beforeSnapshotExport: this.beforeSnapshotExport,
         });
       } else if (this.tab === 'reading') {
         renderGlobalReadingTab(host, section, hint, field, limitField);
@@ -371,11 +376,10 @@ export class PreferencesDialog {
             if (isActive()) this.draft = structuredClone(configuration);
           },
         });
-      } else if (this.tab === 'backup') {
-        renderBackup(body, { hint, section });
       } else if (this.tab === 'files') {
         renderFilesTab(() => currentCard || body, hint);
-      } else if (this.tab === 'trash') {
+      } else if (this.tab === 'backup') {
+        section(t('回收站'));
         renderTrash({
           hint,
           section,
@@ -383,6 +387,8 @@ export class PreferencesDialog {
           retentionDays: () => this.draft.settings.trashRetentionDays,
           closePreferences: () => this.dialog.close(),
         });
+        renderFileSnapshots(section(t('单文件快照')), this.beforeSnapshotExport);
+        renderBackup(body, { hint, section, beforeSnapshotExport: this.beforeSnapshotExport });
       } else if (this.tab === 'contextMenu') {
         body.append(contextMenuPreferences());
       }

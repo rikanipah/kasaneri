@@ -17,6 +17,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { RestoreLine } from '../core/model';
 import { t } from '../core/i18n';
 import { SNAPSHOT_PREFIX } from '../core/snapshot-retention';
 import { inspectSnapshotFiles, settleStagedAssets } from '../data/snapshot-integrity';
@@ -209,6 +210,10 @@ export async function writeSnapshot(
 }
 
 export async function validateSnapshot(folder: string): Promise<string> {
+  return (await inspectSnapshot(folder)).library;
+}
+
+async function inspectSnapshot(folder: string) {
   const manifestPath = join(folder, 'manifest.json');
   if (!existsSync(manifestPath)) throw Error(t('没有找到 manifest.json，请选择快照文件夹本身。'));
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
@@ -217,7 +222,8 @@ export async function validateSnapshot(folder: string): Promise<string> {
     database = join(library, 'library.sqlite');
   if (!existsSync(database)) throw Error(t('快照缺少资料库文件。'));
   await checkDatabaseFiles(library);
-  if (manifest.librarySha256 && (await databaseHash(database)) !== manifest.librarySha256)
+  const libraryHash = await databaseHash(database);
+  if (manifest.librarySha256 && libraryHash !== manifest.librarySha256)
     throw Error(t('快照校验失败（sha256 不匹配）。'));
   const version = readSnapshotSchemaVersion(database, true);
   const history = join(library, 'history.sqlite');
@@ -226,9 +232,10 @@ export async function validateSnapshot(folder: string): Promise<string> {
     if (typeof manifest.historySha256 !== 'string' || !manifest.historySha256)
       throw Error(t('快照缺少历史日志库校验信息。'));
   }
+  const historyHash = existsSync(history) ? await databaseHash(history) : '';
   if (manifest.historySha256) {
     if (!existsSync(history)) throw Error(t('快照缺少历史日志库文件。'));
-    if ((await databaseHash(history)) !== manifest.historySha256) throw Error(t('快照校验失败（sha256 不匹配）。'));
+    if (historyHash !== manifest.historySha256) throw Error(t('快照校验失败（sha256 不匹配）。'));
   }
   if (version >= 45 && !manifest.librarySha256) throw Error(t('快照校验失败（sha256 不匹配）。'));
   if (manifest.schemaVersion !== undefined && manifest.schemaVersion !== version)
@@ -236,13 +243,36 @@ export async function validateSnapshot(folder: string): Promise<string> {
   const assetsSha256 = await checkSnapshotFiles(library, version);
   if (manifest.assetsSha256 !== undefined && manifest.assetsSha256 !== assetsSha256)
     throw Error(t('附件 SHA-256 校验失败。'));
-  return library;
+  // 使用校验过的实际字节，忽略目录名、导出时间和临时 SQLite 辅助文件。
+  const source = createHash('sha256')
+    .update(JSON.stringify([libraryHash, historyHash, assetsSha256]))
+    .digest('hex');
+  return { library, source };
+}
+
+// 由桌面恢复入口在同步已停、所有窗口冻结且数据库关闭后调用，不再嵌套快照队列。
+export async function saveBeforeRestore(libraryDir: string) {
+  const folder = join(dirname(resolve(libraryDir)), 'pre-restore');
+  try {
+    await mkdir(folder, { recursive: true });
+    if ((await lstat(folder)).isSymbolicLink()) throw Error(t('资料库目录重复或相互嵌套。'));
+    const saved = await writeSnapshot(libraryDir, folder);
+    await validateSnapshot(saved);
+    return saved;
+  } catch (cause) {
+    throw Error(t('无法在「{0}」保存回溯前快照，已停止恢复。请检查磁盘空间和目录权限。', folder), { cause });
+  }
 }
 
 export async function restoreSnapshot(
   folder: string,
   libraryDir: string,
   closeLibrary: () => Promise<void>,
+  distribution?: {
+    incoming?: RestoreLine;
+    beforeReplace: () => void;
+    publish: (prepared: string, live: string, line: RestoreLine) => Promise<void>;
+  },
 ): Promise<string> {
   const live = resolve(libraryDir),
     parent = dirname(live);
@@ -260,13 +290,20 @@ export async function restoreSnapshot(
       if (existsSync(from)) await cp(from, join(prepared, entry), { recursive: true, filter: snapshotEntry });
     }
     await checkDatabaseFiles(source);
-    await validateSnapshot(stage);
+    const checked = await inspectSnapshot(stage);
     const stagedDatabase = join(prepared, 'library.sqlite');
     const upgraded = upgradeStagedSnapshot(stagedDatabase);
     await settleCleanup(prepared);
     if (upgraded) await checkSnapshotFiles(prepared, readSnapshotSchemaVersion(stagedDatabase, true));
-    resetRestoredSyncCursors(stagedDatabase);
+    const line = resetRestoredSyncCursors(
+      stagedDatabase,
+      join(live, 'library.sqlite'),
+      checked.source,
+      distribution?.incoming,
+    );
+    await distribution?.publish(prepared, live, line);
     await closeLibrary();
+    distribution?.beforeReplace();
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const previous = join(parent, `import-backup-${stamp}-${randomUUID().slice(0, 8)}`);
     await rename(live, previous);

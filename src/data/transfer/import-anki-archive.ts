@@ -1,10 +1,9 @@
 /** Anki 压缩包（.apkg/.colpkg）解压、媒体索引解析与 HTML/模板转 Markdown 辅助。 */
 import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 import { inflateRawSync, zstdDecompressSync } from 'node:zlib';
 import { t } from '../../core/i18n';
 
-import type { SQLOutputValue } from 'node:sqlite';
+import type { SQLOutputValue, StatementSync } from 'node:sqlite';
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -228,13 +227,25 @@ interface ParsedModel {
   templates: Array<{ qfmt: string; afmt: string }>;
 }
 
-export function readAnkiCollectionMeta(ankiDb: DatabaseSync): {
+const colMeta = 'SELECT crt, decks, dconf, models FROM col LIMIT 1';
+const hasDecks = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decks'";
+const allDecks = 'SELECT id, name FROM decks';
+const hasModels = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notetypes'";
+const allFields = 'SELECT ntid, ord, name FROM fields ORDER BY ntid, ord';
+const allTemplates = 'SELECT ntid, ord, name FROM templates ORDER BY ntid, ord';
+const allModels = 'SELECT id, name FROM notetypes';
+type AnkiMetadataReader = {
+  prepare(sql: typeof colMeta | typeof hasDecks | typeof hasModels): Pick<StatementSync, 'get'>;
+  prepare(sql: typeof allDecks | typeof allFields | typeof allTemplates | typeof allModels): Pick<StatementSync, 'all'>;
+};
+
+export function readAnkiCollectionMeta(ankiDb: AnkiMetadataReader): {
   crt: number;
   decks: ParsedDeck[];
   deckConfigs: Map<string, Row>;
   models: Map<string, ParsedModel>;
 } {
-  const col = ankiDb.prepare('SELECT crt, decks, dconf, models FROM col LIMIT 1').get() as Row | undefined;
+  const col = ankiDb.prepare(colMeta).get() as Row | undefined;
   if (!col) throw Error(t('Anki 数据库缺少 col 表。'));
   const crt = Number(col.crt || 0);
   const deckMap = new Map<string, ParsedDeck>();
@@ -248,9 +259,9 @@ export function readAnkiCollectionMeta(ankiDb: DatabaseSync): {
       desiredRetention: typeof d.desiredRetention === 'number' ? d.desiredRetention : undefined,
     });
   }
-  const hasDecksTable = ankiDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decks'").get();
+  const hasDecksTable = ankiDb.prepare(hasDecks).get();
   if (hasDecksTable) {
-    for (const row of ankiDb.prepare('SELECT id, name FROM decks').all() as Row[]) {
+    for (const row of ankiDb.prepare(allDecks).all() as Row[]) {
       const id = String(row.id);
       const name = String(row.name || 'Default').replace(/\x1f/g, '::');
       if (!deckMap.has(id)) deckMap.set(id, { id, name, conf: '1' });
@@ -274,10 +285,10 @@ export function readAnkiCollectionMeta(ankiDb: DatabaseSync): {
         : [],
     });
   }
-  const hasNotetypes = ankiDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notetypes'").get();
+  const hasNotetypes = ankiDb.prepare(hasModels).get();
   if (hasNotetypes && !models.size) {
-    const fieldRows = ankiDb.prepare('SELECT ntid, ord, name FROM fields ORDER BY ntid, ord').all() as Row[];
-    const tmplRows = ankiDb.prepare('SELECT ntid, ord, name FROM templates ORDER BY ntid, ord').all() as Row[];
+    const fieldRows = ankiDb.prepare(allFields).all() as Row[];
+    const tmplRows = ankiDb.prepare(allTemplates).all() as Row[];
     const fieldsByModel = new Map<string, string[]>();
     for (const f of fieldRows) {
       const k = String(f.ntid);
@@ -285,7 +296,7 @@ export function readAnkiCollectionMeta(ankiDb: DatabaseSync): {
       arr.push(String(f.name || ''));
       fieldsByModel.set(k, arr);
     }
-    for (const nt of ankiDb.prepare('SELECT id, name FROM notetypes').all() as Row[]) {
+    for (const nt of ankiDb.prepare(allModels).all() as Row[]) {
       const id = String(nt.id);
       const tmpls = tmplRows.filter(r => String(r.ntid) === id).map(() => ({ qfmt: '', afmt: '' }));
       models.set(id, {

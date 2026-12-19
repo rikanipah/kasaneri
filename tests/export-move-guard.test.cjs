@@ -1,7 +1,7 @@
 /** 移除导出使用隔离资料库验证数据变化、目标提交及失败重试。 */
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const test = require('node:test');
@@ -132,9 +132,17 @@ test('stale worker guard cannot clean a different library even with identical ca
   try{
     staged=await first.request('exportCardsStage',{ids:[id],source,targetLibraryDir:targetDir});
   }finally{await first.close();}
+  // 保证文件与选择均有效，旧库凭据才是这里唯一的拒绝原因。
+  const {exportLibraryPackage}=require('../dist/storage-test.cjs');
+  const path=await exportLibraryPackage(targetDir,'Synthetic',join(root,'destination.kasaneri'));
+  const written=lstatSync(path,{bigint:true});
+  const file={path,stamp:[written.dev,written.ino,written.ctimeNs,written.mtimeNs,written.size].join(':')};
+  assert.ok(staged.move);
+  assert.deepEqual(staged.exportedCardIds,[id]);
+  assert.deepEqual(staged.removableFolderIds,[]);
   const other=await clientFor(targetDir);
   try{
-    await assert.rejects(other.request('removeExportedCards',{cardIds:[id],folderIds:[],move:staged.move}),conflict);
+    await assert.rejects(other.request('removeExportedCards',{cardIds:[id],folderIds:[],move:staged.move,file}),conflict);
     await assert.rejects(other.request('exportCardsStage',{ids:[id],targetLibraryDir:join(root,'bad-stage'),source}),conflict);
   }finally{await other.close();}
   assert.ok(inLibrary(dir,x=>exists(x,id)));

@@ -13,7 +13,14 @@ export {
   stepTextToMs,
 } from './fsrs-adapter';
 export { constrainedFuzzBounds, fuzzBounds, fuzzDelta, minimumReviewFuzzInterval, stableRandom } from './fuzz';
-export { applyFsrsGrade, previewFsrsGrades, type GradeContext, type GradeRow } from './grade';
+export {
+  applyFsrsGrade,
+  calculateFsrsGrade,
+  previewFsrsGrades,
+  type GradeContext,
+  type GradePreviewContext,
+  type GradeRow,
+} from './grade';
 export {
   LoadBalancer,
   type LoadBalanceCache,

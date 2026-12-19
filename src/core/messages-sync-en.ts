@@ -1,5 +1,13 @@
 /** 同步状态和管理窗口的英文文案。 */
 export const syncEnglish = {
+  '本机尚未回溯': 'Not restored on this device',
+  '部分设备的恢复记录不同': 'Restore records differ on one or more devices',
+  '整库回溯编号': 'Library restore ID',
+  '恢复记录一致': 'Restore records match',
+  '恢复记录不同，已暂停同步': 'Restore records differ, sync paused',
+  '待核对恢复记录': 'Awaiting restore check',
+  '两端整库恢复记录不同，已暂停同步。请核对两端使用的快照和恢复次数。':
+    'Sync paused because the library restores differ. Check the snapshot and the number of restores on both devices.',
   '排程文件与数据库记录不一致，已停用此处的选择和删除。':
     'The schedule file does not match the database record. Choosing a version and deleting the card are disabled here.',
   '{0} 这张卡还有冲突待处理。': '{0} This card still has unresolved conflicts.',
@@ -288,20 +296,21 @@ export const syncEnglish = {
   '将「{0}」的复习数据重置为 FSRS 新卡？保留历史复习记录。':
     'Reset the review data of "{0}" to a new FSRS card? Review history is kept.',
   '已重置卡片复习数据，可按 Ctrl+Z 撤销。': 'Card review data reset. Press Ctrl+Z to undo.',
-  '清除卡片算法数据': 'Clear card algorithm data',
+  '归零': 'Clear',
+  '归零卡片所有算法历史': 'Clear all card scheduling data and history',
   '卡片状态已变化，请重新确认。': 'Card state changed. Please confirm again.',
   '新卡片首次推送等待时间（天）': 'New card initial push wait (days)',
   '新卡片排序基准间隔（天）': 'New card sorting base interval (days)',
   '待办暂停与 leech 自动暂停从触发当天按新卡片进入待办排程，等待时间决定首次到期日，排序基准间隔用于相对逾期率。':
     'Manual and leech-triggered todo pauses restart todo scheduling as a new card from the trigger day; the wait sets the first due date and the sorting base interval is used for relative overdue.',
   '重置': 'Reset',
-  '重置待办数据…': 'Reset to-do data…',
-  '重置待办数据': 'Reset to-do data',
-  '清除卡片算法数据…': 'Clear card algorithm data…',
+  '重置卡片待办数据…': 'Reset card to-do data…',
+  '重置卡片待办数据': 'Reset card to-do data',
+  '归零卡片所有算法历史…': 'Clear all card scheduling data and history…',
   '将「{0}」重置为新待办？保留优先度、历史记录与复习状态。':
     'Reset “{0}” to a new to-do? Priority, history and review status will be preserved.',
-  '已重置待办进度，可按 Ctrl+Z 撤销。': 'To-do progress reset. Press Ctrl+Z to undo.',
-  '已清除算法数据，这张卡按新卡重新开始。': 'Algorithm data cleared. The card starts over as a new card.',
+  '已重置卡片待办数据，可按 Ctrl+Z 撤销。': 'To-do progress reset. Press Ctrl+Z to undo.',
+  '已归零卡片所有算法历史，这张卡按新卡重新开始。': 'Algorithm data cleared. The card starts over as a new card.',
   '处于留存判断的卡片不提供此操作。': 'This action is unavailable for cards under retention review.',
   '卡片已清除算法数据，旧请求已失效。': 'Algorithm data for this card was cleared; the old request is void.',
   '待办记录': 'To-do record',

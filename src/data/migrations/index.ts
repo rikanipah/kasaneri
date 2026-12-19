@@ -1,9 +1,11 @@
 /** 按 schema 顺序升级资料库，并拒绝读取未来版本。 */
 import { t } from '../../core/i18n';
+import { publishConvertedRelations } from './converted-relations';
 import { assertLayoutV48 } from './upgrade-v48';
 import { BASE_LIBRARY_SCHEMA, LIBRARY_SCHEMA_VERSION } from '../../core/library-schema';
 import type { Repository } from '../database';
 import { assertHistoryMigrationBoundary, assertHistorySchema } from '../snapshot-integrity';
+import { migrateAnkiTrainingContext } from '../transfer';
 import { migrateAnki } from './migrate-anki';
 import { migrateDecks } from './migrate-decks';
 import { migrateFtsSplit } from './migrate-fts-split';
@@ -19,7 +21,7 @@ export function migrateLibrary(repository: Repository): void {
   const initialVersion = Number(repository.query('PRAGMA user_version').get()!.user_version);
   if (initialVersion > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
   if (initialVersion === 48) assertLayoutV48(repository.db);
-  if (initialVersion >= 45) assertHistorySchema(repository.db);
+  if (initialVersion >= 45) assertHistorySchema(repository.db, read => repository.transaction(read));
   const hasFtsTable = Boolean(
     repository.query("SELECT 1 FROM fts.sqlite_master WHERE type='table' AND name='nodes_substrings'").get(),
   );
@@ -32,8 +34,11 @@ export function migrateLibrary(repository: Repository): void {
   const hasFtsTriggers = Boolean(
     repository.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name LIKE 'nodes_substrings_%'").get(),
   );
-  if (initialVersion >= BASE_LIBRARY_SCHEMA && hasFtsTable && !hasMainSubstrings && !hasLegacyFts && !hasFtsTriggers)
+  if (initialVersion >= BASE_LIBRARY_SCHEMA && hasFtsTable && !hasMainSubstrings && !hasLegacyFts && !hasFtsTriggers) {
+    if (initialVersion === 48) publishConvertedRelations(repository);
+    migrateAnkiTrainingContext(repository);
     return;
+  }
 
   repository.transaction(() => {
     const version = Number(repository.query('PRAGMA user_version').get()!.user_version);
@@ -116,6 +121,8 @@ export function migrateLibrary(repository: Repository): void {
     migrateFtsSplit(repository, version);
     migrateDueTotals(repository, version);
   });
+  if (initialVersion === 48) publishConvertedRelations(repository);
+  migrateAnkiTrainingContext(repository);
 }
 
 export { migrateTodoAlgorithmV48 } from './migrate-todo-algorithm';

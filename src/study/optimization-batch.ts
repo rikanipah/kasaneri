@@ -4,10 +4,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { OptimizationDraftInput, OptimizationBatchState } from '../core/optimization-batch';
 import { t } from '../core/i18n';
 import type { OptimizeResult } from '../core/model';
-import type { ReviewSettings } from '../core/settings';
+import type { ReviewSettings, StudySettings } from '../core/settings';
 import { dayStartMs, studyHistoryCutoff } from '../core/study-day';
 import {
-  listOptimizationDecks, MIN_OPTIMIZATION_REVIEWS, optimizationFingerprint, optimizationGlobalSummary, optimizeParameters,
+  listOptimizationDecks,
+  MIN_OPTIMIZATION_REVIEWS,
+  optimizationFingerprint,
+  optimizationGlobalSummary,
+  optimizeParameters,
 } from './analytics';
 import { batchScheduleDigest, optimizationStamp } from './store';
 import type { StudyService } from './study';
@@ -15,7 +19,12 @@ import type { StudyService } from './study';
 type GroupResult = OptimizationBatchState['results'][number];
 type Result = Omit<GroupResult, 'status'> & { status: GroupResult['status'] | 'staged' };
 type Candidate = Pick<ReviewSettings, 'fsrsWeights' | 'fsrsVersion'>;
-type Item = { folderId: string | null; title: string; count: number; prior?: { fingerprint: string; result: Result; candidate?: Candidate } };
+type Item = {
+  folderId: string | null;
+  title: string;
+  count: number;
+  prior?: { fingerprint: string; result: Result; candidate?: Candidate };
+};
 type Schedule = Awaited<ReturnType<StudyService['planBatch']>>;
 type Progress = {
   phase: 'preview' | 'saving';
@@ -28,33 +37,52 @@ type Progress = {
 type Job = { token: string; items: Item[]; cursor: number; plan?: Progress; done?: boolean };
 const planKey = 'optimizationPlanV1';
 const expired = () => Error(t('预览已失效，请重新预览。'));
-const studyDay = (study: StudyService) => dayStartMs(Date.now(), study.config().settings.dayStartHour);
+type SettingsReader<K extends keyof StudySettings> = {
+  readonly config: () => { readonly settings: Readonly<Pick<StudySettings, K>> };
+};
+type ProfileReader<K extends keyof StudySettings = keyof StudySettings> = SettingsReader<K> &
+  Readonly<Pick<StudyService, 'deckConfig'>>;
+type JobReader = {
+  readonly repository: { readonly getSetting: (key: 'optimizationDraftV1' | 'optimizationBatchV1') => unknown };
+};
+type BaselineReader = ProfileReader & { readonly repository: ConstructorParameters<typeof DeckProfiles>[0] };
+type MatchReader = BaselineReader & { readonly repository: Parameters<typeof optimizationFingerprint>[0] };
+
+const studyDay = (study: SettingsReader<'dayStartHour'>) =>
+  dayStartMs(Date.now(), study.config().settings.dayStartHour);
 function planDigest(job: Job, schedule: Schedule) {
   const inputs = job.items.map(item => [item.folderId, item.prior?.candidate]);
   return createHash('sha256').update(JSON.stringify(inputs)).update(JSON.stringify(schedule)).digest('hex');
 }
 
-const jobKey = (draft: boolean) => draft ? 'optimizationDraftV1' : 'optimizationBatchV1';
+const jobKey = (draft: boolean) => (draft ? 'optimizationDraftV1' : 'optimizationBatchV1');
 const lastStep = new WeakMap<StudyService, { token: string; stamp: string }>();
 const stale = () => Error(t('训练期间牌组的 FSRS 设置已更新，请重新优化。'));
 
-function read(study: StudyService, draft: boolean): Job {
+function read(study: JobReader, draft: boolean): Job {
   const job = study.repository.getSetting(jobKey(draft)) as Job | null;
   if (!job) return { token: '', items: [], cursor: 0 };
-  if (typeof job.token !== 'string' || !Array.isArray(job.items) ||
-      !Number.isInteger(job.cursor) || job.cursor < 0 || job.cursor > job.items.length) throw stale();
+  if (
+    typeof job.token !== 'string' ||
+    !Array.isArray(job.items) ||
+    !Number.isInteger(job.cursor) ||
+    job.cursor < 0 ||
+    job.cursor > job.items.length
+  )
+    throw stale();
   return job;
 }
 
-function view(study: StudyService, job: Job, draft: boolean) {
+function view(study: SettingsReader<'rescheduleOnChange'>, job: Job, draft: boolean) {
   // 训练已结束且没有可采用的参数时，直接展示逐组结果，不生成空的重排预览。
   const finished = job.cursor === job.items.length;
   const needsPreview = draft && finished && job.items.some(item => item.prior?.candidate);
   return {
     token: job.token,
     enabled: draft === study.config().settings.rescheduleOnChange,
-    phase: job.plan?.phase ?? (job.done ? 'done' : !job.items.length ? 'idle'
-      : !finished ? 'running' : needsPreview ? 'ready' : 'done'),
+    phase:
+      job.plan?.phase ??
+      (job.done ? 'done' : !job.items.length ? 'idle' : !finished ? 'running' : needsPreview ? 'ready' : 'done'),
     ...(job.plan ? { completed: job.plan.completed, summary: job.plan.summary } : {}),
     ...(job.done ? { completed: job.items.length } : {}),
     total: job.items.length,
@@ -63,24 +91,38 @@ function view(study: StudyService, job: Job, draft: boolean) {
   };
 }
 
-export function optimizationScope(study: StudyService): Item[] {
+type ScopeReader = ProfileReader<'dayStartHour' | 'ignoreRevlogsBefore'> & {
+  readonly repository: Parameters<typeof listOptimizationDecks>[0] & Parameters<typeof optimizationGlobalSummary>[0];
+};
+
+export function optimizationScope(study: ScopeReader): Item[] {
   const settings = study.config().settings;
   const decks = listOptimizationDecks(study.repository, id =>
     studyHistoryCutoff(study.deckConfig(id).effective.ignoreRevlogsBefore, settings.dayStartHour),
   );
   const global = optimizationGlobalSummary(
-    study.repository, studyHistoryCutoff(settings.ignoreRevlogsBefore, settings.dayStartHour),
+    study.repository,
+    studyHistoryCutoff(settings.ignoreRevlogsBefore, settings.dayStartHour),
   );
   return decks.length || global.count >= MIN_OPTIMIZATION_REVIEWS ? [global, ...decks] : [];
 }
 
-function inputFor(study: StudyService, id: string | null, effective?: ReviewSettings) {
+function inputFor(
+  study: ProfileReader<(keyof ReviewSettings & keyof StudySettings) | 'dayStartHour'>,
+  id: string | null,
+  effective?: ReviewSettings,
+) {
   const settings = study.config().settings;
   const profile = effective ?? (id ? study.deckConfig(id).effective : settings);
   return {
-    folderId: id, modelVersion: profile.fsrsVersion, ignoreRevlogsBefore: profile.ignoreRevlogsBefore,
-    nextDayStartsAt: settings.dayStartHour, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    enableShortTerm: profile.enableShortTerm, currentWeights: profile.fsrsWeights, comparisonProfile: profile,
+    folderId: id,
+    modelVersion: profile.fsrsVersion,
+    ignoreRevlogsBefore: profile.ignoreRevlogsBefore,
+    nextDayStartsAt: settings.dayStartHour,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    enableShortTerm: profile.enableShortTerm,
+    currentWeights: profile.fsrsWeights,
+    comparisonProfile: profile,
   };
 }
 
@@ -95,7 +137,7 @@ function reasonFor(result: OptimizeResult): string {
 }
 
 // 本次训练仅能看到已通过复核的前缀。跳过组不增加覆盖，保留既有的本地配置。
-function baseline(study: StudyService, job: Job, index: number, draft: boolean) {
+function baseline(study: BaselineReader, job: Job, index: number, draft: boolean) {
   const id = job.items[index].folderId;
   if (!draft || !id) return inputFor(study, id);
   let settings = study.config().settings;
@@ -110,14 +152,17 @@ function baseline(study: StudyService, job: Job, index: number, draft: boolean) 
   return inputFor(study, id, profiles.resolve(id));
 }
 
-function matches(study: StudyService, job: Job, index: number, draft: boolean) {
+function matches(study: MatchReader, job: Job, index: number, draft: boolean) {
   const item = job.items[index];
-  return item.prior && item.prior.result.status !== 'failed' &&
-    item.prior.fingerprint === optimizationFingerprint(study.repository, baseline(study, job, index, draft));
+  return (
+    item.prior &&
+    item.prior.result.status !== 'failed' &&
+    item.prior.fingerprint === optimizationFingerprint(study.repository, baseline(study, job, index, draft))
+  );
 }
 
 // 只复用连续前缀。其余旧结果等上级参数正式提交后，按当时的继承关系逐组复核。
-function rebuild(study: StudyService, job: Job, resume: boolean, draft: boolean) {
+function rebuild(study: ScopeReader & MatchReader, job: Job, resume: boolean, draft: boolean) {
   const previous = new Map(job.items.map(item => [item.folderId, item.prior]));
   job.items = optimizationScope(study);
   job.cursor = 0;
@@ -130,6 +175,16 @@ function rebuild(study: StudyService, job: Job, resume: boolean, draft: boolean)
   while (job.cursor < job.items.length && matches(study, job, job.cursor, draft)) job.cursor++;
 }
 
+export type OptimizationReaders = {
+  day: Parameters<typeof studyDay>[0];
+  job: Parameters<typeof read>[0];
+  view: Parameters<typeof view>[0];
+  input: Parameters<typeof inputFor>[0];
+  baseline: Parameters<typeof baseline>[0];
+  match: Parameters<typeof matches>[0];
+  rebuild: Parameters<typeof rebuild>[0];
+};
+
 export async function runOptimizationBatch(study: StudyService, input: OptimizationDraftInput, draft: boolean) {
   const db = study.repository;
   const job = read(study, draft);
@@ -138,8 +193,12 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
   if (input.token !== job.token || (!state.enabled && input.action !== 'discard')) throw stale();
   const stamp = optimizationStamp(db);
   const verify = () => {
-    if (stamp !== optimizationStamp(db) || read(study, draft).token !== input.token ||
-        (input.action !== 'discard' && study.config().settings.rescheduleOnChange !== draft)) throw stale();
+    if (
+      stamp !== optimizationStamp(db) ||
+      read(study, draft).token !== input.token ||
+      (input.action !== 'discard' && study.config().settings.rescheduleOnChange !== draft)
+    )
+      throw stale();
   };
   const persist = () => {
     job.token = randomUUID();
@@ -153,8 +212,11 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
   };
   const checkScope = () => {
     const scope = optimizationScope(study);
-    if (scope.length !== job.items.length || scope.some((entry, i) =>
-      entry.folderId !== job.items[i].folderId || entry.count !== job.items[i].count)) throw stale();
+    if (
+      scope.length !== job.items.length ||
+      scope.some((entry, i) => entry.folderId !== job.items[i].folderId || entry.count !== job.items[i].count)
+    )
+      throw stale();
     for (const [index, prior] of job.items.slice(0, job.cursor).entries()) {
       if (prior.prior?.result.status !== 'failed' && !matches(study, job, index, draft)) throw stale();
     }
@@ -163,16 +225,27 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
     if (state.phase !== 'ready') throw expired();
     const day = studyDay(study);
     checkScope();
-    const candidates = job.items.flatMap(({ folderId, prior }) => prior?.candidate ? [{ folderId, ...prior.candidate }] : []);
+    const candidates = job.items.flatMap(({ folderId, prior }) =>
+      prior?.candidate ? [{ folderId, ...prior.candidate }] : [],
+    );
     const schedule = await study.planBatch(candidates);
     const owners = new Map(schedule.owners.map(row => [row.deckId, row.folderId]));
     const ids = new Set(candidates.map(c => c.folderId));
-    if (schedule.changes.some(row => !owners.has(row.deckId) || !ids.has(owners.get(row.deckId)!)) ||
-        new Set(schedule.changes.map(row => row.id)).size !== schedule.changes.length) throw expired();
+    if (
+      schedule.changes.some(row => !owners.has(row.deckId) || !ids.has(owners.get(row.deckId)!)) ||
+      new Set(schedule.changes.map(row => row.id)).size !== schedule.changes.length
+    )
+      throw expired();
     db.transaction(() => {
       checkDay(day);
-      job.plan = { phase: 'preview', completed: 0, day, summary: schedule.summary,
-        digest: planDigest(job, schedule), inputs: batchScheduleDigest(db) };
+      job.plan = {
+        phase: 'preview',
+        completed: 0,
+        day,
+        summary: schedule.summary,
+        digest: planDigest(job, schedule),
+        inputs: batchScheduleDigest(db),
+      };
       db.setSetting(planKey, schedule);
       persist();
     });
@@ -193,7 +266,10 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
   }
   if (draft && plan) {
     const schedule = db.getSetting(planKey) as Schedule | null;
-    const valid = () => schedule && plan.day === studyDay(study) && plan.digest === planDigest(job, schedule) &&
+    const valid = () =>
+      schedule &&
+      plan.day === studyDay(study) &&
+      plan.digest === planDigest(job, schedule) &&
       plan.inputs === batchScheduleDigest(db);
     if (input.action === 'confirm' && plan.phase === 'preview') {
       db.transaction(() => {
@@ -205,7 +281,10 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
       return view(study, job, draft);
     }
     if (input.action === 'resume' && plan.phase === 'saving' && valid()) {
-      db.transaction(() => { checkDay(plan.day); persist(); });
+      db.transaction(() => {
+        checkDay(plan.day);
+        persist();
+      });
       return view(study, job, draft);
     }
     if (input.action === 'step' && plan.phase === 'saving') {
@@ -219,7 +298,10 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
           prior.result.status = 'applied';
           // 已提交的组恢复时用其自身新权重作为比较基线，不再重复训练。
           const profile = baseline(study, job, plan.completed - 1, true).comparisonProfile;
-          prior.fingerprint = optimizationFingerprint(db, inputFor(study, item.folderId, { ...profile, ...prior.candidate }));
+          prior.fingerprint = optimizationFingerprint(
+            db,
+            inputFor(study, item.folderId, { ...profile, ...prior.candidate }),
+          );
         }
         if (plan.completed === job.items.length) {
           job.plan = undefined;
@@ -230,11 +312,18 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
       };
       if (prior.candidate) {
         const decks = new Set(schedule.owners.filter(row => row.folderId === item.folderId).map(row => row.deckId));
-        await study.commitBatchGroup({ folderId: item.folderId, ...prior.candidate },
-          schedule.changes.filter(row => decks.has(row.deckId)), () => checkDay(plan.day), checkpoint);
+        await study.commitBatchGroup(
+          { folderId: item.folderId, ...prior.candidate },
+          schedule.changes.filter(row => decks.has(row.deckId)),
+          () => checkDay(plan.day),
+          checkpoint,
+        );
         return { ...view(study, job, draft), saved: item.folderId ? 'deckConfigSave' : 'configSave' };
       }
-      db.transaction(() => { checkDay(plan.day); checkpoint(); });
+      db.transaction(() => {
+        checkDay(plan.day);
+        checkpoint();
+      });
       return view(study, job, draft);
     }
     if (input.action !== 'resume' && !(input.action === 'discard' && plan.phase === 'preview')) throw expired();
@@ -255,8 +344,12 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
       job.items = [];
       job.cursor = 0;
     } else {
-      if (input.action === 'resume' ? !plan && state.phase !== 'running' && state.phase !== 'ready'
-          : state.phase !== 'idle' && state.phase !== 'done') throw stale();
+      if (
+        input.action === 'resume'
+          ? !plan && state.phase !== 'running' && state.phase !== 'ready'
+          : state.phase !== 'idle' && state.phase !== 'done'
+      )
+        throw stale();
       rebuild(study, job, input.action === 'resume', draft);
     }
     job.done = undefined;
@@ -298,7 +391,8 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
   const checkpoint = (effective?: ReviewSettings) => {
     item.prior = {
       fingerprint: effective ? optimizationFingerprint(db, inputFor(study, folderId, effective)) : fingerprint,
-      result: { folderId, title, status, reason }, candidate,
+      result: { folderId, title, status, reason },
+      candidate,
     };
     job.cursor++;
     persist();
@@ -307,6 +401,9 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
     await study.saveOptimization(folderId, weights, verify, checkpoint);
     return { ...view(study, job, draft), saved: folderId ? 'deckConfigSave' : 'configSave' };
   }
-  db.transaction(() => { verify(); checkpoint(); });
+  db.transaction(() => {
+    verify();
+    checkpoint();
+  });
   return view(study, job, draft);
 }

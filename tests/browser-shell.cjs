@@ -11,7 +11,7 @@ async function ui() {
       resolveDir: path.resolve(__dirname, '../src/ui'),
       contents: `
    export {gradeTreeCard} from './workspace/session-actions';
-   export {installShortcuts} from './preferences/shortcuts';
+   export {bindAppShortcuts} from './workspace/app-shortcuts';
    export {showContextMenu} from './primitives/context-menu';
    export {createAppBrowser} from './workspace/app-browser';
    export {bindBrowserFooter,highlightBrowserSelection,mountBrowserShell} from './browser/browser-layout';`,
@@ -20,6 +20,17 @@ async function ui() {
       {
         name: 'browser-shell',
         setup(b) {
+          b.onResolve({ filter: /^\.\.\/preferences$/ }, args =>
+            args.importer.endsWith('app-shortcuts.ts')
+              ? { path: path.resolve(__dirname, '../src/ui/preferences/shortcuts.ts') }
+              : undefined,
+          );
+          b.onResolve({ filter: /^\.\.\/editor$/ }, args =>
+            args.importer.endsWith('app-shortcuts.ts') ? { path: args.path, namespace: 'shortcut-editor' } : undefined,
+          );
+          b.onLoad({ filter: /.*/, namespace: 'shortcut-editor' }, () => ({
+            contents: "export const toggleWrap = () => { throw Error('Unexpected editor action'); }; export const toggleCellInline = toggleWrap;",
+          }));
           b.onResolve({ filter: /^\.\.\/(browser|primitives)$/ }, args => ({ path: args.path, namespace: 'shell' }));
           b.onLoad({ filter: /.*/, namespace: 'shell' }, args => ({
             resolveDir: path.resolve(__dirname, '../src/ui'),

@@ -144,7 +144,7 @@ export function mountTreesController(k: WorkspaceCore, card: CardEditorLayer, ge
     directoryToggle,
     zoneTree
       ? { request: zoneTree.request, pinnedRootId: zoneTree.pinnedRootId, allowCardNesting: zone !== 'review' }
-      : {},
+      : { recentCards: true },
   );
   tree.setCountsMode(zoneTree?.countsMode ?? 'reading');
   if (zoneTree) {

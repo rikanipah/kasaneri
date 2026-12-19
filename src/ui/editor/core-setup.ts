@@ -90,9 +90,12 @@ export const escapedFormulaField = StateField.define<number | null>({
 export const clipboardAttachmentType = 'application/x-kasaneri-attachments';
 
 export const highlighting = HighlightStyle.define([
-  { tag: tags.heading1, fontSize: '1.8em', fontWeight: '700' },
-  { tag: tags.heading2, fontSize: '1.5em', fontWeight: '650' },
-  { tag: tags.heading3, fontSize: '1.25em', fontWeight: '650' },
+  { tag: tags.heading1, fontSize: '1.6em', fontWeight: '700' },
+  { tag: tags.heading2, fontSize: '1.45em', fontWeight: '650' },
+  { tag: tags.heading3, fontSize: '1.3em', fontWeight: '650' },
+  { tag: tags.heading4, fontSize: '1.2em', fontWeight: '650' },
+  { tag: tags.heading5, fontSize: '1.1em', fontWeight: '650' },
+  { tag: tags.heading6, fontSize: '1em', fontWeight: '650' },
   { tag: tags.heading, fontWeight: '650' },
   { tag: tags.strong, fontWeight: '700' },
   { tag: tags.emphasis, fontStyle: 'italic' },

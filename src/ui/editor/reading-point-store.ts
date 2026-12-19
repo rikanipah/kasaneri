@@ -13,8 +13,8 @@ export interface StoredReadingPoint extends ReadingPointMark {
   readonly section: ReadingPointSection;
 }
 
-export function readingPointsSettingKey(nodeId: string): string {
-  return READING_POINTS_SETTING_PREFIX + nodeId;
+export function readingPointsSettingKey(nodeId: string): `${typeof READING_POINTS_SETTING_PREFIX}${string}` {
+  return `${READING_POINTS_SETTING_PREFIX}${nodeId}`;
 }
 
 export function normalizeReadingPointSection(value: unknown): ReadingPointSection {

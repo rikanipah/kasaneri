@@ -1,4 +1,4 @@
-/* Pre-upgrade configuration compatibility. Never use these values for scheduling. */
+/** 识别旧配置中仅供兼容读取的字段，不直接用于排程。 */
 const retired = new Set([
   'prerequisiteReadingDays',
   'masteryReps',
@@ -9,6 +9,10 @@ const retired = new Set([
 ]);
 export function isRetiredSetting(key: unknown) {
   return typeof key === 'string' && retired.has(key);
+}
+/** 旧牌组里仍可能保留已废弃或现在只从全局读取的设置。 */
+export function isLegacyDeckSetting(key: string) {
+  return isRetiredSetting(key) || ['readingPerDay', 'buryNew', 'buryReview', 'buryLearning'].includes(key);
 }
 export type LegacyDeckFields = { prerequisiteReadingDays?: number };
 export function legacyDeckFields(source: Map<string, unknown>): LegacyDeckFields {

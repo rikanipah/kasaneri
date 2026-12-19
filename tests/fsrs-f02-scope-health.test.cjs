@@ -81,7 +81,7 @@ function mockBinding(context, config = {}) {
           if (config.items) {
             const count = config.items;
             return {
-              items: Array.from({ length: count }, () => ({ reviews: [] })),
+              items: Array.from({ length: count }, () => ({ reviews: config.invalid ? [] : [{rating:3,deltaT:0},{rating:3,deltaT:5}] })),
               cardIds: Array.from({ length: count }, (_, index) => index % Math.max(1, config.cards || 1)),
             };
           }
@@ -113,6 +113,12 @@ function mockBinding(context, config = {}) {
 }
 
 const score = (logLoss, rmseBins = 0.2) => ({ logLoss, rmseBins });
+
+function improvedWeights() {
+  const weights = DEFAULT_FSRS6.slice();
+  weights[2] = 8;
+  return weights;
+}
 
 function improvingScores(baselineLogLoss = 0.46, candidateHealth = 0.45) {
   return (weights, items, ids, call) => {
@@ -216,8 +222,7 @@ test('夹具 B：FSRS-6 有效训练样本 100/300 不调用健康检查并可�
     await context.test(name, async t => {
       const trace = mockBinding(t, {
         items,
-        train: () => DEFAULT_FSRS6,
-        evalScore: improvingScores(),
+        train: improvedWeights,
       });
       const db = trainingRepository(rows, 2);
       try {
@@ -241,8 +246,8 @@ test('夹具 B：FSRS-6 301 样本必须调用健康检查，通过可采用、�
   await context.test('301 通过', async t => {
     const trace = mockBinding(t, {
       items: 301,
-      train: () => DEFAULT_FSRS6,
-      evalScore: improvingScores(0.46),
+      train: improvedWeights,
+      evalScore: () => score(0.46),
       health: () => score(0.45),
     });
     const db = trainingRepository(320, 2);
@@ -263,8 +268,8 @@ test('夹具 B：FSRS-6 301 样本必须调用健康检查，通过可采用、�
   await context.test('301 未通过', async t => {
     const trace = mockBinding(t, {
       items: 301,
-      train: () => DEFAULT_FSRS6,
-      evalScore: improvingScores(0.46),
+      train: improvedWeights,
+      evalScore: () => score(0.46),
       health: () => score(0.6),
     });
     const db = trainingRepository(320, 2);
@@ -284,8 +289,8 @@ test('夹具 B：FSRS-6 301 样本必须调用健康检查，通过可采用、�
   await context.test('301 抛错', async t => {
     const trace = mockBinding(t, {
       items: 301,
-      train: () => DEFAULT_FSRS6,
-      evalScore: improvingScores(0.46),
+      train: improvedWeights,
+      evalScore: () => score(0.46),
       health: () => {
         throw Error('Synthetic health failure');
       },
@@ -331,7 +336,6 @@ test('夹具 D：未改善、比较失败、健康报错与训练不足均禁止
     mockBinding(t, {
       items: 100,
       train: () => DEFAULT_FSRS6,
-      evalScore: (weights, items, ids, call) => (call === 1 ? score(0.4) : score(0.5)),
     });
     const db = trainingRepository(120, 2);
     try {
@@ -348,10 +352,7 @@ test('夹具 D：未改善、比较失败、健康报错与训练不足均禁止
     mockBinding(t, {
       items: 100,
       train: () => DEFAULT_FSRS6,
-      evalScore: (weights, items, ids, call) => {
-        if (call === 1) throw Error('Synthetic native scoring failure');
-        return score(0.4);
-      },
+      invalid: true,
     });
     const db = trainingRepository(120, 2);
     try {

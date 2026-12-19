@@ -8,7 +8,7 @@ const { ui, mock } = require('./browser-shell.cjs');
 const { openLibraryV48, StudyService, DatabaseClient } = require('../dist/storage-test.cjs');
 
 test('满额后待办树菜单、快捷键与实际 Worker 不启动推送，保留主动评价和撤销记录', async t => {
-  const { showContextMenu, gradeTreeCard, installShortcuts } = await ui();
+  const { showContextMenu, gradeTreeCard, bindAppShortcuts } = await ui();
   const { el } = mock(t);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-ui-')),
     libraryDir = path.join(root, 'db');
@@ -112,15 +112,18 @@ test('满额后待办树菜单、快捷键与实际 Worker 不启动推送，保
   };
   document.querySelector = () => null;
   const keys = { readDone: 'Alt+1', readLater: 'Alt+2', readSoon: 'Alt+3', readDismiss: 'Alt+4' };
-  installShortcuts({
-    state: () => ({ study: end, mode: 'main', currentCardId: id, treeReading: 'topic' }),
-    ignoreKeysOn: () => null,
-    focusedEditor: () => null,
-    actions: {
-      undoShortcut: () => '',
-      shortcutOf: key => keys[key] || '',
-      read: action => gradeTreeCard(host, id, action),
+  bindAppShortcuts({
+    state: {
+      getState: () => ({ study: end, mode: 'main', currentCardId: id, treeReading: 'topic' }),
+      getConfiguration: () => ({ shortcuts: keys }),
+      getCurrentDraft: () => ({ note: card }),
+      getZone: () => null,
     },
+    ui: {
+      ignoreKeysOn: () => null,
+      session: { study: end, gradeTree: views.gradeTreeReading },
+    },
+    services, navigation: {}, actions: {},
   });
   for (const key of ['1', '2', '3']) {
     const last = queued;

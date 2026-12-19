@@ -9,22 +9,62 @@ import {
   readRemoval,
   readRemovalSelection,
   readRetentionDays,
+  readFileSnapshotLimit,
+  readFileSnapshotRestore,
   readTrashId,
 } from '../../data/contracts';
-import { Repository } from '../../data/database';
-import {
-  exportSelectedCardsToDirectory,
-  importAnkiExport,
-  importAnkiSource,
-  importMarkdownToSystem,
-  mergeLibraryIntoRepository,
-  mergeMovedCards,
-  previewExportRemoval,
-  removeExportedNodes,
-} from '../../data/transfer';
-import type { WorkerActionHandler } from '../context';
+import { withReadingPointSave } from '../../sync/content-sync';
+import type { WorkerAccess, WorkerActionHandler, WorkerHandlers } from '../context';
 
-export const TRANSFER_TRASH_HANDLERS: { [key: string]: WorkerActionHandler } = {
+type TrashHandlers = WorkerHandlers<{
+  removeSelection: {
+    repository: 'transaction' | 'removeBatch';
+    directory: 'removalRoots' | 'invalidate';
+    study: 'hierarchyChanged';
+  };
+  remove: { repository: 'remove'; directory: 'invalidate'; study: 'hierarchyChanged' };
+  undoCreation: {
+    repository: 'getNode' | 'transaction' | 'undoCreation';
+    directory: 'invalidate';
+    study: 'undoDirectExcerpt' | 'hierarchyChanged' | 'invalidate' | 'refresh';
+  };
+  fileSnapshotList: { repository: 'fileSnapshotList' };
+  fileSnapshotRestore: {
+    repository: 'fileSnapshotRestore' | 'getNode';
+    points: 'save';
+    study: 'invalidate';
+    directory: 'invalidate';
+    ops: 'scheduleFtsFlush';
+  };
+  trashList: { repository: 'trashList' };
+  trashRestore: { repository: 'trashRestore'; directory: 'invalidate'; study: 'hierarchyChanged' };
+  trashPurge: { repository: 'trashPurge'; study: 'invalidate' };
+  trashCleanup: { repository: 'trashCleanup'; study: 'config' | 'invalidate' };
+}>;
+
+// 装配时绑定当前库，传输动作只能调用自己需要的业务操作。
+type TransferRefresh<
+  Operation extends keyof ReturnType<typeof import('../repository-operations').bindRepositoryOperations>,
+> = WorkerActionHandler<
+  WorkerAccess<{
+    directory: 'invalidate';
+    study: 'hierarchyChanged' | (Operation extends 'mergeLibraryIntoRepository' ? 'reloadSettings' : never);
+    ops: 'scheduleFtsFlush' | Operation;
+  }>
+>;
+type TransferHandlers = {
+  importAnkiExport: TransferRefresh<'importAnkiExport'>;
+  importAnkiSource: TransferRefresh<'importAnkiSource'>;
+  importMarkdownToSystem: TransferRefresh<'importMarkdownToSystem'>;
+  mergeLibrary: TransferRefresh<'mergeLibraryIntoRepository'>;
+  mergeIntoTargetLibrary: TransferRefresh<'mergeIntoTarget'>;
+  exportCardsStage: WorkerActionHandler<
+    WorkerAccess<{ ops: 'previewExportRemoval' | 'exportSelectedCardsToDirectory' }>
+  >;
+  removeExportedCards: TransferRefresh<'removeExportedNodes'>;
+};
+
+export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
   removeSelection: async (ctx, payload) => {
     const { selected, confirmed } = readRemovalSelection(payload);
     const expected = new Set(confirmed);
@@ -54,14 +94,14 @@ export const TRANSFER_TRASH_HANDLERS: { [key: string]: WorkerActionHandler } = {
       return undone;
     });
     ctx.directory.invalidate();
-    if (isFolder) await ctx.study.hierarchyChanged();
+    if (isFolder || result.restoredFromId) await ctx.study.hierarchyChanged();
     else ctx.study.invalidate();
     const study = ctx.study.refresh('reading') ?? undefined;
     return study ? { ...result, study } : result;
   },
   importAnkiExport: async (ctx, payload) => {
     const input = readImportAnkiExport(payload);
-    const result = importAnkiExport(ctx.repository, input.bundle, input.media, true, input.adoptParameters);
+    const result = ctx.ops.importAnkiExport(input.bundle, input.media, true, input.adoptParameters);
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     ctx.ops.scheduleFtsFlush(200);
@@ -69,7 +109,7 @@ export const TRANSFER_TRASH_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   importAnkiSource: async (ctx, payload) => {
     const input = readImportAnkiSource(payload);
-    const result = importAnkiSource(ctx.repository, input.sourcePath, input.adoptParameters);
+    const result = ctx.ops.importAnkiSource(input.sourcePath, input.adoptParameters);
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     ctx.ops.scheduleFtsFlush(200);
@@ -77,7 +117,7 @@ export const TRANSFER_TRASH_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   mergeLibrary: async (ctx, payload) => {
     const { sourceLibraryDir, libraryName, adoptParameters } = readMergeLibrary(payload);
-    const result = mergeLibraryIntoRepository(ctx.repository, sourceLibraryDir, libraryName ?? '', adoptParameters);
+    const result = ctx.ops.mergeLibraryIntoRepository(sourceLibraryDir, libraryName ?? '', adoptParameters);
     ctx.directory.invalidate();
     if (adoptParameters) await ctx.study.reloadSettings(false);
     await ctx.study.hierarchyChanged();
@@ -103,25 +143,18 @@ export const TRANSFER_TRASH_HANDLERS: { [key: string]: WorkerActionHandler } = {
     }
     const name = typeof input.libraryName === 'string' ? input.libraryName : '';
     const adoptParameters = flag(input.adoptParameters);
-    const targetRepo = new Repository(input.targetLibraryDir);
-    try {
-      if (input.move === undefined)
-        return mergeLibraryIntoRepository(targetRepo, input.sourceLibraryDir, name, adoptParameters);
-      const result = mergeMovedCards(
-        ctx.repository,
-        targetRepo,
-        input.sourceLibraryDir,
-        name,
-        input.move,
-        adoptParameters,
-      );
-      ctx.directory.invalidate();
-      await ctx.study.hierarchyChanged();
-      ctx.ops.scheduleFtsFlush(200);
-      return result;
-    } finally {
-      targetRepo.close();
-    }
+    return ctx.ops.mergeIntoTarget(
+      input.targetLibraryDir,
+      input.sourceLibraryDir,
+      name,
+      input.move,
+      adoptParameters,
+      async () => {
+        ctx.directory.invalidate();
+        await ctx.study.hierarchyChanged();
+        ctx.ops.scheduleFtsFlush(200);
+      },
+    );
   },
   exportCardsStage: (ctx, payload) => {
     const input = payload as {
@@ -133,24 +166,37 @@ export const TRANSFER_TRASH_HANDLERS: { [key: string]: WorkerActionHandler } = {
     } | null;
     if (!input || !Array.isArray(input.ids)) throw Error(t('无效请求。'));
     const ids = input.ids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
-    if (input.previewRemoval === true) return previewExportRemoval(ctx.repository, ids);
+    if (input.previewRemoval === true) return ctx.ops.previewExportRemoval(ids);
     if (typeof input.targetLibraryDir !== 'string' || !input.targetLibraryDir.trim()) throw Error(t('无效请求。'));
-    return exportSelectedCardsToDirectory(
-      ctx.repository,
-      ids,
-      input.targetLibraryDir,
-      input.source,
-      input.expectedScope,
-    );
+    return ctx.ops.exportSelectedCardsToDirectory(ids, input.targetLibraryDir, input.source, input.expectedScope);
   },
   removeExportedCards: async (ctx, payload) => {
     const input = payload as { cardIds?: unknown; folderIds?: unknown; move?: unknown; file?: unknown } | null;
-    if (!input || !Array.isArray(input.cardIds) || !Array.isArray(input.folderIds)) {
+    // Worker 消息不能依靠本地数组身份恢复凭据。拒绝整笔无效选择，不裁掉错误项再执行。
+    const ids = (value: unknown): value is string[] =>
+      Array.isArray(value) && value.every(id => typeof id === 'string' && id.trim().length > 0);
+    if (
+      !input ||
+      !ids(input.cardIds) ||
+      !ids(input.folderIds) ||
+      !input.move ||
+      typeof input.move !== 'object' ||
+      Array.isArray(input.move) ||
+      !input.file ||
+      typeof input.file !== 'object' ||
+      !('path' in input.file) ||
+      !('stamp' in input.file) ||
+      typeof input.file.path !== 'string' ||
+      !input.file.path.trim() ||
+      typeof input.file.stamp !== 'string' ||
+      !input.file.stamp.trim()
+    ) {
       throw Error(t('无效请求。'));
     }
-    const cardIds = input.cardIds.filter((item): item is string => typeof item === 'string');
-    const folderIds = input.folderIds.filter((item): item is string => typeof item === 'string');
-    const result = removeExportedNodes(ctx.repository, cardIds, folderIds, input.move, input.file);
+    const result = ctx.ops.removeExportedNodes(input.cardIds, input.folderIds, input.move, {
+      path: input.file.path,
+      stamp: input.file.stamp,
+    });
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     ctx.ops.scheduleFtsFlush(200);
@@ -158,10 +204,22 @@ export const TRANSFER_TRASH_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   importMarkdownToSystem: async (ctx, payload) => {
     const input = readImportSourcePath(payload);
-    const result = importMarkdownToSystem(ctx.repository, input.sourcePath);
+    const result = ctx.ops.importMarkdownToSystem(input.sourcePath);
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     ctx.ops.scheduleFtsFlush(200);
+    return result;
+  },
+  fileSnapshotList: (ctx, payload) => ctx.repository.fileSnapshotList(readFileSnapshotLimit(payload)),
+  fileSnapshotRestore: (ctx, payload) => {
+    const input = readFileSnapshotRestore(payload);
+    const result = withReadingPointSave(ctx.repository, input.nodeId, () => ctx.repository.fileSnapshotRestore(input));
+    if (result.changed) {
+      ctx.directory.invalidate();
+      ctx.study.invalidate();
+      ctx.ops.scheduleFtsFlush();
+      return { ...result, card: ctx.repository.getNode(input.nodeId) };
+    }
     return result;
   },
   trashList: (ctx, _payload, body) => ctx.repository.trashList(Number(body.limit) || 200),

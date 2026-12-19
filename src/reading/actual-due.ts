@@ -2,9 +2,24 @@
 import { constrainedFuzzBounds, stableRandom } from '../core/study-fuzz';
 import { offsetStudyDayStart, studyDayInterval } from '../core/study-day';
 import type { TodoCycle } from '../core/todo-cycle';
-import type { PushContext } from './push';
+import type { DomainRepository } from '../core/model';
+import type { StudySettings } from '../core/settings';
 
-export function actualTodoDue({ settings, repository }: PushContext, id: string, cycle: TodoCycle): number {
+export interface ActualDueContext {
+  readonly repository: { readonly reading: Readonly<Pick<DomainRepository['reading'], 'readingLoads'>> };
+  readonly settings: Readonly<Pick<StudySettings, 'dayStartHour' | 'readingFuzz' | 'shareEasyDays'>> & {
+    readonly easyDays: readonly number[];
+    readonly readingEasyDays: readonly number[];
+  };
+}
+
+export function actualTodoDue(
+  { settings, repository }: ActualDueContext,
+  id: string,
+  cycle: Readonly<Pick<TodoCycle, 'at' | 'due' | 'priority' | 'action' | 'count'>> & {
+    readonly days: readonly number[];
+  },
+): number {
   const { at, due, priority, days, action, count } = cycle;
   const hour = settings.dayStartHour;
   const ideal = studyDayInterval(at, due, hour);

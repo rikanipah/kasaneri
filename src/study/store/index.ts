@@ -11,13 +11,20 @@ export * from './kind-origin-sql';
 export * from './kind-reading-points';
 export * from './review-chain-sql';
 export * from './queue-undo-sql';
+export * from './undo-writes';
 import type { Repository } from '../../core/model';
+import {
+  assertScheduleUndo,
+  recordScheduleUndo,
+  recordStudyChange,
+  recordTagChange,
+  decisionEnrollmentId,
+} from '../../sync/op-reducers';
 import { loadNormalizedStudySettings, seedMissingStudyCards } from './bootstrap';
 import {
   clearBuriedOnGrade,
   insertStudyOperation,
   type InsertStudyOperationInput,
-  type LeechEffectRecord,
   undoBurySchedule,
   undoPauseSchedule,
   updateNodePriority,
@@ -50,7 +57,23 @@ export * from './queries';
 export * from './records';
 
 export class StudyStore {
-  constructor(readonly repository: Repository) {}
+  // 仅在装配时绑定依赖完整同步上下文的动作。各写入步骤接收自己的方法，保持在同一连接和事务内。
+  private readonly buryUndo: Parameters<typeof undoBurySchedule>[4];
+  private readonly pauseUndo: Parameters<typeof undoPauseSchedule>[3];
+  private readonly recordTagChange: Parameters<typeof clearBuriedOnGrade>[3];
+  private readonly decisionEnrollmentId: Parameters<typeof writeFsrsGradeResult>[2];
+  constructor(readonly repository: Repository) {
+    this.buryUndo = {
+      assertScheduleUndo: assertScheduleUndo.bind(undefined, repository),
+      recordScheduleUndo: recordScheduleUndo.bind(undefined, repository),
+    };
+    this.pauseUndo = {
+      ...this.buryUndo,
+      recordStudyChange: recordStudyChange.bind(undefined, repository),
+    };
+    this.recordTagChange = recordTagChange.bind(undefined, repository);
+    this.decisionEnrollmentId = decisionEnrollmentId.bind(undefined, repository);
+  }
 
   loadNormalizedSettings() {
     return loadNormalizedStudySettings(this.repository);
@@ -121,15 +144,15 @@ export class StudyStore {
   }
 
   clearBuriedOnGrade(nodeId: string, now: number): void {
-    clearBuriedOnGrade(this.repository, nodeId, now);
+    clearBuriedOnGrade(this.repository, nodeId, now, this.recordTagChange);
   }
 
   undoPauseSchedule(now: () => number, change: Parameters<typeof undoPauseSchedule>[2]): boolean {
-    return undoPauseSchedule(this.repository, now, change);
+    return undoPauseSchedule(this.repository, now, change, this.pauseUndo);
   }
 
   undoBurySchedule(now: () => number, change: Parameters<typeof undoBurySchedule>[2], errorMessage: string): void {
-    undoBurySchedule(this.repository, now, change, errorMessage);
+    undoBurySchedule(this.repository, now, change, errorMessage, this.buryUndo);
   }
 
   nextReadingDueAt(folderId: string | null): number | null {
@@ -144,7 +167,7 @@ export class StudyStore {
     insertStudyOperation(this.repository, input);
   }
 
-  writeFsrsGradeResult(input: WriteFsrsGradeInput): { reviewEnabled: number; leechEffect?: LeechEffectRecord } {
-    return writeFsrsGradeResult(this.repository, input);
+  writeFsrsGradeResult(input: WriteFsrsGradeInput): ReturnType<typeof writeFsrsGradeResult> {
+    return writeFsrsGradeResult(this.repository, input, this.decisionEnrollmentId);
   }
 }

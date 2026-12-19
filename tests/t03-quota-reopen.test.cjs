@@ -4,7 +4,53 @@ const assert = require('node:assert/strict');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
+const { openLibraryV48, StudyService, DeckProfiles } = require('../dist/storage-test.cjs');
+
+test('只读连接可统计额度、计算被锁数量并按流式候选生成复习队列', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'quota-reader-'));
+  let db;
+  t.after(() => {
+    db?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const now = Date.now() + 60000;
+  db = (await openLibraryV48(join(root, 'data'), join(root, 'backup'), now)).repository;
+  const study = await StudyService.create(db, () => now);
+  const parentId = db.create({ kind: 'folder', title: '只读队列' }).node.id;
+  await study.hierarchyChanged();
+  const ids = Array.from({ length: 3 }, (_, index) => {
+    const { id } = db.create({ kind: 'cloze', parentId, title: '队列' + index }).node;
+    study.register(id);
+    study.setEnabled(id, true);
+    return id;
+  });
+  const output = require('esbuild').buildSync({
+    entryPoints: [join(__dirname, '../src/study/queue/index.ts')],
+    platform: 'node', format: 'cjs', bundle: true, packages: 'external', write: false,
+  });
+  const mod = { exports: {} };
+  new Function('module', 'exports', 'require', output.outputFiles[0].text)(mod, mod.exports, require);
+  const { buildQueue, dailySlots, reviewQueueCounts } = mod.exports;
+  const settings = { ...study.config().settings, newPerDay: 3, reviewPerDay: 5, readingPerDay: 2 };
+  const context = {
+    repository: { query: sql => db.query(sql) },
+    settings, profiles: new DeckProfiles(db, settings), now: () => now,
+    active: () => ({ mode: 'cards', folderId: null }),
+    blockedJson: () => JSON.stringify([ids[1]]),
+  };
+  db.db.exec('PRAGMA query_only=ON');
+  try {
+    assert.deepEqual(dailySlots(context, 'all').get(null), { new: 3, review: 5, reading: 2 });
+    const count = blocked => [...reviewQueueCounts(context, blocked, 0).direct.values()]
+      .reduce((total, row) => total + row.new, 0);
+    assert.equal(count('[]'), 3);
+    assert.equal(count(context.blockedJson()), 2);
+    assert.deepEqual(buildQueue(context).sort(), [ids[0], ids[2]].sort());
+    assert.equal(db.query('PRAGMA query_only').get().query_only, 1);
+  } finally {
+    db.db.exec('PRAGMA query_only=OFF');
+  }
+});
 
 test('待办额度重开后保留，撤销释放，满额可主动处理，04:00 重新计数', async t => {
   const root = mkdtempSync(join(tmpdir(), 'todo-quota-'));

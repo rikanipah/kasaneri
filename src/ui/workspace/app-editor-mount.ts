@@ -37,6 +37,7 @@ export interface EditorMountDeps {
     navHistory: { record: (id: string, previousId?: string) => void };
   };
   views: {
+    refreshSavedBranch: (next: string) => Promise<void>;
     tree: () => {
       host: HTMLElement;
       selectedNode: () => TreeNode | null;
@@ -192,6 +193,7 @@ export function createEditorMounter(groupedDeps: EditorMountDeps) {
     deps.cancelReselection();
     navHistory.record(id, previousId);
     const tree = deps.tree();
+    await deps.refreshSavedBranch(id);
     if (treeScroll !== 'selected' || tree.selectedNode()?.id === id) deps.setActiveFolderId(note.folderId);
     const legacyPosition = Number(opened.flags?.readingPosition || 0);
     const restorePosition = source

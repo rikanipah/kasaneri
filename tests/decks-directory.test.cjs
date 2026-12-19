@@ -253,8 +253,10 @@ test('global FSRS uses each deck scheduler for preview and grading, while readin
   assert.equal(snapshot.folderId,null);assert.equal(snapshot.mode,'cards');assert.equal(snapshot.counts.new,2);
   for(let i=0;i<2;i++){
    const id=snapshot.item.id;assert.ok(expectedIds.delete(id));const deckId=id===ca.id?deckSub:deckB,config=service.deckConfig(deckId).effective;
-   const oracle=await DefaultScheduler({version:config.fsrsVersion||'FSRS-6',...config,enableFuzz:false,
+   const {wrapFsrs6Scheduler}=require('../dist/storage-test.cjs');
+   const rawOracle=await DefaultScheduler({version:config.fsrsVersion||'FSRS-6',...config,enableFuzz:false,
     learningSteps:config.enableShortTerm?config.learningSteps:[],relearningSteps:config.enableShortTerm?config.relearningSteps:[],allowModelOverride:false});
+   const oracle=(config.fsrsVersion||'FSRS-6')==='FSRS-6'?wrapFsrs6Scheduler(rawOracle):rawOracle;
    const raw=JSON.parse(db.query('SELECT state FROM review_cards WHERE node_id=?').get(id).state),card={...raw,stability:raw.stability??0,stabilityFast:raw.stabilityFast??raw.stability??0,difficulty:raw.difficulty??0,dueAt:new Date(raw.dueAt),lastReviewAt:null};
    const alignDay=ms=>{const d=new Date(ms);d.setHours(4,0,0,0);if(d.getTime()>ms)d.setDate(d.getDate()-1);return d.getTime();};
    const reviewDue=card=>{
@@ -441,4 +443,31 @@ test('folder-local projection matches full-tree filtering across folders, paging
   assert.deepEqual(ids(mA.id,['material','cloze']),[cA.id]);
   assert.ok(mSub.id);
  }finally{db.close();}
+});
+
+test('待办树按未展开后代的最后改动汇总，分页和展开全部一致，文件夹与原记录不改写', t => {
+  const db = repository();
+  t.after(() => db.close());
+  const folder = create(db, 'folder', null, '学科');
+  const a = create(db, 'topic', folder.id, '甲');
+  const b = create(db, 'topic', folder.id, '乙');
+  const inner = create(db, 'material', a.id, '下级');
+  const leaf = create(db, 'cloze', inner.id, '子卡');
+  const stamp = db.query('UPDATE nodes SET updated_at=? WHERE id=?');
+  for (const [i, node] of [a, inner, b, leaf].entries()) stamp.run(new Date(1000 + i).toISOString(), node.id);
+  const tree = new DirectoryProjection(db);
+  const first = tree.children({parentId: folder.id, limit: 1});
+  const second = tree.children({parentId: folder.id, cursor: first.cursor, limit: 1});
+  const times = new Map([...first.items, ...second.items].map(row => [row.id, row.branchTime]));
+  assert.equal(times.get(a.id), 1003);
+  assert.equal(times.get(b.id), 1002);
+  assert.equal(tree.children({parentId: folder.id, types:['topic']}).items.find(n => n.id === a.id).branchTime, 1003);
+  const all = tree.branches().flatMap(group => group.items);
+  assert.equal(all.find(n => n.id === inner.id).branchTime, 1003);
+  assert.equal(all.find(n => n.id === folder.id).branchTime, undefined);
+  assert.equal(Date.parse(db.query('SELECT updated_at FROM nodes WHERE id=?').get(a.id).updated_at), 1000);
+  db.save({id:b.id, revision:0, content:'新正文', answer:''});
+  assert.ok(tree.children({parentId:folder.id}).items.find(n => n.id === b.id).branchTime > 1003);
+  db.query('UPDATE nodes SET deleted_at=? WHERE id=?').run(new Date().toISOString(), leaf.id);
+  assert.equal(tree.children({parentId:folder.id}).items.find(n => n.id === a.id).branchTime, 1001);
 });

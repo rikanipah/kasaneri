@@ -1,11 +1,12 @@
 /** 基于按到期日物化表的复习与待办计数查询，冷启动全量到期避免全表聚合。 */
-import type { Repository } from '../../core/model';
+import type { StudyLock } from './deck-scope';
+import type { StatisticsReader } from './analytics-sql';
+import type { QuotaReader } from './quota-sql';
 import type { DeckReviewCountRow, FolderReadingCountRow, FolderReviewCountRow, QueueCountByDeckRow } from './sql-rows';
 
-type Lock = { cte: string; clause: string; args: unknown[] };
 type Scope = { filter: string; args: unknown[] };
 
-function hasBuriedReview(repository: Repository): boolean {
+function hasBuriedReview(repository: QuotaReader): boolean {
   const row = repository
     .query(
       "SELECT total FROM review_due_day_totals WHERE review_deck_id='__buried__' AND folder_id='' AND stage=0 AND day_learning=0 AND due_day=-2",
@@ -14,7 +15,7 @@ function hasBuriedReview(repository: Repository): boolean {
   return Number(row?.total || 0) > 0;
 }
 
-function hasBuriedReading(repository: Repository): boolean {
+function hasBuriedReading(repository: StatisticsReader): boolean {
   const row = repository
     .query("SELECT total FROM reading_due_day_totals WHERE folder_id='__buried__' AND due_day=-2")
     .get() as { total?: number } | undefined;
@@ -26,8 +27,8 @@ function isNegativeOrZero(now: number): boolean {
 }
 
 export function queryMaterializedQueueCounts(
-  repository: Repository,
-  lock: Lock,
+  repository: QuotaReader,
+  lock: StudyLock,
   scope: Scope,
   now: number,
   horizon: number,
@@ -132,7 +133,10 @@ export function queryMaterializedQueueCounts(
   return result;
 }
 
-export function queryMaterializedReadingByFolder(repository: Repository, now: number): FolderReadingCountRow[] | null {
+export function queryMaterializedReadingByFolder(
+  repository: StatisticsReader,
+  now: number,
+): FolderReadingCountRow[] | null {
   if (isNegativeOrZero(now)) return null;
   const nowDay = Math.floor(now / 86400000);
   const dayStart = nowDay * 86400000;
@@ -169,9 +173,9 @@ export function queryMaterializedReadingByFolder(repository: Repository, now: nu
 }
 
 function queryMaterializedReviewGrouped(
-  repository: Repository,
+  repository: StatisticsReader,
   column: 'folder_id' | 'review_deck_id',
-  lock: Lock,
+  lock: StudyLock,
   now: number,
   horizon: number,
 ): Map<string, { fresh: number; intradayLearning: number; dayLearning: number; review: number; due: number }> | null {
@@ -268,8 +272,8 @@ function queryMaterializedReviewGrouped(
 }
 
 export function queryMaterializedReviewByFolder(
-  repository: Repository,
-  lock: Lock,
+  repository: StatisticsReader,
+  lock: StudyLock,
   now: number,
   horizon: number,
 ): FolderReviewCountRow[] | null {
@@ -286,8 +290,8 @@ export function queryMaterializedReviewByFolder(
 }
 
 export function queryMaterializedReviewByDeck(
-  repository: Repository,
-  lock: Lock,
+  repository: StatisticsReader,
+  lock: StudyLock,
   now: number,
   horizon: number,
 ): DeckReviewCountRow[] | null {

@@ -1,11 +1,18 @@
 /** 只更新牌组预设，已有卡片的状态和到期时间不参与参数导入。 */
-import type { SQLOutputValue } from 'node:sqlite';
+import type { SQLOutputValue, StatementSync } from 'node:sqlite';
 import { t } from '../../core/i18n';
 import { isCompatibleFsrsPair, normalizeReviewOverrides } from '../../core/settings';
-import type { Repository } from '../database';
+
+const readPreset = 'SELECT overrides FROM deck_settings WHERE folder_id=?';
+const upsertPreset = `INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)
+            ON CONFLICT(folder_id) DO UPDATE SET overrides=excluded.overrides,updated_at=excluded.updated_at`;
+type AnkiPresetTarget = {
+  query(sql: typeof readPreset): Pick<StatementSync, 'get'>;
+  query(sql: typeof upsertPreset): Pick<StatementSync, 'run'>;
+};
 
 export function applyAnkiParameters(
-  repository: Repository,
+  repository: AnkiPresetTarget,
   deckId: string,
   config: Record<string, SQLOutputValue> | undefined,
   deckRetention: unknown,
@@ -33,11 +40,8 @@ export function applyAnkiParameters(
   if (!overrides || !Object.keys(overrides).length) return;
   if (overrides.fsrsWeights && !isCompatibleFsrsPair('FSRS-6', overrides.fsrsWeights))
     throw Error(t('FSRS 参数无效。'));
-  const stored = repository.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(deckId)?.overrides;
+  const stored = repository.query(readPreset).get(deckId)?.overrides;
   const merged = JSON.stringify({ ...JSON.parse(String(stored ?? '{}')), ...overrides });
   if (merged === stored) return;
-  repository
-    .query(`INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)
-            ON CONFLICT(folder_id) DO UPDATE SET overrides=excluded.overrides,updated_at=excluded.updated_at`)
-    .run(deckId, merged, now);
+  repository.query(upsertPreset).run(deckId, merged, now);
 }

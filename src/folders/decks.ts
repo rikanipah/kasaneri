@@ -1,13 +1,17 @@
 /** 解析牌组配置继承，提供有效参数及配置标识。 */
 import { t } from '../core/i18n';
-import {
-  normalizeReviewOverrides,
-  reviewSettings,
-  type ReviewSettings,
-  type StudySettings,
-} from '../core/settings';
+import { normalizeReviewOverrides, reviewSettings, type ReviewSettings, type StudySettings } from '../core/settings';
 import type { DeckConfiguration, FolderInfo } from '../core/model';
-import type { DomainRepository } from '../core/model';
+
+type DeckProfileReader = {
+  readonly reviewDecks: () => readonly Readonly<FolderInfo>[];
+  readonly folders: () => readonly Readonly<FolderInfo>[];
+  readonly ascendingTodoPriority: boolean;
+  readonly directory: {
+    readonly listDeckOverrides: () => readonly Readonly<{ folderId: string; rawOverrides: string }>[];
+  };
+};
+
 type DeckProposal = { folderId: string; overrides: Partial<ReviewSettings> | null };
 
 export class DeckProfiles {
@@ -17,7 +21,7 @@ export class DeckProfiles {
   private overrides = new Map<string, Partial<ReviewSettings>>();
   private effective = new Map<string, ReviewSettings>();
   constructor(
-    repository: DomainRepository,
+    repository: DeckProfileReader,
     settings: StudySettings,
     proposed?: DeckProposal | readonly DeckProposal[],
   ) {

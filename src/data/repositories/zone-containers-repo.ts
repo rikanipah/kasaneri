@@ -40,21 +40,31 @@ export class ZoneContainersRepository {
     parentId: string | null = null,
     cursor: ChildrenPage['cursor'] = null,
     limit = 150,
+    reviewTreeContinuation = false,
   ): ChildrenPage {
     const tables = zoneTables(zone);
-    const pageSize = Math.max(1, Math.min(250, limit));
+    const max = reviewTreeContinuation && zone === 'review' && parentId && cursor ? 2048 : 250;
+    const pageSize = Math.max(1, Math.min(max, limit));
     const args: (string | number | null)[] = [parentId];
     if (parentId !== null) args.push(parentId);
     if (cursor) {
       const isContainer = this.sql.query(`SELECT 1 FROM ${tables.containers} WHERE id=?`).get(cursor.id);
       args.push(isContainer ? 0 : 1, cursor.position, cursor.id);
     }
-    const rows = this.sql
-      .query(zoneChildrenSql(zone, tables, parentId !== null, Boolean(cursor)))
-      .all(...args, pageSize + 1) as TreeRow[];
-    const items = rows.slice(0, pageSize).map(treeNode);
-    const last = items.at(-1);
-    return { items, cursor: rows.length > pageSize && last ? { position: last.position, id: last.id } : null };
+    const query = this.sql.query(zoneChildrenSql(zone, tables, parentId !== null, Boolean(cursor)));
+    const expanded = pageSize > 250;
+    const rows = expanded ? query.iterate(...args, pageSize + 1) : query.all(...args, pageSize + 1);
+    const items: TreeNode[] = [];
+    let titleBytes = 0;
+    for (const row of rows as Iterable<TreeRow>) {
+      // 扩大续页时按 UTF-16 限制标题总量。超限首行仍完整返回，读到额外一行才续页。
+      if (expanded) titleBytes += row.title.length * 2;
+      const last = items.at(-1);
+      if (last && (items.length === pageSize || titleBytes > 4 * 1024 * 1024))
+        return { items, cursor: { position: last.position, id: last.id } };
+      items.push(treeNode(row));
+    }
+    return { items, cursor: null };
   }
 
   branches(zone: ZoneKind): DirectoryBranch[] {

@@ -1,6 +1,8 @@
 /** 待办区阅读会话行记录与端口契约定义（零 study 依赖）。 */
 import type { StudySettings } from '../../core/settings';
-import type { DomainRepository } from '../../core/model';
+import type { ReadingActionContext } from '../actions';
+import type { PriorityChangeContext } from '../schedule';
+import type { DomainRepository, Material } from '../../core/model';
 import type { Schedule } from '../../sync/op-reducers';
 
 export type ReadingRow = {
@@ -53,6 +55,15 @@ export interface ReadonlyReadingSessionView {
   readonly history: readonly string[];
 }
 
+// 阅读动作和优先度调整共用外层事务。只追加会话需要的节点查询和优先度记录。
+type SessionRepository = Pick<DomainRepository, 'transaction'> & {
+  getNode(id: string): Material | null;
+  readonly reading: Readonly<
+    Pick<DomainRepository['reading'], 'getNodeParentPriority' | 'recordPriorityChange' | 'isPendingExcerptGrade'>
+  >;
+} & ReadingActionContext['repository'] &
+  PriorityChangeContext['repository'];
+
 export interface ReadingSessionPort {
   readonly settings: () => StudySettings;
   readonly now: () => number;
@@ -62,7 +73,7 @@ export interface ReadingSessionPort {
     inSubtree(nodeFolderId: string | null, sessionFolderId: string): boolean;
   };
   readonly store: {
-    readonly repository: DomainRepository;
+    readonly repository: SessionRepository;
     isReviewCardEnabled(id: string): boolean;
     isNodePushReady(id: string): boolean;
     isReadingDismissed(id: string): boolean;
@@ -89,7 +100,7 @@ export interface ReadingSessionPort {
     undoBurySchedule(change: ReadingScheduleChange, message: string): void;
   };
   readonly queue: {
-    candidates(folderId: string | null, deferred?: ReadonlySet<string>): string[];
+    candidates(folderId: string | null, deferred?: ReadonlySet<string>, probeOtherThan?: string): string[];
     sessionCounts(folderId: string | null): { new: number; learning: number; review: number; readingDue: number };
     hasReadingQuota(session: { folderId: string | null }, folderId: string | null, dueAt: number): boolean;
     shouldCleanupBuried(now: number, dayStartHour: number): boolean;

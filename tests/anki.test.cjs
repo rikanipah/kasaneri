@@ -1,12 +1,12 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const {mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync}=require('node:fs'),os=require('node:os'),{resolve,join}=require('node:path');
 const {createHash}=require('node:crypto');
-const {Repository,StudyService,importAsset,importAnkiExport,DEFAULT_SETTINGS}=require('../dist/storage-test.cjs');
+const {Repository,StudyService,importAsset,importAnkiExport,DEFAULT_SETTINGS,wrapFsrs6Scheduler}=require('../dist/storage-test.cjs');
 // 官方调度器对照使用相同的间隔调整配置。
 DEFAULT_SETTINGS.reviewFuzz=false;DEFAULT_SETTINGS.learningStepFuzz=false;DEFAULT_SETTINGS.loadBalance=false;
 test('Anki import preserves original notes, media, FSRS memory and parameters, orphan history and idempotency',async()=>{
  const {DefaultScheduler}=await import('ts-fsrs'),now=Date.now(),parent=os.tmpdir();mkdirSync(parent,{recursive:true});const dir=mkdtempSync(join(parent,'anki-small-')),bundle=join(dir,'export'),media=join(dir,'media');mkdirSync(bundle);mkdirSync(media);
- const oracle=await DefaultScheduler({version:'FSRS-6',enableFuzz:false,desiredRetention:.85,maximumInterval:1000,enableShortTerm:false,learningSteps:[],relearningSteps:[],allowModelOverride:false});
+ const oracle=wrapFsrs6Scheduler(await DefaultScheduler({version:'FSRS-6',enableFuzz:false,desiredRetention:.85,maximumInterval:1000,enableShortTerm:false,learningSteps:[],relearningSteps:[],allowModelOverride:false}));
  const old=oracle.review({card:oracle.newCard({now:new Date(now-86400000*10)}),grade:4,now:new Date(now-86400000*10)}).card,cid=String(now-86400000*20),did='100';
  const save=(name,data)=>writeFileSync(join(bundle,name),JSON.stringify(data));
  save('objects.json',{collectionCreatedAt:1,profile:'fixture',today:100,dayCutoff:Math.floor(now/1000)+86400,decks:[{id:100,name:'父牌组',conf:1},{id:101,name:'父牌组::子牌组',conf:1}],deckConfigs:[{id:1,desiredRetention:.85,rev:{maxIvl:1000},new:{delays:[1,10]},lapse:{delays:[10]},fsrsParams6:[]}],models:[]});
@@ -28,8 +28,10 @@ test('Anki import preserves original notes, media, FSRS memory and parameters, o
   const expectedAfterImport=oracle.review({card:{...state,dueAt:new Date(state.dueAt),lastReviewAt:new Date(state.lastReviewAt)},grade:4,now:new Date(now)}).card;
   const graded=service.grade({sessionId:snapshot.sessionId,token:snapshot.item.token,revision:snapshot.item.revision,rating:4});
   const afterImport=JSON.parse(repo.query('SELECT state FROM review_cards WHERE node_id=?').get(id).state);
+  const q=Math.fround,quantize=(v,n,lo,hi)=>Math.min(hi,Math.max(lo,q(Math.round(q(q(v)*n))/n)));
   for(const key of ['stability','difficulty','state','reps','lapses','scheduledDays']){
-    assert.equal(afterImport[key],expectedAfterImport[key],'imported memory continues through FSRS: '+key);
+    const expectedValue=key==='stability'?quantize(expectedAfterImport[key],10000,q(.001),36500):key==='difficulty'?quantize(expectedAfterImport[key],1000,1,10):expectedAfterImport[key];
+    assert.equal(afterImport[key],expectedValue,'imported memory continues through FSRS: '+key);
   }
 assert.equal(repo.query('SELECT algorithm_version FROM review_cards WHERE node_id=?').get(id).algorithm_version,'ts-fsrs/6.0.0:FSRS-6');service.undo();assert.equal(repo.query('SELECT state FROM review_cards WHERE node_id=?').get(id).state,row.state);
   assert.equal(importAnkiExport(repo,bundle,media).skipped,true);assert.equal(repo.query('SELECT count(*) n FROM anki_review_log').get().n,2);assert.equal(repo.query('PRAGMA integrity_check').get().integrity_check,'ok');

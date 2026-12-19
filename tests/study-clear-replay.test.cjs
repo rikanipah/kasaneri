@@ -107,3 +107,56 @@ for (const mode of ['cards', 'reading']) {
     }
   });
 }
+
+for (const mode of ['cards', 'reading', 'schedule']) {
+  test(mode + ' 旧库清除无水位，已见编号不回写，同刻的异机新编号正常处理', async t => {
+    const root = mkdtempSync(join(tmpdir(), 'legacy-replay-'));
+    const home = join(root, 'home'), peer = join(root, 'peer');
+    let a = new Repository(home), b;
+    t.after(() => {
+      if (a.db.isOpen) a.close();
+      b?.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const now = Date.now();
+    const setup = await StudyService.create(a, () => now);
+    const parentId = a.create({ kind: 'folder', title: 'group' }).node.id;
+    await setup.hierarchyChanged();
+    const id = a.create({ parentId, kind: 'cloze', title: 'card', content: 'q', answer: 'a' }).node.id;
+    setup.register(id);
+    setup.setEnabled(id, true);
+    if (mode === 'reading') setup.setEnabled(id, false);
+    a.close();
+    cpSync(home, peer, { recursive: true });
+    a = new Repository(home);
+    b = new Repository(peer);
+    const remote = await StudyService.create(b, () => now);
+    const submit = () => {
+      if (mode === 'schedule') return remote.setEnabled(id, false).eventId;
+      const { sessionId, item } = remote.start(null, mode);
+      remote.grade({ sessionId, token: item.token, revision: item.revision,
+        ...(mode === 'reading' ? { action: 'later' } : { rating: 3 }) });
+      remote.stop();
+      return item.token;
+    };
+    const [fresh] = collectSyncOps(b, [submit()]);
+    const old = { ...fresh, id: (mode === 'schedule' ? 'schedule:' : '') + require('node:crypto').randomUUID() };
+    const stream = { cards: 'review', reading: 'reading', schedule: 'study' }[mode];
+    // 旧清除保留流水编号，操作与评价行均已移除。
+    a.query('INSERT INTO sync_op_stream(kind,event_id) VALUES(?,?)').run(stream, old.id);
+    a.setSetting('syncPendingOp:' + old.id, old);
+    a.close();
+    a = new Repository(home);
+    assert.equal(applySyncOps(a, [old, old]).skipped, 2);
+    assert.equal(a.getSetting('syncPendingOp:' + old.id), null);
+    assert.deepEqual(collectSyncOps(a, [old.id]), []);
+    assert.equal(applySyncOps(a, [fresh]).applied, 1);
+    assert.equal(collectSyncOps(a, [fresh.id]).length, 1);
+    assert.equal(applySyncOps(a, [old]).skipped, 1);
+    if (mode !== 'schedule') {
+      assert.equal(applySyncOps(a, [{ ...fresh, undoneAt: now + 1 }]).applied, 1);
+      assert.equal(collectSyncOps(a, [fresh.id])[0].undoneAt, now + 1);
+    }
+    assert.equal(a.query("SELECT count(*) n FROM study_operations WHERE session_id='study-clear-v1'").get().n, 0);
+  });
+}

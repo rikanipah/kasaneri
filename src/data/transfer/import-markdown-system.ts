@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { StatementSync } from 'node:sqlite';
 import { parse } from 'yaml';
 import { t } from '../../core/i18n';
 import { createTitleAllocator } from '../../core/card';
@@ -61,8 +62,60 @@ function parseMarkdownFile(rawText: string, fallbackTitle: string): { title: str
   return { title: title.slice(0, 120), body: body.replace(/\r\n?/g, '\n'), tags: [...new Set(rawTags)] };
 }
 
+type MarkdownEdge = Parameters<typeof recordMemoryEvent>[1] & {
+  scope: 'system_card' | 'system_folder';
+  state: 'on';
+};
+
+// 限定导入所需的读写和索引动作，事务与回滚清理始终绑定同一资料库。
+function bindMarkdownTarget(repository: Repository) {
+  return {
+    dataDir: repository.dataDir,
+    transaction: repository.transaction.bind(repository),
+    ensureDefaultFolder: repository.ensureDefaultFolder.bind(repository),
+    asset: (source: string, copied: Set<string>) => importAsset(repository, source, copied),
+    index: (nodeId: string) => ftsIndexSync(repository, nodeId, { deferBody: true }),
+    record: (edge: MarkdownEdge, at: number) => recordMemoryEvent(repository, edge, at),
+    existingLinks: (): Pick<StatementSync, 'all'> =>
+      repository.query('SELECT external_id, node_id FROM external_links WHERE system=?'),
+    lastFolder: (): Pick<StatementSync, 'get'> =>
+      repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM system_folders'),
+    folder: (): Pick<StatementSync, 'get'> =>
+      repository.query('SELECT id FROM system_folders WHERE parent_id IS ? AND title=? AND deleted_at IS NULL LIMIT 1'),
+    addFolder: (): Pick<StatementSync, 'run'> =>
+      repository.query(
+        'INSERT OR IGNORE INTO system_folders(id,parent_id,title,position,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+      ),
+    lastNode: (): Pick<StatementSync, 'get'> =>
+      repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM nodes WHERE folder_id=?'),
+    lastCard: (): Pick<StatementSync, 'get'> =>
+      repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM system_cards'),
+    addNode: (): Pick<StatementSync, 'run'> =>
+      repository.query(`INSERT INTO nodes(id,parent_id,source_id,kind,title,content,answer,anchor,position,metadata,created_at,updated_at,folder_id,priority,study_ready,push_ready)
+         VALUES(?,?,NULL,'material',?,?,'',NULL,?,?,?,?,?,NULL,1,0)`),
+    addCard: (): Pick<StatementSync, 'run'> =>
+      repository.query(
+        'INSERT OR REPLACE INTO system_cards(node_id,folder_id,parent_card_id,position,updated_at) VALUES(?,?,NULL,?,?)',
+      ),
+    addLink: (): Pick<StatementSync, 'run'> =>
+      repository.query('INSERT OR IGNORE INTO external_links(node_id,system,external_id,details) VALUES(?,?,?,?)'),
+    addTag: (): Pick<StatementSync, 'run'> =>
+      repository.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)'),
+    titles: (): Pick<StatementSync, 'all'> =>
+      repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'"),
+    addReading: (): Pick<StatementSync, 'run'> =>
+      repository.query('INSERT OR IGNORE INTO reading_state(node_id,due_at,enabled) VALUES(?,?,0)'),
+    registeredAsset: (): Pick<StatementSync, 'get'> => repository.query('SELECT 1 FROM assets WHERE relative_path=?'),
+  };
+}
+type MarkdownTarget = ReturnType<typeof bindMarkdownTarget>;
+
+export function importMarkdownDirectory(repository: Repository, rootPath: string): MarkdownSystemImportReport {
+  return importMarkdownToSystem(bindMarkdownTarget(repository), rootPath);
+}
+
 /** 递归导入本地 Markdown 文件夹至体系区：文件夹映射 system_folders，.md 导入为提取卡（待办区归入「默认」且不开启推送）。 */
-export function importMarkdownToSystem(repository: Repository, rootPath: string): MarkdownSystemImportReport {
+export function importMarkdownToSystem(repository: MarkdownTarget, rootPath: string): MarkdownSystemImportReport {
   const root = realpathSync(rootPath);
   if (!statSync(root).isDirectory()) throw Error(t('请选择一个有效的文件夹。'));
 
@@ -125,7 +178,7 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
       }
       let assetId = mediaCache.get(resolved);
       if (!assetId) {
-        assetId = importAsset(repository, resolved, copiedFiles).id;
+        assetId = repository.asset(resolved, copiedFiles).id;
         mediaCache.set(resolved, assetId);
       }
       return `![[asset:${assetId}${alias ? `|${alias}` : ''}]]`;
@@ -148,13 +201,12 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
       const iso = new Date(now).toISOString();
       const existing = new Map(
         repository
-          .query('SELECT external_id, node_id FROM external_links WHERE system=?')
+          .existingLinks()
           .all(sourceKey)
           .map(row => [String(row.external_id), String(row.node_id)]),
       );
 
-      let folderPos =
-        Number(repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM system_folders').get()!.p) + 1;
+      let folderPos = Number(repository.lastFolder().get()!.p) + 1;
       const folderCache = new Map<string, string>();
 
       const ensureSystemFolder = (relDirPath: string): string => {
@@ -168,9 +220,7 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
             parentId = cached;
             continue;
           }
-          const existingRow = repository
-            .query('SELECT id FROM system_folders WHERE parent_id IS ? AND title=? AND deleted_at IS NULL LIMIT 1')
-            .get(parentId, seg) as { id?: string } | undefined;
+          const existingRow: ReturnType<StatementSync['get']> = repository.folder().get(parentId, seg);
           if (existingRow?.id) {
             parentId = String(existingRow.id);
             folderCache.set(key, parentId);
@@ -178,13 +228,8 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
           }
           const id = `system-folder:md:${rootHash}:${createHash('sha256').update(key).digest('hex').slice(0, 12)}`;
           const pos = folderPos++;
-          repository
-            .query(
-              'INSERT OR IGNORE INTO system_folders(id,parent_id,title,position,created_at,updated_at) VALUES(?,?,?,?,?,?)',
-            )
-            .run(id, parentId, seg, pos, now, now);
-          recordMemoryEvent(
-            repository,
+          repository.addFolder().run(id, parentId, seg, pos, now, now);
+          repository.record(
             {
               scope: 'system_folder',
               a: id,
@@ -201,27 +246,15 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
         return parentId!;
       };
 
-      let nodePos =
-        Number(
-          repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM nodes WHERE folder_id=?').get(defaultFolderId)!
-            .p,
-        ) + 1;
-      let sysCardPos =
-        Number(repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM system_cards').get()!.p) + 1;
-      const insertNode = repository.query(
-        `INSERT INTO nodes(id,parent_id,source_id,kind,title,content,answer,anchor,position,metadata,created_at,updated_at,folder_id,priority,study_ready,push_ready)
-         VALUES(?,?,NULL,'material',?,?,'',NULL,?,?,?,?,?,NULL,1,0)`,
-      );
-      const insertSysCard = repository.query(
-        'INSERT OR REPLACE INTO system_cards(node_id,folder_id,parent_card_id,position,updated_at) VALUES(?,?,NULL,?,?)',
-      );
-      const insertLink = repository.query(
-        'INSERT OR IGNORE INTO external_links(node_id,system,external_id,details) VALUES(?,?,?,?)',
-      );
-      const insertTag = repository.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)');
+      let nodePos = Number(repository.lastNode().get(defaultFolderId)!.p) + 1;
+      let sysCardPos = Number(repository.lastCard().get()!.p) + 1;
+      const insertNode = repository.addNode();
+      const insertSysCard = repository.addCard();
+      const insertLink = repository.addLink();
+      const insertTag = repository.addTag();
       const allocateTitle = createTitleAllocator(
         (
-          repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'").all() as Array<{
+          repository.titles().all() as Array<{
             title: string;
           }>
         ).map(row => row.title),
@@ -251,11 +284,10 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
           iso,
           defaultFolderId,
         );
-        ftsIndexSync(repository, nodeId, { deferBody: true });
+        repository.index(nodeId);
         const cardPos = sysCardPos++;
         insertSysCard.run(nodeId, systemFolderId, cardPos, now);
-        recordMemoryEvent(
-          repository,
+        repository.record(
           {
             scope: 'system_card',
             a: nodeId,
@@ -265,7 +297,7 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
           },
           now,
         );
-        repository.query('INSERT OR IGNORE INTO reading_state(node_id,due_at,enabled) VALUES(?,?,0)').run(nodeId, now);
+        repository.addReading().run(nodeId, now);
         for (const tag of parsed.tags) insertTag.run(nodeId, tag);
         insertLink.run(nodeId, sourceKey, extKey, JSON.stringify({ relativePath: relFile }));
         report.cards += 1;
@@ -279,7 +311,7 @@ export function importMarkdownToSystem(repository: Repository, rootPath: string)
     if (copiedFiles.size) {
       try {
         repository.transaction(() => {
-          const registered = repository.query('SELECT 1 FROM assets WHERE relative_path=?');
+          const registered = repository.registeredAsset();
           for (const rel of copiedFiles) {
             if (registered.get(rel)) continue;
             try {

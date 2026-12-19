@@ -3,9 +3,15 @@ import { todoOrigin } from '../../core/todo-cycle';
 import type { Material } from '../../core/model';
 import { offsetStudyDayStart } from '../../core/study-day';
 import { profileKey } from '../../folders/decks';
-import { calculateSingleGrade, parseReviewCardState, previewCardGrades, stepTextToMs } from './fsrs-adapter';
+import {
+  calculateSingleGrade,
+  type ComputeScheduleParams,
+  parseReviewCardState,
+  previewCardGrades,
+  stepTextToMs,
+} from './fsrs-adapter';
 import type { DeckSchedulerPool } from './profile-pool';
-import { type StudyStore, writeFsrsGradeResult } from '../store';
+import type { StudyStore } from '../store';
 
 export { stepTextToMs };
 
@@ -19,9 +25,25 @@ export interface GradeRow {
   due_at?: unknown;
 }
 
+type GradePool = Readonly<Pick<DeckSchedulerPool, 'schedulerForDeck' | 'reviewIntervalDays'>> & {
+  getProfiles(): { resolve(deckId: string): Readonly<ComputeScheduleParams['profile']> };
+  getSettings(): ComputeScheduleParams['settings'];
+};
+
+/** 预览与单档计算只取配置、调度器和间隔，不持有写入端口。 */
+export interface GradePreviewContext {
+  readonly pool: GradePool;
+}
+
 export interface GradeContext {
-  store: StudyStore;
-  pool: DeckSchedulerPool;
+  readonly store: Readonly<Pick<StudyStore, 'writeFsrsGradeResult'>>;
+  readonly pool: Omit<GradePool, 'getSettings'> &
+    Readonly<Pick<DeckSchedulerPool, 'adjustLoadBalance'>> & {
+      getSettings(): ComputeScheduleParams['settings'] &
+        Parameters<typeof todoOrigin>[0] & {
+          readonly newCardWaitDays: number;
+        };
+    };
 }
 
 export interface FsrsGradeInput {
@@ -35,7 +57,7 @@ export interface FsrsGradeInput {
 }
 
 export function previewFsrsGrades(
-  context: GradeContext,
+  context: GradePreviewContext,
   input: Pick<FsrsGradeInput, 'node' | 'before' | 'now' | 'repeatState'>,
   repeatAgain?: string,
 ) {
@@ -61,7 +83,7 @@ export function previewFsrsGrades(
 }
 
 export function calculateFsrsGrade(
-  context: GradeContext,
+  context: GradePreviewContext,
   input: Pick<FsrsGradeInput, 'node' | 'before' | 'rating' | 'now' | 'repeatState'>,
 ) {
   const reviewDeckId = String(input.before.review_deck_id);
@@ -94,7 +116,7 @@ export function applyFsrsGrade(context: GradeContext, input: FsrsGradeInput) {
   const waitDays = Math.max(0, Math.round(Number(settings.newCardWaitDays) || 0));
   const pauseDueAt = offsetStudyDayStart(now, settings.dayStartHour, waitDays);
   context.pool.adjustLoadBalance(profileKey(profile), before.stage, before.enabled, before.due_at, -1);
-  const { reviewEnabled, pauseChange } = writeFsrsGradeResult(context.store.repository, {
+  const { reviewEnabled, pauseChange } = context.store.writeFsrsGradeResult({
     nodeId: node.id,
     reviewDeckId,
     profile,

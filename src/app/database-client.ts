@@ -4,7 +4,7 @@ import type { Worker } from 'node:worker_threads';
 import {
   workerErrorCounts,
   type CoreActionContracts,
-  type SyncOpAction,
+  type StrictAction,
   type WorkerReplyMessage,
   type WorkerRequestMessage,
 } from '../core/action-contracts';
@@ -56,7 +56,7 @@ export class DatabaseClient {
       ? [payload?: CoreActionContracts[K]['input']]
       : [payload: CoreActionContracts[K]['input']]
   ): Promise<CoreActionContracts[K]['output']>;
-  request<K extends string, T>(action: Exclude<K, SyncOpAction>, payload?: unknown): Promise<T>;
+  request<K extends string, T>(action: Exclude<K, StrictAction>, payload?: unknown): Promise<T>;
   async request<T = unknown>(action: string, payload?: unknown): Promise<T> {
     await this.ready;
     if (this.closing) throw Error(t('资料库正在关闭。'));

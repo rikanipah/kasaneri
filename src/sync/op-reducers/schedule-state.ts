@@ -1,6 +1,5 @@
 /** 同步排程快照的读取、校验、比较和恢复。 */
 import { t } from '../../core/i18n';
-import type { Repository } from '../../core/model';
 import { nextDayStartMs } from '../../core/study-day';
 import {
   hasNodeTag,
@@ -32,7 +31,13 @@ export type Schedule = {
   buried?: boolean;
   buriedUntil?: number;
 };
-export function readSchedule(db: Repository, id: string): Schedule | null {
+export function readSchedule(
+  db: Parameters<typeof readReadingScheduleRow>[0] &
+    Parameters<typeof readReviewScheduleRow>[0] &
+    Parameters<typeof hasNodeTag>[0] &
+    Parameters<typeof readBurialDeadline>[0],
+  id: string,
+): Schedule | null {
   const reading = readReadingScheduleRow(db, id);
   if (!reading) return null;
   const review = readReviewScheduleRow(db, id);
@@ -86,7 +91,7 @@ export function validateSchedule(input: unknown): Schedule {
 }
 
 export function syncedDayLearning(
-  db: Repository,
+  db: { getSetting(key: 'studySettings'): unknown },
   stage: number,
   state: { dayLearning?: unknown } | null | undefined,
   reviewedAt: number,
@@ -101,7 +106,15 @@ export function syncedDayLearning(
   return Number.isFinite(reviewedAt) && dueAt >= nextDayStartMs(reviewedAt, hour) ? 1 : 0;
 }
 
-export function writeSchedule(db: Repository, id: string, value: Schedule): void {
+export function writeSchedule(
+  db: Parameters<typeof writeReadingSchedule>[0] &
+    Parameters<typeof readDayLearning>[0] &
+    Parameters<typeof syncedDayLearning>[0] &
+    Parameters<typeof writeReviewCardSchedule>[0] &
+    Parameters<typeof writeBurial>[0],
+  id: string,
+  value: Schedule,
+): void {
   const r = value.reading;
   writeReadingSchedule(db, id, r.enabled, r.due_at, r.interval_ms, r.reps, r.last_read_at);
   if (value.review) {
@@ -156,7 +169,11 @@ export function writeSchedule(db: Repository, id: string, value: Schedule): void
   writeBurial(db, id, value);
 }
 
-export function writeBurial(db: Repository, id: string, value: Schedule) {
+export function writeBurial(
+  db: Parameters<typeof writeBurialDeadline>[0] & Parameters<typeof hasNodeTag>[0] & Parameters<typeof setNodeTag>[0],
+  id: string,
+  value: Schedule,
+) {
   if (value.buriedUntil !== undefined) writeBurialDeadline(db, id, value.buriedUntil);
   else if (value.buried === false && hasNodeTag(db, id, 'buried')) writeBurialDeadline(db, id, 0);
   setNodeTag(db, id, 'buried', value.buried);

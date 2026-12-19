@@ -1,6 +1,17 @@
 /** 查询体系区提取卡片的全局或局部关系图谱（体系嵌套与手动关联）。 */
 import type { Repository } from './database';
 
+export type GraphReader = {
+  readonly query: (
+    sql:
+      | `SELECT ${string}`
+      | `
+    SELECT ${string}`
+      | `
+      SELECT ${string}`,
+  ) => Pick<ReturnType<Repository['query']>, 'get' | 'all' | 'iterate'>;
+};
+
 export interface GraphQuery {
   scope?: 'global' | 'local';
   centerId?: string | null;
@@ -67,65 +78,83 @@ function collectFolderSubtree(folders: Array<{ id: string; parentId: string | nu
 }
 
 function queryLocalNeighborhood(
-  repository: Repository,
+  repository: GraphReader,
   centerId: string,
   depth: number,
   folders: Array<{ id: string; parentId: string | null; title: string }>,
 ): GraphPayload | null {
-  const readNode = repository.query(`
-    SELECT n.id, n.title,
-           s.folder_id AS folderId, s.parent_card_id AS sysParentId
-    FROM nodes n
-    JOIN system_cards s ON s.node_id = n.id
-    WHERE n.id = ? AND n.deleted_at IS NULL AND n.kind = 'material'
+  type LocalNode = Pick<GraphNode, 'id' | 'title' | 'folderId'> & { sysParentId: string | null };
+  const readNodes = repository.query(`
+    SELECT n.id, n.title, s.folder_id AS folderId, s.parent_card_id AS sysParentId
+    FROM json_each(?) f CROSS JOIN nodes n ON n.id = f.value
+    CROSS JOIN system_cards s ON s.node_id = n.id
+    WHERE n.deleted_at IS NULL AND n.kind = 'material'
+    ORDER BY f.key
   `);
-  const center = readNode.get(centerId) as
-    | {
-        id: string;
-        title: string;
-        folderId: string | null;
-        sysParentId: string | null;
-      }
-    | undefined;
+  const center = readNodes.get(JSON.stringify([centerId])) as LocalNode | undefined;
   if (!center) return null;
 
-  const visited = new Map<
-    string,
-    {
-      id: string;
-      title: string;
-      folderId: string | null;
-      sysParentId: string | null;
-    }
-  >([[String(center.id), center]]);
-  let frontier = [String(center.id)];
-
-  const qSysChildren = repository.query(`
+  const visited = new Map([[center.id, center]]);
+  let frontier = [center.id];
+  // 分批按索引展开。每个起点仍依次检查体系父卡、体系子卡、出向关联、入向关联。
+  const children = repository.query(`
+    SELECT f.key AS pos, sc.node_id AS id FROM json_each(?) f
+    CROSS JOIN system_cards sc ON sc.parent_card_id = f.value
+  `);
+  // 多张体系子卡的旧遍历顺序取决于 JOIN 计划，可能由 nodes 索引决定，不能用 system_cards.rowid 代替。
+  const orderedChildren = repository.query(`
     SELECT sc.node_id AS id FROM system_cards sc JOIN nodes n ON n.id = sc.node_id
     WHERE sc.parent_card_id = ? AND n.deleted_at IS NULL AND n.kind = 'material'
   `);
-  const qRelOut = repository.query(
-    `SELECT child_id AS id FROM card_relations WHERE parent_id = ? AND kind IN ('related','sibling')`,
-  );
-  const qRelIn = repository.query(
-    `SELECT parent_id AS id FROM card_relations WHERE child_id = ? AND kind IN ('related','sibling')`,
-  );
-
+  const neighbors = [
+    repository.query(`
+      SELECT f.key AS pos, r.child_id AS id FROM json_each(?) f
+      CROSS JOIN card_relations r ON r.parent_id = f.value
+      WHERE r.kind IN ('related','sibling') ORDER BY f.key, r.child_id, r.kind
+    `),
+    repository.query(`
+      SELECT f.key AS pos, r.parent_id AS id FROM json_each(?) f
+      CROSS JOIN card_relations r ON r.child_id = f.value
+      WHERE r.kind IN ('related','sibling') ORDER BY f.key, r.kind, r.parent_id
+    `),
+  ];
+  const batch = 256;
   for (let step = 0; step < depth && frontier.length; step++) {
     const next: string[] = [];
-    const addCandidate = (candId: string | null | undefined) => {
-      if (!candId || visited.has(candId)) return;
-      const row = readNode.get(candId) as typeof center;
-      if (!row) return;
-      visited.set(candId, row);
-      next.push(candId);
-    };
-    for (const cur of frontier) {
-      const info = visited.get(cur)!;
-      addCandidate(info.sysParentId);
-      for (const r of qSysChildren.all(cur) as Array<{ id: string }>) addCandidate(String(r.id));
-      for (const r of qRelOut.all(cur) as Array<{ id: string }>) addCandidate(String(r.id));
-      for (const r of qRelIn.all(cur) as Array<{ id: string }>) addCandidate(String(r.id));
+    for (let start = 0; start < frontier.length; start += batch) {
+      const ids = frontier.slice(start, start + batch);
+      const json = JSON.stringify(ids);
+      const groups = ids.map(id => [visited.get(id)!.sysParentId]);
+      for (const row of children.iterate(json) as Iterable<{ pos: number; id: string }>) {
+        if (!visited.has(row.id)) groups[row.pos].push(row.id);
+      }
+      for (const [pos, group] of groups.entries()) {
+        if (group.length <= 2) continue;
+        group.length = 1;
+        for (const row of orderedChildren.iterate(ids[pos]) as Iterable<{ id: string }>) {
+          if (!visited.has(row.id)) group.push(row.id);
+        }
+      }
+      for (const query of neighbors) {
+        for (const row of query.iterate(json) as Iterable<{ pos: number; id: string }>) {
+          if (!visited.has(row.id)) groups[row.pos].push(row.id);
+        }
+      }
+      const pending = new Set<string>();
+      const flush = () => {
+        for (const row of readNodes.iterate(JSON.stringify([...pending])) as Iterable<LocalNode>) {
+          visited.set(row.id, row);
+          next.push(row.id);
+        }
+        pending.clear();
+      };
+      for (const group of groups) {
+        for (const id of group) {
+          if (id && !visited.has(id)) pending.add(id);
+          if (pending.size === batch) flush();
+        }
+      }
+      if (pending.size) flush();
     }
     frontier = next;
   }
@@ -160,19 +189,29 @@ function queryLocalNeighborhood(
     if (parentId) pushEdge(parentId, id, 'nested');
   }
   const idsJson = JSON.stringify([...visited.keys()]);
-  for (const row of repository
-    .query(`
+  // 统计信息会改变旧查询的遍历方向，进而改变双向边去重时留下的第一条。已分析库和小图保留原查询。
+  const useIncomingIndex =
+    visited.size > 64 && !repository.query("SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'").get();
+  // 一元 + 禁止 SQLite 对父卡键做组合索引探测，只按入边查找并用父卡集合过滤。
+  const relations = useIncomingIndex
+    ? repository.query(`
+    SELECT parent_id AS parentId, child_id AS childId FROM card_relations
+    WHERE kind IN ('related','sibling') AND +parent_id IN (SELECT value FROM json_each(?))
+      AND child_id IN (SELECT value FROM json_each(?))
+    ORDER BY child_id, kind, parent_id
+  `)
+    : repository.query(`
     SELECT parent_id AS parentId, child_id AS childId FROM card_relations
     WHERE kind IN ('related','sibling') AND parent_id IN (SELECT value FROM json_each(?))
       AND child_id IN (SELECT value FROM json_each(?))
-  `)
-    .iterate(idsJson, idsJson) as Iterable<{ parentId: string; childId: string }>) {
+  `);
+  for (const row of relations.iterate(idsJson, idsJson) as Iterable<{ parentId: string; childId: string }>) {
     pushEdge(String(row.parentId), String(row.childId), 'related');
   }
   return { nodes: [...nodeMap.values()], edges, folders, centerId };
 }
 
-export function queryGraphData(repository: Repository, input?: GraphQuery): GraphPayload {
+export function queryGraphData(repository: GraphReader, input?: GraphQuery): GraphPayload {
   const scope = input?.scope === 'local' ? 'local' : 'global';
   const centerId = typeof input?.centerId === 'string' && input.centerId.trim() ? input.centerId.trim() : null;
   const depth = Math.max(1, Math.min(3, Math.floor(Number(input?.depth) || 2)));
@@ -209,7 +248,8 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
   const nodes: GraphNode[] = [];
   const nodeRowids: number[] = [];
   const rawNestedRowPairs: Array<[number, number]> = [];
-  let maxRowid = 0;
+  let minRowid = Infinity;
+  let maxRowid = -Infinity;
   let resolvedCenter: string | null = null;
 
   for (const row of repository
@@ -234,6 +274,7 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
     const id = String(row.id);
     const idx = nodes.length;
     const rid = Number(row.rowid);
+    if (rid < minRowid) minRowid = rid;
     if (rid > maxRowid) maxRowid = rid;
     nodeRowids.push(rid);
     if (centerId && id === centerId) resolvedCenter = id;
@@ -244,16 +285,18 @@ export function queryGraphData(repository: Repository, input?: GraphQuery): Grap
   }
 
   const n = nodes.length;
-  const useDenseRowid = maxRowid > 0 && maxRowid <= Math.max(n * 4, 16_777_216);
-  const rowidToIndex = useDenseRowid ? new Int32Array(maxRowid + 1).fill(-1) : null;
+  // 以实际选中的最小行号为原点，兼容负行号。跨度过大时用映射，避免小子树按全库行号分配。
+  const span = maxRowid - minRowid + 1;
+  const useDenseRowid = n > 0 && span <= n * 4;
+  const rowidToIndex = useDenseRowid ? new Int32Array(span).fill(-1) : null;
   const sparseRowidToIndex = useDenseRowid ? null : new Map<number, number>();
   if (rowidToIndex) {
-    for (let i = 0; i < n; i++) rowidToIndex[nodeRowids[i]] = i;
+    for (let i = 0; i < n; i++) rowidToIndex[nodeRowids[i] - minRowid] = i;
   } else {
     for (let i = 0; i < n; i++) sparseRowidToIndex!.set(nodeRowids[i], i);
   }
   const lookupRowid = (rid: number): number => {
-    if (rowidToIndex) return rid >= 0 && rid <= maxRowid ? rowidToIndex[rid] : -1;
+    if (rowidToIndex) return rid >= minRowid && rid <= maxRowid ? rowidToIndex[rid - minRowid] : -1;
     return sparseRowidToIndex!.get(rid) ?? -1;
   };
 

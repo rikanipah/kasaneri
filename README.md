@@ -4,6 +4,8 @@
 
 # Kasaneri
 
+[文档目录](docs/README.md) · [0.9.1 更新](docs/releases/v0.9.1.md) · [安卓端 kndroid](https://github.com/rikanipah/kndroid)
+
 # 注意
 
 > **本项目大部分代码是 vibe coding 许愿而来，是实现本人一些想法的实验性尝试。**
@@ -24,7 +26,7 @@ Kasaneri 把学习流程拆成**三个独立窗口分区（待办 / 复习 / 体
 - **复习区**：以 FSRS 间隔算法为核心，对处理好的检测卡进行推送，在推送的过程中**理解与复习**。如果出现逻辑链条不通，或发现检测卡片仍需要补充和修改，就可以回到待办区继续思维游走，直到打通逻辑链条。
 - **体系区**：**直观的知识梳理与查询区域**。通过体系树与关联树把提取卡和关联卡片联系在一起，形成树状与图谱结构，便于随时查阅和整体梳理。
 
-本项目代码结构见 [CODE.md](docs/CODE.md)，使用 MIT 许可证，全文见仓库根目录的 [LICENSE](LICENSE)。性能与测试详见 [PERFORMANCE.md](docs/PERFORMANCE.md)。
+本项目代码结构见 [CODE.md](docs/development/CODE.md)，使用 MIT 许可证，全文见仓库根目录的 [LICENSE](LICENSE)。性能与测试详见 [PERFORMANCE.md](docs/testing/PERFORMANCE.md)。
 
 ## 为什么做这个
 
