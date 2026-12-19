@@ -355,7 +355,7 @@ test('learning steps wait until due, then graduate and return to the green revie
  }finally{db.close();}
 });
 
-test('Foliole material intervals, inherited priority, later, soon, dismiss and undo are durable',async()=>{
+test('Legacy reading intervals, inherited priority, later, soon, dismiss and undo are durable',async()=>{
  const db=repo();let now=base;try{
   const service=await serviceWithSteps(db,()=>now),f=folder(db),node=ready(db,service,f.id,'material');
   service.setPriority(f.id,9);assert.equal(service.nodeState(node.id).effectivePriority,9);

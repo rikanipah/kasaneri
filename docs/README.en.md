@@ -91,7 +91,7 @@ Because test cards in the Review zone are projected directly from the To-do zone
 
 ### To-do Zone
 
-Inspired by SuperMemo's incremental reading, with scheduling currently based on Foliole plus directory dispersion and priority adjustments.
+To-do scheduling has been improved and currently uses a custom algorithm.
 
 | Action | Follow-up |
 | --- | --- |
