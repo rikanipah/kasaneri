@@ -46,3 +46,24 @@ test('zone-tree card moves use classification only and guard pinned or mixed mov
   assert.deepEqual(calls,[['zoneMoveCards',{zone:'review',cardIds:[card.id],containerId:pinned.id,peerId:'peer',after:true}]]);
   assert.deepEqual(events,[card.id]);
 });
+
+test('only review tree branch continuations opt into a larger page',async()=>{
+  const cursor={position:1,id:'card'};
+  for(const [zone,parentId,after,limit,expected] of [
+    ['review','deck',null,250,250],
+    ['review',null,cursor,250,250],
+    ['system','folder',cursor,250,250],
+    ['review','deck',cursor,37,37],
+    ['review','deck',cursor,250,2048],
+  ]){
+    const {adapter,calls}=fixture(zone);
+    await adapter.request('children',{parentId,cursor:after,limit});
+    const [[action,body]]=calls;
+    assert.equal(action,'zoneChildren');
+    assert.equal(body.zone,zone);
+    assert.equal(body.parentId,parentId);
+    assert.deepEqual(body.cursor,after);
+    assert.equal(body.limit,expected);
+    assert.equal(body.reviewTreeContinuation,expected===2048?true:undefined);
+  }
+});

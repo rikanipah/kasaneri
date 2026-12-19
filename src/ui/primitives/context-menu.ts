@@ -265,7 +265,7 @@ export function showContextMenu(
       }
       if (!inBrowser || node.kind === 'cloze') {
         scheduleActions.push(item(
-          '重置待办数据…',
+          '重置卡片待办数据…',
           () =>
             void deps.services.enqueue(async () => {
               const remember = await deps.services.confirmTodoReset(
@@ -293,7 +293,7 @@ export function showContextMenu(
               });
               await refresh();
               await remember();
-              deps.services.message(t('已重置待办进度，可按 Ctrl+Z 撤销。'));
+              deps.services.message(t('已重置卡片待办数据，可按 Ctrl+Z 撤销。'));
             }),
         ));
       }
@@ -307,6 +307,7 @@ export function showContextMenu(
                   t('重置卡片复习数据'),
                   '',
                   t('将「{0}」的复习数据重置为 FSRS 新卡？保留历史复习记录。', node.title),
+                  { acceptLabel: t('重置') },
                 ))
               )
                 return;
@@ -333,14 +334,15 @@ export function showContextMenu(
             }),
         ));
         scheduleActions.push(item(
-          '清除卡片算法数据…',
+          '归零卡片所有算法历史…',
           () =>
             void deps.services.enqueue(async () => {
               if (
                 !(await deps.services.ask(
-                  t('清除卡片算法数据'),
+                  t('归零卡片所有算法历史'),
                   '',
-                  t('清除「{0}」的排程和历史记录，优先度恢复为 5？此操作不能撤销。', node.title),
+                  t('清除「{0}」的排程和历史记录，优先度恢复为默认值？此操作不能撤销。', node.title),
+                  { acceptLabel: t('归零') },
                 ))
               )
                 return;
@@ -352,7 +354,7 @@ export function showContextMenu(
                 await deps.views.session.present();
               } else await deps.refresh.counts();
               if (deps.views.browser.visible) void deps.views.browser.refresh();
-              deps.services.message(t('已清除算法数据，这张卡按新卡重新开始。'));
+              deps.services.message(t('已归零卡片所有算法历史，这张卡按新卡重新开始。'));
             }),
         ));
       }

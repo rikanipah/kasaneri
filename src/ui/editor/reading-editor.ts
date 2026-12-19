@@ -23,8 +23,9 @@ import { focusedField, escapedFormulaField, redraw } from './core-setup';
 import { attachmentField } from './attachments';
 import { foldedCallouts } from './quotes';
 import { type EditorDecorationInput, type BlockDecorationState } from './decorations';
+import { expanded, mapPointOffsets, storedPoints, switchAttachmentMode, sourceAttachments } from './source-attachments';
 import { readLegacyDocument } from '../../core/attachment-document';
-import { readingPointExtension, listReadingPoints, type ReadingPointMark } from './reading-points';
+import { readingPointExtension, type ReadingPointMark } from './reading-points';
 import {
   addEditorReadingPoint,
   clearEditorReadingPointFlash,
@@ -57,7 +58,9 @@ export class ReadingEditor {
     const initialMode = this.syntax.initialMode();
     const decorationHost = {
       destroyed: false,
-      trackFormatAnchors: (tr: Transaction) => this.anchors.trackAnchorChanges(tr),
+      trackFormatAnchors: (tr: Transaction) => {
+        if (!tr.isUserEvent('select.attachmentMode')) this.anchors.trackAnchorChanges(tr);
+      },
       decorationInput: (state: EditorState) => this.decorationInput(state),
       blockField: () => this.blockDecorationField,
       currentSyntaxMode: () => this.syntax.currentMode,
@@ -76,7 +79,8 @@ export class ReadingEditor {
       },
       null,
     );
-    const initial = options.document?.objects.length ? options.document : readLegacyDocument(options.value);
+    const stored = options.document?.objects.length ? options.document : readLegacyDocument(options.value, options.mode === 'source');
+    const initial = options.mode === 'source' ? expanded(stored) : stored;
     const editor = this;
     const hostBundle: InteractionHost = {
       get view() {
@@ -104,7 +108,9 @@ export class ReadingEditor {
       this.syntaxCompartment.of(this.syntax.syntaxExtensions(initialMode)),
       attachmentField.init(() => initial.objects),
       readingPointExtension({
-        points: options.readingPoints ?? [],
+        points: options.mode === 'source'
+          ? mapPointOffsets(options.readingPoints ?? [], stored.objects, true)
+          : options.readingPoints ?? [],
         visible: options.highlights?.readingPoint !== false,
         flashingId: null,
       }, options.onReadingPointsChanged),
@@ -163,7 +169,7 @@ export class ReadingEditor {
   }
 
   private modeExtensions(): Extension[] {
-    return editorModeExtensions(this.options.mode, this.options.readOnly);
+    return [sourceAttachments.of(this.options.mode === 'source'), editorModeExtensions(this.options.mode, this.options.readOnly)];
   }
 
   setMode(mode: EditorMode): void {
@@ -171,7 +177,7 @@ export class ReadingEditor {
     this.flushPendingChange();
     this.options.mode = mode;
     if (mode === 'source') unfoldAll(this.viewField);
-    this.viewField.dispatch({
+    this.viewField.dispatch(switchAttachmentMode(this.viewField.state, mode === 'source'), {
       effects: [this.editabilityCompartment.reconfigure(this.modeExtensions()), redraw.of()],
     });
   }
@@ -195,7 +201,9 @@ export class ReadingEditor {
   attachmentDocument(): AttachmentDocument { return this.anchors.attachmentDocument(); }
 
   restoreDocument(document: AttachmentDocument, caret?: number, points?: readonly ReadingPointMark[]): void {
-    this.interaction.restoreDocument(document, caret, points);
+    if (this.options.mode === 'source') {
+      this.interaction.restoreDocument(expanded(document), caret, points && mapPointOffsets(points, document.objects, true));
+    } else this.interaction.restoreDocument(document, caret, points);
   }
 
   selectedDocument(): AttachmentDocument { return this.interaction.selectedDocument(); }
@@ -217,7 +225,7 @@ export class ReadingEditor {
   }
 
   /** 当前编辑区完整阅读点列表（隐藏正文高亮时仍完整可读）。 */
-  listReadingPoints(): readonly ReadingPointMark[] { return listReadingPoints(this.viewField.state); }
+  listReadingPoints(): readonly ReadingPointMark[] { return storedPoints(this.viewField.state); }
 
   /** 显式新增阅读点：无参数取当前选区或光标所在段；传原文坐标区间时换算为编辑器坐标。 */
   addReadingPointAt(anchor?: { sourceFrom: number; sourceTo: number }): ReadingPointMark | null {

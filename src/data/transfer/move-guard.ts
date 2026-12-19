@@ -1,9 +1,23 @@
 /** 将移除导出绑定到源库和选中内容，在目标可恢复提交后才允许清理。 */
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
+import type { StatementSync } from 'node:sqlite';
 import { join, resolve } from 'node:path';
 import { t } from '../../core/i18n';
 import { DEFAULT_SYSTEM_FOLDER_ID } from '../../core/model';
+import {
+  readView,
+  projections,
+  proofParents,
+  proofAssets,
+  subtree,
+  proofNodes,
+  proofChildren,
+  type AssetReader,
+  type VersionReader,
+  type GenerationReader,
+  type ProofReader,
+} from './move-proof-reader';
 import type { Repository } from '../database';
 import { extractNodeAssetIds } from '../repositories';
 import {
@@ -12,10 +26,10 @@ import {
   exportSelectedCardsToDirectory as copyCards,
   type ExportCardsStageReport,
 } from './export-cards';
-import { removeExportedNodes as erase } from './export-cards-cleanup';
+
 import { selectedAnkiSources } from './anki-transfer';
 import { sameSiblingEdges, selectedSystemFolders } from './relation-transfer';
-import { type MergeLibraryReport, mergeLibraryIntoRepository } from './merge-library';
+import type { MergeLibraryReport } from './merge-library';
 import { mergedEventId, mergedReviewState } from './review-log-transfer';
 
 type Route = { libraryDir: string; id: string; sharedId: string };
@@ -40,7 +54,7 @@ type Receipt = {
 const localProofs = new WeakMap<string[], Proof>();
 // 每个连接只记最近一次暂存的小型凭据，重启、覆盖或大附件集合一律回到完整校验。
 type View = { generation: string; digest: string; assets?: string[] };
-const recent = new WeakMap<Repository, View>();
+const recent = new WeakMap<ProofReader, View>();
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const conflict = (): never => {
   throw Error(t('移除导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
@@ -97,27 +111,8 @@ function checkAsset(
   }
 }
 
-// 只投影受移除影响的数据。外部指向所选节点的关系、未选子卡的挂接变化也会改变结果。
-const projections = [
-  ['node_tags', 'node_id', 'node_id,tag'],
-  ['node_assets', 'node_id', 'node_id,asset_id'],
-  ['reading_state', 'node_id', 'node_id'],
-  ['review_cards', 'node_id', 'node_id'],
-  ['hist.review_log', 'node_id', 'node_id,reviewed_at,event_id'],
-  ['hist.reading_log', 'node_id', 'node_id,reviewed_at,event_id'],
-  ['hist.study_operations', 'node_id', 'node_id,session_id,reviewed_at,event_id'],
-  ['hist.anki_review_log', 'node_id', 'source_key,review_id'],
-  ['external_links', 'node_id', 'node_id,system,external_id'],
-  ['creation_undo', 'node_id', 'node_id'],
-  ['trash', 'node_id', 'node_id'],
-  ['deck_settings', 'folder_id', 'folder_id'],
-  ['system_cards', 'node_id,parent_card_id', 'node_id'],
-  ['card_relations', 'parent_id,child_id,source_id', 'parent_id,child_id,kind'],
-  ['card_dependency_overrides', 'prerequisite_id,dependent_id', 'prerequisite_id,dependent_id'],
-] as const;
-
 function version(
-  db: Repository,
+  db: VersionReader,
   ids: string[],
   files: string | false = db.dataDir,
   signatures?: Map<string, string>,
@@ -128,10 +123,7 @@ function version(
   const include = (value: unknown) => hash.update(JSON.stringify(value)).update('\n');
   const assets = new Set<string>();
   let seen = 0;
-  const inSet = 'IN (SELECT value FROM json_each(?))';
-  for (const node of db
-    .query('SELECT * FROM nodes WHERE deleted_at IS NULL AND id ' + inSet + ' ORDER BY id')
-    .iterate(selected)) {
+  for (const node of db.query(proofNodes).iterate(selected)) {
     seen++;
     include(node);
     collectAssetHashesFromNode(node, assets);
@@ -144,29 +136,13 @@ function version(
       assets.add(id);
   }
   if (seen !== ids.length) conflict();
-  for (const item of db
-    .query(
-      'SELECT id,parent_id,source_id,kind,deleted_at FROM nodes WHERE parent_id ' +
-        inSet +
-        ' OR source_id ' +
-        inSet +
-        ' ORDER BY id',
-    )
-    .iterate(selected, selected))
-    include(item);
-  for (const item of db
-    .query(
-      "WITH RECURSIVE parents(id) AS (SELECT value FROM json_each(?) UNION SELECT n.parent_id FROM nodes n JOIN parents p ON p.id=n.id WHERE n.parent_id IS NOT NULL) SELECT id,parent_id,title,deleted_at FROM nodes WHERE id IN (SELECT id FROM parents) AND kind='folder' ORDER BY id",
-    )
-    .iterate(selected))
-    include(item);
+  for (const item of db.query(proofChildren).iterate(selected, selected)) include(item);
+  for (const item of db.query(proofParents).iterate(selected)) include(item);
   let extended = false;
-  for (const [table, columns, order] of projections) {
+  for (const [table, count, sql] of projections) {
     include(table);
-    const keys = columns.split(',');
-    const sql =
-      'SELECT * FROM ' + table + ' WHERE ' + keys.map(key => key + ' ' + inSet).join(' OR ') + ' ORDER BY ' + order;
-    for (const row of db.query(sql).iterate(...keys.map(() => selected))) {
+    const bindings = Array<string>(count).fill(selected);
+    for (const row of db.query(sql).iterate(...bindings)) {
       include(row);
       if (table === 'node_assets') assets.add(String(row.asset_id));
       if (
@@ -191,7 +167,7 @@ function version(
 }
 
 function checkAssets(
-  db: Repository,
+  db: AssetReader,
   assets: Set<string>,
   files: string | false,
   signatures?: Map<string, string>,
@@ -200,9 +176,7 @@ function checkAssets(
   if (assets.size) {
     const buffer = Buffer.allocUnsafe(128 * 1024);
     let checked = 0;
-    for (const row of db
-      .query('SELECT * FROM assets WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id')
-      .iterate(JSON.stringify([...assets]))) {
+    for (const row of db.query(proofAssets).iterate(JSON.stringify([...assets]))) {
       include?.(row);
       try {
         if (files) checkAsset(files, String(row.id), String(row.relative_path), Number(row.size), buffer, signatures);
@@ -215,25 +189,12 @@ function checkAssets(
   }
 }
 
-function readView<T>(db: Repository, run: () => T): T {
-  if (db.db.isTransaction) return run();
-  db.db.exec('BEGIN');
-  try {
-    const result = run();
-    db.db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    if (db.db.isTransaction) db.db.exec('ROLLBACK');
-    throw error;
-  }
-}
-
 function members(p: Pick<Proof, 'cards' | 'folders' | 'unfiled'>): string[] {
   return [...p.cards, ...p.folders, ...(p.unfiled ? ['folder:unfiled'] : [])];
 }
 
 export function exportSelectedCardsToDirectory(
-  db: Repository,
+  db: ProofReader & Parameters<typeof copyCards>[0],
   ids: string[],
   to: string,
   source?: unknown,
@@ -305,7 +266,7 @@ function stamp(path: string): string {
   return [file.dev, file.ino, file.ctimeNs, file.mtimeNs, file.size].join(':');
 }
 
-function generation(db: Repository, ownWrites = 0): string {
+function generation(db: GenerationReader, ownWrites = 0): string {
   const local = db.query('SELECT total_changes() AS writes').get()?.writes;
   const main = db.query('PRAGMA main.data_version').get()?.data_version;
   const history = db.query('PRAGMA hist.data_version').get()?.data_version;
@@ -314,7 +275,7 @@ function generation(db: Repository, ownWrites = 0): string {
 }
 
 // 先在只读视图校验大文件。事务内同时核对连接内外的写入代次及文件指纹，代次变化才重算所选行。
-function prepare(db: Repository, proof: Proof, ownWrites = 0): () => void {
+function prepare(db: ProofReader, proof: Proof, ownWrites = 0): () => void {
   const signatures = new Map<string, string>();
   const before = generation(db);
   if (identity(db.dataDir) !== proof.owner) conflict();
@@ -343,19 +304,21 @@ function confirmFiles(files: Map<string, string>): void {
   }
 }
 
+type Erase = (cards: string[], folders: string[], verify?: () => void) => { removed: number };
 export function removeExportedNodes(
-  db: Repository,
+  db: ProofReader,
+  erase: Erase,
   cards: string[],
   folders: string[],
   proof?: unknown,
   file?: unknown,
 ): { removed: number } {
   const input = proof === undefined ? localProofs.get(cards) : proof;
-  if (input === undefined) return erase(db, cards, folders);
+  if (input === undefined) return erase(cards, folders);
   const move = readProof(input);
   if (move.request || move.destination || digest([cards, folders]) !== digest([move.cards, move.folders])) conflict();
   const verify = prepare(db, move);
-  return erase(db, cards, folders, () => {
+  return erase(cards, folders, () => {
     verify();
     if (file !== undefined) {
       const output = file as { path: string; stamp: string };
@@ -365,21 +328,36 @@ export function removeExportedNodes(
   });
 }
 
-function importedVersion(db: Repository, folder: string, files?: Map<string, string>) {
-  const ids = Array.from(
-    db
-      .query(
-        'WITH RECURSIVE subtree(id) AS (SELECT ? UNION SELECT n.id FROM nodes n JOIN subtree s ON n.parent_id=s.id WHERE n.deleted_at IS NULL) SELECT id FROM subtree',
-      )
-      .iterate(folder),
-    row => String(row.id),
-  );
+function importedVersion(
+  db: VersionReader & { query(sql: typeof subtree): Pick<StatementSync, 'iterate'> },
+  folder: string,
+  files?: Map<string, string>,
+) {
+  const ids = Array.from(db.query(subtree).iterate(folder), row => String(row.id));
   return { hash: version(db, ids, files ? db.dataDir : false, files), ids };
 }
 
+type MoveRecord<Key extends string, Value> = Pick<Repository, 'transaction'> & {
+  getSetting(key: Key): unknown;
+  setSetting(key: Key, value: Value): void;
+  query(sql: 'DELETE FROM settings WHERE key=?'): { run(key: Key): void };
+};
+type Pending = { id: string; owner: string; target: string };
+type MoveSource = ProofReader &
+  Parameters<typeof selectedDefaultLabel>[0] &
+  Parameters<typeof sameSiblingEdges>[0] &
+  MoveRecord<`movePending:${string}`, Pending>;
+type MoveTarget = GenerationReader &
+  Parameters<typeof importedVersion>[0] &
+  Parameters<typeof sameSiblingEdges>[2] &
+  MoveRecord<`moveReceipt:${string}`, Receipt> & {
+    query(sql: 'SELECT title FROM system_folders WHERE id=? AND deleted_at IS NULL'): Pick<StatementSync, 'get'>;
+  };
 export function mergeMovedCards(
-  source: Repository,
-  target: Repository,
+  source: MoveSource,
+  target: MoveTarget,
+  erase: Erase,
+  merge: (stage: string, name: string, adoptParameters?: boolean) => MergeLibraryReport,
   stage: string,
   name: string,
   input: unknown,
@@ -403,12 +381,12 @@ export function mergeMovedCards(
       throw Error(t('源库和目标库的默认体系文件夹名称不同，原卡片未删除。请先核对两边的分类。'));
   };
   verifyCategory();
-  const pendingKey = 'movePending:' + proof.request;
+  const pendingKey = `movePending:${proof.request}` as const;
   const targetOwner = identity(target.dataDir);
   let ownWrites = 0;
   const pending = source.transaction(() => {
     if (identity(source.dataDir) !== proof.owner) conflict();
-    const existing = source.getSetting(pendingKey) as { id: string; owner: string; target: string } | null;
+    const existing = source.getSetting(pendingKey) as Pending | null;
     if (existing) {
       if (!validId(existing.id) || existing.owner !== proof.owner || existing.target !== targetOwner) mismatch();
       return existing;
@@ -421,7 +399,7 @@ export function mergeMovedCards(
     return next;
   });
   const verify = prepare(source, proof, ownWrites);
-  const receiptKey = 'moveReceipt:' + pending.id;
+  const receiptKey = `moveReceipt:${pending.id}` as const;
   const files = new Map<string, string>();
   let expected = '';
   const confirm = (prior: Receipt, stamps?: Map<string, string>) => {
@@ -457,7 +435,7 @@ export function mergeMovedCards(
       expected = generation(target);
       return prior;
     }
-    const report = mergeLibraryIntoRepository(target, stage, name, adoptParameters);
+    const report = merge(stage, name, adoptParameters);
     const next: Receipt = {
       ...(adoptParameters === undefined ? {} : { adoptParameters }),
       owner: targetOwner,
@@ -482,7 +460,7 @@ export function mergeMovedCards(
       }
       confirmFiles(files);
       target.query('DELETE FROM settings WHERE key=?').run(receiptKey);
-      removed = erase(source, proof.cards, proof.folders, () => {
+      removed = erase(proof.cards, proof.folders, () => {
         verify();
         const current = source.getSetting(pendingKey) as { id: string } | null;
         if (current?.id !== pending.id) conflict();

@@ -9,6 +9,7 @@ import {
   type ServerDependencies,
 } from '../auth-transport';
 import { canTransfer, receiveShare } from './library-sharing';
+import { recordRestoreCheck } from './restore-checks';
 import { scheduleSync } from './round-scheduler';
 import { librarySyncAllowed, type RuntimeState, refreshPendingCounts, refreshSettingsConflicts } from './state-store';
 
@@ -53,6 +54,8 @@ export function serverOptions(state: RuntimeState): ServerDependencies {
     deviceId: state.deviceId,
     promoteLegacyDecisions: () => state.conflicts!.promoteLegacyDecisions(),
     writeConflicts: (conflicts, peer) => state.conflicts!.writeConflicts(conflicts, peer),
+    readRestore: deps.restore?.read,
+    restoreChecked: (route, matched) => recordRestoreCheck(state, route.deviceId, route.inviteId, matched),
     peerSeen: info => handlePeerSeen(state, info),
     settingsChanged: () => {
       void refreshSettingsConflicts(state);

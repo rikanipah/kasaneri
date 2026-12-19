@@ -6,14 +6,26 @@ import type { DeckSchedulerPool } from '../deck-scheduler';
 import type { StudyStore } from '../store';
 import type { StudyInvalidationBus } from './invalidation-bus';
 
+type LocationReader = {
+  readonly queryCardLocation: (
+    id: string,
+  ) => Readonly<Pick<NonNullable<ReturnType<StudyStore['queryCardLocation']>>, 'reviewDeckId'>> | undefined;
+};
+type DependencySettings = {
+  readonly getSettings: () => Readonly<Pick<ReturnType<DeckSchedulerPool['getSettings']>, 'dayStartHour'>>;
+  readonly resolveDeck: (
+    id: string | null,
+  ) => Readonly<Pick<ReturnType<DeckSchedulerPool['resolveDeck']>, 'prerequisiteReviewDays'>>;
+};
+
 export class DependencyCache {
   private readonly dependencies: CardDependencies;
   private cache: { ids: Set<string>; json: string } | null = null;
 
   constructor(
     repository: Repository,
-    store: StudyStore,
-    pool: DeckSchedulerPool,
+    store: LocationReader,
+    pool: DependencySettings,
     private readonly bus: StudyInvalidationBus,
     now: () => number = () => Date.now(),
   ) {

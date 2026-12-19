@@ -1,5 +1,6 @@
 /** 自治管理学习设置、牌组继承配置、FSRS 调度器实例池与串行更新锁。 */
 import { randomUUID } from 'node:crypto';
+import { wrapFsrs6Scheduler } from '../../core/fsrs6-f32';
 import { dayStartMs } from '../../core/study-day';
 import { t } from '../../core/i18n';
 import type { summarizeReschedulePreview } from '../../core/reschedule-preview';
@@ -48,16 +49,17 @@ export class DeckSchedulerPool {
     );
   }
 
-  static createScheduler(settings: ReviewSettings): Promise<FsrsScheduler> {
-    return DefaultScheduler({
-      version: settings.fsrsVersion || 'FSRS-6',
+  static async createScheduler(settings: ReviewSettings): Promise<FsrsScheduler> {
+    const version = settings.fsrsVersion || 'FSRS-6';
+    const weights = settings.fsrsWeights?.length
+      ? version === 'FSRS-6'
+        ? migrateFSRS6Parameters(settings.fsrsWeights)
+        : settings.fsrsWeights
+      : undefined;
+    const scheduler = await DefaultScheduler({
+      version,
       desiredRetention: settings.desiredRetention,
-      ...(settings.fsrsWeights?.length
-        ? {
-            weights:
-              settings.fsrsVersion === 'FSRS-6' ? migrateFSRS6Parameters(settings.fsrsWeights) : settings.fsrsWeights,
-          }
-        : {}),
+      ...(weights ? { weights } : {}),
       maximumInterval: settings.maximumInterval,
       enableShortTerm: settings.enableShortTerm,
       enableFuzz: false,
@@ -65,6 +67,7 @@ export class DeckSchedulerPool {
       relearningSteps: settings.enableShortTerm ? ((settings.relearningSteps || ['10m']) as Steps) : [],
       allowModelOverride: false,
     });
+    return version === 'FSRS-6' ? wrapFsrs6Scheduler(scheduler, weights) : scheduler;
   }
 
   private async prepareProfiles(profiles: DeckProfiles): Promise<void> {
@@ -209,7 +212,10 @@ export class DeckSchedulerPool {
       const shortcuts = input.scope === 'global' ? normalizeShortcuts(input.shortcuts) : null;
       const deck =
         input.scope === 'deck'
-          ? { folderId: input.folderId, overrides: normalizeReviewOverrides(input.overrides,!this.repository.ascendingTodoPriority) }
+          ? {
+              folderId: input.folderId,
+              overrides: normalizeReviewOverrides(input.overrides, !this.repository.ascendingTodoPriority),
+            }
           : undefined;
       if (deck) prior.configuration(deck.folderId);
       if (!settings.rescheduleOnChange || (deck && !isReviewDeckId(deck.folderId))) return null;
@@ -294,8 +300,7 @@ export class DeckSchedulerPool {
       const overrides = [];
       let settings = this.settings;
       for (const { folderId, fsrsVersion, fsrsWeights } of proposals) {
-        if (adopted.has(folderId) || prior.resolve(folderId).fsrsVersion !== fsrsVersion)
-          throw Error(t(staleMessage));
+        if (adopted.has(folderId) || prior.resolve(folderId).fsrsVersion !== fsrsVersion) throw Error(t(staleMessage));
         adopted.add(folderId);
         if (folderId === null) {
           settings = normalizeSettings({ ...settings, fsrsVersion, fsrsWeights });
@@ -315,8 +320,7 @@ export class DeckSchedulerPool {
       const decks = this.changedDecks(profiles);
       const owners = decks.map(deckId => {
         let folderId: string | null = deckId;
-        while (folderId !== null && !adopted.has(folderId))
-          folderId = profiles.folders.get(folderId)?.parentId ?? null;
+        while (folderId !== null && !adopted.has(folderId)) folderId = profiles.folders.get(folderId)?.parentId ?? null;
         if (!adopted.has(folderId)) throw Error(t(staleMessage));
         return { deckId, folderId };
       });
@@ -326,7 +330,8 @@ export class DeckSchedulerPool {
         prior !== this.profiles ||
         loadBalanceStamp(this.repository) !== stamp ||
         dayStartMs(now, settings.dayStartHour) !== dayStartMs(this.now(), settings.dayStartHour)
-      ) throw Error(t(staleMessage));
+      )
+        throw Error(t(staleMessage));
       return { summary, changes, owners };
     });
   }
@@ -342,12 +347,19 @@ export class DeckSchedulerPool {
   ) {
     return this.serializeUpdate(async () => {
       if (this.settings.rescheduleOnChange !== Boolean(batch)) throw Error(t(staleMessage));
-      if (batch && ((id !== null && !isReviewDeckId(id)) || this.profiles.resolve(id).fsrsVersion !== batch.fsrsVersion))
+      if (
+        batch &&
+        ((id !== null && !isReviewDeckId(id)) || this.profiles.resolve(id).fsrsVersion !== batch.fsrsVersion)
+      )
         throw Error(t(staleMessage));
       const settings = id ? this.settings : normalizeSettings({ ...this.settings, fsrsWeights: weights });
       const current = id ? this.profiles.configuration(id) : null;
       const overrides = current
-        ? normalizeReviewOverrides({ ...current.overrides, fsrsVersion: current.effective.fsrsVersion, fsrsWeights: weights })
+        ? normalizeReviewOverrides({
+            ...current.overrides,
+            fsrsVersion: current.effective.fsrsVersion,
+            fsrsWeights: weights,
+          })
         : null;
       const profiles = new DeckProfiles(this.repository, settings, id ? { folderId: id, overrides } : undefined);
       const draft = new DeckSchedulerPool(this.repository, settings, this.now);
@@ -382,10 +394,11 @@ export class DeckSchedulerPool {
   ) {
     return this.serializeUpdate(async () => {
       this.profiles.configuration(input.folderId);
-      const overrides = normalizeReviewOverrides(input.overrides,!this.repository.ascendingTodoPriority);
+      const overrides = normalizeReviewOverrides(input.overrides, !this.repository.ascendingTodoPriority);
       const profiles = new DeckProfiles(this.repository, this.settings, { folderId: input.folderId, overrides });
       await this.prepareProfiles(profiles);
-      const reschedule = this.settings.rescheduleOnChange && isReviewDeckId(input.folderId) && this.changedDecks(profiles).length > 0;
+      const reschedule =
+        this.settings.rescheduleOnChange && isReviewDeckId(input.folderId) && this.changedDecks(profiles).length > 0;
       if (requirePreview && reschedule) throw Error(t(staleMessage));
       this.writeOverrides(input.folderId, overrides, this.now());
       this.profiles = profiles;

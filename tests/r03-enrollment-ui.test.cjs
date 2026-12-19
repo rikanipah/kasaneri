@@ -165,7 +165,7 @@ test('R03 real menu and browser enrollment callbacks, both sources, cancel, pres
 });
 
 test('R03 Alt+5 dispatcher ignores completed and non-test cards and leaves eligible tests enabled', async t => {
-  const { installShortcuts } = await ui();
+  const { bindAppShortcuts } = await ui();
   mock(t);
   const handlers = [];
   document.addEventListener = (event, fn) => {
@@ -176,15 +176,16 @@ test('R03 Alt+5 dispatcher ignores completed and non-test cards and leaves eligi
     prevented = 0;
   const item = { id: 'card', kind: 'reading', isTest: true, dismissed: true };
   const state = { study: { item }, currentCardId: item.id, mode: 'main' };
-  installShortcuts({
-    state: () => state,
-    ignoreKeysOn: () => null,
-    focusedEditor: () => null,
-    actions: {
-      undoShortcut: () => '',
-      shortcutOf: id => (id === 'enrollCard' ? 'Alt+5' : ''),
-      enroll: () => calls++,
+  bindAppShortcuts({
+    state: {
+      getState: () => state,
+      getConfiguration: () => ({ shortcuts: { enrollCard: 'Alt+5' } }),
     },
+    ui: {
+      ignoreKeysOn: () => null,
+      session: { study: state.study, enroll: id => { assert.equal(id, item.id); calls++; } },
+    },
+    services: {}, navigation: {}, actions: {},
   });
   const fire = () =>
     handlers.forEach(fn =>

@@ -1,5 +1,6 @@
 /** 主进程 IPC 业务请求转发、附件导入、外部启动与选卡器桥接。 */
 import { ClipboardItem, clipboard, dialog, ipcMain, shell, type BrowserWindow, type WebContents } from 'electron';
+import { restoreCardSnapshot } from './file-snapshot-restore';
 import { registerTableExport } from './table-file';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
@@ -9,11 +10,11 @@ import { spawn } from 'node:child_process';
 import sharp from 'sharp';
 import { workerErrorCounts } from '../core/action-contracts';
 import { t } from '../core/i18n';
+import { isWindowSetting } from '../core/setting-access';
 import type { Asset, CardPickOptions, CatalogPage, Material } from '../core/model';
 import type { HighlightMovePublication, ImageOcclusionPublication, TrashActions } from '../data/contracts';
 import { DIRECTORY_MOVE_ACTIONS, type DirectoryMoveActions } from '../data/directory-moves';
 import { importAttachments, readWebImage, WebImageError, type IncomingAttachment } from './assets';
-import { restoreSnapshot } from './snapshot';
 import { selectAnkiImport } from './import-parameters';
 import type { WindowHost } from './window-host';
 
@@ -34,6 +35,7 @@ export interface MainRequestDeps {
     isWorkspaceWindow: (win: BrowserWindow) => boolean;
     allWindows: () => BrowserWindow[];
     openCardWindow: (id: string) => void;
+    prepareSnapshotRestore: WindowHost['prepareSnapshotRestore'];
     openPickerWindow: (key: string) => BrowserWindow | undefined;
   };
   worker: {
@@ -80,6 +82,9 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
     }
 
     if (!deps.isOurWindow(event.sender) || !deps.allowed.has(action)) throw Error(t('无效请求。'));
+    if ((action === 'settingGet' || action === 'settingSet') && !isWindowSetting(payload?.key))
+      throw Error(t('无效请求。'));
+    if (action === 'fileSnapshotRestore') return restoreCardSnapshot(groupedDeps, event.sender, payload);
     if (action === 'cardWindow') {
       deps.openCardWindow(String(payload?.id || ''));
       return true;
@@ -116,7 +121,7 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       const file = join(deps.libraryDir(), 'assets', asset.relativePath);
       if (action === 'revealAttachment') {
         if (!existsSync(file)) throw Error(t('附件缺失'));
-        shell.showItemInFolder(file);
+        revealAttachment(file);
         return;
       }
       if (action === 'copyImageAsset') {
@@ -260,7 +265,8 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       deps.broadcastOthers(event.sender, 'reading:node-removed', parentId, destinationId);
     }
     if (action === 'undoCreation') {
-      const { parentId, removedFromId } = result as TrashActions['undoCreation']['output'];
+      const { parentId, removedFromId, restoredFromId } = result as TrashActions['undoCreation']['output'];
+      if (restoredFromId) deps.broadcastOthers(event.sender, 'reading:directory-moved', [restoredFromId, parentId]);
       deps.broadcastOthers(event.sender, 'reading:node-removed', removedFromId, parentId);
     }
     if (action === 'removeSelection' || action === 'trashRestore')
@@ -379,110 +385,35 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
   });
 }
 
-export interface SnapshotIpcDeps {
-  libraryDir: () => string;
-  windows: Pick<WindowHost, 'windowOf' | 'isWorkspaceWindow' | 'prepareSnapshotRestore'>;
-  snapshot: {
-    withSnapshot: <T>(run: () => Promise<T>) => Promise<T>;
-    exportSnapshot: (destination: string) => Promise<string>;
-    isShuttingDown: () => boolean;
-    setLibrarySwitching: (value: boolean) => void;
-  };
-  host: {
-    closeDatabase: () => Promise<void>;
-    bootDatabase: () => Promise<void>;
-    writeLog: (context: string, error: unknown) => void;
-    relaunch: () => void;
-  };
-}
-
-export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps): void {
-  const deps = {
-    libraryDir: groupedDeps.libraryDir,
-    ...groupedDeps.windows,
-    ...groupedDeps.snapshot,
-    ...groupedDeps.host,
-  };
-  ipcMain.handle('reading:snapshot:export', async (event, payload: unknown) => {
-    const owner = deps.windowOf(event.sender);
-    if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
-    const destination =
-      typeof payload === 'string' && payload
-        ? payload
-        : (
-            await dialog.showOpenDialog(owner, {
-              title: t('选择快照保存位置'),
-              properties: ['openDirectory', 'createDirectory'],
-            })
-          ).filePaths[0];
-    if (!destination) return { ok: false, cancelled: true };
-    return { ok: true, path: await deps.exportSnapshot(destination) };
-  });
-  ipcMain.handle('reading:snapshot:import', async (event, payload: unknown) => {
-    const sender = event.sender;
-    const owner = deps.windowOf(sender);
-    if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
-    const target = deps.libraryDir();
-    let navigated = false;
-    const invalidate = () => {
-      navigated = true;
-    };
-    const assertTarget = () => {
-      if (navigated || deps.isShuttingDown() || deps.libraryDir() !== target) throw Error(t('资料库正在关闭或重启。'));
-    };
-    sender.on('did-start-loading', invalidate);
-    let cancel: (() => void) | undefined;
-    let restored = false;
-    try {
-      const source =
-        typeof payload === 'string' && payload
-          ? payload
-          : (
-              await dialog.showOpenDialog(owner, {
-                title: t('选择快照文件夹（含 manifest.json）'),
-                properties: ['openDirectory'],
-              })
-            ).filePaths[0];
-      if (!source) return { ok: false, cancelled: true };
-      assertTarget();
-      if (deps.windowOf(sender) !== owner) throw Error(t('无效请求。'));
-      // 不在快照队列内等窗口保存；窗口可能已有一个需要该队列的任务。
-      const lease = await deps.prepareSnapshotRestore(owner);
-      cancel = lease.cancel;
-      return await deps.withSnapshot(async () => {
-        assertTarget();
-        lease.assertValid();
-        let closing = false;
-        try {
-          await restoreSnapshot(source, target, async () => {
-            assertTarget();
-            lease.assertValid();
-            deps.setLibrarySwitching(true);
-            closing = true;
-            await deps.closeDatabase();
-            assertTarget();
-            lease.assertValid();
-          });
-          restored = true;
-        } catch (error) {
-          if (closing && !deps.isShuttingDown() && existsSync(join(target, 'library.sqlite'))) {
-            try {
-              await deps.bootDatabase();
-              deps.setLibrarySwitching(false);
-            } catch (reason) {
-              deps.writeLog(t('重新打开原资料库'), reason);
-              throw Error(t('导入失败，原资料库已保留。请重启程序。'), { cause: error });
-            }
-          }
-          throw error;
-        }
-        // 成功后旧窗口仍冻结，直到正常重启；恢复不走切库的关闭副窗／重载路径。
-        if (!deps.isShuttingDown()) deps.relaunch();
-        return { ok: true };
-      });
-    } finally {
-      if (!restored) cancel?.();
-      sender.off('did-start-loading', invalidate);
+/** 资源管理器打开目录后可能没有选中附件。仅在没有选中项时补选，保留用户的新选择。 */
+function revealAttachment(file: string): void {
+  shell.showItemInFolder(file);
+  if (process.platform !== 'win32' || !process.env.SystemRoot) return;
+  const command = `
+$target = $env:KASANERI_REVEAL_FILE
+$folder = [IO.Path]::GetDirectoryName($target)
+$shell = New-Object -ComObject Shell.Application
+for ($i = 0; $i -lt 12; $i++) {
+  foreach ($window in $shell.Windows()) {
+    $view = $window.Document
+    if ($view.Folder.Self.Path -ne $folder) { continue }
+    if ($view.SelectedItems().Count -gt 0) { exit }
+    $item = $view.Folder.ParseName([IO.Path]::GetFileName($target))
+    if ($item -and $item.Path -eq $target) {
+      $view.SelectItem($item, 25)
+      exit
     }
+  }
+  Start-Sleep -Milliseconds 100
+}`;
+  const exe = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const child = spawn(exe, ['-NoProfile', '-NonInteractive', '-Command', command], {
+    env: { ...process.env, KASANERI_REVEAL_FILE: file },
+    timeout: 4000,
+    windowsHide: true,
+    stdio: 'ignore',
   });
+  // 系统策略禁用脚本时仍保留 Electron 的原生定位。
+  child.on('error', () => {});
+  child.unref();
 }

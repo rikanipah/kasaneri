@@ -75,11 +75,12 @@ test('Anki 导入按本地学习日逐条截断，原生训练不接收手动和
     if (name !== '@open-spaced-repetition/binding') return binding;
     return { ...binding, convertCsvToFsrsItemsWithCardIds(bytes, ...params) {
       const [header, ...rows] = new TextDecoder().decode(bytes).split('\n');
-      assert.equal(rows.length, 100);
+      assert.equal(rows.length, 80);
       for (let i = 0; i < modes.length; i++) {
         const times = Array.from({ length: 10 }, (_, j) => cutoff + i * 60000 + j * j * day);
-        const selected = rows.filter(row => times.includes(Number(row.split(',')[1])));
-        assert.deepEqual(selected.map(row => Number(row.split(',')[1])).sort((a, b) => a - b), times);
+        const expected = ['prior-learning', 'prior-learning-only'].includes(modes[i]) ? [] : times.map(time => time - 1000);
+        const selected = rows.filter(row => expected.includes(Number(row.split(',')[1])));
+        assert.deepEqual(selected.map(row => Number(row.split(',')[1])).sort((a, b) => a - b), expected);
         const one = new TextEncoder().encode([header, ...selected].join('\n'));
         counts.push(binding.convertCsvToFsrsItemsWithCardIds(one, ...params).items.length);
       }
@@ -90,8 +91,8 @@ test('Anki 导入按本地学习日逐条截断，原生训练不接收手动和
     const result = await optimizeParameters(db, { folderId: null, modelVersion: 'FSRS-6', currentWeights: null,
       enableShortTerm: true, timezone: 'Asia/Shanghai', nextDayStartsAt: 4, ignoreRevlogsBefore: '2026-01-01' });
     assert.equal(result.reviewCount, 100);
-    assert.equal(result.cardCount, 10);
-    assert.deepEqual(counts, [9, 9, 9, 0, 9, 9, 9, 9, 9, 9]);
+    assert.equal(result.cardCount, 8);
+    assert.deepEqual(counts, [9, 0, 9, 0, 9, 9, 9, 9, 9, 9]);
     assert.equal(result.trainingItemCount, counts.reduce((a, b) => a + b, 0));
   } finally {
     Module.createRequire = original;

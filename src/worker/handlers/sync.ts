@@ -14,11 +14,9 @@ import {
   readSyncSettingsSave,
 } from '../../data/contracts';
 import { hasLegacyPriorityLayout, hasAscendingPriorityLayout } from '../../data/migrations';
-import { reconcileAdjustments } from '../../sync/content-sync';
 import type { ContentAssets } from '../../sync/content-sync';
 import type { ContentJournal } from '../../sync/content-sync';
 import {
-  applySyncDecisions,
   archiveScheduleConflict,
   collectSyncDecisions,
   conflictResolutionKey,
@@ -26,33 +24,109 @@ import {
   isObsoleteConflict,
   supersededPause,
   rememberScheduleConflict,
-  resolveSyncConflict,
   storedScheduleConflicts,
   syncDecisionDispute,
   syncDecisionFor,
 } from '../../sync/conflicts';
 import {
   listClearRatings,
-  resolveClearRatings,
-  applySyncOps,
   collectMemoryGarbage,
   collectSyncOps,
   maxSyncOpSeq,
   readSyncOpCursor,
   readSyncOpIndexId,
-  replayPendingSyncOps,
-  pendingDecisionOps,
-  includeEnrollmentFollowers,
   syncOpIndexId,
   syncOpWindow,
   writeSyncOpCursor,
 } from '../../sync/op-reducers';
 import { READING_POINT_HANDLERS } from './reading-points';
-import { clearExchange } from './clear-exchange';
-import { replayClearedRatings } from '../../study/clear-replay';
-import type { WorkerActionHandler } from '../context';
+import type { WorkerActionHandler, WorkerHandlers, WorkerAccess } from '../context';
 
-export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
+// 版本读取、裁决和附件分块不共用整份日志服务。
+type JournalAction<K extends keyof ContentJournal, Extra = unknown> = WorkerActionHandler<
+  Extra & { readonly ops: { contentJournal(): Pick<ContentJournal, K> } }
+>;
+type AssetAction<K extends keyof ContentAssets> = WorkerActionHandler<{
+  readonly ops: { contentAssets(): Pick<ContentAssets, K> };
+}>;
+type UpdateTree = WorkerAccess<{ directory: 'invalidate'; study: 'hierarchyChanged' | 'register' }>;
+type Invalidate = WorkerAccess<{ study: 'invalidate' }>;
+type Replay = WorkerAccess<{ study: 'invalidate' | 'hierarchyChanged'; directory: 'invalidate' }>;
+// 同步存储函数要求的仓储参数保留在各自入口，避免给其他动作附带授权。
+type StoredAction<R, Extra = unknown> = WorkerActionHandler<Extra & { readonly repository: R }>;
+type SyncConfiguration = ReturnType<typeof readSyncSettingsSave>;
+type SyncHandlers = typeof READING_POINT_HANDLERS &
+  WorkerHandlers<{
+    syncCacheCandidates: { repository: 'cacheCandidates' };
+    syncIdsAll: { ops: 'getEventIndex' };
+    syncSettingsExport: { repository: 'exportSyncedSettings'; deckSync: 'snapshots' };
+    syncSettingsReceive: { repository: 'receiveSyncedSettings'; deckSync: 'receive'; study: 'applySyncedSettings' };
+    syncSettingsConflicts: { repository: 'listSettingsConflicts' };
+    syncSettingsResolve: { repository: 'resolveSettingsConflict'; study: 'applySyncedSettings' };
+    syncPendingCounts: { syncData: 'pendingSyncCounts' };
+    syncLegacyDecisions: { syncData: 'listLegacyDecisions' };
+  }> & {
+    syncSaveSettings: StoredAction<{
+      transaction<T>(callback: () => T): T;
+      setSetting(key: 'syncSettings', value: SyncConfiguration['config']): void;
+      setSetting(key: 'syncSecret', value: SyncConfiguration['secret']): void;
+      setSetting(key: 'syncDeviceName', value: SyncConfiguration['name']): void;
+    }>;
+    syncOps: StoredAction<Parameters<typeof collectSyncOps>[0]>;
+    syncPriorityScale: StoredAction<{
+      getSetting(key: 'localRestoreGeneration'): unknown;
+      readonly db: Parameters<typeof hasAscendingPriorityLayout>[0] & Parameters<typeof hasLegacyPriorityLayout>[0];
+    }>;
+    syncOpIndex: StoredAction<Parameters<typeof syncOpIndexId>[0]>;
+    syncOpsStreamMax: StoredAction<Parameters<typeof maxSyncOpSeq>[0]>;
+    syncOpsStream: StoredAction<
+      Parameters<typeof syncOpWindow>[0] & Parameters<typeof syncOpIndexId>[0] & Parameters<typeof collectSyncOps>[0]
+    >;
+    syncOpCursor: StoredAction<Parameters<typeof writeSyncOpCursor>[0] & Parameters<typeof readSyncOpCursor>[0]>;
+    syncApplyOps: WorkerActionHandler<Replay & WorkerAccess<{ ops: 'applyIncomingOps' }>>;
+    syncReplayPending: WorkerActionHandler<Replay & WorkerAccess<{ ops: 'replayPending' }>>;
+    syncContentList: JournalAction<
+      'enqueueUntracked' | 'captureDirty' | 'listSince' | 'indexId' | 'listVersionIds',
+      WorkerAccess<{ syncData: 'hasDirtyContent' }>
+    >;
+    syncContentPeerSeq: JournalAction<'peerSeq'>;
+    syncContentPeerSeqSave: JournalAction<'savePeerSeq'>;
+    syncContentPrepareFull: JournalAction<'prepareFullSync'>;
+    syncContentAcknowledge: JournalAction<'acknowledge'>;
+    syncContentGc: JournalAction<'collectGarbage', { readonly repository: Parameters<typeof collectMemoryGarbage>[0] }>;
+    syncContentRead: JournalAction<'readVersions'>;
+    syncContentMissing: JournalAction<'missingVersionIds'>;
+    syncContentReceive: JournalAction<'receive'>;
+    syncContentDelete: JournalAction<'receiveDeletion', UpdateTree>;
+    syncContentConflicts: JournalAction<'listConflicts'>;
+    syncResolveStructure: JournalAction<'resolveStructure', UpdateTree>;
+    syncChooseContent: JournalAction<'choose' | 'apply', UpdateTree>;
+    syncDiscardContent: JournalAction<'discard', WorkerAccess<{ study: 'hierarchyChanged'; directory: 'invalidate' }>>;
+    syncContentAssetRead: AssetAction<'read'>;
+    syncContentAssetReceive: AssetAction<'receive'>;
+    syncContentAssetAbort: AssetAction<'abort'>;
+    syncContentAssetResume: AssetAction<'resume'>;
+    syncContentApply: JournalAction<'applyPending', UpdateTree & WorkerAccess<{ repository: 'getNode' }>>;
+    syncConflictRecords: StoredAction<
+      Parameters<typeof storedScheduleConflicts>[0] & Parameters<typeof syncDecisionDispute>[0]
+    >;
+    syncRememberConflict: StoredAction<Parameters<typeof rememberScheduleConflict>[0]>;
+    syncArchiveConflict: StoredAction<Parameters<typeof archiveScheduleConflict>[0]>;
+    syncConflictObsolete: StoredAction<Parameters<typeof isObsoleteConflict>[0]>;
+    syncConflictResolutions: StoredAction<
+      Parameters<typeof syncDecisionFor>[0] &
+        Parameters<typeof supersededPause>[0] &
+        Parameters<typeof isObsoleteConflict>[0]
+    >;
+    syncHistoryExchange: WorkerActionHandler<Invalidate & WorkerAccess<{ ops: 'exchangeHistory' }>>;
+    syncClearRatings: StoredAction<Parameters<typeof listClearRatings>[0], WorkerAccess<{ repository: 'getNode' }>>;
+    syncChooseRatings: WorkerActionHandler<Invalidate & WorkerAccess<{ ops: 'chooseRatings' }>>;
+    syncResolveConflict: WorkerActionHandler<Invalidate & WorkerAccess<{ ops: 'resolveConflict' }>>;
+    syncDecisions: StoredAction<Parameters<typeof collectSyncDecisions>[0]>;
+    syncApplyDecisions: WorkerActionHandler<Invalidate & WorkerAccess<{ ops: 'applyDecisions' }>>;
+  };
+
+export const SYNC_HANDLERS: SyncHandlers = {
   ...READING_POINT_HANDLERS,
   syncSaveSettings: (ctx, payload) => {
     const input = readSyncSettingsSave(payload);
@@ -73,10 +147,18 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   syncOps: (ctx, _payload, body) =>
     collectSyncOps(ctx.repository, Array.isArray(body.ids) ? (body.ids as string[]) : []),
-  syncPriorityScale: ctx => {
+  syncPriorityScale: (ctx, _payload, body) => {
     const db = ctx.repository.db;
-    if (hasAscendingPriorityLayout(db)) return ASCENDING_TODO_PRIORITY_SCALE;
-    return hasLegacyPriorityLayout(db) ? LEGACY_TODO_PRIORITY_SCALE : null;
+    const scale = hasAscendingPriorityLayout(db)
+      ? ASCENDING_TODO_PRIORITY_SCALE
+      : hasLegacyPriorityLayout(db)
+        ? LEGACY_TODO_PRIORITY_SCALE
+        : null;
+    if (!body.includeRestore) return scale;
+    const generation = ctx.repository.getSetting('localRestoreGeneration');
+    if (generation === null) return scale;
+    if (typeof generation !== 'string' || !/^[a-f0-9]{64}$/.test(generation)) throw Error(t('资料库完整性校验失败。'));
+    return { scale, generation };
   },
   syncOpIndex: (ctx, _payload, body) =>
     body.readOnly === true ? readSyncOpIndexId(ctx.repository) : syncOpIndexId(ctx.repository),
@@ -107,9 +189,8 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     return Number(body.seq);
   },
   syncApplyOps: async (ctx, _payload, body) => {
-    const incoming = Array.isArray(body.ops) ? (body.ops as Parameters<typeof applySyncOps>[1]) : [];
-    const ops = includeEnrollmentFollowers(ctx.repository, incoming);
-    const applied = reconcileAdjustments(ctx.repository, () => applySyncOps(ctx.repository, ops), ops);
+    const incoming = Array.isArray(body.ops) ? (body.ops as Parameters<typeof ctx.ops.applyIncomingOps>[0]) : [];
+    const applied = ctx.ops.applyIncomingOps(incoming);
     if (applied.zonesChanged) {
       ctx.directory.invalidate();
       await ctx.study.hierarchyChanged();
@@ -117,7 +198,7 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     return applied;
   },
   syncReplayPending: async ctx => {
-    const replayed = reconcileAdjustments(ctx.repository, () => replayPendingSyncOps(ctx.repository));
+    const replayed = ctx.ops.replayPending();
     if (replayed.zonesChanged) {
       ctx.directory.invalidate();
       await ctx.study.hierarchyChanged();
@@ -196,6 +277,17 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     ctx.ops.contentJournal().receive(body.versions as Parameters<ContentJournal['receive']>[0]);
     return true;
   },
+  syncContentDelete: async (ctx, _payload, body) => {
+    const report = ctx.ops
+      .contentJournal()
+      .receiveDeletion(body.deletion, body.restore, body.protectedIds, body.historyDigest);
+    if (report.changed) {
+      ctx.directory.invalidate();
+      ctx.study.register(report.receipt.nodeId);
+      await ctx.study.hierarchyChanged();
+    }
+    return report;
+  },
   syncContentConflicts: ctx => ctx.ops.contentJournal().listConflicts(true),
   syncResolveStructure: async (ctx, payload) => {
     const input = readSyncResolveStructure(payload);
@@ -228,6 +320,7 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     }
     return outcome;
   },
+  syncCacheCandidates: (ctx, _payload, body) => ctx.repository.cacheCandidates(body.ids),
   syncContentAssetRead: (ctx, _payload, body) =>
     ctx.ops
       .contentAssets()
@@ -347,7 +440,7 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
     );
   },
   syncHistoryExchange: (ctx, payload) => {
-    const result = clearExchange(ctx.repository, payload);
+    const result = ctx.ops.exchangeHistory(payload);
     if (result.applied) ctx.study.invalidate();
     return result;
   },
@@ -357,23 +450,19 @@ export const SYNC_HANDLERS: { [key: string]: WorkerActionHandler } = {
       title: ctx.repository.getNode(group.cardId)?.title ?? '',
     })),
   syncChooseRatings: (ctx, payload) => {
-    resolveClearRatings(ctx.repository, readClearRatingChoice(payload), replayClearedRatings);
+    ctx.ops.chooseRatings(readClearRatingChoice(payload));
     ctx.study.invalidate();
     return true;
   },
   syncResolveConflict: (ctx, payload) => {
     const input = readSyncResolveConflict(payload);
-    const result = resolveSyncConflict(ctx.repository, input.file, input.conflict, input.choice);
+    const result = ctx.ops.resolveConflict(input.file, input.conflict, input.choice);
     ctx.study.invalidate();
     return result;
   },
   syncDecisions: ctx => collectSyncDecisions(ctx.repository),
   syncApplyDecisions: (ctx, _payload, body) => {
-    const result = applySyncDecisions(ctx.repository, body.decisions as Parameters<typeof applySyncDecisions>[1]);
-    if (result.applied) {
-      const ops = pendingDecisionOps(ctx.repository);
-      if (ops.length) reconcileAdjustments(ctx.repository, () => applySyncOps(ctx.repository, ops), ops);
-    }
+    const result = ctx.ops.applyDecisions(body.decisions);
     ctx.study.invalidate();
     return result;
   },

@@ -1,47 +1,41 @@
 /** 解析继承优先级，计算阅读增长间隔及下次到期。 */
-import { readTodoSchedule } from './schedule';
-import type { DomainRepository } from '../core/model';
+import { readTodoSchedule, type TodoScheduleContext } from './schedule';
 import type { StudySettings } from '../core/settings';
 import { offsetStudyDayStart } from '../core/study-day';
 import { resolveReadingReadInterval } from '../core/study-interval';
 import { clampPriority, inheritPriority } from '../core/priority-queue';
-import type { readSchedule } from '../sync/op-reducers';
 
-type Row = { last_read_at?: number | null; due_at?: number; interval_ms: number; reps: number };
+type Row = Readonly<{ last_read_at?: number | null; due_at?: number; interval_ms: number; reps: number }>;
 
-export interface PushSyncPort {
-  appendReadingOp: (eventId: string) => void;
-  readSchedule: (id: string) => ReturnType<typeof readSchedule>;
-  recordTagChange: (
-    id: string,
-    at: number,
-    before: NonNullable<ReturnType<typeof readSchedule>>,
-    after: NonNullable<ReturnType<typeof readSchedule>>,
-  ) => void;
+type PriorityValue = { readonly priority?: number | null };
+
+export interface PriorityContext {
+  readonly repository: {
+    readonly ascendingTodoPriority: boolean;
+    getNode(id: string): PriorityValue | null;
+    path(id: string): readonly PriorityValue[];
+  };
+  readonly settings: Readonly<Pick<StudySettings, 'defaultPriority'>>;
 }
 
-export interface PushContext {
-  repository: DomainRepository;
-  settings: StudySettings;
-  sync?: PushSyncPort;
-}
+export type PushContext = PriorityContext & TodoScheduleContext;
 
 export const GROWTH_MIN = 1.1;
 export const GROWTH_MAX = 1.5;
 const DAY = 86400000;
 
-export function pushPriority(context: PushContext, id: string): number {
+export function pushPriority(context: PriorityContext, id: string): number {
   if (context.repository.ascendingTodoPriority) return context.repository.getNode(id)?.priority ?? 5;
   return inheritPriority(
     context.repository
       .path(id)
-      .reverse()
-      .map(node => node.priority),
+      .map(node => node.priority)
+      .reverse(),
     clampPriority(context.settings.defaultPriority),
   );
 }
 
-export function readingGrowth(context: PushContext, id: string): number {
+export function readingGrowth(context: PriorityContext, id: string): number {
   const priority = pushPriority(context, id) || context.settings.defaultPriority;
   return Math.round((GROWTH_MIN + ((priority - 1) * (GROWTH_MAX - GROWTH_MIN)) / 8) * 100) / 100;
 }

@@ -25,6 +25,7 @@ import {
   readContainerRemoval,
   readLatestMembershipPayload,
   readMemoryEventIds,
+  type EventRowsReader,
   readMemoryEventsByIds,
   readRelatedRelation,
   projectSystemFolders,
@@ -296,7 +297,10 @@ function localEvent(edge: MemoryEdge, at: number, last: number): MemoryRow {
   };
 }
 
-export function recordMemoryEvent(repository: MemoryDb, edge: MemoryEdge, at = Date.now()): void {
+type MemoryEventWriter = Parameters<typeof lastMemoryEventAt>[0] & Parameters<typeof insertMemoryEvent>[0];
+type RelatedEventWriter = MemoryEventWriter & Parameters<typeof readRelatedRelation>[0];
+
+export function recordMemoryEvent(repository: MemoryEventWriter, edge: MemoryEdge, at = Date.now()): void {
   const last = lastMemoryEventAt(repository, ...memoryKey(edge));
   const row = localEvent(edge, at, Number(last?.at ?? 0));
   insertMemoryEvent(
@@ -339,7 +343,7 @@ export function relatedRoleForOtherEnd(role: 'parent' | 'child' | 'sibling') {
   return role === 'parent' ? 'child' : role === 'child' ? 'parent' : 'sibling';
 }
 
-export function recordRelatedRelation(repository: MemoryDb, a: string, b: string): void {
+export function recordRelatedRelation(repository: RelatedEventWriter, a: string, b: string): void {
   const row = readRelatedRelation(repository, a, b);
   if (!row) return;
   const payload: MemoryEdge['payload'] = { kind: 'related', role: row.role ?? null };
@@ -350,7 +354,7 @@ export function recordRelatedRelation(repository: MemoryDb, a: string, b: string
 }
 
 export function saveRelatedHighlight(
-  repository: MemoryDb,
+  repository: RelatedEventWriter & Parameters<typeof relatedSlot>[0] & Parameters<typeof saveRelatedRelation>[0],
   sourceId: string,
   targetId: string,
   anchor: Anchor | null,
@@ -363,7 +367,8 @@ export function saveRelatedHighlight(
 }
 
 export function collectMemoryGarbage(
-  repository: MemoryDb & { transaction<T>(callback: () => T): T },
+  repository: Parameters<typeof deleteMemoryEvents>[0] &
+    Parameters<typeof rememberRetiredMemoryEvent>[0] & { transaction<T>(callback: () => T): T },
   now = Date.now(),
   retentionMs = 90 * 24 * 60 * 60 * 1000,
 ): number {
@@ -375,14 +380,16 @@ export function collectMemoryGarbage(
   });
 }
 
-export function memoryEventIds(repository: MemoryDb): string[] {
+export function memoryEventIds(repository: Parameters<typeof readMemoryEventIds<'memory_events'>>[0]): string[] {
   return readMemoryEventIds(repository, 'memory_events');
 }
-export function retiredMemoryEventIds(repository: MemoryDb): string[] {
+export function retiredMemoryEventIds(
+  repository: Parameters<typeof readMemoryEventIds<'retired_memory_events'>>[0],
+): string[] {
   return readMemoryEventIds(repository, 'retired_memory_events');
 }
 
-export function memoryEventOps(repository: MemoryDb, ids: string[]): SyncOp[] {
+export function memoryEventOps(repository: EventRowsReader, ids: string[]): SyncOp[] {
   if (!ids.length) return [];
 
   const rows = readMemoryEventsByIds(repository, ids);

@@ -1,4 +1,5 @@
 /** 学习域分析与统计存储：承接FSRS 参数优化样本、统计汇总与历史图表 SQL。 */
+import type { StudyLock } from './deck-scope';
 import type { Repository } from '../../core/model';
 import { queryHistoryPage } from './card-history-sql';
 
@@ -68,7 +69,7 @@ export const trainingHistory = `l.undone_at IS NULL AND ${activeReviewHistory}
     ELSE 0 END`;
 
 // 只授予当前统计所需的查询形状与读取方式，训练样本仅允许流式读取。
-type ReportReader<Sql extends string, Method extends 'all' | 'iterate' = 'all'> = {
+type ReportReader<Sql extends string, Method extends 'all' | 'get' | 'iterate' = 'all'> = {
   readonly query: (sql: Sql) => Pick<ReturnType<Repository['query']>, Method>;
 };
 
@@ -181,8 +182,22 @@ export function queryRetentionReportRows(
     .all(...args) as RetentionReportRow[];
 }
 
+export type StatisticsReader = ReportReader<
+  | `${StudyLock['cte']}SELECT ${string}`
+  | `WITH ops AS (${string}) SELECT ${string}`
+  | `WITH facts AS (${string})
+  SELECT ${string}`
+  | `WITH ${'windows(lo,hi)' | 'cards(id)'} AS MATERIALIZED (${string})
+    SELECT ${string}`,
+  'all' | 'get' | 'iterate'
+> & { readonly db: { readonly isTransaction: boolean } };
+
 /** 必须保持 .iterate() 流式游标与 SQL 侧 finalIntervalDays / stateDueAt 提取，避免大库全表加载 state JSON。 */
-export function iterateClozeStatsRows(repository: Repository, scope: string, args: unknown[]): Iterable<ClozeStatsRow> {
+export function iterateClozeStatsRows(
+  repository: StatisticsReader,
+  scope: string,
+  args: unknown[],
+): Iterable<ClozeStatsRow> {
   return repository
     .query(`SELECT n.id,n.created_at AS createdAt,
       r.enabled,r.stage,r.due_at AS dueAt,r.buried_until AS buriedUntil,r.day_learning AS dayLearning,
@@ -199,15 +214,15 @@ export function iterateClozeStatsRows(repository: Repository, scope: string, arg
     .iterate(...(args as Array<string | number | null>)) as Iterable<ClozeStatsRow>;
 }
 
-export function queryActiveFolderIds(repository: Repository): string[] {
+export function queryActiveFolderIds(repository: StatisticsReader): string[] {
   return (
     repository.query("SELECT id FROM nodes WHERE kind='folder' AND deleted_at IS NULL").all() as Array<{ id: unknown }>
   ).map(row => String(row.id));
 }
 
 export function queryReviewCountsByFolder(
-  repository: Repository,
-  lock: { cte: string; clause: string; args: unknown[] },
+  repository: StatisticsReader,
+  lock: StudyLock,
   now: number,
   horizon: number,
 ): FolderReviewCountRow[] {
@@ -234,7 +249,7 @@ export function queryReviewCountsByFolder(
     ) as FolderReviewCountRow[];
 }
 
-export function queryReadingCountsByFolder(repository: Repository, now: number): FolderReadingCountRow[] {
+export function queryReadingCountsByFolder(repository: StatisticsReader, now: number): FolderReadingCountRow[] {
   const fast = queryMaterializedReadingByFolder(repository, now);
   if (fast) return fast;
   return repository
@@ -245,15 +260,15 @@ export function queryReadingCountsByFolder(repository: Repository, now: number):
     .all(now, now) as FolderReadingCountRow[];
 }
 
-export function queryReviewDeckTotals(repository: Repository): ReviewDeckTotalRow[] {
+export function queryReviewDeckTotals(repository: StatisticsReader): ReviewDeckTotalRow[] {
   return repository
     .query('SELECT review_deck_id AS deckId,total FROM review_deck_totals WHERE total>0')
     .all() as ReviewDeckTotalRow[];
 }
 
 export function queryReviewCountsByDeck(
-  repository: Repository,
-  lock: { cte: string; clause: string; args: unknown[] },
+  repository: StatisticsReader,
+  lock: StudyLock,
   now: number,
   horizon: number,
 ): DeckReviewCountRow[] {
@@ -282,7 +297,7 @@ export function queryReviewCountsByDeck(
 }
 
 export function queryCardInfoRows(
-  repository: Repository,
+  repository: StatisticsReader,
   nodeId: string,
   studyChangeSession: string,
   offset: number,
@@ -339,7 +354,7 @@ export function queryCardInfoRows(
 }
 
 export function queryStatisticsSummaryAndForecast(
-  repository: Repository,
+  repository: StatisticsReader,
   scope: string,
   args: Array<string | number | null>,
   now: number,
@@ -372,7 +387,7 @@ export function queryStatisticsSummaryAndForecast(
 }
 
 export function queryReadingStatisticsData(
-  repository: Repository,
+  repository: StatisticsReader,
   input: {
     scope: string;
     args: unknown[];
@@ -435,8 +450,8 @@ export function queryReadingStatisticsData(
 }
 
 export function querySimulationData(
-  repository: Repository,
-  lock: { cte: string; clause: string; args: unknown[] },
+  repository: StatisticsReader,
+  lock: StudyLock,
   scope: { filter: string; args: unknown[] },
   validRecall: string,
 ): { rows: SimulationCardRow[]; history: SimulationHistoryRow[] } {

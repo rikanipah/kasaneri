@@ -5,9 +5,17 @@ import { dayStartMs } from '../../core/study-day';
 import { invalidStudyRequest, validateStudyChange, validateStudySubmission, validStudyId } from '../../data/contracts';
 import type { StudyActions } from '../../study/contracts';
 import type { StudyService } from '../../study/study';
-import type { WorkerActionHandler } from '../context';
+import type { WorkerHandlers } from '../context';
 
-export const READING_HANDLERS: { [key: string]: WorkerActionHandler } = {
+export const READING_HANDLERS: WorkerHandlers<{
+  enrollReadingCard: { study: 'enrollReading' };
+  undoReadingEnrollment: { study: 'undoReadingEnrollment' };
+  setTodoBuried: { study: 'setTodoBuried'; directory: 'invalidate' };
+  setPushEnabled: { study: 'setPushEnabled' };
+  setReadingPosition: { study: 'setReadingPosition' };
+  readingStatistics: { study: 'config' | 'readingStatistics'; catalogData: 'blockedJson' };
+  readingUnqueue: { study: 'unqueue' };
+}> = {
   enrollReadingCard: (ctx, payload) => {
     const input = payload as StudyActions['enrollReadingCard']['input'];
     validateStudySubmission(input);

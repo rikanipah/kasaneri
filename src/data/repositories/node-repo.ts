@@ -1,7 +1,7 @@
 /** 读写目录树节点与卡片内容、指纹投影及父子结构变更。 */
 import { creationTitle, importTitles } from '../blank-title';
 import { t } from '../../core/i18n';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { nextUniqueTitle } from '../../core/card';
 import { studyReady } from '../../core/image-occlusion';
 import { highlightOfKind, makeAnchor } from '../../content/anchors';
@@ -9,8 +9,9 @@ import type { AttachmentDocument, CardDocuments } from '../../core/attachment-do
 import { projectStoredDocuments, storeDocuments } from '../../content/document';
 import { AnchorRepository } from './anchor-repo';
 import { syncNodeAssets } from './asset-repo';
-import { ftsIndexSync } from '../fts-sync';
+import { flushFtsDirty, ftsIndexSync } from '../fts-sync';
 import {
+  fingerprint,
   cardTagsOp,
   childrenOp,
   ensureDefaultFolderOp,
@@ -63,13 +64,7 @@ function nextNodeId(): string {
   return String(stamp) + String(lastIdSuffix).padStart(13, '0');
 }
 
-export { material, metadataColumns, nodeColumns, treeColumns, treeMetadataColumns };
-
-export function fingerprint(content: string, answer: string): string {
-  return createHash('sha256')
-    .update(JSON.stringify([content, answer]))
-    .digest('hex');
-}
+export { fingerprint, material, metadataColumns, nodeColumns, treeColumns, treeMetadataColumns };
 
 export class NodeRepository {
   private readonly anchorRepo: AnchorRepository;
@@ -349,6 +344,7 @@ export class NodeRepository {
           folderId: input.kind === 'folder' ? null : parent!.kind === 'folder' ? parent!.id : parent!.folderId,
         },
         input.documents,
+        input.wrapId,
       );
       onCreated?.(node);
       return { node, undoable: true };
@@ -368,7 +364,7 @@ export class NodeRepository {
     });
   }
 
-  private insertNew(input: Omit<NodeInput, 'id' | 'position'>, documents?: CardDocuments): Material {
+  private insertNew(input: Omit<NodeInput, 'id' | 'position'>, documents?: CardDocuments, wrapId?: string): Material {
     const id = nextNodeId();
     const position = Number(this.sql.query('SELECT COALESCE(MAX(position),0)+1 AS next FROM nodes').get()!.next);
     const priority =
@@ -380,7 +376,7 @@ export class NodeRepository {
       .run(
         id,
         input.parentId,
-        fingerprint(input.content, input.answer),
+        fingerprint(input.content, input.answer, wrapId),
         input.anchor ? JSON.stringify(input.anchor) : null,
       );
     return this.getNode(id)!;
@@ -473,12 +469,12 @@ export class NodeRepository {
       .run(id, folderId);
   }
 
-  undoCreation(id: string): { parentId: string | null; removedFromId: string | null; anchor: Anchor | null } {
-    return undoCreationOp(this.sql, id, fingerprint);
+  undoCreation(id: string) {
+    return undoCreationOp(this.sql, id, (child, parent) => this.move(child, parent, { expectedParentId: id }));
   }
 
   search(query: string, kind?: 'cloze' | 'material'): TreeNode[] {
-    return searchNodesOp(this.sql, query, kind);
+    return searchNodesOp(this.sql, query, kind, () => flushFtsDirty(this.sql));
   }
 
   folders(): Array<{ id: string; title: string; parentId: string | null }> {

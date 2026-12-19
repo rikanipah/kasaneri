@@ -137,7 +137,7 @@ export function resetCardTodoBatch(ctx: LifecycleEnv, ids: string[]) {
   return result;
 }
 
-/** 清除算法数据：三类历史与 leech 标签清空、两套算法清零重初始化、优先度恢复 5，只留一条无快照的清除记录。 */
+/** 清除算法数据：三类历史与 leech 标签清空、两套算法清零重初始化、优先度恢复默认值，只留一条无快照的清除记录。 */
 export function clearCardMemoryHistory(ctx: LifecycleEnv, id: string, incoming?: ClearMarker) {
   requireStudyCard(ctx, id);
   const result = ctx.store.repository.transaction(() => {
@@ -146,9 +146,15 @@ export function clearCardMemoryHistory(ctx: LifecycleEnv, id: string, incoming?:
     assertNotHeld(before);
     const now = incoming?.at ?? ctx.now();
     const reviewing = before.review?.enabled === 1;
+    const configured = ctx.pool.getSettings().defaultPriority;
+    const priority = incoming
+      ? (incoming.resetPriority ?? 5)
+      : ctx.store.repository.ascendingTodoPriority
+        ? configured
+        : Math.min(9, configured);
     const marker =
       incoming ??
-      (ctx.store.repository.ascendingTodoPriority ? captureClearMarker(ctx.store.repository, id, now) : null);
+      (ctx.store.repository.ascendingTodoPriority ? captureClearMarker(ctx.store.repository, id, now, priority) : null);
     clearCardStudyHistory(ctx.store.repository, id);
     const after: Schedule = {
       leech: false,
@@ -167,7 +173,7 @@ export function clearCardMemoryHistory(ctx: LifecycleEnv, id: string, incoming?:
     // 清除与独立重置待办不同，暂停检测卡恢复普通新卡的排序身份。
     if (ctx.store.repository.ascendingTodoPriority)
       ctx.store.repository.setSetting('todoOrigin:' + id, todoOrigin(ctx.pool.getSettings()));
-    resetNodePriorityToDefault(ctx.store.repository, id);
+    resetNodePriorityToDefault(ctx.store.repository, id, priority);
     if (marker) persistClearMarker(ctx.store.repository, marker);
     else recordClearChange(ctx.store.repository, id, now);
     return { id };

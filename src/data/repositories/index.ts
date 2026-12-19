@@ -1,4 +1,5 @@
 /** 数据层核心仓储子包：统一导出节点、锚点、附件、设置、区容器与回收站仓储。 */
+export { installSnapshots, listSnapshots, restoreSnapshot } from './file-snapshots';
 export { AnchorRepository } from './anchor-repo';
 export { AssetRepository, extractNodeAssetIds, syncNodeAssets } from './asset-repo';
 export { CatalogRepository } from './catalog-repo';

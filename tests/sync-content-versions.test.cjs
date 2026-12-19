@@ -389,7 +389,10 @@ test('结构冲突预览覆盖顶层目录删除上移与层级成环，且只�
     });
     journal.receive([topDelete,cycleMove]);
 
+    db.db.exec('PRAGMA query_only=ON');
     const conflicts=journal.listConflicts(true);
+    assert.deepEqual(journal.listConflicts(true),conflicts);
+    assert.equal(db.query('PRAGMA query_only').get().query_only,1);
     const topConflict=conflicts.find(item=>item.nodeId===top.id);
     assert.equal(topConflict?.kind,'structure');
     assert.equal(topConflict.reason,'children');
@@ -408,7 +411,7 @@ test('结构冲突预览覆盖顶层目录删除上移与层级成环，且只�
     assert.equal(cycleConflict.preview.incoming.targetParentId,child.id);
     assert.deepEqual(cycleConflict.preview.incoming.targetAncestors.map(node=>node.id),[top.id,card.id,child.id]);
     assert.equal(cycleConflict.preview.promotePreview,undefined);
-  }finally{db.close();}
+  }finally{db.db.exec('PRAGMA query_only=OFF');db.close();}
 });
 
 test('目录删除等待子项，卡片可择机按版本恢复并保留待办暂停状态',async()=>{

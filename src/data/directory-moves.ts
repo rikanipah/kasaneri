@@ -141,10 +141,47 @@ function anchorState(value: unknown): AnchorState {
   if (state.anchor !== null && typeof state.anchor !== 'string') invalid();
   return { sourceId: parentId(state.sourceId), anchor: state.anchor };
 }
-function readAnchorState(repository: Repository, cardId: string): AnchorState {
-  const state = repository
-    .query('SELECT source_id AS sourceId,anchor FROM nodes WHERE id=? AND deleted_at IS NULL')
-    .get(cardId);
+const anchorSql = 'SELECT source_id AS sourceId,anchor FROM nodes WHERE id=? AND deleted_at IS NULL';
+const previousSql = `SELECT source_id AS sourceId,anchor,related_role AS role FROM card_relations
+    WHERE parent_id=? AND child_id=? AND kind='related'`;
+const detachSql = 'UPDATE nodes SET source_id=NULL,anchor=NULL,updated_at=? WHERE id=?';
+const restoreSql = 'UPDATE nodes SET source_id=?,anchor=?,updated_at=? WHERE id=?';
+const upsertSql = `INSERT INTO card_relations(parent_id,child_id,kind,source_id,anchor,related_role)
+        VALUES(?,?,'related',?,?,?) ON CONFLICT(parent_id,child_id,kind)
+        DO UPDATE SET source_id=excluded.source_id,anchor=excluded.anchor,related_role=excluded.related_role`;
+const removeSql = "DELETE FROM card_relations WHERE parent_id=? AND child_id=? AND kind='related'";
+const positionSql = 'SELECT parent_id,position FROM nodes WHERE id=? AND deleted_at IS NULL';
+const reorderSql = 'UPDATE nodes SET position=? WHERE id=?';
+
+type Statement = ReturnType<Repository['query']>;
+type Lookup<S extends string> = { query(sql: S): Pick<Statement, 'get'> };
+type Mutation<S extends string> = { query(sql: S): Pick<Statement, 'run'> };
+export type AnchorStateReader = Lookup<typeof anchorSql>;
+type NodeReader = {
+  getNode(
+    id: string,
+  ): Pick<NonNullable<ReturnType<Repository['getNode']>>, 'id' | 'kind' | 'parentId' | 'position'> | null;
+};
+type DetachAccess = NodeReader &
+  AnchorStateReader &
+  Lookup<typeof previousSql> &
+  Mutation<typeof detachSql> &
+  Parameters<typeof saveRelatedHighlight>[0];
+type RestoreAccess = Mutation<typeof restoreSql | typeof upsertSql | typeof removeSql> &
+  Parameters<typeof relatedSlot>[0] &
+  Parameters<typeof recordRelatedRelation>[0];
+type BatchWriter = DetachAccess &
+  Pick<Repository, 'move' | 'path' | 'placeSiblings'> & {
+    readonly directory: Pick<Repository['directory'], 'listActiveCardHoldState'>;
+  };
+type BatchRestorer = RestoreAccess &
+  Pick<Repository, 'move'> &
+  Lookup<typeof positionSql> &
+  Mutation<typeof reorderSql>;
+type MoveWriter = BatchWriter & BatchRestorer & Pick<Repository, 'transaction' | 'setAnchor'>;
+
+function readAnchorState(repository: AnchorStateReader, cardId: string): AnchorState {
+  const state = repository.query(anchorSql).get(cardId);
   if (!state) throw Error(t('卡片不存在。'));
   return { sourceId: state.sourceId as string | null, anchor: state.anchor as string | null };
 }
@@ -171,7 +208,7 @@ function convertedAnchorsInput(value: unknown): ConvertedAnchorUndo[] {
 }
 
 function convertDirectAnchorOnDetach(
-  repository: Repository,
+  repository: DetachAccess,
   cardId: string,
   oldParentId: ParentId,
   newParentId: ParentId,
@@ -188,10 +225,9 @@ function convertDirectAnchorOnDetach(
     return null;
   }
   const { a, b } = relatedSlot(repository, oldParentId, cardId, 'child');
-  const existing = repository
-    .query(`SELECT source_id AS sourceId,anchor,related_role AS role FROM card_relations
-    WHERE parent_id=? AND child_id=? AND kind='related'`)
-    .get(a, b) as { sourceId: string | null; anchor: string | null; role: RelationRole | null } | undefined;
+  const existing = repository.query(previousSql).get(a, b) as
+    | { sourceId: string | null; anchor: string | null; role: RelationRole | null }
+    | undefined;
   const previousRelation: ConvertedRelationBefore = existing
     ? {
         existed: true,
@@ -201,30 +237,22 @@ function convertDirectAnchorOnDetach(
       }
     : { existed: false, sourceId: null, anchor: null, role: null };
   saveRelatedHighlight(repository, oldParentId, cardId, { ...parsed, highlight: 'related' }, 'child');
-  repository
-    .query('UPDATE nodes SET source_id=NULL,anchor=NULL,updated_at=? WHERE id=?')
-    .run(new Date().toISOString(), cardId);
+  repository.query(detachSql).run(new Date().toISOString(), cardId);
   return { cardId, oldParentId, previousSourceId: state.sourceId, previousAnchor: state.anchor, previousRelation };
 }
 
-function restoreConvertedAnchors(repository: Repository, converted: ConvertedAnchorUndo[]): void {
+function restoreConvertedAnchors(repository: RestoreAccess, converted: ConvertedAnchorUndo[]): void {
   const now = new Date().toISOString();
   for (const item of converted) {
-    repository
-      .query('UPDATE nodes SET source_id=?,anchor=?,updated_at=? WHERE id=?')
-      .run(item.previousSourceId, item.previousAnchor, now, item.cardId);
+    repository.query(restoreSql).run(item.previousSourceId, item.previousAnchor, now, item.cardId);
     const { a, b } = relatedSlot(repository, item.oldParentId, item.cardId, 'child');
     if (item.previousRelation.existed) {
       repository
-        .query(`INSERT INTO card_relations(parent_id,child_id,kind,source_id,anchor,related_role)
-        VALUES(?,?,'related',?,?,?) ON CONFLICT(parent_id,child_id,kind)
-        DO UPDATE SET source_id=excluded.source_id,anchor=excluded.anchor,related_role=excluded.related_role`)
+        .query(upsertSql)
         .run(a, b, item.previousRelation.sourceId, item.previousRelation.anchor, item.previousRelation.role);
       recordRelatedRelation(repository, a, b);
     } else {
-      const removed = repository
-        .query("DELETE FROM card_relations WHERE parent_id=? AND child_id=? AND kind='related'")
-        .run(a, b).changes;
+      const removed = repository.query(removeSql).run(a, b).changes;
       if (removed)
         recordMemoryEvent(repository, {
           scope: 'relation',
@@ -237,7 +265,7 @@ function restoreConvertedAnchors(repository: Repository, converted: ConvertedAnc
   }
 }
 
-function moveBatch(repository: Repository, input: BatchMove): BatchResult {
+function moveBatch(repository: BatchWriter, input: BatchMove): BatchResult {
   const { cardIds, holdIds } = repository.directory.listActiveCardHoldState(input.ids);
   assertHoldBatchAllowed(cardIds, holdIds, 'move');
   const { parentId, peerId } = input,
@@ -273,24 +301,24 @@ function moveBatch(repository: Repository, input: BatchMove): BatchResult {
 }
 
 function restoreBatch(
-  repository: Repository,
+  repository: BatchRestorer,
   previous: Move[],
   expectedParentId: ParentId,
   order: OrderChange[],
   converted: ConvertedAnchorUndo[] = [],
 ): DirectoryChange {
   for (const { id, after } of order) {
-    const row = repository.query('SELECT parent_id,position FROM nodes WHERE id=? AND deleted_at IS NULL').get(id);
+    const row = repository.query(positionSql).get(id);
     if (!row || row.parent_id !== expectedParentId || row.position !== after) stale();
   }
   for (const move of previous) repository.move(move.id, move.parentId, { expectedParentId });
-  for (const { id, before } of order) repository.query('UPDATE nodes SET position=? WHERE id=?').run(before, id);
+  for (const { id, before } of order) repository.query(reorderSql).run(before, id);
   if (converted.length) restoreConvertedAnchors(repository, converted);
   return previous.length || order.length ? change(expectedParentId, ...previous.map(node => node.parentId)) : change();
 }
 
 export function writeDirectoryMove(
-  repository: Repository,
+  repository: MoveWriter,
   action: DirectoryMoveAction,
   payload: unknown,
 ): DirectoryMoveActions[DirectoryMoveAction]['output'] {
@@ -361,9 +389,7 @@ export function writeDirectoryMove(
             after = anchorState(anchor.after);
           const current = readAnchorState(repository, cardId);
           if (current.sourceId !== after.sourceId || current.anchor !== after.anchor) stale();
-          repository
-            .query('UPDATE nodes SET source_id=?,anchor=?,updated_at=? WHERE id=?')
-            .run(before.sourceId, before.anchor, new Date().toISOString(), cardId);
+          repository.query(restoreSql).run(before.sourceId, before.anchor, new Date().toISOString(), cardId);
         }
         const moved = move
           ? writeDirectoryMove(repository, move.action as 'restoreParentMove' | 'restoreMovedCards', move.input)

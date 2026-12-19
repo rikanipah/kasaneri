@@ -35,7 +35,7 @@ export interface TextSnapshot {
 export interface UndoEntry {
   run: (applied: (inverse?: UndoEntry) => void) => Promise<void>;
   text?: TextSnapshot;
-  /** 归属卡片：清除卡片算法数据后按卡片整体失效，多窗撤销项同步失效。 */
+  /** 归属卡片：归零卡片所有算法历史后按卡片整体失效，多窗撤销项同步失效。 */
   cardId?: string;
   cardIds?: readonly string[];
 }

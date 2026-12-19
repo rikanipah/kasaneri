@@ -6,17 +6,19 @@ import { CardCatalog } from '../catalog';
 import { workerErrorCounts, type WorkerReplyMessage } from '../core/action-contracts';
 import { DEFAULT_LOCALE, parseLocale, setLocale, t } from '../core/i18n';
 import type { UnknownObject } from '../data/contracts';
+import { writeDirectoryMove } from '../data/directory-moves';
 import { Repository } from '../data/database';
 import { CardRelations } from '../data/relations';
 import { seedDefaultLibrary } from '../data/seed-library';
 import { importVault } from '../data/transfer';
 import { DirectoryProjection } from '../folders/directory';
+import { runOptimizationBatch } from '../study/optimization-batch';
 import { StudyService } from '../study/study';
 import { ContentAssets } from '../sync/content-sync';
 import { ContentJournal } from '../sync/content-sync';
 import { createEventIndexReader } from '../sync/op-reducers';
-import { type WorkerRuntimeContext } from './context';
-import { WORKER_ACTION_HANDLERS } from './handlers';
+import { bindRepositoryOperations } from './repository-operations';
+import { WORKER_ACTION_HANDLERS, isWorkerAction, type WorkerRuntimeContext } from './handlers';
 import { isLowPriorityAction, WorkerTaskQueue } from './worker-queue';
 
 const port = parentPort!;
@@ -87,11 +89,13 @@ function getContext(): WorkerRuntimeContext {
     directory,
     relations,
     ops: {
+      ...bindRepositoryOperations(repository),
+      runOptimizationBatch: (input, draft) => runOptimizationBatch(study, input, draft),
       contentJournal,
       contentAssets,
       getEventIndex: () => (eventIndex ??= createEventIndexReader(repository)),
       scheduleFtsFlush,
-      notify: postReply,
+      writeDirectoryMove: (action, payload) => writeDirectoryMove(repository, action, payload),
       close: closeWorker,
     },
   });
@@ -164,8 +168,8 @@ async function handleMessage(message: unknown) {
     if (closed && action !== 'close') throw Error(t('资料库已关闭。'));
     if (requiredRequestPayload.has(action) && (!payload || typeof payload !== 'object' || Array.isArray(payload)))
       throw Error(t('无效请求。'));
+    if (!isWorkerAction(action)) throw Error(t('无效的数据操作。'));
     const handler = WORKER_ACTION_HANDLERS[action];
-    if (!handler) throw Error(t('无效的数据操作。'));
     const result = await handler(getContext(), payload, body);
     postReply({ id, result });
   } catch (error) {

@@ -9,20 +9,21 @@ type MigrationStore = {
 const constraint = 'CONSTRAINT nodes_priority_v48';
 const treeIndexes = ['idx_nodes_tree_light', 'idx_nodes_tree_cover'] as const;
 
-export function hasLegacyPriorityLayout(db: Pick<DatabaseSync, 'prepare'>): boolean {
-  const row = db.prepare("SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='nodes'").get();
+type LayoutReader<Sql extends string> = {
+  readonly prepare: (sql: Sql) => Pick<ReturnType<DatabaseSync['prepare']>, 'get'>;
+};
+const legacyLayout = "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='nodes'";
+export function hasLegacyPriorityLayout(db: LayoutReader<typeof legacyLayout>): boolean {
+  const row = db.prepare(legacyLayout).get();
   return (
     typeof row?.sql === 'string' &&
     /priority INTEGER CHECK\(priority IS NULL OR priority BETWEEN 0 AND 9\)/i.test(row.sql)
   );
 }
 
-export function hasAscendingPriorityLayout(db: Pick<DatabaseSync, 'prepare'>): boolean {
-  return Boolean(
-    db
-      .prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='nodes' AND instr(sql,?)>0")
-      .get(constraint),
-  );
+const ascendingLayout = "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='nodes' AND instr(sql,?)>0";
+export function hasAscendingPriorityLayout(db: LayoutReader<typeof ascendingLayout>): boolean {
+  return Boolean(db.prepare(ascendingLayout).get(constraint));
 }
 
 /** 使用主库单事务。不改版本号，不改内容日志及其哈希；旧日志在读取端映射。 */

@@ -9,3 +9,6 @@ export * from './failure-kind';
 export * from './content-transport';
 export * from './point-transport';
 export { syncTraffic } from './traffic';
+
+export { libraryDeclaration } from './sync-request';
+export { pullRestore } from './restore-transfer';

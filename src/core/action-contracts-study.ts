@@ -8,6 +8,7 @@ import type {
   OptimizeRequest,
   OptimizeResult,
   PriorityEvent,
+  StudyChangeRecord,
   StudySnapshot,
 } from './model';
 import type { ReviewSettings, Shortcuts, StudySettings } from './settings';
@@ -101,16 +102,16 @@ export interface StudyActionContracts {
   };
   buryCard: {
     input: { sessionId: string; token: string; revision: number };
-    output: { snapshot: StudySnapshot | null; change: unknown };
+    output: { change: StudyChangeRecord; study: StudySnapshot };
   };
-  undoBuryCard: { input: { change: unknown; sessionId?: string }; output: StudySnapshot | null };
+  undoBuryCard: { input: { change: StudyChangeRecord; sessionId: string }; output: StudySnapshot | null };
   setRetentionBatch: { input: { ids: string[]; hold: boolean; undoGroup?: string }; output: string | undefined };
   setCardHold: { input: { id: string; hold: boolean; undoGroup?: string }; output: string | undefined };
   pauseCard: {
     input: { sessionId: string; token: string; revision: number };
-    output: { snapshot: StudySnapshot | null; change: unknown };
+    output: { change: StudyChangeRecord | null; study: StudySnapshot };
   };
-  undoPauseCard: { input: { change: unknown; sessionId?: string }; output: StudySnapshot | null };
+  undoPauseCard: { input: { change: StudyChangeRecord | null; sessionId?: string }; output: StudySnapshot | null };
   reviewFocus: { input: { id: string; mode?: 'cards' | 'reading' }; output: StudySnapshot | null };
   reviewStart: {
     input: { folderId?: string | null; mode?: 'cards' | 'reading' } | undefined;

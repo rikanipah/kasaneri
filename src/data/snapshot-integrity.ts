@@ -11,7 +11,14 @@ const historyTables = [
   'anki_review_log',
   'review_log_node_rollup',
   'review_log_global_rollup',
-];
+] as const;
+type HistoryTable = (typeof historyTables)[number];
+function isHistoryTable(name: string): name is HistoryTable {
+  return historyTables.some(table => table === name);
+}
+type Read<Sql extends string, Method extends 'get' | 'iterate'> = {
+  readonly prepare: (sql: Sql) => Pick<ReturnType<DatabaseSync['prepare']>, Method>;
+};
 const mainTables = [
   'nodes',
   'settings',
@@ -53,26 +60,23 @@ function fail(): never {
   throw Error(t('资料库完整性校验失败。'));
 }
 
-function requireTables(db: DatabaseSync, schema: 'main' | 'hist', names: string[]): void {
-  const query = db.prepare(
-    `SELECT COUNT(*) AS n FROM ${schema}.sqlite_schema WHERE type='table' AND name IN (SELECT value FROM json_each(?))`,
-  );
-  if (query.get(JSON.stringify(names))?.n !== names.length) fail();
+type Schema = 'main' | 'hist';
+const tableCount = (schema: Schema) =>
+  `SELECT COUNT(*) AS n FROM ${schema}.sqlite_schema WHERE type='table' AND name IN (SELECT value FROM json_each(?))` as const;
+type TableReader = Read<ReturnType<typeof tableCount>, 'get'>;
+
+type WithWriteLock = <T>(read: () => T) => T;
+
+function requireTables(db: TableReader, schema: Schema, names: readonly string[], withLock?: WithWriteLock): void {
+  const encoded = JSON.stringify(names);
+  const count = () => db.prepare(tableCount(schema)).get(encoded)?.n;
+  // 多库 WAL 提交时主库版本可能先可见。仅缺表时等写入端提交，再核对一次。
+  if (count() !== names.length && withLock?.(count) !== names.length) fail();
 }
 
-/** 开库只检查目录和列，不扫描历史行；缺失的历史不能像搜索索引那样重建。 */
-export function assertHistorySchema(db: DatabaseSync): void {
-  requireTables(db, 'hist', historyTables);
-  if (
-    db
-      .prepare(
-        "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name IN (SELECT value FROM json_each(?)) LIMIT 1",
-      )
-      .get(JSON.stringify(historyTables))
-  )
-    fail();
-  try {
-    db.prepare(`SELECT r.event_id,r.node_id,r.reviewed_at,r.rating,r.algorithm_version,r.before_state,r.after_state,
+const mainHistory =
+  "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name IN (SELECT value FROM json_each(?)) LIMIT 1";
+const historyColumns = `SELECT r.event_id,r.node_id,r.reviewed_at,r.rating,r.algorithm_version,r.before_state,r.after_state,
       r.details,r.undone_at,r.before_stage,r.last_interval,r.duration_ms,
       l.event_id,l.node_id,l.reviewed_at,l.action,l.before_state,l.after_state,l.undone_at,
       s.event_id,s.session_id,s.node_id,s.kind,s.reviewed_at,s.before_state,s.after_state,s.undone_at,
@@ -80,31 +84,54 @@ export function assertHistorySchema(db: DatabaseSync): void {
       n.node_id,n.bucket,n.rating,n.stage,n.ivl_band,n.cnt,n.dur_ms,
       g.bucket,g.rating,g.stage,g.ivl_band,g.cnt,g.dur_ms
       FROM hist.review_log r,hist.reading_log l,hist.study_operations s,hist.anki_review_log a,
-           hist.review_log_node_rollup n,hist.review_log_global_rollup g LIMIT 0`);
+           hist.review_log_node_rollup n,hist.review_log_global_rollup g LIMIT 0`;
+
+/** 开库只检查目录和列，不扫描历史行；缺失的历史不能像搜索索引那样重建。 */
+export function assertHistorySchema(
+  db: TableReader & Read<typeof mainHistory, 'get'> & { readonly prepare: (sql: typeof historyColumns) => void },
+  withLock?: WithWriteLock,
+): void {
+  requireTables(db, 'hist', historyTables, withLock);
+  if (db.prepare(mainHistory).get(JSON.stringify(historyTables))) fail();
+  try {
+    db.prepare(historyColumns);
   } catch {
     fail();
   }
 }
 
+const overlapSql = `SELECT m.name FROM main.sqlite_schema m JOIN hist.sqlite_schema h ON m.name=h.name
+    WHERE m.type='table' AND h.type='table' AND m.name IN (SELECT value FROM json_each(?))`;
+
+type OverlapUnion = `SELECT 1 WHERE EXISTS(SELECT 1 FROM main.${HistoryTable})
+        AND EXISTS(SELECT 1 FROM hist.${string})`;
+type OverlapCheck = `${OverlapUnion} LIMIT 1`;
+
 /** 分库迁移若中断且两边均有数据，不能直接选一份覆盖另一份。 */
-export function assertHistoryMigrationBoundary(db: DatabaseSync): void {
-  const overlap = db.prepare(`SELECT m.name FROM main.sqlite_schema m JOIN hist.sqlite_schema h ON m.name=h.name
-    WHERE m.type='table' AND h.type='table' AND m.name IN (SELECT value FROM json_each(?))`);
-  const checks: string[] = [];
+export function assertHistoryMigrationBoundary(
+  db: Read<typeof overlapSql, 'iterate'> & Read<OverlapCheck, 'get'>,
+): void {
+  const overlap = db.prepare(overlapSql);
+  let check: OverlapUnion | undefined;
   for (const row of overlap.iterate(JSON.stringify(historyTables))) {
     const name = String(row.name);
-    if (historyTables.includes(name))
-      checks.push(`SELECT 1 WHERE EXISTS(SELECT 1 FROM main.${name})
-        AND EXISTS(SELECT 1 FROM hist.${name})`);
+    if (!isHistoryTable(name)) continue;
+    const clause = `SELECT 1 WHERE EXISTS(SELECT 1 FROM main.${name})
+        AND EXISTS(SELECT 1 FROM hist.${name})` as const;
+    check = check ? `${check} UNION ALL ${clause}` : clause;
   }
-  if (checks.length && db.prepare(checks.join(' UNION ALL ') + ' LIMIT 1').get()) fail();
+  if (check && db.prepare(`${check} LIMIT 1`).get()) fail();
 }
 
+const legacyTables = "SELECT name FROM hist.sqlite_schema WHERE type='table'";
+
 /** 旧版快照只能省略空的历史副库；非空时必须先由开库迁移处理，不能静默丢日志。 */
-export function assertEmptyLegacyHistory(db: DatabaseSync): void {
-  for (const table of db.prepare("SELECT name FROM hist.sqlite_schema WHERE type='table'").iterate()) {
+export function assertEmptyLegacyHistory(
+  db: Read<typeof legacyTables, 'iterate'> & Read<`SELECT 1 FROM hist.${HistoryTable} LIMIT 1`, 'get'>,
+): void {
+  for (const table of db.prepare(legacyTables).iterate()) {
     const name = String(table.name);
-    if (!historyTables.includes(name) || db.prepare(`SELECT 1 FROM hist.${name} LIMIT 1`).get()) fail();
+    if (!isHistoryTable(name) || db.prepare(`SELECT 1 FROM hist.${name} LIMIT 1`).get()) fail();
   }
 }
 
@@ -121,12 +148,15 @@ function verifyHistory(db: DatabaseSync, history: string): void {
   if (db.prepare(orphanChecks.join(' UNION ALL ') + ' LIMIT 1').get()) fail();
 }
 
-/** 从旧快照的延后清理记录识别仍需检查的文件；已有的登记始终优先。 */
-function* cleanupCandidates(db: DatabaseSync) {
-  const jobs = db.prepare(`SELECT s.key, s.value FROM settings s
+const cleanupJobs = `SELECT s.key, s.value FROM settings s
     WHERE s.key GLOB 'assetCleanup:*'
-      AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.id=substr(s.key,length('assetCleanup:')+1))`);
-  const referenced = db.prepare('SELECT 1 FROM node_assets WHERE asset_id=? LIMIT 1');
+      AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.id=substr(s.key,length('assetCleanup:')+1))`;
+const assetReference = 'SELECT 1 FROM node_assets WHERE asset_id=? LIMIT 1';
+
+/** 从旧快照的延后清理记录识别仍需检查的文件；已有的登记始终优先。 */
+function* cleanupCandidates(db: Read<typeof cleanupJobs, 'iterate'> & Read<typeof assetReference, 'get'>) {
+  const jobs = db.prepare(cleanupJobs);
+  const referenced = db.prepare(assetReference);
   for (const row of jobs.iterate()) {
     const job = JSON.parse(String(row.value)) as {
       id: string;
@@ -161,14 +191,16 @@ function* cleanupCandidates(db: DatabaseSync) {
   }
 }
 
+const assetDocuments = `SELECT content,answer,content_objects,answer_objects FROM nodes
+      WHERE instr(content,'[[asset:') OR instr(answer,'[[asset:') OR content_objects<>'[]' OR answer_objects<>'[]'`;
+
 /** 兼容未生成 node_assets 的旧导入。只在有悬挂清理任务时按批复核正文和答案。 */
-function* retiredAssets(db: DatabaseSync) {
+function* retiredAssets(db: Parameters<typeof cleanupCandidates>[0] & Read<typeof assetDocuments, 'iterate'>) {
   type Item = ReturnType<typeof cleanupCandidates> extends Generator<infer Row> ? Row : never;
   const batch = new Map<string, Item>();
   const markReferences = () => {
     if (![...batch.values()].some(asset => !asset.required)) return;
-    const rows = db.prepare(`SELECT content,answer,content_objects,answer_objects FROM nodes
-      WHERE instr(content,'[[asset:') OR instr(answer,'[[asset:') OR content_objects<>'[]' OR answer_objects<>'[]'`);
+    const rows = db.prepare(assetDocuments);
     for (const row of rows.iterate()) {
       for (const id of extractNodeAssetIds(
         String(row.content),

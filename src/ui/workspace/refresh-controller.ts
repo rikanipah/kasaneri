@@ -169,7 +169,7 @@ export function mountRefreshController(k: WorkspaceCore, card: CardEditorLayer, 
         const key = batch ? 'confirmBatchTodoReset' : 'confirmTodoReset';
         let remember = false;
         if (k.configuration.settings[key] !== false) {
-          const accepted = await k.ask(t('重置待办数据'), '', description, {
+          const accepted = await k.ask(t('重置卡片待办数据'), '', description, {
             acceptLabel: t('重置'),
             onDontAsk: async () => {
               remember = true;

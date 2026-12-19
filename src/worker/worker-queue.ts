@@ -18,6 +18,7 @@ export const LOW_PRIORITY_ACTIONS: ReadonlySet<string> = new Set([
   'syncContentRead',
   'syncContentMissing',
   'syncContentAssetRead',
+  'syncCacheCandidates',
   'syncPendingCounts',
 ]);
 

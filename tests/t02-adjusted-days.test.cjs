@@ -152,3 +152,24 @@ test('轻松日延长的实际排程仍可同步同一评价上的优先度换�
     assert.equal(peer.query('SELECT due_at FROM reading_state WHERE node_id=?').get(id).due_at, f.row(id).due_at);
   } finally { peer.close(); }
 });
+
+test('待办选卡在单次扫描内复用配额，跨日、切换可用组和置尾时重新核对', () => {
+  const {rankedTodo}=require('../dist/storage-test.cjs');
+  const now=+new Date(2026, 11, 14, 6);
+  const rows=['a','b','c'].map((id,i)=>({
+    id, folder_id:i===2?'other':'main', kind:'material', created:'2026-01-01',
+    due_at:now-1,algorithm_due:i===0?now:now-1, interval_ms:DAY, action:'read',
+  }));
+  const blocked=new Set(),visited=[];
+  const port={now,settings:{dayStartHour:6},repository:{reading:{iterateQueueByPriority:()=>rows}},
+    hasDailyQuota(id){visited.push(id);return !blocked.has(id)}};
+  assert.deepEqual(rankedTodo(port,null),['b','c','a']);
+  assert.deepEqual(visited,['main','other']);
+  assert.deepEqual(rankedTodo(port,null,new Set(['b'])),['c']);
+  blocked.add('other');
+  assert.deepEqual(rankedTodo(port,null,new Set(['b'])),['a']);
+  blocked.clear();
+  port.now=now-1;
+  assert.deepEqual(rankedTodo(port,null),['a','b','c']);
+  assert.deepEqual(rankedTodo(port,null,new Set(['c','b','a'])),['c']);
+});

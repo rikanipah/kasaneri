@@ -105,6 +105,27 @@ async function fixture(t, source) {
   step();
   return {a,b,sa,sb,id,step};
 }
+test('旧停推只接受同一排程事件，暂停标志不能代替留存来源', async t => {
+  const { a, sa, id } = await fixture(t, 'paused');
+  sa.setPushEnabled(id, false);
+  const evidence = a.reading.holdEvidence(id, false);
+  assert.equal(evidence.status, 'stop');
+  assert.ok(evidence.event);
+  a.query("INSERT INTO node_tags(node_id,tag) VALUES(?,'hold')").run(id);
+  const key = 'holdUpgradeItem:' + id;
+  for (const value of [null, { status: 'stop' }, { ...evidence, event: 'other' }, { ...evidence, status: 'paused' }]) {
+    a.setSetting(key, value);
+    assert.deepEqual(a.reading.holdEvidence(id, true), { status: 'conflict', event: evidence.event });
+    assert.throws(() => sa.setHold(id, false));
+    assert.equal(sa.nodeState(id).hold, true);
+  }
+  a.setSetting(key, { ...evidence, held: false, paused: true });
+  assert.deepEqual(a.reading.holdEvidence(id, true), evidence);
+  sa.setHold(id, false);
+  assert.equal(sa.nodeState(id).pushEnabled, true);
+  assert.equal(sa.nodeState(id).reviewEnabled, false);
+});
+
 function snapshot(db,s,id) {
   const {hold,reviewEnabled,pushEnabled,dismissed,priority} = s.nodeState(id);
   const read = db.query('SELECT due_at,interval_ms,reps,last_read_at FROM reading_state WHERE node_id=?').get(id);

@@ -14,8 +14,13 @@ export const defaultBackupConfig: BackupConfig = {
   folder: '',
   intervalHours: 24,
   lastAt: 0,
-  keepLast: 14,
+  keepLast: 0,
+  keepDays: 7,
 };
+
+function validLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 3650;
+}
 
 interface BackupOptions {
   dataDir: string;
@@ -31,6 +36,7 @@ interface BackupSession extends BackupState {
   defaultFolder: string;
   partition: string;
   ready: boolean;
+  configuring?: boolean;
   running?: Promise<BackupResult>;
 }
 
@@ -67,10 +73,15 @@ export function createBackupService(options: BackupOptions) {
     try {
       const saved = await options.call<Partial<BackupConfig> | null>('settingGet', { key: 'backupSettings' });
       if (active !== session) return;
-      if (saved) session.config = { ...session.config, ...saved, folder: saved.folder || defaultFolder };
+      if (saved) {
+        session.config = { ...session.config, ...saved, folder: saved.folder || defaultFolder };
+        // 已有按份数保存的配置（含不清理）必须由用户主动切换。
+        if ('keepLast' in saved && !('keepDays' in saved)) delete session.config.keepDays;
+        if ('keepDays' in saved && !validLimit(saved.keepDays)) throw Error(t('无效请求。'));
+      }
     } catch (error) {
       // 未能读取已有策略时，不准按默认值清理或回写；显式重新配置后才能启用。
-      session.config = { ...defaultBackupConfig, enabled: false, keepLast: 0, folder: '' };
+      session.config = { ...defaultBackupConfig, enabled: false, keepLast: 0, keepDays: 0, folder: '' };
       session.status.error = error instanceof Error ? error.message : String(error);
     }
     if (session === active && session.config.folder) {
@@ -83,8 +94,8 @@ export function createBackupService(options: BackupOptions) {
     session.ready = true;
   }
 
-  async function saveSettings(session: BackupSession) {
-    const { config, defaultFolder } = current(session);
+  async function saveSettings(session: BackupSession, config = session.config) {
+    const { defaultFolder } = current(session);
     await options.call('settingSet', {
       key: 'backupSettings',
       value: { ...config, folder: config.folder === defaultFolder ? '' : config.folder },
@@ -101,10 +112,10 @@ export function createBackupService(options: BackupOptions) {
       const pruned = await retainBackup(
         root,
         path,
-        config.keepLast,
-        () => session === active && session.config === config,
+        config,
+        () => session === active && !session.configuring && session.config === config,
       );
-      if (active === session && session.config.folder === config.folder) {
+      if (active === session && !session.configuring && session.config.folder === config.folder) {
         const at = Date.now();
         session.status = { at, error: '', path, pruned };
         session.config = { ...session.config, lastAt: at };
@@ -138,14 +149,29 @@ export function createBackupService(options: BackupOptions) {
     ipc.handle('backup:configure', async (event, payload: unknown) => {
       const session = authorized(event.sender);
       const input = (payload || {}) as Partial<BackupConfig>;
-      session.config = {
+      const keepDays =
+        input.keepDays === undefined && input.keepLast === undefined ? session.config.keepDays : input.keepDays;
+      if (keepDays !== undefined && !validLimit(keepDays)) throw Error(t('无效请求。'));
+      if (session.configuring) throw Error(t('无效请求。'));
+      const next = {
         enabled: !!input.enabled,
         folder: String(input.folder || session.config.folder || ''),
         intervalHours: Math.max(1, Math.min(720, Math.floor(Number(input.intervalHours) || 24))),
-        keepLast: Math.max(0, Math.min(3650, Math.floor(Number(input.keepLast) || 0))),
+        ...(keepDays === undefined
+          ? {
+              keepLast: Math.max(0, Math.min(3650, Math.floor(Number(input.keepLast ?? session.config.keepLast) || 0))),
+            }
+          : { keepLast: 0, keepDays }),
         lastAt: Number(session.config.lastAt || 0),
       };
-      await saveSettings(session);
+      // 设置写入失败或仍在写入时，不能按尚未生效的短期限删除备份。
+      session.configuring = true;
+      try {
+        await saveSettings(session, next);
+        current(session).config = next;
+      } finally {
+        session.configuring = false;
+      }
       return state(session);
     });
     ipc.handle('backup:choose', async event => {
@@ -153,6 +179,7 @@ export function createBackupService(options: BackupOptions) {
       const folder = await options.chooseFolder();
       if (folder) {
         current(session);
+        if (session.configuring) throw Error(t('无效请求。'));
         session.config = { ...session.config, folder };
         await saveSettings(session);
       }

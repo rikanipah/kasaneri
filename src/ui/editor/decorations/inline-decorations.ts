@@ -184,14 +184,17 @@ export function buildViewportDecorations(
               ),
             );
           }
-          if (
-            node.name === 'HorizontalRule' &&
-            !inside(node.from, node.to, true) &&
-            !selectedMarker(node.from, node.to) &&
-            !replaced.overlaps(node.from, node.to)
-          ) {
+          if (node.name === 'HorizontalRule') {
+            // 横线覆盖整行。光标停在缩进或引用前缀时也应露出源码，避免横线穿过光标。
+            const line = state.doc.lineAt(node.from);
+            if (
+              inside(line.from, line.to, true) ||
+              selectedMarker(node.from, node.to) ||
+              replaced.overlaps(node.from, node.to)
+            )
+              return;
             result.push(
-              Decoration.line({ class: 'md-rule' }).range(state.doc.lineAt(node.from).from),
+              Decoration.line({ class: 'md-rule' }).range(line.from),
               Decoration.replace({}).range(node.from, node.to),
             );
             return false;

@@ -148,3 +148,34 @@ test('只覆盖权重时继承当前模型，父级和全局切换遇到不兼�
   assert.equal(b.sync.snapshots().some(v=>v.key===incoming.key),false);
   assert.equal(b.service.deckConfig(child).effective.fsrsVersion,'FSRS-6');
 }));
+
+test('旧牌组仅在本地过滤废弃字段，保留有效值及来源，拒绝网络夹带和未知字段', () => pair(async (a,b) => {
+  const old = { masteryReps: 9, prerequisiteReadingDays: 97, readingPerDay: 0,
+    buryNew: false, buryReview: true, buryLearning: false };
+  const put = value => a.db.query('INSERT OR REPLACE INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)')
+    .run(deck, JSON.stringify(value), 100);
+  put(old);
+  assert.deepEqual(a.sync.snapshots(), []);
+  const active = { desiredRetention: 0.88, prerequisiteReviewDays: 6 };
+  const mixed = { ...old, ...active, readingPerDay: null };
+  put(mixed);
+  const [first] = a.sync.snapshots();
+  assert.deepEqual(first.value, active);
+  assert.deepEqual(JSON.parse(a.db.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(deck).overrides), mixed);
+  for (const key of Object.keys(old)) {
+    const value = { ...active, [key]: old[key] };
+    assert.equal(b.sync.receive([{ ...first, value, valueHash: settingsHash(value) }]).rejected, 1);
+  }
+  assert.deepEqual(b.sync.snapshots(), []);
+  assert.equal(b.sync.receive([first]).applied.length, 1);
+  assert.equal(b.sync.receive([first]).skipped, 1);
+  assert.deepEqual((await b.read()).overrides, active);
+  put(active);
+  assert.deepEqual(a.sync.snapshots(), [first]);
+  for (const invalid of [{ unexpected: true }, { fsrsVersion: 'FSRS-7', fsrsWeights: [1] }, { desiredRetention: 999 }]) {
+    put({ ...mixed, ...invalid });
+    assert.throws(() => a.sync.snapshots());
+  }
+  put(mixed);
+  assert.deepEqual(a.sync.snapshots(), [first]);
+}));

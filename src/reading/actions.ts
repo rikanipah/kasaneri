@@ -1,9 +1,33 @@
 /** 提交阅读动作的状态、阅读日志和标签变化。 */
-import type { Material } from '../core/model';
+import type { DomainRepository, Material } from '../core/model';
 import { t } from '../core/i18n';
 import { offsetStudyDayStart } from '../core/study-day';
 import { pendingDays, type TodoOrigin } from '../core/todo-cycle';
 import { pushSchedule, type PushContext } from './push';
+import type { readSchedule } from '../sync/op-reducers';
+
+export interface PushSyncPort {
+  appendReadingOp: (eventId: string) => void;
+  readSchedule: (id: string) => ReturnType<typeof readSchedule>;
+  recordTagChange: (
+    id: string,
+    at: number,
+    before: NonNullable<ReturnType<typeof readSchedule>>,
+    after: NonNullable<ReturnType<typeof readSchedule>>,
+  ) => void;
+}
+
+export type ReadingActionContext = PushContext & {
+  readonly repository: {
+    readonly reading: Readonly<
+      Pick<
+        DomainRepository['reading'],
+        'applyReadingProgress' | 'clearPendingExcerptGrade' | 'insertReadingLog' | 'clearBuriedState'
+      >
+    >;
+  };
+  readonly sync?: PushSyncPort;
+};
 
 type Row = { due_at: number; interval_ms: number; reps: number };
 export type ReadingAction = 'read' | 'later' | 'soon' | 'dismiss';
@@ -19,11 +43,14 @@ export interface ReadingActionInput {
 }
 
 export function applyDirectExcerpt(
-  repository: PushContext['repository'],
-  settings: PushContext['settings'],
+  repository: {
+    getSetting(key: `todoOrigin:${string}`): unknown;
+    readonly reading: Readonly<Pick<DomainRepository['reading'], 'applyDirectExcerptPendingGrade'>>;
+  },
+  settings: { readonly dayStartHour: number },
   input: { sourceId: string; childId: string; now: number },
 ): boolean {
-  const origin = repository.getSetting('todoOrigin:' + input.sourceId) as TodoOrigin | null;
+  const origin = repository.getSetting(`todoOrigin:${input.sourceId}`) as TodoOrigin | null;
   const days = pendingDays(origin?.pending);
   const dueAt = offsetStudyDayStart(input.now, settings.dayStartHour, days);
   return repository.reading.applyDirectExcerptPendingGrade({
@@ -35,7 +62,7 @@ export function applyDirectExcerpt(
   });
 }
 
-export function applyReadingAction(context: PushContext, input: ReadingActionInput): void {
+export function applyReadingAction(context: ReadingActionContext, input: ReadingActionInput): void {
   const { node, before, action, eventId, now, source } = input;
   if (!['read', 'later', 'soon', 'dismiss'].includes(action)) throw Error(t('阅读操作无效。'));
   if (action === 'soon') return;
@@ -72,7 +99,11 @@ export function applyReadingAction(context: PushContext, input: ReadingActionInp
   if (tagsBefore && tagsAfter) context.sync?.recordTagChange(node.id, now, tagsBefore, tagsAfter);
 }
 
-export function setReadingPosition(repository: PushContext['repository'], id: string, position: number): void {
+export function setReadingPosition(
+  repository: { readonly reading: Readonly<Pick<DomainRepository['reading'], 'updateReadingPosition'>> },
+  id: string,
+  position: number,
+): void {
   if (!Number.isFinite(position) || position < 0) throw Error(t('阅读位置无效。'));
   if (!repository.reading.updateReadingPosition(id, Math.min(100000000, Math.floor(position))))
     throw Error(t('卡片不存在。'));

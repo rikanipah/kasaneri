@@ -36,7 +36,19 @@ export function validAdjustment(value: CardContent): boolean {
   );
 }
 
-export function captureAdjustment(db: Repository, id: string, priority: number | null) {
+type AdjustmentReader = Readonly<Pick<Repository, 'ascendingTodoPriority' | 'getSetting'>> &
+  Parameters<typeof readReadingState>[0] & {
+    readonly reading: Pick<Repository['reading'], 'lastTodoEvent'>;
+  };
+type AdjustmentWriter = AdjustmentReader & Pick<Repository, 'getNode' | 'setSetting'> & {
+  readonly reading: Pick<Repository['reading'], 'retimeTodo'>;
+};
+type AdjustmentTransaction = AdjustmentWriter & Pick<Repository, 'transaction'> &
+  Parameters<typeof readPendingSyncOps>[0] &
+  Parameters<typeof isDirtyNode>[0] &
+  Parameters<typeof readLocalVersionRow>[0];
+
+export function captureAdjustment(db: AdjustmentReader, id: string, priority: number | null) {
   if (!db.ascendingTodoPriority) return;
   const saved = db.getSetting('todoAdjustment:' + id) as Saved | null;
   if (!saved?.cycle || saved.cycle.priority !== priority) return;
@@ -58,7 +70,7 @@ export function captureAdjustment(db: Repository, id: string, priority: number |
   };
 }
 
-export function applyAdjustment(db: Repository, id: string, value: CardContent) {
+export function applyAdjustment(db: AdjustmentWriter, id: string, value: CardContent) {
   const a = value.todoAdjustment;
   if (!db.ascendingTodoPriority || !a || !validAdjustment(value) || db.getNode(id)?.priority !== a.priority) return;
   const state = readReadingState(db, id);
@@ -106,7 +118,7 @@ export function applyAdjustment(db: Repository, id: string, value: CardContent) 
 
 // 先到的内容版本本身就是重试依据，不另设永久等待队列，不处理本地尚未保存的修改。
 export function reconcileAdjustments<T>(
-  db: Repository,
+  db: AdjustmentTransaction,
   apply: () => T,
   incoming?: readonly { kind: string; nodeId: string }[],
 ): T {

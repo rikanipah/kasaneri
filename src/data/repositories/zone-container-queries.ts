@@ -1,7 +1,7 @@
 /** 复习牌组与体系文件夹的 SQL 表配置与树行投影辅助函数。 */
 import { assertHoldBatchAllowed } from '../../core/hold-guard';
 import { t } from '../../core/i18n';
-import type { SqlCore } from '../connection';
+import type { StatementSync } from 'node:sqlite';
 import {
   DEFAULT_REVIEW_DECK_ID,
   DEFAULT_SYSTEM_FOLDER_ID,
@@ -21,7 +21,7 @@ export const review = {
   cardPosition: 'n.position',
   defaultId: DEFAULT_REVIEW_DECK_ID,
   isContainerId: isReviewDeckId,
-};
+} as const;
 
 export const system = {
   containers: 'system_folders',
@@ -33,7 +33,7 @@ export const system = {
   cardPosition: 'm.position',
   defaultId: DEFAULT_SYSTEM_FOLDER_ID,
   isContainerId: isSystemFolderId,
-};
+} as const;
 
 export type ZoneTables = typeof review | typeof system;
 export type TreeRow = Omit<TreeNode, 'hasChildren'> & { hasChildren: number; cardRow: number };
@@ -128,27 +128,28 @@ export function treeNode({ cardRow: _, hasChildren, ...row }: TreeRow): TreeNode
   return { ...row, hasChildren: Boolean(hasChildren) };
 }
 
-export function hasRawZoneChildren(sql: SqlCore, zone: ZoneTables, id: string): boolean {
-  return Boolean(
-    sql
-      .query(
-        `SELECT 1 FROM ${zone.containers} WHERE parent_id=? AND deleted_at IS NULL
+const childrenSql = (zone: ZoneTables) =>
+  `SELECT 1 FROM ${zone.containers} WHERE parent_id=? AND deleted_at IS NULL
          UNION ALL
          SELECT 1 FROM ${zone.memberships} m JOIN nodes n ON n.id=m.node_id
          WHERE m.${zone.containerId}=? AND n.kind='${zone.cardKind}' AND n.deleted_at IS NULL
-         LIMIT 1`,
-      )
-      .get(id, id),
-  );
+         LIMIT 1` as const;
+const holdSql = `SELECT n.id, EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=n.id AND ht.tag='hold') AS onHold
+       FROM nodes n WHERE n.id IN (SELECT value FROM json_each(?)) AND n.deleted_at IS NULL AND n.kind<>'folder'`;
+
+export function hasRawZoneChildren(
+  sql: { query(text: ReturnType<typeof childrenSql>): Pick<StatementSync, 'get'> },
+  zone: ZoneTables,
+  id: string,
+): boolean {
+  return Boolean(sql.query(childrenSql(zone)).get(id, id));
 }
 
-export function assertZoneMoveNotBlockedByHold(sql: SqlCore, ids: readonly string[]): void {
-  const rows = sql
-    .query(
-      `SELECT n.id, EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=n.id AND ht.tag='hold') AS onHold
-       FROM nodes n WHERE n.id IN (SELECT value FROM json_each(?)) AND n.deleted_at IS NULL AND n.kind<>'folder'`,
-    )
-    .all(JSON.stringify(ids)) as Array<{ id: unknown; onHold: unknown }>;
+export function assertZoneMoveNotBlockedByHold(
+  sql: { query(text: typeof holdSql): Pick<StatementSync, 'all'> },
+  ids: readonly string[],
+): void {
+  const rows = sql.query(holdSql).all(JSON.stringify(ids));
   const cardIds: string[] = [];
   const holdIds = new Set<string>();
   for (const row of rows) {

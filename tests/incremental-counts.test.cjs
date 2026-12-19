@@ -189,3 +189,85 @@ test('待办精确增量计数：读完、稍后、很快、完成、撤销、�
     repo.close();
   }
 });
+
+test('复习撤销后另一连接停用刚放回队首的卡，重评不再展示它且计数与重建一致', async () => {
+  const now = Date.UTC(2026, 11, 16, 4);
+  const { dir, repo } = await makeReviewFixture('review-undo-disabled', 4110, now);
+  const other = new Repository(dir, join(dir, 'trash'));
+  try {
+    const study = await StudyService.create(repo, () => now);
+    let snap = study.start(null, 'cards');
+    const grade = () => study.grade({
+      sessionId: snap.sessionId, token: snap.item.token, revision: snap.item.revision, rating: 3,
+    });
+    const first = snap.item.id;
+    snap = grade();
+    const next = snap.item.id;
+    assert.notEqual(first, next);
+    snap = study.undo();
+    assert.equal(snap.item.id, first);
+    assert.equal(other.query('UPDATE review_cards SET enabled=0 WHERE node_id=?').run(next).changes, 1);
+    snap = grade();
+    assert.ok(![first, next].includes(snap.item.id));
+    const reference = (await StudyService.create(other, () => now)).start(null, 'cards');
+    assert.deepEqual(snap.counts, reference.counts);
+  } finally {
+    other.close();
+    repo.close();
+  }
+});
+
+test('复习积压队列连续撤销再重评，保留已展示的下一张卡和未处理顺序', async () => {
+  const now = Date.UTC(2026, 11, 16, 4);
+  const { repo } = await makeReviewFixture('review-undo-order', 4110, now);
+  try {
+    const study = await StudyService.create(repo, () => now);
+    let snap = study.start(null, 'cards');
+    const grade = () => study.grade({
+      sessionId: snap.sessionId, token: snap.item.token, revision: snap.item.revision, rating: 3,
+    });
+    const first = snap.item.id;
+    snap = grade();
+    const second = snap.item.id;
+    snap = grade();
+    const third = snap.item.id;
+    assert.equal(new Set([first, second, third]).size, 3);
+    const counts = snap.counts;
+    snap = study.undo();
+    assert.equal(snap.item.id, second);
+    snap = study.undo();
+    assert.equal(snap.item.id, first);
+    snap = grade();
+    assert.equal(snap.item.id, second);
+    snap = grade();
+    assert.equal(snap.item.id, third);
+    assert.deepEqual(snap.counts, counts);
+    snap = grade();
+    assert.ok(![first, second, third].includes(snap.item.id));
+  } finally {
+    repo.close();
+  }
+});
+
+test('复习评价后计数缓存失效，撤销再评仍先给出未作答的下一张', async () => {
+  const now = Date.UTC(2026, 11, 16, 4);
+  const { repo } = await makeReviewFixture('review-undo-after-write', 100, now);
+  try {
+    const study = await StudyService.create(repo, () => now);
+    let snap = study.start(null, 'cards');
+    const grade = rating => study.grade({
+      sessionId: snap.sessionId, token: snap.item.token, revision: snap.item.revision, rating,
+    });
+    const first = snap.item.id;
+    snap = grade(4);
+    const second = snap.item.id;
+    repo.setSetting('lastNode', second);
+    snap = study.undo();
+    assert.equal(snap.item.id, first);
+    snap = grade(2);
+    assert.equal(snap.item.id, second);
+    assert.equal(snap.counts.review, 98);
+  } finally {
+    repo.close();
+  }
+});

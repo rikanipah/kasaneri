@@ -23,7 +23,9 @@ export function scheduleConflictFile(conflict: SyncConflict): string {
   return stamp + '_' + id + '.json';
 }
 export function rememberScheduleConflict(
-  repository: Repository,
+  repository: Parameters<typeof retiredConflict>[0] & {
+    readonly sync: Pick<Repository['sync'], 'rememberScheduleConflict'>;
+  },
   detail: SyncConflict,
   peer = '',
   file = scheduleConflictFile(detail),
@@ -31,11 +33,20 @@ export function rememberScheduleConflict(
   if (retiredConflict(repository, detail.nodeId, detail.opId, detail.local?.id)) return;
   repository.sync.rememberScheduleConflict(detail, peer, file);
 }
-export function storedScheduleConflicts(repository: Repository): StoredScheduleConflict[] {
+export function storedScheduleConflicts(repository: {
+  readonly sync: { listSettingsByGlob(pattern: 'syncConflictRecord:*', orderDesc: true): string[] };
+}): StoredScheduleConflict[] {
   return repository.sync.listSettingsByGlob('syncConflictRecord:*', true).map(raw => JSON.parse(raw));
 }
-export function archiveScheduleConflict(repository: Repository, file: string, reason: string): void {
-  const key = prefix + file,
+export function archiveScheduleConflict(
+  repository: {
+    getSetting(key: `syncConflictRecord:${string}`): unknown;
+    setSetting(key: `syncConflictRecord:${string}`, value: StoredScheduleConflict): void;
+  },
+  file: string,
+  reason: string,
+): void {
+  const key = `${prefix}${file}` as const,
     record = repository.getSetting(key) as StoredScheduleConflict | null;
   if (record && !record.archived) repository.setSetting(key, { ...record, archived: true, reason });
 }

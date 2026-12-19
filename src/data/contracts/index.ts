@@ -70,6 +70,8 @@ export const syncContracts = {
 };
 
 export const importTrashContracts = {
+  readFileSnapshotLimit: importTrash.readFileSnapshotLimit,
+  readFileSnapshotRestore: importTrash.readFileSnapshotRestore,
   readTrashId: importTrash.readTrashId,
   readRemoval: importTrash.readRemoval,
   readRetentionDays: importTrash.readRetentionDays,

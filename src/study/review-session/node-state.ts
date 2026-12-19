@@ -1,9 +1,18 @@
 /** 卡片学习状态投影与标签快捷操作（hold/buried/leech）。 */
 import { t } from '../../core/i18n';
-import type { Repository } from '../../core/model';
+import type { Material } from '../../core/model';
 import { queryNodeStateRows, setNodeTagFlag } from '../store';
 
-export function buildNodeState(repository: Repository, now: number, priority: (id: string) => number, id: string) {
+type NodeReader<K extends keyof Material> = {
+  readonly getNode: (id: string) => Readonly<Pick<Material, K>> | null;
+};
+
+export function buildNodeState(
+  repository: NodeReader<'kind' | 'priority'> & Parameters<typeof queryNodeStateRows>[0],
+  now: number,
+  priority: (id: string) => number,
+  id: string,
+) {
   const node = repository.getNode(id);
   if (!node || node.kind === 'folder') return null;
   const { review, push, hold, lastReadAction } = queryNodeStateRows(repository, id);
@@ -32,7 +41,7 @@ export function buildNodeState(repository: Repository, now: number, priority: (i
 }
 
 export function runSetCardTag(
-  repository: Repository,
+  repository: NodeReader<'kind'> & Parameters<typeof setNodeTagFlag>[0],
   callbacks: {
     setHold: (id: string, on: boolean) => void;
     bury: (id: string) => void;

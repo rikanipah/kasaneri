@@ -63,7 +63,15 @@ export function holdEvidence(db: Store, id: string, held: boolean): HoldEvidence
     )
     .get(id);
   if (!held && log?.action === 'dismiss') return { status: 'completed' };
-  const migrated = held ? (db.getSetting('holdUpgradeItem:' + id) as HoldEvidence | null) : null;
+  const migrated = held ? db.getSetting('holdUpgradeItem:' + id) : null;
+  const stopEvent =
+    migrated &&
+    typeof migrated === 'object' &&
+    'status' in migrated &&
+    migrated.status === 'stop' &&
+    'event' in migrated
+      ? migrated.event
+      : undefined;
   const history = db
     .query(`SELECT event_id,before_state,after_state,reviewed_at FROM study_operations
   WHERE node_id=? AND kind='schedule' AND session_id='sync-schedule-v1' AND undone_at IS NULL ORDER BY rowid DESC`)
@@ -82,7 +90,7 @@ export function holdEvidence(db: Store, id: string, held: boolean): HoldEvidence
       const stop = !after.hold && !before.hold;
       if (held && before.hold === after.hold) {
         if (after.hold) continue;
-        if (migrated?.status !== 'stop' || migrated.event !== event) return conflict;
+        if (stopEvent !== event) return conflict;
       }
       if (
         before.hold ||

@@ -7,6 +7,7 @@ import type { Anchor, HighlightVisibility } from './anchors';
 import type { CardPickOptions } from './catalog';
 import type { Material, NodeKind } from './nodes';
 import type { PointPage, PointPageCursor } from './point-issues';
+import type { RestoreChecks } from './restore-checks';
 import type { TodoOrigin } from '../todo-cycle';
 
 export type CardContent = {
@@ -152,6 +153,7 @@ export interface BackupConfig {
   intervalHours: number;
   lastAt: number;
   keepLast: number;
+  keepDays?: number;
 }
 
 export interface BackupState {
@@ -300,6 +302,7 @@ export interface SyncState {
   status: {
     version?: string;
     build?: BuildIdentity | null;
+    restoreChecks?: RestoreChecks;
     peerVersions?: Record<string, string>;
     peerBuilds?: Record<string, BuildIdentity>;
     at: number;
@@ -434,7 +437,7 @@ export interface ReadingBridge {
   librariesPreview(id: string, name: string): Promise<void>;
   librariesRename(id: string, name: string): Promise<{ registry: LibraryRegistry; entry: LibraryEntry }>;
   librariesSetSync(id: string, enabled: boolean): Promise<{ registry: LibraryRegistry; entry: LibraryEntry }>;
-  librariesRemove(id: string): Promise<LibraryRegistry>;
+  librariesRemove(id: string, mode: 'detach' | 'delete', sharedId: string, path?: string): Promise<LibraryRegistry>;
   librariesSwitch(id: string): Promise<LibraryRegistry>;
   librariesExport(target?: string): Promise<{ ok: boolean; cancelled?: boolean; path?: string }>;
   librariesExportToLibrary(targetLibraryId: string): Promise<{

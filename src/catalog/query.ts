@@ -3,6 +3,10 @@ import type { CatalogCursor, CatalogRow } from '../core/model';
 import type { DomainRepository } from '../core/model';
 import { containerIds, from, due, stateExpr } from './where';
 
+export type CatalogReader<K extends keyof DomainRepository['catalog']> = {
+  readonly catalog: Readonly<Pick<DomainRepository['catalog'], K>>;
+};
+
 export type CatalogSort = 'created' | 'updated' | 'title' | 'due' | 'kind' | 'folder' | 'state' | 'reps';
 
 export interface ListQuery {
@@ -43,7 +47,7 @@ export interface CountPlan {
 }
 
 /** 仅按文件夹子树与卡种过滤时的精确总数，只扫数百到数千行的物化汇总表。 */
-export function materializedCount(repository: DomainRepository, plan: CountPlan): number {
+export function materializedCount(repository: CatalogReader<'materializedCount'>, plan: CountPlan): number {
   return repository.catalog.materializedCount(
     plan.kinds,
     plan.folderId,
@@ -53,7 +57,7 @@ export function materializedCount(repository: DomainRepository, plan: CountPlan)
 
 /** 复杂筛选条件的计数上限：达到上限即按封顶值快返，不再扫完整结果集。 */
 export function boundedCount(
-  repository: DomainRepository,
+  repository: CatalogReader<'boundedCount'>,
   query: Pick<ListQuery, 'where' | 'args'>,
   limit = 10000,
 ): { total: number; capped: boolean } {
@@ -91,7 +95,7 @@ function seekOf(
 }
 
 export function listRows(
-  repository: DomainRepository,
+  repository: CatalogReader<'listIds' | 'listRowsByIds'>,
   query: ListQuery & { cursor?: CatalogCursor | null },
 ): { items: CatalogRow[]; nextCursor: CatalogCursor | null } {
   const direction = query.direction.toUpperCase(),

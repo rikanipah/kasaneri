@@ -1,12 +1,12 @@
 /** 资料库单文件包（.kasaneri）打包、解包、导出与导入为独立新库。 */
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { type BigIntStats, existsSync, mkdirSync, statSync } from 'node:fs';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import { t } from '../core/i18n';
 import type { LibraryEntry, LibraryRegistry } from '../core/model';
 import { omitPackageParameters, setNewLibraryParameters } from '../data/transfer';
-import { rotatePackageSyncOpIndex } from '../data/snapshot-io';
+import { omitPackageEditChoices, rotatePackageSyncOpIndex } from '../data/snapshot-io';
 import { createLibraryEntry, managedLibraryParent, readLibraryRegistry, resolveLibraryPaths } from './libraries';
 import { validLibraryName } from './library-identity';
 import { validateSnapshot, writeSnapshot } from './snapshot';
@@ -21,7 +21,7 @@ interface PackageManifest {
 export async function packDirectoryToZip(
   sourceDir: string,
   targetFile: string,
-  options?: { forceZip64?: boolean; beforePublish?: () => Promise<void> },
+  options?: { forceZip64?: boolean; beforePublish?: (file: BigIntStats) => Promise<void> },
 ): Promise<void> {
   await packDirectoryToZipStream(sourceDir, targetFile, options);
 }
@@ -35,12 +35,15 @@ export async function exportLibraryPackage(
   libraryDir: string,
   libraryName: string,
   destinationFile: string,
-  beforePublish?: () => Promise<void>,
+  beforePublish?: (file: BigIntStats) => Promise<void>,
   includeParameters = true,
 ): Promise<string> {
   const stage = await mkdtemp(join(tmpdir(), 'kn-lib-export-'));
   try {
-    const snapDir = await writeSnapshot(libraryDir, stage, includeParameters ? undefined : omitPackageParameters);
+    const snapDir = await writeSnapshot(libraryDir, stage, database => {
+      omitPackageEditChoices(database);
+      if (!includeParameters) omitPackageParameters(database);
+    });
     const manifestPath = join(snapDir, 'manifest.json');
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as PackageManifest;
     manifest.format = 'library-package';
@@ -113,14 +116,15 @@ export async function importLibraryAsNew(
   let stage: string | undefined;
   try {
     let database = join(extracted.libraryDir, 'library.sqlite');
-    if (adoptParameters !== undefined) {
-      // 先在独立副本上验证参数，失败时不登记新库，也不修改目录形式的快照。
+    if (adoptParameters !== undefined || extracted.rootDir === resolve(sourcePath)) {
+      // 目录快照属于用户；所有清理和参数验证只在独立副本或临时解包目录中执行。
       stage = await mkdtemp(join(tmpdir(), 'kn-lib-settings-'));
       const copy = join(stage, 'library.sqlite');
       await cp(database, copy);
-      setNewLibraryParameters(copy, adoptParameters);
+      if (adoptParameters !== undefined) setNewLibraryParameters(copy, adoptParameters);
       database = copy;
     }
+    omitPackageEditChoices(database);
     const base = validLibraryName(extracted.libraryName) ? extracted.libraryName : 'Imported';
     const existing = readLibraryRegistry(stateDir);
     const parent = managedLibraryParent(dataDir, existing);

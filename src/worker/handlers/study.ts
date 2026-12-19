@@ -1,5 +1,6 @@
 /** Worker 复习会话、分区容器、参数配置与 FSRS 优化动作处理器。 */
-import { optimizationScope, runOptimizationBatch } from '../../study/optimization-batch';
+import type { OptimizationBatchInput, OptimizationDraftInput } from '../../core/optimization-batch';
+import { optimizationScope } from '../../study/optimization-batch';
 import { buildWhere } from '../../catalog/where';
 import { t } from '../../core/i18n';
 import { withReadingPointSave, withReadingPointUndo } from '../../sync/content-sync';
@@ -21,72 +22,16 @@ import {
   zonePage,
   zonePlacement,
 } from '../../data/contracts';
-import {
-  optimizeParameters,
-  retentionReport,
-} from '../../study/analytics';
+import { optimizeParameters, retentionReport } from '../../study/analytics';
 import type { StudyActions } from '../../study/contracts';
 import type { StudyService } from '../../study/study';
-import type { WorkerActionHandler, WorkerRuntimeContext } from '../context';
+import type { WorkerAccess } from '../context';
+import type { StudyHandlers } from './study-access';
 
-async function handleZoneAction(ctx: WorkerRuntimeContext, action: string, payload: unknown, body: UnknownObject) {
-  const zone = zoneKind(body.zone);
-  if (action === 'zoneChildren') {
-    const { cursor, limit } = zonePage(body.cursor, body.limit);
-    return ctx.repository.zones.children(zone, body.parentId == null ? null : zoneId(body.parentId), cursor, limit);
-  }
-  if (action === 'zoneCreateContainer') {
-    const res = ctx.repository.zones.createContainer(
-      zone,
-      body.title as string,
-      body.parentId == null ? null : zoneId(body.parentId),
-    );
-    if (zone === 'review') await ctx.study.hierarchyChanged();
-    return res;
-  }
-  if (action === 'zoneRenameContainer') {
-    const res = ctx.repository.zones.renameContainer(zone, zoneId(body.id), body.title as string);
-    if (zone === 'review') await ctx.study.hierarchyChanged();
-    return res;
-  }
-  if (action === 'zoneMoveContainer') {
-    const res = ctx.repository.zones.moveContainer(
-      zone,
-      zoneId(body.id),
-      body.parentId == null ? null : zoneId(body.parentId),
-      ...zonePlacement(body.peerId, body.after),
-    );
-    if (zone === 'review') await ctx.study.hierarchyChanged();
-    return res;
-  }
-  if (action === 'zoneRemoveContainer') {
-    const res = ctx.repository.zones.removeContainer(zone, zoneId(body.id), body.onlyIfEmpty === true);
-    if (zone === 'review') await ctx.study.hierarchyChanged();
-    return res;
-  }
-  if (action === 'zoneRestoreContainer') {
-    ctx.repository.zones.restoreContainer(
-      zone,
-      body.snapshot as Parameters<typeof ctx.repository.zones.restoreContainer>[1],
-    );
-    if (zone === 'review') await ctx.study.hierarchyChanged();
-    return undefined;
-  }
-  if (action === 'zoneMoveCards') {
-    if (!Array.isArray(body.cardIds)) throw Error(t('无效请求。'));
-    const res = ctx.repository.zones.moveCards(
-      zone,
-      body.cardIds.map(zoneId),
-      zoneId(body.containerId),
-      ...zonePlacement(body.peerId, body.after),
-    );
-    if (zone === 'review') ctx.study.invalidateReviewQueue();
-    return res;
-  }
-  throw Error(t('无效的数据操作。'));
-}
-
-function trainingComparisonProfile(study: StudyService, folderId: unknown): ReviewSettings | null {
+function trainingComparisonProfile(
+  study: Pick<StudyService, 'config' | 'deckConfig'>,
+  folderId: unknown,
+): ReviewSettings | null {
   try {
     if (folderId == null) return structuredClone(study.config().settings);
     if (validStudyId(folderId)) return structuredClone(study.deckConfig(folderId).effective);
@@ -94,7 +39,6 @@ function trainingComparisonProfile(study: StudyService, folderId: unknown): Revi
     // 丢失的牌组等无法证明当前参数；不把比较缺件转成默认值。
   }
   return null;
-
 }
 
 function readKindChangeUndo(payload: unknown): KindChangeUndoSnapshot {
@@ -110,15 +54,13 @@ function readKindChangeUndo(payload: unknown): KindChangeUndoSnapshot {
   return payload as KindChangeUndoSnapshot & UnknownObject;
 }
 
-
 function previewToken(payload: unknown): string {
-  if (!studyRecord(payload) || Object.keys(payload).length !== 1 || !validStudyId(payload.token))
-    invalidStudyRequest();
+  if (!studyRecord(payload) || Object.keys(payload).length !== 1 || !validStudyId(payload.token)) invalidStudyRequest();
   return payload.token;
 }
 
 type SaveGlobal = () => ReturnType<StudyService['saveConfig']>;
-async function saveGlobal(ctx: WorkerRuntimeContext, save: SaveGlobal) {
+async function saveGlobal(ctx: WorkerAccess<{ study: 'config'; directory: 'invalidate' }>, save: SaveGlobal) {
   const before = ctx.study.config().settings.defaultFolderName;
   const result = await save();
   const after = ctx.study.config().settings.defaultFolderName;
@@ -128,26 +70,98 @@ async function saveGlobal(ctx: WorkerRuntimeContext, save: SaveGlobal) {
   return result;
 }
 
-function batchInput(payload: unknown, body: UnknownObject, draft = false): import('../../core/optimization-batch').OptimizationDraftInput {
+function batchInput(payload: unknown, body: UnknownObject): OptimizationBatchInput;
+function batchInput(payload: unknown, body: UnknownObject, draft: true): OptimizationDraftInput;
+function batchInput(payload: unknown, body: UnknownObject, draft = false): OptimizationDraftInput {
   if (!studyRecord(payload)) invalidStudyRequest();
   const { action, token } = body;
   if (action === 'status' && Object.keys(body).length === 1) return { action };
-  if (draft && (action === 'preview' || action === 'confirm' || action === 'restart') && Object.keys(body).length === 2 &&
-      typeof token === 'string' && token.length > 0 && token.length <= 64) return { action, token };
-  if ((action !== 'start' && action !== 'resume' && action !== 'step' && action !== 'discard') ||
-      typeof token !== 'string' || token.length > 64 || Object.keys(body).length !== 2) invalidStudyRequest();
+  if (
+    draft &&
+    (action === 'preview' || action === 'confirm' || action === 'restart') &&
+    Object.keys(body).length === 2 &&
+    typeof token === 'string' &&
+    token.length > 0 &&
+    token.length <= 64
+  )
+    return { action, token };
+  if (
+    (action !== 'start' && action !== 'resume' && action !== 'step' && action !== 'discard') ||
+    typeof token !== 'string' ||
+    token.length > 64 ||
+    Object.keys(body).length !== 2
+  )
+    invalidStudyRequest();
   return { action, token };
 }
 
-export const STUDY_HANDLERS: { [key: string]: WorkerActionHandler } = {
+export const STUDY_HANDLERS: StudyHandlers = {
   zoneContainers: (ctx, _payload, body) => ctx.repository.zones.listContainers(zoneKind(body.zone)),
-  zoneChildren: (ctx, payload, body) => handleZoneAction(ctx, 'zoneChildren', payload, body),
-  zoneCreateContainer: (ctx, payload, body) => handleZoneAction(ctx, 'zoneCreateContainer', payload, body),
-  zoneRenameContainer: (ctx, payload, body) => handleZoneAction(ctx, 'zoneRenameContainer', payload, body),
-  zoneMoveContainer: (ctx, payload, body) => handleZoneAction(ctx, 'zoneMoveContainer', payload, body),
-  zoneRemoveContainer: (ctx, payload, body) => handleZoneAction(ctx, 'zoneRemoveContainer', payload, body),
-  zoneRestoreContainer: (ctx, payload, body) => handleZoneAction(ctx, 'zoneRestoreContainer', payload, body),
-  zoneMoveCards: (ctx, payload, body) => handleZoneAction(ctx, 'zoneMoveCards', payload, body),
+  zoneChildren: async (ctx, _payload, body) => {
+    const zone = zoneKind(body.zone);
+    const { cursor, limit } = zonePage(body.cursor, body.limit);
+    return ctx.repository.zones.children(
+      zone,
+      body.parentId == null ? null : zoneId(body.parentId),
+      cursor,
+      limit,
+      body.reviewTreeContinuation === true,
+    );
+  },
+  zoneCreateContainer: async (ctx, _payload, body) => {
+    const zone = zoneKind(body.zone);
+    const res = ctx.repository.zones.createContainer(
+      zone,
+      body.title as string,
+      body.parentId == null ? null : zoneId(body.parentId),
+    );
+    if (zone === 'review') await ctx.study.hierarchyChanged();
+    return res;
+  },
+  zoneRenameContainer: async (ctx, _payload, body) => {
+    const zone = zoneKind(body.zone);
+    const res = ctx.repository.zones.renameContainer(zone, zoneId(body.id), body.title as string);
+    if (zone === 'review') await ctx.study.hierarchyChanged();
+    return res;
+  },
+  zoneMoveContainer: async (ctx, _payload, body) => {
+    const zone = zoneKind(body.zone);
+    const res = ctx.repository.zones.moveContainer(
+      zone,
+      zoneId(body.id),
+      body.parentId == null ? null : zoneId(body.parentId),
+      ...zonePlacement(body.peerId, body.after),
+    );
+    if (zone === 'review') await ctx.study.hierarchyChanged();
+    return res;
+  },
+  zoneRemoveContainer: async (ctx, _payload, body) => {
+    const zone = zoneKind(body.zone);
+    const res = ctx.repository.zones.removeContainer(zone, zoneId(body.id), body.onlyIfEmpty === true);
+    if (zone === 'review') await ctx.study.hierarchyChanged();
+    return res;
+  },
+  zoneRestoreContainer: async (ctx, _payload, body) => {
+    const zone = zoneKind(body.zone);
+    ctx.repository.zones.restoreContainer(
+      zone,
+      body.snapshot as Parameters<typeof ctx.repository.zones.restoreContainer>[1],
+    );
+    if (zone === 'review') await ctx.study.hierarchyChanged();
+    return undefined;
+  },
+  zoneMoveCards: async (ctx, _payload, body) => {
+    const zone = zoneKind(body.zone);
+    if (!Array.isArray(body.cardIds)) throw Error(t('无效请求。'));
+    const res = ctx.repository.zones.moveCards(
+      zone,
+      body.cardIds.map(zoneId),
+      zoneId(body.containerId),
+      ...zonePlacement(body.peerId, body.after),
+    );
+    if (zone === 'review') ctx.study.invalidateReviewQueue();
+    return res;
+  },
   zoneBranches: (ctx, _payload, body) => ctx.repository.zones.branches(zoneKind(body.zone)),
   zonePath: (ctx, _payload, body) => ctx.repository.zones.path(zoneKind(body.zone), zoneId(body.id)),
   systemFolderCounts: ctx => ctx.repository.zones.systemFolderCounts(),
@@ -201,15 +215,22 @@ export const STUDY_HANDLERS: { [key: string]: WorkerActionHandler } = {
       validateStudySubmission(reading);
       readingInput = reading as Parameters<StudyService['setPriority']>[2];
     }
-    if (priorityEvent !== undefined && (
-      !studyRecord(priorityEvent) ||
-      !validStudyId(priorityEvent.eventId) ||
-      priorityEvent.eventId.length > 128 ||
-      (priorityEvent.expected !== null && typeof priorityEvent.expected !== 'number') ||
-      (priorityEvent.undo !== undefined && typeof priorityEvent.undo !== 'boolean') ||
-      (priorityEvent.undo && readingInput)
-    )) invalidStudyRequest();
-    return ctx.study.setPriority(id, priority, readingInput, priorityEvent as Parameters<StudyService['setPriority']>[3]);
+    if (
+      priorityEvent !== undefined &&
+      (!studyRecord(priorityEvent) ||
+        !validStudyId(priorityEvent.eventId) ||
+        priorityEvent.eventId.length > 128 ||
+        (priorityEvent.expected !== null && typeof priorityEvent.expected !== 'number') ||
+        (priorityEvent.undo !== undefined && typeof priorityEvent.undo !== 'boolean') ||
+        (priorityEvent.undo && readingInput))
+    )
+      invalidStudyRequest();
+    return ctx.study.setPriority(
+      id,
+      priority,
+      readingInput,
+      priorityEvent as Parameters<StudyService['setPriority']>[3],
+    );
   },
   setStudyEnabled: (ctx, _payload, body) => {
     const { id, enabled, memoryMode } = body;
@@ -238,7 +259,8 @@ export const STUDY_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   setRetentionBatch: (ctx, _payload, body) => {
     const { ids, hold } = body;
-    if (!Array.isArray(ids) || !ids.length || !ids.every(validStudyId) || typeof hold !== 'boolean') invalidStudyRequest();
+    if (!Array.isArray(ids) || !ids.length || !ids.every(validStudyId) || typeof hold !== 'boolean')
+      invalidStudyRequest();
     if (body.undoGroup !== undefined && !validStudyId(body.undoGroup)) invalidStudyRequest();
     const result = ctx.study.setHoldBatch(ids, hold, body.undoGroup as string | undefined);
     ctx.directory.invalidate();
@@ -270,13 +292,13 @@ export const STUDY_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   changeKind: (ctx, payload) => {
     const input = readKindChange(payload);
-    const result = withReadingPointSave(ctx.repository,input.id,()=>ctx.study.changeKind(input.id,input.kind));
+    const result = withReadingPointSave(ctx.repository, input.id, () => ctx.study.changeKind(input.id, input.kind));
     ctx.directory.invalidate();
     return result;
   },
   undoChangeKind: (ctx, payload) => {
-    const input=readKindChangeUndo(payload);
-    const result = withReadingPointUndo(ctx.repository,input.id,()=>ctx.study.undoChangeKind(input));
+    const input = readKindChangeUndo(payload);
+    const result = withReadingPointUndo(ctx.repository, input.id, () => ctx.study.undoChangeKind(input));
     ctx.directory.invalidate();
     return result;
   },
@@ -308,12 +330,11 @@ export const STUDY_HANDLERS: { [key: string]: WorkerActionHandler } = {
     if (!compareRequested) delete result.comparison;
     return result;
   },
-  optimizeBatch: (ctx, payload, body) => runOptimizationBatch(ctx.study, batchInput(payload, body), false),
-  optimizeBatchDraft: (ctx, payload, body) => runOptimizationBatch(ctx.study, batchInput(payload, body, true), true),
+  optimizeBatch: (ctx, payload, body) => ctx.ops.runOptimizationBatch(batchInput(payload, body), false),
+  optimizeBatchDraft: (ctx, payload, body) => ctx.ops.runOptimizationBatch(batchInput(payload, body, true), true),
   optimizeDeckApply: async (ctx, payload, body) => {
     if (!studyRecord(payload) || (body.folderId !== null && !validStudyId(body.folderId))) invalidStudyRequest();
-    if (ctx.study.config().settings.rescheduleOnChange)
-      throw Error(t('训练期间牌组的 FSRS 设置已更新，请重新优化。'));
+    if (ctx.study.config().settings.rescheduleOnChange) throw Error(t('训练期间牌组的 FSRS 设置已更新，请重新优化。'));
     const folderId = body.folderId === null ? null : (body.folderId as string);
     const profile = trainingComparisonProfile(ctx.study, folderId);
     if (!profile) throw Error(t('牌组不存在或已删除。'));
@@ -329,8 +350,7 @@ export const STUDY_HANDLERS: { [key: string]: WorkerActionHandler } = {
       comparisonProfile: profile,
     });
     // 批量自动采用只放行 adoptable；健康未过、无改善、比较失败和报错一律零写入跳过。
-    if (ctx.study.config().settings.rescheduleOnChange)
-      throw Error(t('训练期间牌组的 FSRS 设置已更新，请重新优化。'));
+    if (ctx.study.config().settings.rescheduleOnChange) throw Error(t('训练期间牌组的 FSRS 设置已更新，请重新优化。'));
     if (trained.assessment?.eligibility !== 'adoptable') return { ...trained, applied: false };
     if (folderId === null) {
       const current = ctx.study.config();
@@ -411,8 +431,7 @@ export const STUDY_HANDLERS: { [key: string]: WorkerActionHandler } = {
     if (!studyRecord(payload) || Object.keys(payload).some(key => !['id', 'action', 'position'].includes(key)))
       invalidStudyRequest();
     const { id, action, position } = payload;
-    if (!validStudyId(id) || (action !== 'read' && action !== 'later' && action !== 'dismiss'))
-      invalidStudyRequest();
+    if (!validStudyId(id) || (action !== 'read' && action !== 'later' && action !== 'dismiss')) invalidStudyRequest();
     if (position !== undefined && (typeof position !== 'number' || !Number.isFinite(position) || position < 0))
       invalidStudyRequest();
     return ctx.study.gradeTreeReading({ id, action, position });

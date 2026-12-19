@@ -283,3 +283,57 @@ for (const mode of ['shift','delete','conflict']) test('正文先到时按同一
   assert.deepEqual(b.receive(page),{applied:0,deferred:0,conflicts:0,changedIds:[]});
   assert.deepEqual(b.raw(),value);
 });
+
+test('主动客户端阅读点按已认证的正文通道提交，重复重连与错误页保护原值',async t=>{
+  const {createSyncHttpServer,createSyncRequestVerifier,syncPeerPost}=require('../dist/storage-test.cjs');
+  const [a,b]=await pair(t);
+  const secret='isolated-points';
+  const verify=createSyncRequestVerifier(':memory:');
+  const calls=[];
+  let changes=0;
+  const deps={
+    contentSync:true,passphrase:()=>secret,verify,waitForDatabase:async()=>{},
+    getVersion:()=>'test',deviceId:'desktop',onError:()=>{},
+    stateChanged(){changes++},
+    async call(action,body){
+      if(action==='syncPointsExport')return b.send(body);
+      if(action==='syncPointsReceive'){calls.push(body);return b.receive(body)}
+      throw Error(action);
+    }
+  };
+  const server=createSyncHttpServer(deps);
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{await new Promise(resolve=>server.close(resolve));verify.close()});
+  const address='127.0.0.1:'+server.address().port;
+  const post=syncPeerPost(address,secret), push='/sync/content/points/push';
+  assert.equal((await post('/sync/ping',{})).readingPointsPush,1);
+  a.write([mark('p')]);
+  const item={id:a.id,events:a.sync().events};
+  const page={items:[item]};
+  await assert.rejects(syncPeerPost(address,'wrong')(push,page));
+  deps.contentSync=false;
+  await assert.rejects(post(push,page));
+  assert.equal((await post('/sync/ping',{})).readingPointsPush,undefined);
+  deps.contentSync=true;
+  for(const items of [null,[],[item,item],[{...item,events:[]}],[{...item,id:'x x'}],
+    [{...item,events:['文'.repeat(440000)]}],Array.from({length:65},(_,i)=>({...item,id:String(i+100)}))])
+    await assert.rejects(post(push,{items}));
+  assert.equal(calls.length,0);
+  const bad={...item,id:'zzzz',events:[{...item.events[0],event:'bad'}]};
+  await assert.rejects(post(push,{items:[item,bad].sort((x,y)=>x.id<y.id?-1:1)}));
+  assert.equal(b.raw(),null);
+  assert.equal(changes,0);
+  const receipt=await post(push,{...page,protectedIds:[a.id]});
+  assert.deepEqual(calls.at(-1),page);
+  assert.deepEqual(receipt,{applied:1,deferred:0,conflicts:0,changedIds:[a.id]});
+  assert.equal(changes,1);
+  b.reopen();
+  assert.equal((await post(push,page)).applied,0);
+  assert.deepEqual(b.raw(),a.raw());
+  assert.deepEqual((await post('/sync/content/points',{after:null})).items,page.items);
+  a.write([]);
+  const removal={items:[{id:a.id,events:a.sync().events}]};
+  assert.equal((await post(push,removal)).applied,1);
+  assert.equal((await post(push,page)).applied,0);
+  assert.deepEqual(b.raw(),[]);
+});

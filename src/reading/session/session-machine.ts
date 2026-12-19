@@ -331,7 +331,7 @@ export class ReadingSessionMachine {
     const { node, before } = this.currentSubmission(session, input);
     if (input.action === 'soon' && session.source === 'tree') return this.snapshotSession(session);
     if (input.action === 'soon' && this.env.store.repository.ascendingTodoPriority) {
-      const [other] = this.env.queue.candidates(session.folderId, new Set([node.id]));
+      const [other] = this.env.queue.candidates(session.folderId, undefined, node.id);
       if (!other || other === node.id) return this.snapshotSession(session);
     }
     if (

@@ -1,5 +1,6 @@
 /** 前台与后台复用相同的库级配置、状态目录和冲突存储，绝不复制设备身份。 */
 import { mkdirSync } from 'node:fs';
+import { loadRestoreChecks } from './restore-checks';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { normalizePeers } from '../auth-transport';
@@ -54,6 +55,7 @@ export function createSessionState(deps: SyncDependencies, identity: ReturnType<
 
 export async function readSyncSettings(state: RuntimeState) {
   const { call, writeLog } = state.deps;
+  state.status.restoreChecks = await loadRestoreChecks(state);
   state.passphrase = '';
   state.deviceName = hostname();
   const saved = await call<{ startEnabled?: boolean; port?: number; peers?: unknown }>('settingGet', {

@@ -64,9 +64,8 @@ export function renderGeneralTab(ctx: {
   hint: (text: string) => void;
   field: FieldFn;
   openAttachmentManager: () => Promise<void>;
-  beforeSnapshotExport: () => Promise<void>;
 }): void {
-  const { section, hint, field, openAttachmentManager, beforeSnapshotExport } = ctx;
+  const { section, hint, field, openAttachmentManager } = ctx;
   const languageSection = section(t('语言'));
   const languageRow = document.createElement('label');
   languageRow.className = 'setting-row';
@@ -130,9 +129,9 @@ export function renderGeneralTab(ctx: {
       '默认关闭：点「删除卡片 / 删除文件夹」直接进垃圾桶。打开后每次删除都先问一次。两种方式都能用 Ctrl+Z 撤销，或到垃圾桶恢复。',
     ),
   );
-  section(t('重置待办数据'));
+  section(t('重置卡片待办数据'));
   field(t('重置单张卡片的待办数据前确认'), 'confirmTodoReset', 'checkbox');
-  field(t('批量重置待办数据前确认'), 'confirmBatchTodoReset', 'checkbox');
+  field(t('批量重置卡片待办数据前确认'), 'confirmBatchTodoReset', 'checkbox');
   const functions = section(t('功能栏'));
   const descriptions: Array<[IconName, string]> = [
     ['panel-right-close', t('待办树 / 复习树 / 体系树 · 展开或收起右侧树面板')],
@@ -178,38 +177,6 @@ export function renderGeneralTab(ctx: {
       .then(usage => window.reading.request('openPath', { path: usage.dir }));
   dataRow.append(assetButton, assetOpen);
   const dataNote = preferenceHint('');
-  const exportButton = document.createElement('button');
-  exportButton.type = 'button';
-  exportButton.textContent = t('导出快照…');
-  exportButton.onclick = () =>
-    void (async () => {
-      exportButton.disabled = true;
-      dataNote.textContent = '';
-      try {
-        await beforeSnapshotExport();
-        const result = await window.reading.exportSnapshot();
-        dataNote.textContent = result.cancelled ? t('已取消') : t('已导出到：{0}', result.path);
-      } catch (reason) {
-        dataNote.textContent = reason instanceof Error ? reason.message : String(reason);
-      } finally {
-        exportButton.disabled = false;
-      }
-    })();
-  const importButton = document.createElement('button');
-  importButton.type = 'button';
-  importButton.textContent = t('导入快照…（替换资料库并重启）');
-  importButton.onclick = () =>
-    void (async () => {
-      importButton.disabled = true;
-      try {
-        const result = await window.reading.importSnapshot();
-        dataNote.textContent = result.cancelled ? t('已取消') : t('导入完成，正在重启…');
-      } catch (reason) {
-        dataNote.textContent = reason instanceof Error ? reason.message : String(reason);
-      } finally {
-        importButton.disabled = false;
-      }
-    })();
   const ankiButton = document.createElement('button');
   ankiButton.type = 'button';
   ankiButton.textContent = t('导入或补导 Anki…');
@@ -225,13 +192,8 @@ export function renderGeneralTab(ctx: {
       ankiButton.disabled = false;
     }
   };
-  dataRow.append(exportButton, importButton, ankiButton, dataNote);
+  dataRow.append(ankiButton, dataNote);
   dataGroup.append(dataRow);
-  hint(
-    t(
-      '快照包含 data\\library\\ 的全部内容（资料库 + 附件），可拷贝到 Windows/Linux 另一台机器后用「导入快照」恢复；导入会先备份当前资料库再替换。',
-    ),
-  );
 }
 
 export function renderFilesTab(container: () => HTMLElement, hint: (text: string) => void): void {

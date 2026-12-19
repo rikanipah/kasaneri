@@ -108,3 +108,56 @@ test('单卡置尾无操作，撤销多卡置尾使被替换卡的旧评价凭�
  assert.equal(f.db.query('select count(*) n from reading_log').get().n,0);
  assert.equal(f.grade(restored,'read').item.id,other);
 });
+
+test('待办预览可在只读库反复执行，主动改期中断时优先度与周期一起回滚', async t => {
+  const f = await fixture(t);
+  const id = f.make('排程读写边界', 0);
+  f.s.start(f.parentId, 'reading');
+  for (let n = 1; n <= 6; n++) {
+    f.grade(f.focus(id), 'read');
+    if (n < 6) f.clock.now = f.row(id).due_at;
+  }
+  const expected = f.focus(id).item.pushPreview;
+  const snapshot = () => ({
+    row: f.row(id),
+    priority: f.db.getNode(id).priority,
+    adjustment: f.db.getSetting('todoAdjustment:' + id),
+    history: f.db.query('SELECT count(*) AS n FROM reading_log WHERE node_id=?').get(id).n,
+  });
+  const before = snapshot();
+  const changes = () => f.db.query('SELECT total_changes() AS n').get().n;
+  const prior = changes();
+  f.db.db.exec('PRAGMA query_only=ON');
+  try {
+    assert.throws(() => f.db.reading.retimeTodo(id, 0, 0), { errcode: 8 });
+    for (let run = 0; run < 2; run++) {
+      const item = f.s.snapshot('reading').item;
+      assert.equal(item.id, id);
+      assert.equal(item.priority, 0);
+      assert.deepEqual(item.pushPreview, expected);
+    }
+    assert.equal(changes(), prior);
+  } finally {
+    f.db.db.exec('PRAGMA query_only=OFF');
+  }
+  const original = f.db.reading.retimeTodo.bind(f.db.reading);
+  const fault = t.mock.method(f.db.reading, 'retimeTodo', (...args) => {
+    original(...args);
+    assert.notDeepEqual(f.row(id), before.row);
+    assert.notDeepEqual(f.db.getSetting('todoAdjustment:' + id), before.adjustment);
+    throw Error('interrupted retiming');
+  });
+  try {
+    assert.throws(() => f.s.setPriority(id, 10), /interrupted retiming/);
+  } finally {
+    fault.mock.restore();
+  }
+  assert.deepEqual(snapshot(), before);
+  f.s.setPriority(id, 10);
+  const after = snapshot();
+  assert.equal(after.priority, 10);
+  assert.equal(after.adjustment.cycle.priority, 10);
+  assert.equal(after.adjustment.cycle.due, after.row.due_at);
+  assert.ok(after.row.due_at < before.row.due_at);
+  assert.equal(after.history, before.history);
+});

@@ -8,6 +8,7 @@ import {
   insertPendingOpSetting,
   insertReadingLog,
   insertReviewLog,
+  fillMissingAnkiTraining,
   isNodeStudyReady,
   isClearedReplay,
   isPurgedForSync,
@@ -45,11 +46,55 @@ import { applyPriorityHistory, priorityPrefix } from './priority-history';
 export { applyLeechEffect, collectSyncIds, collectSyncOps, createEventIndexReader, syncedReviewColumns };
 export type { SyncApplyResult, SyncConflict, SyncOp };
 
-export function applySyncOps(
-  repository: Repository,
-  ops: SyncOp[],
-  options: { clockToleranceMs?: number } = {},
-): SyncApplyResult {
+type PendingKey = ReturnType<typeof pendingSyncOpKey>;
+
+// 每批只绑定一次。规约执行器不持有连接、任意配置写入或自由 SQL 入口。
+function batchAccess(db: Repository) {
+  return {
+    transaction: <T>(run: () => T) => db.transaction(run),
+    pending: (key: PendingKey) => db.getSetting(key),
+    ratingResolved: (id: string) => db.getSetting('clearRatingResolved:' + id),
+    deleteSetting: (key: PendingKey) => deleteSetting(db, key),
+    insertPendingOpSetting: (key: PendingKey, value: string) => insertPendingOpSetting(db, key, value),
+    rememberScheduleConflict: (conflict: SyncConflict) => db.sync.rememberScheduleConflict(conflict),
+    appendSyncOp: appendSyncOp.bind(null, db),
+    applyLeechEffect: applyLeechEffect.bind(null, db),
+    applyMemoryOp: applyMemoryOp.bind(null, db),
+    applyPriorityHistory: applyPriorityHistory.bind(null, db),
+    applyStudyChange: applyStudyChange.bind(null, db),
+    insertReadingLog: insertReadingLog.bind(null, db),
+    insertReviewLog: insertReviewLog.bind(null, db),
+    fillMissingAnkiTraining: fillMissingAnkiTraining.bind(null, db),
+    isClearedReplay: isClearedReplay.bind(null, db),
+    isNodeStudyReady: isNodeStudyReady.bind(null, db),
+    isPurgedForSync: isPurgedForSync.bind(null, db),
+    markReadingLogUndone: markReadingLogUndone.bind(null, db),
+    markReviewLogUndone: markReviewLogUndone.bind(null, db),
+    missingEnrollment: missingEnrollment.bind(null, db),
+    readLatestLocalOp: readLatestLocalOp.bind(null, db),
+    readReadingState: readReadingState.bind(null, db),
+    readReviewCard: readReviewCard.bind(null, db),
+    readSchedule: readSchedule.bind(null, db),
+    rememberDiscardedStudyEvent: rememberDiscardedStudyEvent.bind(null, db),
+    replayDelayedEnrollment: replayDelayedEnrollment.bind(null, db),
+    settlePending: settlePending.bind(null, db),
+    stageUnobservedRating: stageUnobservedRating.bind(null, db),
+    syncedReviewColumns: syncedReviewColumns.bind(null, db),
+    systemCardProjection: systemCardProjection.bind(null, db),
+    touchSyncOp: touchSyncOp.bind(null, db),
+    updateReadingState: updateReadingState.bind(null, db),
+    updateReviewCard: updateReviewCard.bind(null, db),
+    waitingForDecisions: waitingForDecisions.bind(null, db),
+  };
+}
+
+export type BatchAccess = ReturnType<typeof batchAccess>;
+
+export function applySyncOps(db: Repository, ops: SyncOp[], options?: { clockToleranceMs?: number }): SyncApplyResult {
+  return applyBatch(batchAccess(db), ops, options);
+}
+
+function applyBatch(access: BatchAccess, ops: SyncOp[], options: { clockToleranceMs?: number } = {}): SyncApplyResult {
   if (!Array.isArray(ops) || ops.length > 5000) throw Error(t('同步数据无效。'));
   const clockLimit = Date.now() + Math.max(0, Number(options.clockToleranceMs ?? 2 * 60 * 1000));
   let applied = 0,
@@ -58,7 +103,7 @@ export function applySyncOps(
   const conflicts: SyncConflict[] = [];
   const recordConflict = (op: SyncOp, localAt: number, localState: unknown, reason: SyncConflict['reason']) => {
     const table = op.kind === 'fsrs' ? 'review_log' : 'reading_log';
-    const row = readLatestLocalOp(repository, table, op.nodeId, localAt, op.id);
+    const row = access.readLatestLocalOp(table, op.nodeId, localAt, op.id);
     conflicts.push({
       nodeId: op.nodeId,
       opId: op.id,
@@ -73,21 +118,20 @@ export function applySyncOps(
   const executeEffect = (effect: SyncStoreEffect) => {
     switch (effect.type) {
       case 'remember_discarded_event':
-        rememberDiscardedStudyEvent(repository, effect.opId, effect.nodeId);
+        access.rememberDiscardedStudyEvent(effect.opId, effect.nodeId);
         break;
       case 'delete_pending_op':
-        deleteSetting(repository, effect.key);
+        access.deleteSetting(effect.key);
         break;
       case 'defer_pending_op':
-        insertPendingOpSetting(repository, effect.key, JSON.stringify(effect.op));
+        access.insertPendingOpSetting(effect.key, JSON.stringify(effect.op));
         break;
       case 'raise_schedule_conflict':
         recordConflict(effect.conflict.op, effect.conflict.localAt, effect.conflict.localState, effect.conflict.reason);
         break;
       case 'update_review_card': {
-        const cols = syncedReviewColumns(repository, effect.after, effect.reviewedAt, effect.dueAt);
-        updateReviewCard(
-          repository,
+        const cols = access.syncedReviewColumns(effect.after, effect.reviewedAt, effect.dueAt);
+        access.updateReviewCard(
           effect.nodeId,
           effect.afterState,
           cols.stage,
@@ -100,12 +144,11 @@ export function applySyncOps(
         break;
       }
       case 'apply_leech_effect':
-        applyLeechEffect(repository, effect.op);
+        access.applyLeechEffect(effect.op);
         break;
       case 'update_reading_state':
-        settlePending(repository, effect.nodeId, effect.lastReadAt);
-        updateReadingState(
-          repository,
+        access.settlePending(effect.nodeId, effect.lastReadAt);
+        access.updateReadingState(
           effect.nodeId,
           effect.dueAt,
           effect.intervalMs,
@@ -121,9 +164,9 @@ export function applySyncOps(
   const fresh: SyncOp[] = [];
   const enrollments = new Map<string, SyncOp>();
   let zonesChanged = false;
-  const projection = systemCardProjection(repository);
-  repository.transaction(() => {
-    const { waiting, rejected, incoming: enrollmentsInBatch } = waitingForDecisions(repository, ops, clockLimit);
+  const projection = access.systemCardProjection();
+  access.transaction(() => {
+    const { waiting, rejected, incoming: enrollmentsInBatch } = access.waitingForDecisions(ops, clockLimit);
     for (const incoming of ops) {
       if (rejected.has(incoming) || !isValidIncomingSyncOp(incoming, studyChangePrefix, MEMORY_EVENT_PREFIX)) {
         skipped++;
@@ -131,9 +174,8 @@ export function applySyncOps(
       }
       const key = pendingSyncOpKey(incoming.id);
       if (incoming.kind === 'memory') {
-        const pending = repository.getSetting(key) as SyncOp | null;
-        const result = applyMemoryOp(
-          repository,
+        const pending = access.pending(key) as SyncOp | null;
+        const result = access.applyMemoryOp(
           pending ?? incoming,
           () => {
             zonesChanged = true;
@@ -141,36 +183,36 @@ export function applySyncOps(
           projection,
         );
         if (result === 'deferred') {
-          if (!pending) insertPendingOpSetting(repository, key, JSON.stringify(incoming));
+          if (!pending) access.insertPendingOpSetting(key, JSON.stringify(incoming));
           deferred++;
         } else {
-          if (pending) deleteSetting(repository, key);
+          if (pending) access.deleteSetting(key);
           if (result === 'applied') applied++;
           else skipped++;
         }
         continue;
       }
-      const op = (repository.getSetting(key) as SyncOp | null) ?? incoming;
+      const op = (access.pending(key) as SyncOp | null) ?? incoming;
       if (
-        (op.kind === 'fsrs' && repository.getSetting('clearRatingResolved:' + op.id)) ||
-        (op.kind !== 'memory' && isClearedReplay(repository, op.nodeId, op.id, op.kind))
+        (op.kind === 'fsrs' && access.ratingResolved(op.id)) ||
+        (op.kind !== 'memory' && access.isClearedReplay(op.nodeId, op.id, op.kind))
       ) {
         skipped++;
-        deleteSetting(repository, key);
+        access.deleteSetting(key);
         continue;
       }
-      if (stageUnobservedRating(repository, op)) {
-        deleteSetting(repository, key);
+      if (access.stageUnobservedRating(op)) {
+        access.deleteSetting(key);
         deferred++;
         continue;
       }
       const table = op.kind === 'fsrs' ? 'review_cards' : 'reading_state';
-      if (!isNodeStudyReady(repository, table, op.nodeId)) {
+      if (!access.isNodeStudyReady(table, op.nodeId)) {
         const res = reduceIncomingSyncOp(
           {
             nodeId: op.nodeId,
             ready: false,
-            purged: isPurgedForSync(repository, op.nodeId),
+            purged: access.isPurgedForSync(op.nodeId),
             alreadyAppliedLog: false,
             canMarkUndone: false,
             clockLimit,
@@ -184,21 +226,17 @@ export function applySyncOps(
         else skipped++;
         continue;
       }
-      if (
-        op.reviewedAt >= (waiting.get(op.nodeId) ?? Infinity) ||
-        missingEnrollment(repository, op, enrollmentsInBatch)
-      ) {
-        insertPendingOpSetting(repository, key, JSON.stringify(op));
+      if (op.reviewedAt >= (waiting.get(op.nodeId) ?? Infinity) || access.missingEnrollment(op, enrollmentsInBatch)) {
+        access.insertPendingOpSetting(key, JSON.stringify(op));
         deferred++;
         continue;
       }
       if (op.id.startsWith(priorityPrefix)) {
-        if (applyPriorityHistory(repository, op, clockLimit)) applied++;
+        if (access.applyPriorityHistory(op, clockLimit)) applied++;
         else skipped++;
       } else if (op.kind === 'fsrs') {
         if (
-          insertReviewLog(
-            repository,
+          access.insertReviewLog(
             op.id,
             op.nodeId,
             op.reviewedAt,
@@ -210,16 +248,17 @@ export function applySyncOps(
             op.undoneAt,
           )
         ) {
-          appendSyncOp(repository, 'review', op.id);
+          access.appendSyncOp('review', op.id);
           fresh.push(op);
-        } else if (op.undoneAt != null && markReviewLogUndone(repository, op.id, op.undoneAt)) {
-          touchSyncOp(repository, 'review', op.id);
+        } else if (
+          op.undoneAt != null ? access.markReviewLogUndone(op.id, op.undoneAt) : access.fillMissingAnkiTraining(op)
+        ) {
+          access.touchSyncOp('review', op.id);
           applied++;
         } else skipped++;
       } else if (op.kind === 'reading') {
         if (
-          insertReadingLog(
-            repository,
+          access.insertReadingLog(
             op.id,
             op.nodeId,
             op.reviewedAt,
@@ -229,14 +268,14 @@ export function applySyncOps(
             op.undoneAt,
           )
         ) {
-          appendSyncOp(repository, 'reading', op.id);
+          access.appendSyncOp('reading', op.id);
           fresh.push(op);
-        } else if (op.undoneAt != null && markReadingLogUndone(repository, op.id, op.undoneAt)) {
-          touchSyncOp(repository, 'reading', op.id);
+        } else if (op.undoneAt != null && access.markReadingLogUndone(op.id, op.undoneAt)) {
+          access.touchSyncOp('reading', op.id);
           applied++;
         } else skipped++;
       } else fresh.push(op);
-      deleteSetting(repository, key);
+      access.deleteSetting(key);
     }
 
     if (projection.flush()) zonesChanged = true;
@@ -267,14 +306,14 @@ export function applySyncOps(
           continue;
         }
         if (op.kind === 'schedule') {
-          const current = readSchedule(repository, nodeId);
+          const current = access.readSchedule(nodeId);
           if (!current) {
             skipped++;
             continue;
           }
           let result;
           try {
-            result = repository.transaction(() => applyStudyChange(repository, op, current));
+            result = access.transaction(() => access.applyStudyChange(op, current));
           } catch {
             skipped++;
             continue;
@@ -295,8 +334,8 @@ export function applySyncOps(
           } else skipped++;
           continue;
         }
-        const card = op.kind === 'fsrs' ? readReviewCard(repository, nodeId) : null;
-        const reading = op.kind === 'reading' ? readReadingState(repository, nodeId) : null;
+        const card = op.kind === 'fsrs' ? access.readReviewCard(nodeId) : null;
+        const reading = op.kind === 'reading' ? access.readReadingState(nodeId) : null;
         if ((op.kind === 'fsrs' && !card) || (op.kind === 'reading' && !reading)) continue;
         const currentFsrs = card ? (JSON.parse(String(card.state)) as ParsedFsrsAfterState) : null;
         const res = reduceIncomingSyncOp(
@@ -322,10 +361,10 @@ export function applySyncOps(
         else if (res.outcome === 'skipped') skipped++;
       }
     }
-    for (const conflict of conflicts) repository.sync.rememberScheduleConflict(conflict);
+    for (const conflict of conflicts) access.rememberScheduleConflict(conflict);
     // 102 的第二条冲突刚刚持久化。仅处理本批新入站的加入事件，先核对全部原件再归档。
     for (const op of enrollments.values()) {
-      const restored = replayDelayedEnrollment(repository, op);
+      const restored = access.replayDelayedEnrollment(op);
       if (!restored) continue;
       for (let i = conflicts.length - 1; i >= 0; i--) {
         const c = conflicts[i];
@@ -339,7 +378,9 @@ export function applySyncOps(
   return { applied, skipped, deferred, conflicts, ...(zonesChanged ? { zonesChanged: true } : {}) };
 }
 
-export function pendingDecisionOps(repository: Repository) {
+export function pendingDecisionOps(
+  repository: Parameters<typeof pendingEnrollments>[0] & Parameters<typeof readPendingSyncOps>[0],
+) {
   const nodes = new Set(pendingEnrollments(repository).map(op => op.nodeId));
   if (!nodes.size) return [];
   return readPendingSyncOps(repository)
@@ -347,15 +388,28 @@ export function pendingDecisionOps(repository: Repository) {
     .filter(op => op.kind !== 'memory' && nodes.has(op.nodeId));
 }
 
-export function replayPendingSyncOps(repository: Repository, options?: { clockToleranceMs?: number }): SyncApplyResult {
-  repository.transaction(() => {
-    const discarded = deleteDiscardedPendingSettings(repository);
-    for (const row of discarded) rememberDiscardedStudyEvent(repository, String(row.id), String(row.node_id));
+function replayAccess(db: Repository) {
+  return {
+    transaction: <T>(run: () => T) => db.transaction(run),
+    discarded: deleteDiscardedPendingSettings.bind(null, db),
+    remember: rememberDiscardedStudyEvent.bind(null, db),
+    pending: readPendingSyncOps.bind(null, db),
+    apply: applySyncOps.bind(null, db),
+  };
+}
+
+export type ReplayAccess = ReturnType<typeof replayAccess>;
+
+export function replayPendingSyncOps(db: Repository, options?: { clockToleranceMs?: number }): SyncApplyResult {
+  return replay(replayAccess(db), options);
+}
+
+function replay(access: ReplayAccess, options?: { clockToleranceMs?: number }): SyncApplyResult {
+  access.transaction(() => {
+    for (const row of access.discarded()) access.remember(String(row.id), String(row.node_id));
   });
-  const rows = readPendingSyncOps(repository);
-  return applySyncOps(
-    repository,
-    rows.map(row => JSON.parse(String(row.value))),
+  return access.apply(
+    access.pending().map(row => JSON.parse(String(row.value))),
     options,
   );
 }

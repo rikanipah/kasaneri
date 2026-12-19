@@ -20,12 +20,16 @@ export function buildReviewCandidates(context: QueueContext): string[] {
   return buildQueue(context);
 }
 
-export function buildFilteredQueue(store: StudyStore, filter: FilteredClozeFilter, now: number): string[] {
+export function buildFilteredQueue(
+  store: Pick<StudyStore, 'queryFilteredClozeIds'>,
+  filter: FilteredClozeFilter,
+  now: number,
+): string[] {
   return store.queryFilteredClozeIds(filter, now);
 }
 
 export function findUrgentLearningCloze(
-  store: StudyStore,
+  store: { readonly repository: Parameters<typeof queryUrgentLearningClozeId>[0] },
   blockedJson: string,
   folderId: string | null,
   now: number,
@@ -36,7 +40,7 @@ export function findUrgentLearningCloze(
 }
 
 export function findLearnAheadCloze(
-  store: StudyStore,
+  store: { readonly repository: Parameters<typeof queryLearnAheadClozeIds>[0] },
   blockedJson: string,
   folderId: string | null,
   now: number,
@@ -50,7 +54,11 @@ export function findLearnAheadCloze(
   return aheadRows.find(id => id !== lastGradedId) ?? aheadRows[0] ?? null;
 }
 
-export function nextReviewDueAt(store: StudyStore, blockedJson: string, folderId: string | null): number | null {
+export function nextReviewDueAt(
+  store: { readonly repository: Parameters<typeof queryNextReviewDueAt>[0] },
+  blockedJson: string,
+  folderId: string | null,
+): number | null {
   const lock = unlockedFilter(blockedJson, 'r.node_id');
   const cardScope = cardStudyScope(folderId);
   return queryNextReviewDueAt(store.repository, lock, cardScope);
@@ -59,6 +67,7 @@ export function nextReviewDueAt(store: StudyStore, blockedJson: string, folderId
 export function computeReviewSessionCounts(
   quota: QuotaContext,
   stats: StatsContext,
+  counts: Pick<import('../cache-bus').StudyCacheHub<unknown>['counts'], 'getQueueCounts' | 'setQueueCounts'>,
   folderId: string | null,
   blockedJson: string,
   learnAheadMs: number,
@@ -70,9 +79,7 @@ export function computeReviewSessionCounts(
   const repository = stats.store.repository;
   const standalone = !inStudyTransaction(repository);
   const stamp = standalone ? loadBalanceStamp(repository) : '';
-  const cached = standalone
-    ? stats.cacheHub.counts.getQueueCounts(scopeKey, blockedJson, dayStart, learnAheadMs, now, stamp)
-    : null;
+  const cached = standalone ? counts.getQueueCounts(scopeKey, blockedJson, dayStart, learnAheadMs, now, stamp) : null;
 
   const direct = new Map<string, DailySlots>();
   const dayLearningByDeck = new Map<string, number>();
@@ -110,7 +117,7 @@ export function computeReviewSessionCounts(
         decks.set(id, { fresh, review, intradayLearning: il, dayLearning: dl });
       }
       if (totalDue >= INCREMENTAL_ENABLE_THRESHOLD) {
-        stats.cacheHub.counts.setQueueCounts({
+        counts.setQueueCounts({
           scopeKey,
           blockedJson,
           dayStart,

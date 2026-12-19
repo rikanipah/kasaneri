@@ -1,5 +1,4 @@
 /** 旧版 210 两项手选之后重新加入，必须等两项裁决在本机生效。 */
-import type { Repository } from '../../core/model';
 import {
   readPendingSyncOps,
   priorEnrollmentReference,
@@ -12,12 +11,23 @@ import {
 import { active, unpack } from './review-rejoin';
 import { isValidIncomingSyncOp, type SyncOp } from './pure-op-reducer';
 
+type DecisionReader = { getSetting(key: `syncDecision:${string}`): unknown };
+type DecisionHistory = DecisionReader &
+  Parameters<typeof recentCardOperations>[0] &
+  Parameters<typeof readCardClearWatermark>[0];
+type GradeHistory = Parameters<typeof recentCardOperations>[0] &
+  Parameters<typeof priorEnrollmentReference>[0] &
+  Parameters<typeof undoneGradeReference>[0];
+type EnrollmentHistory = Parameters<typeof readCardClearWatermark>[0] &
+  Parameters<typeof isClearedReplay>[0] &
+  Parameters<typeof readStudyChangeRows>[0];
+
 const eventId = /^schedule:[a-f0-9-]{36}$/;
 const snapshotId = /^schedule:[a-f0-9]{64}$/;
-const decision = (db: Repository, pair: string[]) =>
-  db.getSetting('syncDecision:' + JSON.stringify(pair)) as { operationId: string } | null;
+const decision = (db: DecisionReader, pair: string[]) =>
+  db.getSetting(`syncDecision:${JSON.stringify(pair)}`) as { operationId: string } | null;
 
-export function enrollmentDecisions(db: Repository, id: string) {
+export function enrollmentDecisions(db: DecisionHistory, id: string) {
   const rows = recentCardOperations(db, id, 5);
   if (rows.length !== 5 || !rows.every(active)) return;
   const [first, s1, pause, s2, last] = rows;
@@ -88,7 +98,7 @@ function pairsOf(op: SyncOp): string[][] | undefined {
 }
 
 // 撤销后重新评分，只恢复原加入依赖。评分前序仍由有效日志决定，不能指向已撤销的评分。
-function restoredEnrollment(db: Repository, id: string, before: string, previous: unknown) {
+function restoredEnrollment(db: GradeHistory, id: string, before: string, previous: unknown) {
   const [undo, grade, prior] = recentCardOperations(db, id, 3);
   if (!prior || grade.kind !== 'fsrs' || grade.undone_at !== undo.reviewed_at || prior.undone_at !== null) return;
   const { details, schedule } = unpack(undo);
@@ -116,7 +126,7 @@ function restoredEnrollment(db: Repository, id: string, before: string, previous
 }
 
 // 评分或再次暂停可能先于加入记录到达。只在同一次加入的连续评分链上传递依赖。
-export function decisionEnrollmentId(db: Repository, id: string, before: string, previous?: unknown) {
+export function decisionEnrollmentId(db: GradeHistory, id: string, before: string, previous?: unknown) {
   const [row] = recentCardOperations(db, id, 1);
   if (!row) return;
   if (row.kind === 'fsrs' && row.undone_at === null && row.event_id === previous)
@@ -132,7 +142,7 @@ export function decisionEnrollmentId(db: Repository, id: string, before: string,
   }
 }
 
-export function missingEnrollment(db: Repository, op: SyncOp, incoming: Map<string, string>) {
+export function missingEnrollment(db: EnrollmentHistory, op: SyncOp, incoming: Map<string, string>) {
   if (
     (op.kind !== 'fsrs' && op.kind !== 'schedule') ||
     typeof op.details !== 'string' ||
@@ -158,7 +168,7 @@ export function missingEnrollment(db: Repository, op: SyncOp, incoming: Map<stri
 }
 
 // 操作在裁决之后才到时，同一批带上先到的评分和暂停，避免要求对端再发一轮。
-export function includeEnrollmentFollowers(db: Repository, ops: SyncOp[]) {
+export function includeEnrollmentFollowers(db: Parameters<typeof readPendingSyncOps>[0], ops: SyncOp[]) {
   if (ops.length >= 5000) return ops;
   const enrollments = new Map(ops.filter(op => pairsOf(op)).map(op => [op.id, op.nodeId]));
   if (!enrollments.size) return ops;
@@ -185,7 +195,9 @@ export function includeEnrollmentFollowers(db: Repository, ops: SyncOp[]) {
   return result;
 }
 
-export function pendingEnrollments(db: Repository): SyncOp[] {
+export function pendingEnrollments(db: {
+  readonly sync: { listSettingsByGlob(pattern: 'syncPendingOp:schedule:*'): string[] };
+}): SyncOp[] {
   return db.sync
     .listSettingsByGlob('syncPendingOp:schedule:*')
     .map(raw => JSON.parse(raw) as SyncOp)
@@ -193,7 +205,11 @@ export function pendingEnrollments(db: Repository): SyncOp[] {
 }
 
 // 只控制暂存顺序，不从事件中读取选择结果，也不代替正常的排程兼容性校验。
-export function waitingForDecisions(db: Repository, ops: SyncOp[], clockLimit: number) {
+export function waitingForDecisions(
+  db: DecisionHistory & EnrollmentHistory & Parameters<typeof pendingEnrollments>[0],
+  ops: SyncOp[],
+  clockLimit: number,
+) {
   const waiting = new Map<string, number>();
   const incoming = new Map<string, string>();
   const batch = new Set(ops.map(op => op?.id));
@@ -241,7 +257,7 @@ export function waitingForDecisions(db: Repository, ops: SyncOp[], clockLimit: n
 
 // 同批两项按原手选依赖处理。必须先核实同卡两份原件和快照，不能仅凭对端给出的顺序调整。
 export function orderEnrollmentDecisions<T extends { pair: string[]; operationId: string }>(
-  db: Repository,
+  db: Parameters<typeof pendingEnrollments>[0] & Parameters<typeof readStudyChangeRows>[0],
   values: T[],
 ) {
   if (values.length < 2) return values;

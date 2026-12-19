@@ -1,6 +1,5 @@
 /** FSRS 一键参数优化与留存度测算（延迟加载原生 binding）。 */
 import { createHash } from 'node:crypto';
-import { studyHistoryCutoff } from '../../core/study-day';
 import { t } from '../../core/i18n';
 import {
   FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD,
@@ -9,11 +8,11 @@ import {
   type OptimizationHealthStatus,
 } from '../../core/model';
 import { buildOptimizeAssessment, FSRS6_DEFAULT_BASELINE_WEIGHTS } from './optimizer-health';
-import type { ReviewSettings } from '../../core/settings';
 import type { OptimizationCountReader, OptimizationDeckReader, RetentionReader, TrainingReader } from '../store';
 import { inReviewDeck, validRecall, reviewHistoryFrom, activeReviewHistory, trainingHistory } from '../store';
-import { queryOptimizationDecks, queryOptimizationGlobalCount, queryOptimizationRows, queryRetentionReportRows } from '../store';
+import { queryOptimizationDecks, queryOptimizationGlobalCount, queryRetentionReportRows } from '../store';
 import { compareTrainingSamples } from './optimizer-comparison';
+import { type OptimizationInput, trainingInput } from './optimizer-input';
 
 export const MIN_OPTIMIZATION_REVIEWS = 50;
 
@@ -26,7 +25,10 @@ export function listOptimizationDecks(
   cutoffFor?: (id: string) => number,
 ): Array<{ folderId: string; title: string; count: number }> {
   const cutoffs = cutoffFor
-    ? repository.reviewDecks().map(({ id }) => [id, cutoffFor(id)] as const).filter(([, ms]) => ms > 0)
+    ? repository
+        .reviewDecks()
+        .map(({ id }) => [id, cutoffFor(id)] as const)
+        .filter(([, ms]) => ms > 0)
     : [];
   return queryOptimizationDecks(repository, reviewHistoryFrom, trainingHistory, MIN_OPTIMIZATION_REVIEWS, cutoffs);
 }
@@ -42,7 +44,19 @@ export function optimizationGlobalSummary(
   };
 }
 
-type NativeBinding = typeof import('@open-spaced-repetition/binding', { with: { 'resolution-mode': 'import' } });
+type NativeBinding = typeof import('@open-spaced-repetition/binding', { with: { 'resolution-mode': 'import' }});
+type NativeTrainingConfig = NonNullable<
+  NonNullable<Parameters<NativeBinding['computeParameters']>[1]>['trainingConfig']
+>;
+
+export const FSRS6_ANKI_TRAINING_CONFIG: Readonly<NativeTrainingConfig> = {
+  numEpochs: 8,
+  batchSize: 512,
+  seed: 42,
+  maxSeqLen: 64,
+  learningRate: 0.04,
+  gamma: 1.0,
+};
 
 async function assessOptimization(
   binding: NativeBinding,
@@ -63,8 +77,7 @@ async function assessOptimization(
     try {
       const candidate = await binding.evaluateWithTimeSeriesSplits(converted.items, options);
       const current = input.currentWeights;
-      const useCurrent =
-        Array.isArray(current) && current.length > 0 && current.every(value => Number.isFinite(value));
+      const useCurrent = Array.isArray(current) && current.length > 0 && current.every(value => Number.isFinite(value));
       let baseline: { logLoss: number; rmseBins: number };
       try {
         baseline = new binding.FSRSBinding(useCurrent ? current : FSRS6_DEFAULT_BASELINE_WEIGHTS).evaluate(
@@ -73,10 +86,7 @@ async function assessOptimization(
         );
       } catch (error) {
         if (!useCurrent) throw error;
-        baseline = new binding.FSRSBinding(FSRS6_DEFAULT_BASELINE_WEIGHTS).evaluate(
-          converted.items,
-          converted.cardIds,
-        );
+        baseline = new binding.FSRSBinding(FSRS6_DEFAULT_BASELINE_WEIGHTS).evaluate(converted.items, converted.cardIds);
       }
       const finite = [candidate.logLoss, candidate.rmseBins, baseline.logLoss, baseline.rmseBins].every(
         Number.isFinite,
@@ -103,80 +113,8 @@ async function assessOptimization(
   });
 }
 
-/** 训练与断点复核共享筛选、排序、临时编号和输入值归一化，复核无需加载训练组件。 */
-function trainingInput(repository: TrainingReader, input: Parameters<typeof optimizeParameters>[1]) {
-  const tz = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
-    startAt = input.nextDayStartsAt ?? 4;
-
-  const limit = input.maxRows === undefined ? -1 : Math.max(8, Math.floor(Number(input.maxRows) || 8));
-
-  const conditions = [trainingHistory],
-    args: (string | number)[] = [];
-  if (input.folderId) {
-    conditions.push(input.includeDescendants === false ? 'r.review_deck_id=?' : inReviewDeck);
-    args.push(String(input.folderId));
-  }
-  const cutoffMs = studyHistoryCutoff(input.ignoreRevlogsBefore, startAt, input.timezone);
-  if (cutoffMs > 0) {
-    conditions.push('l.reviewed_at>=?');
-    args.push(cutoffMs);
-  }
-  const rows = queryOptimizationRows(repository, reviewHistoryFrom, conditions, args, limit);
-
-  const stateOf = (row: { before_state: string }, type: unknown): number => {
-    if (type === 0) return 1;
-    if (type === 1 || type === 3) return 2;
-    if (type === 2) return 3;
-    try {
-      const state = JSON.parse(String(row.before_state || 'null'))?.state;
-      if (typeof state === 'number' && state >= 0 && state <= 3) return state;
-      if (typeof state === 'string') {
-        const at = ['New', 'Learning', 'Review', 'Relearning'].indexOf(state);
-        if (at >= 0) return at;
-      }
-    } catch {}
-    return 2;
-  };
-  const lines = ['card_id,review_time,review_rating,review_state,review_duration'];
-  // SQL 仍从新到旧取相同一批事件；以各卡最早的有效事件确定临时编号。
-  const cards = new Map<string, { id: number; firstRow: number }>();
-  for (const row of rows) {
-    const id = String(row.node_id),
-      rating = Number(row.rating),
-      time = Number(row.reviewed_at);
-    let details: { anki?: { type?: unknown; time?: unknown }; durationMs?: unknown } | undefined;
-    try {
-      details = JSON.parse(String(row.details || '{}'));
-    } catch {}
-    const ankiTime = details?.anki?.time;
-    const duration = typeof ankiTime === 'number' && ankiTime > 0 ? ankiTime : details?.durationMs;
-    const durationMs = typeof duration === 'number' && duration > 0 && duration <= 2147483647 ? Math.round(duration) : 0;
-    let card = cards.get(id);
-    if (!card) {
-      card = { id: cards.size + 1, firstRow: lines.length };
-      cards.set(id, card);
-    }
-    card.firstRow = lines.length;
-    lines.push(`${card.id},${time},${rating},${stateOf(row, details?.anki?.type)},${durationMs}`);
-  }
-  // 原始 ID 不进 CSV。按事件次序编号，也不会因某张旧卡刚复习过就把所有组改号。
-  const csvId: string[] = [];
-  const firstReviewed = Array.from(cards.values()).sort((a, b) => b.firstRow - a.firstRow);
-  for (const [index, card] of firstReviewed.entries()) csvId[card.id] = String(index + 1).padStart(16, '0');
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i],
-      comma = line.indexOf(',');
-    lines[i] = csvId[Number(line.slice(0, comma))] + line.slice(comma);
-  }
-
-  return { lines, cardCount: cards.size, startAt, tz, cutoffMs };
-}
-
 /** 仅比较训练数据和采用判定依据。少于训练门槛时仍可复核，例如撤销后跌破门槛。 */
-export function optimizationFingerprint(
-  repository: TrainingReader,
-  options: Parameters<typeof optimizeParameters>[1],
-): string {
+export function optimizationFingerprint(repository: TrainingReader, options: OptimizationInput): string {
   const { lines, startAt, tz, cutoffMs } = trainingInput(repository, options);
   const profile = options.comparisonProfile;
   const header = [
@@ -190,6 +128,7 @@ export function optimizationFingerprint(
     tz,
     cutoffMs,
     profile === undefined ? 'absent' : profile && [profile.fsrsVersion, profile.fsrsWeights],
+    ...(options.modelVersion === 'FSRS-6' ? [FSRS6_ANKI_TRAINING_CONFIG, 'same-sample-f32-v1'] : []),
   ];
   const hash = createHash('sha256').update(JSON.stringify(header));
   for (const line of lines) hash.update('\n').update(line);
@@ -198,19 +137,7 @@ export function optimizationFingerprint(
 
 export async function optimizeParameters(
   repository: TrainingReader,
-  input: {
-    folderId: string | null;
-    includeDescendants?: boolean;
-    modelVersion: 'FSRS-6' | 'FSRS-7';
-    enableShortTerm: boolean;
-    currentWeights: number[] | null;
-    evaluate?: boolean;
-    comparisonProfile?: ReviewSettings | null;
-    timezone?: string | number;
-    nextDayStartsAt?: number;
-    maxRows?: number;
-    ignoreRevlogsBefore?: string | number | null;
-  },
+  input: OptimizationInput,
 ): Promise<OptimizeResult> {
   const begin = Date.now();
   if (!['FSRS-6', 'FSRS-7'].includes(input.modelVersion)) throw Error(t('FSRS 模型无效。'));
@@ -221,7 +148,7 @@ export async function optimizeParameters(
   } catch {
     throw Error(t('未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。'));
   }
-  const { lines, cardCount, startAt, tz } = trainingInput(repository, input);
+  const { lines, cardCount, reviewCount, startAt, tz } = trainingInput(repository, input);
   if (lines.length - 1 < MIN_OPTIMIZATION_REVIEWS)
     throw Error(t('可用复习记录太少（至少 {0} 条），暂不优化。', MIN_OPTIMIZATION_REVIEWS));
 
@@ -232,12 +159,12 @@ export async function optimizeParameters(
     input.modelVersion,
   );
   if (!converted.items.length) throw Error(t('没有可用的训练记录。'));
-  const options = {
+  const options: NonNullable<Parameters<NativeBinding['computeParameters']>[1]> = {
     modelVersion: input.modelVersion,
     cardIds: converted.cardIds,
     enableShortTerm: !!input.enableShortTerm,
-
     numRelearningSteps: input.enableShortTerm ? 1 : 0,
+    ...(input.modelVersion === 'FSRS-6' ? { trainingConfig: { ...FSRS6_ANKI_TRAINING_CONFIG } } : {}),
     timeout: 100,
   };
   const weights = (await binding.computeParameters(converted.items, options)) as number[];
@@ -256,7 +183,7 @@ export async function optimizeParameters(
     weights,
     evaluation,
     currentEvaluation,
-    reviewCount: lines.length - 1,
+    reviewCount,
     trainingItemCount: converted.items.length,
     cardCount,
     durationMs: Date.now() - begin,

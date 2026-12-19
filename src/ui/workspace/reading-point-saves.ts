@@ -1,6 +1,6 @@
 /** 正文与阅读点共用保存队列，只有写入成功才能推进点位基线。 */
 import { t } from '../../core/i18n';
-import type { ReadingBridge } from '../../core/model';
+import type { SaveInput } from '../../core/model';
 import {
   type StoredReadingPoint,
   type ReadingEditor,
@@ -10,13 +10,25 @@ import {
 } from '../editor';
 import { type Draft, isDirty } from '../primitives';
 
+type PointChange = {
+  before: unknown;
+  value: ReturnType<typeof serializeReadingPoints>;
+  revision: number;
+  preserve?: boolean;
+};
+
+export interface PointSaveRequest {
+  (action: 'save', payload: SaveInput & { readingPointChange: PointChange }): Promise<{ revision: number }>;
+  (action: 'settingSet', payload: PointChange & { key: ReturnType<typeof readingPointsSettingKey> }): Promise<unknown>;
+}
+
 export class ReadingPointSaves {
   readonly pending = new WeakMap<Draft, StoredReadingPoint[]>();
   readonly baseline = new WeakMap<Draft, unknown>();
   async persist(
     draft: Draft,
     editors: () => { question: ReadingEditor; answer?: ReadingEditor } | null,
-    request: ReadingBridge['request'],
+    request: PointSaveRequest,
     flush: () => void,
     onSaved: () => void,
   ): Promise<void> {
@@ -56,7 +68,7 @@ export class ReadingPointSaves {
         ...(editors()?.question.anchorRangesForSave() ?? []),
         ...(editors()?.answer?.anchorRangesForSave() ?? []),
       ];
-      const result = await request<{ revision: number }>('save', {
+      const result = await request('save', {
         id: draft.note.id,
         revision: draft.note.revision,
         content: documents.content.text,

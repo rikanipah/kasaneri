@@ -1,10 +1,9 @@
 /** 将复习事实和对应的增量事件一同写入目标事务，按卡片顺序流式读取新旧历史库。 */
 import { createHash } from 'node:crypto';
-import type { SQLOutputValue } from 'node:sqlite';
+import type { SQLOutputValue, StatementSync } from 'node:sqlite';
 import type { TransferLookup } from './relation-transfer';
 import { remapSource } from './anki-transfer';
 import { t } from '../../core/i18n';
-import type { Repository } from '../database';
 
 type IdMap = ReadonlyMap<string, string>;
 type CardState = { cardId?: unknown; state?: unknown; dueAt?: unknown };
@@ -68,12 +67,16 @@ function mergedDetails(raw: string, version: string, original: string, mapped: s
 
 type Transfer = { selectedIds: string } | Merge;
 
-export function reviewLogWriter(target: Repository, transfer: Transfer) {
-  // 目标库触发器会从原始排程与评价内容重建指标；旧库没有派生指标列。
-  const fields = 'node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details,undone_at';
-  const insert = target.query(
-    'INSERT INTO hist.review_log(event_id,' + fields + ') VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING',
-  );
+// 目标库触发器会从原始排程与评价内容重建指标；旧库没有派生指标列。
+const fields = 'node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details,undone_at';
+const addReview = `INSERT INTO hist.review_log(event_id,${fields}) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING` as const;
+type ReviewTarget = {
+  query(sql: typeof addReview): Pick<StatementSync, 'run'>;
+  readonly sync: { appendSyncOp(kind: 'review', eventId: string): void };
+};
+
+export function reviewLogWriter(target: ReviewTarget, transfer: Transfer) {
+  const insert = target.query(addReview);
   const merge = 'nodes' in transfer ? transfer : undefined;
   return (row: Record<string, SQLOutputValue>): number => {
     const original = String(row.node_id);

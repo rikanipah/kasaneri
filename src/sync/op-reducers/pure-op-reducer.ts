@@ -66,8 +66,8 @@ export interface PureConflictRecord {
 
 export type SyncStoreEffect =
   | { readonly type: 'remember_discarded_event'; readonly opId: string; readonly nodeId: string }
-  | { readonly type: 'delete_pending_op'; readonly key: string }
-  | { readonly type: 'defer_pending_op'; readonly key: string; readonly op: SyncOp }
+  | { readonly type: 'delete_pending_op'; readonly key: ReturnType<typeof pendingSyncOpKey> }
+  | { readonly type: 'defer_pending_op'; readonly key: ReturnType<typeof pendingSyncOpKey>; readonly op: SyncOp }
   | { readonly type: 'insert_review_log'; readonly op: SyncOp }
   | { readonly type: 'mark_review_log_undone'; readonly opId: string; readonly undoneAt: number }
   | { readonly type: 'insert_reading_log'; readonly op: SyncOp }
@@ -110,7 +110,7 @@ export interface ParsedLeechSide {
   readonly pushLastReadAt?: number | null;
 }
 
-export const pendingSyncOpKey = (id: string): string => 'syncPendingOp:' + id;
+export const pendingSyncOpKey = (id: string) => `syncPendingOp:${id}` as const;
 
 export function isValidIncomingSyncOp(
   incoming: unknown,

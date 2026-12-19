@@ -5,7 +5,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import type { WebContents } from 'electron';
 import type { BuildIdentity } from '../../core/build-identity';
-import type { SettingsConflict, SyncPendingItem } from '../../core/model';
+import type { RestoreChannel, RestoreChecks, SettingsConflict, SyncPendingItem } from '../../core/model';
 import type { LanDiscovery, SyncFailureKind, SyncPeer } from '../auth-transport';
 import { type createSyncHttpServer, createSyncRequestVerifier } from '../auth-transport';
 import type { createConflictFiles } from '../conflicts';
@@ -23,6 +23,7 @@ export type SyncConfigState = {
 };
 
 export type SyncDependencies = {
+  restore?: RestoreChannel;
   sharing?: SharingHost;
   contentSync?: boolean;
   requirePriorityScale?: boolean;
@@ -87,6 +88,7 @@ export type SyncStatus = {
   version: string;
   build?: BuildIdentity | null;
   peerBuilds: Record<string, BuildIdentity>;
+  restoreChecks?: RestoreChecks;
   peerVersions: Record<string, string>;
   lastCycle?: SyncCycleSummary;
 };

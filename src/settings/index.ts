@@ -1,6 +1,6 @@
 /** 定义默认设置、快捷键和参数校验规则。 */
 import { legacyDeckFields, type LegacyDeckFields } from './legacy';
-export { legacyDisplayFields } from './legacy';
+export { isLegacyDeckSetting, legacyDisplayFields } from './legacy';
 import { validStudyDate } from '../core/study-day';
 import { t } from '../core/i18n';
 export type DailyLimit = number | null;
@@ -132,7 +132,7 @@ export const DEFAULT_SETTINGS: StudySettings = {
   rescheduleOnChange: false,
   prerequisiteReviewDays: 4,
   dayStartHour: 4,
-  trashRetentionDays: 30,
+  trashRetentionDays: TRASH_RETENTION_RANGE[0],
   defaultPriority: 5,
   learnAheadMinutes: 20,
   newCardsIgnoreReviewLimit: false,
@@ -253,7 +253,7 @@ export function normalizeSettings(input: unknown): StudySettings {
     ['readingPendingDays', 1, 3650, true],
     ['newCardWaitDays', 0, 3650, true],
     ['newCardSortBaseDays', 1, 36500, true],
-    ['defaultPriority', 1, 9, true],
+    ['defaultPriority', 1, 10, true],
     ['learnAheadMinutes', 0, 1440, true],
     ['trashRetentionDays', ...TRASH_RETENTION_RANGE, true],
     ['fontSize', 10, 48, true],
@@ -347,32 +347,31 @@ export function normalizeSettings(input: unknown): StudySettings {
 }
 
 // 全局默认设置按字段同步。新布局的牌组覆盖另行交换，界面偏好与仅今日额度留在本机。
-export const SYNC_SETTING_KEYS: ReadonlyArray<keyof StudySettings> = [
-  ...new Set<keyof StudySettings>([
-    ...REVIEW_KEYS,
-    'dayStartHour',
-    'readingInitialDays',
-    'readingLaterDays',
-    'readingPendingDays',
-    'readingEasyDays',
-    'shareEasyDays',
-    'readingFuzz',
-    'newCardWaitDays',
-    'newCardSortBaseDays',
-    'defaultPriority',
-    'learnAheadMinutes',
-    'newReviewOrder',
-    'newOrder',
-    'reviewOrder',
-    'newCardsIgnoreReviewLimit',
-    'newCardGatherOrder',
-    'learningStepFuzz',
-    'directoryDispersion',
-    'loadBalance',
-    'reviewFuzz',
-    'interdayLearningMix',
-  ]),
-];
+const syncKeys = [
+  ...REVIEW_KEYS,
+  'dayStartHour',
+  'readingInitialDays',
+  'readingLaterDays',
+  'readingPendingDays',
+  'readingEasyDays',
+  'shareEasyDays',
+  'readingFuzz',
+  'newCardWaitDays',
+  'newCardSortBaseDays',
+  'defaultPriority',
+  'learnAheadMinutes',
+  'newReviewOrder',
+  'newOrder',
+  'reviewOrder',
+  'newCardsIgnoreReviewLimit',
+  'newCardGatherOrder',
+  'learningStepFuzz',
+  'directoryDispersion',
+  'loadBalance',
+  'reviewFuzz',
+  'interdayLearningMix',
+] as const satisfies readonly (keyof StudySettings)[];
+export const SYNC_SETTING_KEYS = [...new Set(syncKeys)] as const;
 export function isCompatibleFsrsPair(version: StudySettings['fsrsVersion'], weights: number[]): boolean {
   if (!Array.isArray(weights) || weights.length === 0) return true;
   if (version === 'FSRS-6') return weights.length === 17 || weights.length === 19 || weights.length === 21;

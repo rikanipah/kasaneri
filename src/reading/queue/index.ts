@@ -6,7 +6,18 @@ import type { StudySettings } from '../../core/settings';
 import type { DomainRepository, ReadingAncestorRow, ReadingQueueCandidateRow } from '../../core/model';
 
 export interface ReadingQueuePort {
-  repository: DomainRepository;
+  repository: Pick<DomainRepository, 'ascendingTodoPriority'> & {
+    readonly reading: Pick<
+      DomainRepository['reading'],
+      | 'hasAbsolutePriorityNodes'
+      | 'iterateQueueWithAbsPriority'
+      | 'iterateQueueSimple'
+      | 'iterateQueueByPriority'
+      | 'queryNodeParentPriorityPositions'
+      | 'queryNodeAncestors'
+      | 'getNodeParentPriority'
+    >;
+  };
   settings: StudySettings;
   now: number;
   hasDailyQuota: (folderId: string | null) => boolean;
@@ -16,8 +27,9 @@ export function buildReadingQueue(
   port: ReadingQueuePort,
   folderId: string | null,
   deferred?: ReadonlySet<string>,
+  probeOtherThan?: string,
 ): string[] {
-  if (port.repository.ascendingTodoPriority) return rankedTodo(port, folderId, deferred);
+  if (port.repository.ascendingTodoPriority) return rankedTodo(port, folderId, deferred, probeOtherThan);
   const { repository, settings, now } = port;
   const readingRepo = repository.reading;
   const reads: ReadingQueueCandidateRow[] = [];
@@ -107,3 +119,5 @@ export function buildReadingQueue(
     disperse: settings.directoryDispersion !== false,
   }).map(row => row.id);
 }
+
+export { rankedTodo };

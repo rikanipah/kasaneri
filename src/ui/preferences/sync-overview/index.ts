@@ -135,6 +135,20 @@ export function createOverview(
       row(t('共享给'), sharedNames?.length ? sharedNames.join(', ') : t('未共享')),
       row(t('上次成功'), timestamp(view.lastOk, t('等待首次同步'))),
     );
+    const checks = snapshot.status.restoreChecks;
+    if (view.current && checks?.sharedId === entry.sharedId) {
+      stats.append(row(t('整库回溯编号'), checks.generation?.slice(0, 12) ?? t('本机尚未回溯')));
+      for (const { deviceId, check } of view.restoreDevices) {
+        const d = lastDevices?.paired.find(d => d.deviceId === deviceId);
+        if (!d) continue;
+        const result = check
+          ? (check.matched ? t('恢复记录一致') : t('恢复记录不同，已暂停同步')) + ' · ' + timestamp(check.at)
+          : t('待核对恢复记录');
+        const line = row(d.name, result);
+        if (check && !check.matched) line.classList.add('error');
+        stats.append(line);
+      }
+    }
     if (view.current) stats.append(row(t('上次检查'), timestamp(snapshot.status.lastCheck)));
     stats.append(row(t('同步冲突'), view.conflicts == null ? '—' : String(view.conflicts)));
     if (view.error) stats.append(item('small', view.error, 'error'));
@@ -172,7 +186,15 @@ export function createOverview(
   function renderLibraries(registry: LibraryRegistry, snapshot: SyncState, shares: LibraryShare[]) {
     const view = libraryRows(snapshot, shares);
     const rows = registry.libraries.map(entry => view(entry, entry.id === registry.activeId));
-    const stamp = JSON.stringify([rows, snapshot.status.lastCheck, snapshot.config.enabled, snapshot.paused]);
+    const stamp = JSON.stringify([
+      rows,
+      snapshot.status.lastCheck,
+      snapshot.config.enabled,
+      snapshot.paused,
+      snapshot.status.restoreChecks,
+      shares,
+      lastDevices?.paired.map(d => [d.deviceId, d.name]),
+    ]);
     if (stamp === libraryStamp) return;
     const current = rows.find(v => v.current);
     if (!current) throw Error(t('同步状态不可用'));
@@ -236,7 +258,8 @@ export function createOverview(
     if (stamp !== metricsStamp) {
       const content = el('device');
       put('headerDevice', state.deviceName || '');
-      content.replaceChildren(item('b', state.deviceName || '—'), row(t('设备标识'), state.deviceId));
+      put('device-name', state.deviceName || '—');
+      content.replaceChildren(row(t('设备标识'), state.deviceId));
       const link = row(t('同步正文速率（近 5 秒）'), '');
       link.lastElementChild!.id = 'rates';
       const up = row(t('运行时间'), '');
@@ -255,23 +278,42 @@ export function createOverview(
     const peers = JSON.stringify([config.peers, status.peers, status.activePeer]);
     if (peers === peerStamp) return;
     const results = new Map(status.peers?.map(r => [r.address, r]));
+    const list = el('peers');
+    const expanded = new Set(
+      Array.from(list.querySelectorAll<HTMLDetailsElement>('details[open]'), d => d.dataset.peer),
+    );
+    const focus = document.activeElement?.closest<HTMLElement>('#peers details')?.dataset.peer;
     const blocks = config.peers.map(peer => {
-      const hit = results.get(peer.address);
-      const b = item('div', '', 'block');
-      b.append(item('b', peer.name), item('small', peer.address));
-      if (status.activePeer === peer.address) b.append(badge({ state: 'running', title: t('正在同步…') }));
-      if (hit && hit.name === peer.name) {
-        const line = row(t('最近结果'), hit.ok ? t('上次同步成功') : t('上次同步失败'));
-        line.dataset.state = hit.ok ? 'ok' : 'error';
-        b.append(line, item('small', timestamp(hit.at)));
-        if (!hit.ok && hit.message) b.append(item('small', hit.message));
-      } else b.append(item('small', t('尚未检查')));
-      return b;
+      const last = results.get(peer.address);
+      const hit = last?.name === peer.name ? last : undefined;
+      const recent: Status = hit
+        ? { state: hit.ok ? 'ok' : 'error', title: hit.ok ? t('上次同步成功') : t('上次同步失败') }
+        : { state: 'off', title: t('尚未检查') };
+      const status: Status =
+        state.status.activePeer === peer.address ? { state: 'running', title: t('正在同步…') } : recent;
+      const block = item('details', '', 'entry');
+      block.dataset.peer = JSON.stringify([peer.address, peer.name]);
+      block.open = expanded.has(block.dataset.peer);
+      const summary = item('summary', '');
+      summary.append(item('b', peer.name || peer.address), badge(status));
+      const info = item('div', '', 'block');
+      info.append(item('small', peer.address));
+      if (hit) {
+        const result = row(t('最近结果'), recent.title);
+        result.dataset.state = recent.state;
+        info.append(result, item('small', timestamp(hit.at)));
+        if (!hit.ok && hit.message) info.append(item('small', hit.message, 'error'));
+      }
+      block.append(summary, info);
+      return block;
     });
     el('remote').replaceChildren(t('当前库连接'), item('span', String(blocks.length)));
-    el('peers').replaceChildren(
-      ...(blocks.length ? blocks : [item('div', t('在同步设置中添加远程设备。'), 'block muted')]),
-    );
+    list.replaceChildren(...(blocks.length ? blocks : [item('div', t('在同步设置中添加远程设备。'), 'block muted')]));
+    if (focus)
+      blocks
+        .find(b => b.dataset.peer === focus)
+        ?.querySelector('summary')
+        ?.focus({ preventScroll: true });
     peerStamp = peers;
   }
   function renderLogs(snapshot: SyncState) {

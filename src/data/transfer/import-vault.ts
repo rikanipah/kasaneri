@@ -46,7 +46,13 @@ export function mimeType(filename: string): string {
   return types[extname(filename).toLowerCase()] || 'application/octet-stream';
 }
 
-export function importAsset(repository: Repository, source: string, copiedFiles?: Set<string>): Asset {
+export function importAsset(
+  repository: Pick<Repository, 'getAsset' | 'dataDir' | 'transaction' | 'registerAsset'> & {
+    query(sql: 'UPDATE assets SET mime=? WHERE id=?'): Pick<ReturnType<Repository['query']>, 'run'>;
+  },
+  source: string,
+  copiedFiles?: Set<string>,
+): Asset {
   const path = realpathSync(source);
   const hash = createHash('sha256'),
     descriptor = openSync(path, 'r'),
@@ -107,7 +113,16 @@ function idValue(value: unknown): string | null {
   return Number.isSafeInteger(value) ? String(value) : null;
 }
 
-export function importVault(repository: Repository, vaultPath: string): { count: number; warnings: string[] } {
+type VaultTarget = Parameters<typeof importAsset>[0] &
+  Pick<Repository, 'importData'> & {
+    getSetting(key: 'importComplete'): unknown;
+    setSetting(key: 'importWarnings', value: string[]): void;
+    setSetting(key: 'theme', value: 'light' | 'dark'): void;
+    setSetting(key: 'fontSize' | 'sidebarWidth', value: number): void;
+    setSetting(key: 'lastNode', value: string): void;
+  };
+
+export function importVault(repository: VaultTarget, vaultPath: string): { count: number; warnings: string[] } {
   if (repository.getSetting('importComplete')) return { count: 0, warnings: [] };
   const root = realpathSync(vaultPath);
   const files: string[] = [];

@@ -1,5 +1,6 @@
 /** 纯净 FSRS 排程适配器：解析卡态并生成不可变 ScheduledReviewCard 值对象，不原地篡改第三方返回值。 */
 import type { DefaultScheduler, DefaultSchedulerCard } from 'ts-fsrs';
+import { fsrs6Float32NextInterval, fsrs6QuantizeDifficulty, fsrs6QuantizeStability } from '../../core/fsrs6-f32';
 import { knownReviewAlgorithm } from '../../core/memory-gap';
 import { t } from '../../core/i18n';
 import type { Material, ScheduledReviewCard } from '../../core/model';
@@ -13,10 +14,10 @@ export type FsrsScheduler = Awaited<ReturnType<typeof DefaultScheduler>>;
 // 引擎的 scheduledDays 可能已按档位抬高或被最大间隔截断，仅为独立抽日还原模型值。
 function modelDrawDays(stability: number, scheduler: FsrsScheduler, profile: ReviewSettings): number | undefined {
   if (profile.fsrsVersion !== 'FSRS-6') return;
-  const decay = -scheduler.model.config?.weights?.[20];
+  const w20 = scheduler.model.config?.weights?.[20];
   const retention = profile.desiredRetention;
-  if (!(decay < 0 && retention > 0 && retention < 1)) return;
-  const raw = (stability * (retention ** (1 / decay) - 1)) / (0.9 ** (1 / decay) - 1);
+  if (!(typeof w20 === 'number' && w20 > 0 && retention > 0 && retention < 1)) return;
+  const raw = fsrs6Float32NextInterval(stability, retention, w20);
   return Number.isFinite(raw) && raw > 0 ? raw : undefined;
 }
 
@@ -109,7 +110,7 @@ export interface ComputeScheduleParams<T extends Pick<Material, 'id'> = Material
   beforeLearningStep: number;
   rating: 1 | 2 | 3 | 4;
   now: number;
-  settings: StudySettings;
+  settings: Readonly<Pick<StudySettings, 'dayStartHour' | 'learningStepFuzz' | 'reviewFuzz' | 'loadBalance'>>;
   profile: ReviewSettings;
   scheduler: FsrsScheduler;
   reviewIntervalDays: (
@@ -134,9 +135,13 @@ function toStage(value: number): 0 | 1 | 2 | 3 {
   return 0;
 }
 
-export function computeScheduledReview<T extends Pick<Material, 'id'>>(
-  params: ComputeScheduleParams<T>,
-): ComputedReviewOutcome {
+interface InternalReviewOutcome {
+  outcome: ComputedReviewOutcome;
+  rawStability: number;
+  rawDifficulty: number;
+}
+
+function computeReview<T extends Pick<Material, 'id'>>(params: ComputeScheduleParams<T>): InternalReviewOutcome {
   const { node, reviewDeckId, algorithmVersion, stateJson, beforeLearningStep, rating, now, settings, profile } =
     params;
   const card = parseReviewCardState(algorithmVersion, stateJson);
@@ -185,18 +190,22 @@ export function computeScheduledReview<T extends Pick<Material, 'id'>>(
     const saved = parseReviewCardState(algorithmVersion, params.repeatState);
     const state = JSON.parse(params.repeatState) as { finalIntervalDays?: number; dayLearning?: number };
     return {
-      revlog: null,
-      scheduled: {
-        serializedState: params.repeatState,
-        nextStage: toStage(saved.state),
-        dueAtMs: saved.dueAt.getTime(),
-        dayLearning: state.dayLearning === 1 ? 1 : 0,
-        finalIntervalDays: state.finalIntervalDays ?? saved.scheduledDays,
-        learningStep: saved.learningStep,
-        reps: saved.reps,
-        lapses: saved.lapses,
-        stability: saved.stability,
-        difficulty: saved.difficulty,
+      rawStability: saved.stability,
+      rawDifficulty: saved.difficulty,
+      outcome: {
+        revlog: null,
+        scheduled: {
+          serializedState: params.repeatState,
+          nextStage: toStage(saved.state),
+          dueAtMs: saved.dueAt.getTime(),
+          dayLearning: state.dayLearning === 1 ? 1 : 0,
+          finalIntervalDays: state.finalIntervalDays ?? saved.scheduledDays,
+          learningStep: saved.learningStep,
+          reps: saved.reps,
+          lapses: saved.lapses,
+          stability: saved.stability,
+          difficulty: saved.difficulty,
+        },
       },
     };
   }
@@ -243,15 +252,19 @@ export function computeScheduledReview<T extends Pick<Material, 'id'>>(
       baseMin = Math.max(1, minimumReviewFuzzInterval(drawIntervalDays, previous, maximumDays));
     }
     const minimumDays = Math.max(1, Math.min(maximumDays, Math.max(baseMin, params.forcedMinDays ?? 1)));
-    // 初学 Good 已毕业时，引擎可能先把 Easy 提至 Good + 1。抽日从模型值出发，
+    // 初学或重学 Good 已毕业时，引擎可能先把 Easy 提至 Good + 1。抽日从模型值出发，
     // 再用实际 Good 日约束，避免对同一档重复抬高。算法层仍保留引擎输出。
+    const learningGraduating =
+      stateBefore <= 1 &&
+      profile.learningSteps?.length > 0 &&
+      (stateBefore === 0 ? 1 : stepBefore + 1) >= profile.learningSteps.length;
+    const relearningGraduating =
+      stateBefore === 3 && profile.relearningSteps?.length > 0 && stepBefore + 1 >= profile.relearningSteps.length;
     if (
       rating === 4 &&
-      stateBefore <= 1 &&
+      (learningGraduating || relearningGraduating) &&
       profile.fsrsVersion === 'FSRS-6' &&
       profile.enableShortTerm &&
-      profile.learningSteps?.length > 0 &&
-      (stateBefore === 0 ? 1 : stepBefore + 1) >= profile.learningSteps.length &&
       settings.reviewFuzz !== false &&
       settings.loadBalance !== true &&
       params.forcedMinDays !== undefined
@@ -286,8 +299,21 @@ export function computeScheduledReview<T extends Pick<Material, 'id'>>(
       ? studyDayInterval(now, dueAtMs, settings.dayStartHour)
       : (dueAtMs - now) / DAY_MS;
 
+  const rawStability = Number(rawCard.stability ?? 0);
+  const rawDifficulty = Number(rawCard.difficulty ?? 0);
+  const quantizeFsrs6 = profile.fsrsVersion === 'FSRS-6' && !params.repeatState && Number(rawCard.reps ?? 0) > 0;
+  const stability = quantizeFsrs6 && rawStability > 0 ? fsrs6QuantizeStability(rawStability) : rawStability;
+  const difficulty = quantizeFsrs6 && rawDifficulty > 0 ? fsrs6QuantizeDifficulty(rawDifficulty) : rawDifficulty;
+  const quantizedMemory = quantizeFsrs6
+    ? {
+        ...(rawStability > 0 ? { stability } : {}),
+        ...(rawDifficulty > 0 ? { difficulty } : {}),
+      }
+    : undefined;
+
   const serializedCard = {
     ...rawCard,
+    ...quantizedMemory,
     ...(params.repeatState ? { scheduleStatus: 'learning' } : {}),
     state: nextStage,
     learningStep: nextLearningStep,
@@ -298,34 +324,59 @@ export function computeScheduledReview<T extends Pick<Material, 'id'>>(
   };
 
   return {
-    scheduled: {
-      nextStage,
-      learningStep: nextLearningStep,
-      dayLearning,
-      dueAtMs,
-      finalIntervalDays,
-      serializedState: JSON.stringify(serializedCard),
-      reps: Number(rawCard.reps ?? 0),
-      lapses: Number(rawCard.lapses ?? 0),
-      stability: Number(rawCard.stability ?? 0),
-      difficulty: Number(rawCard.difficulty ?? 0),
+    rawStability,
+    rawDifficulty,
+    outcome: {
+      scheduled: {
+        nextStage,
+        learningStep: nextLearningStep,
+        dayLearning,
+        dueAtMs,
+        finalIntervalDays,
+        serializedState: JSON.stringify(serializedCard),
+        reps: Number(rawCard.reps ?? 0),
+        lapses: Number(rawCard.lapses ?? 0),
+        stability,
+        difficulty,
+      },
+      revlog: result?.revlog ?? null,
     },
-    revlog: result?.revlog ?? null,
   };
 }
 
-// FSRS-6 初学即使 Good 仍有分钟步，Easy 也要与同一记忆状态下 Good 的毕业日比较。
-function graduationEasyMinimum<T extends Pick<Material, 'id'>>(
+export function computeScheduledReview<T extends Pick<Material, 'id'>>(
+  params: ComputeScheduleParams<T>,
+): ComputedReviewOutcome {
+  return computeReview(params).outcome;
+}
+
+// 初学 Good 仍有分钟步时也需估计毕业日。重学毕业则按未取整的 Good 模型间隔估计 Easy 下限。
+function graduationEasy<T extends Pick<Material, 'id'>>(
   base: Omit<ComputeScheduleParams<T>, 'rating' | 'forcedMinDays'>,
   stateBefore: number,
-  good: ScheduledReviewCard,
-): number {
-  if (good.nextStage === 2) return good.finalIntervalDays + 1;
-  const floor = good.dayLearning === 1 ? good.finalIntervalDays + 1 : 1;
-  if (base.repeatState || stateBefore > 1 || base.profile.fsrsVersion !== 'FSRS-6') return floor;
-  const memory = parseReviewCardState(base.algorithmVersion, good.serializedState);
-  const raw = base.scheduler.model.nextInterval(memory, base.profile.desiredRetention);
-  if (!Number.isFinite(raw) || raw <= 0) return floor;
+  good: InternalReviewOutcome,
+): ComputedReviewOutcome {
+  const goodCard = good.outcome.scheduled;
+  const schedule = (forcedMinDays: number) => computeScheduledReview({ ...base, rating: 4, forcedMinDays });
+  const floor = goodCard.nextStage === 2 || goodCard.dayLearning === 1 ? goodCard.finalIntervalDays + 1 : 1;
+  if (base.repeatState || base.profile.fsrsVersion !== 'FSRS-6') return schedule(floor);
+  let raw: number | undefined;
+  if (stateBefore <= 1 && goodCard.nextStage !== 2) {
+    const memory = parseReviewCardState(base.algorithmVersion, goodCard.serializedState);
+    raw = base.scheduler.model.nextInterval(
+      { ...memory, stability: good.rawStability, difficulty: good.rawDifficulty },
+      base.profile.desiredRetention,
+    );
+  } else if (
+    stateBefore === 3 &&
+    goodCard.nextStage === 2 &&
+    base.settings.reviewFuzz &&
+    !base.settings.loadBalance &&
+    floor <= base.profile.maximumInterval
+  ) {
+    raw = modelDrawDays(good.rawStability, base.scheduler, base.profile);
+  }
+  if (raw === undefined || !Number.isFinite(raw) || raw <= 0) return schedule(floor);
   const days = base.reviewIntervalDays(
     base.node,
     base.reviewDeckId,
@@ -333,9 +384,12 @@ function graduationEasyMinimum<T extends Pick<Material, 'id'>>(
     1,
     base.profile.maximumInterval,
     base.now,
-    good.reps,
+    goodCard.reps,
   );
-  return Math.max(floor, days + 1);
+  if (stateBefore !== 3 || days + 1 >= floor) return schedule(Math.max(floor, days + 1));
+  // 自定义权重可能让 Easy 与可见 Good 同日，此时仍按可见 Good 的次日下限抽取。
+  const easy = schedule(days + 1);
+  return easy.scheduled.finalIntervalDays < floor ? schedule(floor) : easy;
 }
 
 export function previewCardGrades(
@@ -352,10 +406,9 @@ export function previewCardGrades(
     const easy = computeScheduledReview({ ...base, rating: 4, forcedMinDays: easyMin });
     return [again, hard, good, easy] as const;
   }
-  const good = computeScheduledReview({ ...base, rating: 3 });
-  const easyMin = graduationEasyMinimum(base, stateBefore, good.scheduled);
-  const easy = computeScheduledReview({ ...base, rating: 4, forcedMinDays: easyMin });
-  return [again, hard, good, easy] as const;
+  const good = computeReview({ ...base, rating: 3 });
+  const easy = graduationEasy(base, stateBefore, good);
+  return [again, hard, good.outcome, easy] as const;
 }
 
 export function calculateSingleGrade<T extends Pick<Material, 'id'>>(
@@ -371,9 +424,8 @@ export function calculateSingleGrade<T extends Pick<Material, 'id'>>(
     return computeScheduledReview({ ...base, forcedMinDays: easyMin });
   }
   if (stateBefore !== 2 && base.rating === 4) {
-    const good = computeScheduledReview({ ...base, rating: 3 });
-    const easyMin = graduationEasyMinimum(base, stateBefore, good.scheduled);
-    return computeScheduledReview({ ...base, forcedMinDays: easyMin });
+    const good = computeReview({ ...base, rating: 3 });
+    return graduationEasy(base, stateBefore, good);
   }
   return computeScheduledReview(base);
 }

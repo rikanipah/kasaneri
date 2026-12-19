@@ -1,17 +1,44 @@
 /** 内容同步结构冲突判定与预览构建。 */
 import { t } from '../../core/i18n';
 import type { NodeKind, SyncStructureConflict, SyncStructureNodeRef, SyncStructurePreview } from '../../core/model';
-import type { Repository } from '../../core/model';
+import type { Repository, TreeNode } from '../../core/model';
+import { inspectDeletionHistory } from './content-deletion';
 import type { CardContent, ContentVersion } from './content-versions';
 
 type PlacementResult =
   | { status: 'pending'; reason: string; ids?: string[] }
   | { parentId?: string | null; folderId: string | null };
 
+type PreviewNode = Readonly<Pick<TreeNode, 'id' | 'title' | 'kind' | 'parentId' | 'hasChildren'>>;
+
+type DeletionGuardStore = Parameters<typeof inspectDeletionHistory>[0] & {
+  readonly getSetting: (key: `syncDeletionGuard:${string}`) => unknown;
+};
+
+type StructureConflictRepository = {
+  readonly getNode: (id: string, includeDeleted?: boolean) => PreviewNode | null;
+  readonly path: (id: string) => readonly Pick<PreviewNode, 'id' | 'title' | 'kind'>[];
+  readonly sync: Readonly<Pick<Repository['sync'], 'listLocalChildrenRefs'>>;
+  readonly getSetting?: (key: `syncDeletionGuard:${string}`) => unknown;
+  readonly query?: DeletionGuardStore['query'];
+};
+
 export interface StructureConflictContext {
-  repository: Repository;
+  readonly repository: StructureConflictRepository;
   wasPurged: (nodeId: string) => boolean;
   placement: (nodeId: string, value: CardContent, storedKind?: NodeKind) => PlacementResult;
+}
+
+function hasDeletionGuardReader(
+  repository: StructureConflictRepository,
+): repository is StructureConflictRepository & DeletionGuardStore {
+  return typeof repository.getSetting === 'function' && typeof repository.query === 'function';
+}
+
+function isBlockedDeletionGuard(repository: StructureConflictRepository, nodeId: string, headId: string): boolean {
+  if (!hasDeletionGuardReader(repository)) return false;
+  const guard = repository.getSetting(`syncDeletionGuard:${nodeId}`) as { head?: unknown; digest?: unknown } | null;
+  return Boolean(guard && guard.head === headId && inspectDeletionHistory(repository, nodeId, guard.digest) !== 'ok');
 }
 
 export function buildStructureConflict(
@@ -36,7 +63,20 @@ export function buildStructureConflict(
     canKeepLocal: !!current,
   };
   if (!value) {
-    if (!current?.hasChildren || nodeId === 'folder:unfiled') return null;
+    if (!current || nodeId === 'folder:unfiled') return null;
+    if (isBlockedDeletionGuard(ctx.repository, nodeId, head.id)) {
+      const preview: SyncStructurePreview = {
+        local: { ancestors: localAncestors, node: localNode, children: localChildren },
+        incoming: { action: 'delete', node: null, targetAncestors: [], targetParentId: null },
+      };
+      return {
+        ...item,
+        reason: 'structure',
+        ids: [],
+        preview,
+      };
+    }
+    if (!current.hasChildren) return null;
     const destinations: NonNullable<SyncStructurePreview['promotePreview']>['destinations'] = [];
     if (current.parentId !== null) {
       const target = localAncestors.at(-1) ?? { id: current.parentId, title: current.parentId };

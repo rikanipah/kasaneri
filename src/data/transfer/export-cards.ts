@@ -1,7 +1,7 @@
 /** 按选中卡片/文件夹导出为独立资料库目录，并在移除导出成功后从源库清理。 */
 import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { SQLOutputValue } from 'node:sqlite';
+import type { SQLOutputValue, StatementSync } from 'node:sqlite';
 import { t } from '../../core/i18n';
 import { DEFAULT_REVIEW_DECK_ID, DEFAULT_SYSTEM_FOLDER_ID } from '../../core/model';
 import { upgradeV48 } from '../migrations';
@@ -9,7 +9,7 @@ import { copySelectedParameters } from './import-parameters';
 import { Repository } from '../database';
 import { ftsIndexSync } from '../fts-sync';
 import { parentFirstFolders } from './folder-order';
-import { selectedSystemFolders, transferRelations } from './relation-transfer';
+import { selectedSystemFolders, bindRelationTarget, transferRelations } from './relation-transfer';
 import { embeddedAssets, transferExternal } from './anki-transfer';
 import { transferHistory, transferReadingState } from './history-transfer';
 
@@ -27,8 +27,11 @@ export interface ExportCardsStageReport extends ExportSelectionScope {
   reviews: number;
 }
 
-export function hasTable(repo: Repository, table: string): boolean {
-  return Boolean(repo.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1").get(table));
+const findTable = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
+type FindTableReader = { query(sql: typeof findTable): Pick<StatementSync, 'get'> };
+
+export function hasTable(repo: FindTableReader, table: string): boolean {
+  return Boolean(repo.query(findTable).get(table));
 }
 
 function strOrNull(v: unknown): string | null {
@@ -39,11 +42,12 @@ function numOrNull(v: unknown): number | null {
   return typeof v === 'number' ? v : null;
 }
 
+const defaultLabel = `SELECT title FROM (${selectedSystemFolders}) WHERE id=?` as const;
+type DefaultLabelReader = { query(sql: typeof defaultLabel): Pick<StatementSync, 'get'> };
+
 /** 只读取此次选卡实际引用的默认体系目录，未自定义时沿用原行为。 */
-export function selectedDefaultLabel(source: Repository, selected: string): string | undefined {
-  const row = source
-    .query('SELECT title FROM (' + selectedSystemFolders + ') WHERE id=?')
-    .get(selected, DEFAULT_SYSTEM_FOLDER_ID);
+export function selectedDefaultLabel(source: DefaultLabelReader, selected: string): string | undefined {
+  const row = source.query(defaultLabel).get(selected, DEFAULT_SYSTEM_FOLDER_ID);
   if (!row || row.title === '默认文件夹') return;
   if (typeof row.title !== 'string' || !row.title.trim()) throw Error(t('资料库完整性校验失败。'));
   return row.title;
@@ -127,12 +131,7 @@ export function collectAssetHashesFromNode(row: Row, out: Set<string>): void {
   }
 }
 
-function readSelection(repository: Repository, selectedIds: string[]) {
-  const uniqueSelected = [...new Set(selectedIds.filter(id => typeof id === 'string' && id.trim()))];
-  if (uniqueSelected.length === 0) throw Error(t('请先选择要导出的卡片。'));
-
-  // 只递归节点身份；重叠根由 UNION 去重。补齐的祖先目录不参与子树展开或源库移除。
-  const members = repository.query(`WITH RECURSIVE
+const selectBranch = `WITH RECURSIVE
     roots(id,kind,parent_id,folder_id) AS (
       SELECT n.id,n.kind,n.parent_id,n.folder_id FROM json_each(?) r
       CROSS JOIN nodes n ON n.id=r.value WHERE n.deleted_at IS NULL
@@ -151,7 +150,15 @@ function readSelection(repository: Repository, selectedIds: string[]) {
         WHERE p.kind='folder' AND p.deleted_at IS NULL
     )
     SELECT id,kind,parent_id,1 AS member FROM branch
-    UNION ALL SELECT id,'folder',parent_id,0 FROM ancestors`);
+    UNION ALL SELECT id,'folder',parent_id,0 FROM ancestors`;
+type SelectBranchReader = { query(sql: typeof selectBranch): Pick<StatementSync, 'iterate'> };
+
+function readSelection(repository: SelectBranchReader, selectedIds: string[]) {
+  const uniqueSelected = [...new Set(selectedIds.filter(id => typeof id === 'string' && id.trim()))];
+  if (uniqueSelected.length === 0) throw Error(t('请先选择要导出的卡片。'));
+
+  // 只递归节点身份；重叠根由 UNION 去重。补齐的祖先目录不参与子树展开或源库移除。
+  const members = repository.query(selectBranch);
   const folderParents = new Map<string, string | null>();
   const exportedCardIds: string[] = [];
   const removableFolderIds: string[] = [];
@@ -167,7 +174,7 @@ function readSelection(repository: Repository, selectedIds: string[]) {
 }
 
 /** 与实际副本共用同一展开规则，只读将被导出移除的节点，补齐的祖先不计。 */
-export function previewExportRemoval(repository: Repository, selectedIds: string[]): ExportSelectionScope {
+export function previewExportRemoval(repository: SelectBranchReader, selectedIds: string[]): ExportSelectionScope {
   const { exportedCardIds, removableFolderIds } = readSelection(repository, selectedIds);
   return { exportedCardIds, removableFolderIds };
 }
@@ -185,9 +192,43 @@ export function sameExportScope(expected: unknown, actual: ExportSelectionScope)
   );
 }
 
+const inExported = 'SELECT value FROM json_each(?)';
+const exportNodes = `SELECT n.id,n.parent_id,n.source_id,n.kind,n.title,n.content,n.answer,
+      n.content_objects,n.answer_objects,n.anchor,n.position,n.metadata,n.created_at,n.updated_at,
+      n.folder_id,n.priority,n.study_ready,n.push_ready
+    FROM json_each(?) picked CROSS JOIN nodes n ON n.id=picked.value WHERE n.deleted_at IS NULL`;
+const exportAssetLinks = `SELECT node_id, asset_id FROM node_assets WHERE node_id IN (${inExported})` as const;
+const exportAssets = `SELECT id, filename, mime, size, relative_path FROM assets WHERE id IN (${inExported})` as const;
+const exportTags = `SELECT node_id, tag FROM node_tags WHERE node_id IN (${inExported})` as const;
+const exportReviews =
+  `SELECT node_id, algorithm, algorithm_version, state, due_at, enabled, revision, updated_at, stage,
+                      buried_until, learning_step, day_learning, review_deck_id, reps, lapses, scheduled_days,
+                      folder_id, node_alive_cloze, eligible
+               FROM review_cards WHERE node_id IN (${inExported})` as const;
+const exportDeck =
+  'SELECT id, parent_id, title, position, created_at, updated_at FROM review_decks WHERE id=? AND deleted_at IS NULL';
+
+type ExportSource = SelectBranchReader &
+  FindTableReader &
+  DefaultLabelReader &
+  Parameters<typeof copySelectedParameters>[0] & {
+    readonly dataDir: string;
+    readonly ascendingTodoPriority: boolean;
+    readonly db: Parameters<typeof transferRelations>[1] &
+      Parameters<typeof transferReadingState>[1] &
+      Parameters<typeof transferExternal>[1] &
+      Parameters<typeof transferExternal>[2] &
+      Parameters<typeof transferHistory>[1];
+    query(sql: typeof exportNodes): Pick<StatementSync, 'iterate'>;
+    query(sql: typeof exportDeck): Pick<StatementSync, 'get'>;
+    query(
+      sql: typeof exportAssetLinks | typeof exportAssets | typeof exportTags | typeof exportReviews,
+    ): Pick<StatementSync, 'all'>;
+  };
+
 /** 将所选卡片/文件夹和目录层级写入独立资料库，保持原包格式。 */
 export function exportSelectedCardsToDirectory(
-  repository: Repository,
+  repository: ExportSource,
   selectedIds: string[],
   targetLibraryDir: string,
   expectedScope?: unknown,
@@ -201,12 +242,8 @@ export function exportSelectedCardsToDirectory(
   for (const id of exportedCardIds) exportedIdSet.add(id);
 
   // 按 ID 流式读取正文，避免全量保留卡片正文。
-  const nodeRows = repository.query(`SELECT n.id,n.parent_id,n.source_id,n.kind,n.title,n.content,n.answer,
-      n.content_objects,n.answer_objects,n.anchor,n.position,n.metadata,n.created_at,n.updated_at,
-      n.folder_id,n.priority,n.study_ready,n.push_ready
-    FROM json_each(?) picked CROSS JOIN nodes n ON n.id=picked.value WHERE n.deleted_at IS NULL`);
+  const nodeRows = repository.query(exportNodes);
   const exportedIdJson = JSON.stringify([...exportedIdSet]);
-  const inExported = 'SELECT value FROM json_each(?)';
 
   const label = selectedDefaultLabel(repository, exportedIdJson);
   const fresh = !existsSync(join(targetLibraryDir, 'library.sqlite'));
@@ -289,17 +326,13 @@ export function exportSelectedCardsToDirectory(
       // 1. 附件元数据、node_assets 与物理文件
 
       const nodeAssetRows = hasTable(repository, 'node_assets')
-        ? (repository
-            .query(`SELECT node_id, asset_id FROM node_assets WHERE node_id IN (${inExported})`)
-            .all(exportedIdJson) as Row[])
+        ? (repository.query(exportAssetLinks).all(exportedIdJson) as Row[])
         : [];
       for (const r of nodeAssetRows) assetHashes.add(String(r.asset_id));
 
       if (assetHashes.size > 0 && hasTable(repository, 'assets')) {
         const assetJson = JSON.stringify([...assetHashes]);
-        const srcAssets = repository
-          .query(`SELECT id, filename, mime, size, relative_path FROM assets WHERE id IN (${inExported})`)
-          .all(assetJson) as Row[];
+        const srcAssets = repository.query(exportAssets).all(assetJson) as Row[];
         const insAsset = targetRepo.query(
           'INSERT OR IGNORE INTO assets(id, filename, mime, size, relative_path) VALUES(?,?,?,?,?)',
         );
@@ -332,33 +365,22 @@ export function exportSelectedCardsToDirectory(
       // 2. 标签
       if (hasTable(repository, 'node_tags')) {
         const insTag = targetRepo.query('INSERT OR IGNORE INTO node_tags(node_id, tag) VALUES(?,?)');
-        const tagRows = repository
-          .query(`SELECT node_id, tag FROM node_tags WHERE node_id IN (${inExported})`)
-          .all(exportedIdJson) as Row[];
+        const tagRows = repository.query(exportTags).all(exportedIdJson) as Row[];
         for (const r of tagRows) insTag.run(String(r.node_id), String(r.tag));
       }
 
       const selection = { selected: exportedIdSet, selectedIds: exportedIdJson };
-      transferRelations(targetRepo, repository.db, selection);
+      transferRelations(bindRelationTarget(targetRepo), repository.db, selection);
 
       // 4. 复习牌组与复习状态
       const reviewRows = hasTable(repository, 'review_cards')
-        ? (repository
-            .query(
-              `SELECT node_id, algorithm, algorithm_version, state, due_at, enabled, revision, updated_at, stage,
-                      buried_until, learning_step, day_learning, review_deck_id, reps, lapses, scheduled_days,
-                      folder_id, node_alive_cloze, eligible
-               FROM review_cards WHERE node_id IN (${inExported})`,
-            )
-            .all(exportedIdJson) as Row[])
+        ? (repository.query(exportReviews).all(exportedIdJson) as Row[])
         : [];
 
       const parameterDecks = new Set<string>();
       if (reviewRows.length > 0 && hasTable(repository, 'review_decks')) {
         const deckMap = new Map<string, Row>();
-        const getDeckStmt = repository.query(
-          'SELECT id, parent_id, title, position, created_at, updated_at FROM review_decks WHERE id=? AND deleted_at IS NULL',
-        );
+        const getDeckStmt = repository.query(exportDeck);
         const deckQueue: string[] = [];
         for (const r of reviewRows) {
           const did = r.review_deck_id ? String(r.review_deck_id) : null;

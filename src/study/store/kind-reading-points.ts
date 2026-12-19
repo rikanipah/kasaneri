@@ -1,14 +1,17 @@
 /** 改型时阅读点按编辑器文本坐标移动，附件在编辑器中只占一个字符。 */
 import { createHash } from 'node:crypto';
 import { t } from '../../core/i18n';
-import type { Repository } from '../../core/model';
+type ReadingPointAccess = {
+  getSetting(key: `cardReadingPoints:${string}`): unknown;
+  setSetting(key: `cardReadingPoints:${string}`, value: object): void;
+};
 
 function conflict(): never {
   throw Error(t('卡片已变化，无法撤销这次转换。'));
 }
 
-function movePoints(repo: Repository, id: string, offset: number, length: number, expected?: string) {
-  const key = 'cardReadingPoints:' + id;
+function movePoints(repo: ReadingPointAccess, id: string, offset: number, length: number, expected?: string) {
+  const key = `cardReadingPoints:${id}` as const;
   const raw = repo.getSetting(key);
   const digest = (value: unknown) =>
     createHash('sha256')
@@ -50,13 +53,19 @@ function movePoints(repo: Repository, id: string, offset: number, length: number
   return digest(value);
 }
 
-export function mergeReadingPoints(repo: Repository, id: string, offset: number, length: number) {
+export function mergeReadingPoints(repo: ReadingPointAccess, id: string, offset: number, length: number) {
   return movePoints(repo, id, offset, length);
 }
 
-export function undoReadingPointMerge(repo: Repository, id: string, offset: number, length: number, expected?: string) {
+export function undoReadingPointMerge(
+  repo: ReadingPointAccess,
+  id: string,
+  offset: number,
+  length: number,
+  expected?: string,
+) {
   if (!expected) {
-    if (repo.getSetting('cardReadingPoints:' + id) != null) conflict();
+    if (repo.getSetting(`cardReadingPoints:${id}`) != null) conflict();
     return;
   }
   movePoints(repo, id, offset, length, expected);

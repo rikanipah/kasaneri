@@ -21,7 +21,12 @@ export function active(row: StudyChangeRow) {
   return row.session_id === session && row.undone_at === null && row.kind === 'schedule';
 }
 
-export function directPause(db: Repository, id: string, before: Schedule, shift: TodoShift) {
+export function directPause(
+  db: Parameters<typeof recentCardOperations>[0],
+  id: string,
+  before: Schedule,
+  shift: TodoShift,
+) {
   const [last] = recentCardOperations(db, id, 1);
   if (!last || !active(last) || !/^schedule:[a-f0-9-]{36}$/.test(last.event_id)) return;
   try {
@@ -38,7 +43,7 @@ export function directPause(db: Repository, id: string, before: Schedule, shift:
   }
 }
 
-export function reconciledRejoin(db: Repository, a: SyncOp, b: SyncOp) {
+export function reconciledRejoin(db: Parameters<typeof readStudyChangeRows>[0], a: SyncOp, b: SyncOp) {
   const snapshot = a.action === 'snapshot' ? a : b.action === 'snapshot' ? b : null;
   if (!snapshot) return false;
   const [row] = readStudyChangeRows(db, session, [snapshot.id]);
@@ -65,7 +70,14 @@ export function initialSnapshot(saved: string, expected: string) {
   return sameScheduleStrict({ ...local, review: { ...a, due_at: b.due_at, state: b.state } }, source);
 }
 
-function candidate(db: Repository, op: SyncOp, enrollment: string, prior: Schedule, pause: TodoShift) {
+type RejoinReader = Parameters<typeof recentCardOperations>[0] &
+  Parameters<typeof readSchedule>[0] &
+  Parameters<typeof compatibleShift>[0] &
+  Parameters<typeof singlePendingRejoin>[0] & {
+    getSetting(key: `syncResolution:${string}` | `syncDecision:${string}`): unknown;
+  };
+
+function candidate(db: RejoinReader, op: SyncOp, enrollment: string, prior: Schedule, pause: TodoShift) {
   const rows = recentCardOperations(db, op.nodeId, 4);
   if (rows.length !== 4 || !rows.every(active)) return;
   const early = rows[1].event_id === enrollment;
@@ -135,8 +147,8 @@ function candidate(db: Repository, op: SyncOp, enrollment: string, prior: Schedu
     right.beforeState !== op.afterState ||
     right.afterState !== resumed.schedule ||
     left.afterState !== local.schedule ||
-    db.getSetting('syncResolution:' + record.file) ||
-    db.getSetting('syncDecision:' + JSON.stringify([left.id, right.id].sort()))
+    db.getSetting(`syncResolution:${record.file}`) ||
+    db.getSetting(`syncDecision:${JSON.stringify([left.id, right.id].sort())}`)
   )
     return;
   return { key, record, after, shift: details.todoShift as TodoShift, snapshot: left.id, resumed: right.id };

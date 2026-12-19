@@ -25,22 +25,32 @@ export function excerptUndoId(id: string, pending: Pending | null) {
 }
 
 export const todoFields = ['todoOrigin', 'todoAdjustment', 'readingPendingGrade'] as const;
-export function takeTodoSnapshot(db: Repository, id: string) {
-  return todoFields.map(field => db.getSetting(field + ':' + id) ?? null);
+export function takeTodoSnapshot(
+  db: { getSetting(key: `${(typeof todoFields)[number]}:${string}`): unknown },
+  id: string,
+) {
+  return todoFields.map(field => db.getSetting(`${field}:${id}`) ?? null);
 }
 export function clearTodoExtras(db: Repository, id: string) {
   removeTodoSetting(db, id, 'todoAdjustment');
   removeTodoSetting(db, id, 'readingPendingGrade');
 }
 
-export function todoSnapshot(db: Repository, id: string): TodoSnapshot {
+export function todoSnapshot(
+  db: { getSetting(key: `todoOrigin:${string}` | `readingPendingGrade:${string}`): unknown },
+  id: string,
+): TodoSnapshot {
   return {
-    origin: (db.getSetting('todoOrigin:' + id) as TodoOrigin | null) ?? null,
-    pending: (db.getSetting('readingPendingGrade:' + id) as Pending | null) ?? null,
+    origin: (db.getSetting(`todoOrigin:${id}`) as TodoOrigin | null) ?? null,
+    pending: (db.getSetting(`readingPendingGrade:${id}`) as Pending | null) ?? null,
   };
 }
 
-export function todoShift(db: Repository, id: string, previous?: unknown[]) {
+export function todoShift(
+  db: Pick<Repository, 'ascendingTodoPriority'> & Parameters<typeof todoSnapshot>[0],
+  id: string,
+  previous?: unknown[],
+) {
   if (!db.ascendingTodoPriority || !previous) return;
   const start = { origin: previous[0] as TodoOrigin | null, pending: previous[2] as Pending | null };
   return { previous: start, next: todoSnapshot(db, id) };
@@ -71,23 +81,38 @@ export function assertTodoShift(shift: TodoShift, before: Schedule, after: Sched
   if (!shift || !valid(shift.previous, before) || !valid(shift.next, after)) throw Error(t('同步中的排程状态无效。'));
 }
 
-export function writeTodoShift(db: Repository, id: string, shift: TodoShift) {
+export function writeTodoShift(
+  db: Parameters<
+    typeof deleteSetting<`${'todoStartUnavailable' | 'todoOrigin' | 'readingPendingGrade'}:${string}`>
+  >[0] & {
+    setSetting(key: `todoOrigin:${string}`, value: TodoOrigin): void;
+    setSetting(key: `readingPendingGrade:${string}`, value: Pending): void;
+  },
+  id: string,
+  shift: TodoShift,
+) {
   const { origin, pending } = shift.next;
   if (origin) {
-    db.setSetting('todoOrigin:' + id, origin);
-    deleteSetting(db, 'todoStartUnavailable:' + id);
+    db.setSetting(`todoOrigin:${id}`, origin);
+    deleteSetting(db, `todoStartUnavailable:${id}`);
   } else removeTodoSetting(db, id, 'todoOrigin');
-  if (pending) db.setSetting('readingPendingGrade:' + id, pending);
+  if (pending) db.setSetting(`readingPendingGrade:${id}`, pending);
   else removeTodoSetting(db, id, 'readingPendingGrade');
 }
 
 /** 两端到期日相同也可能来自不同子卡，旧选择不能覆盖后续的新一轮制卡。 */
-export function matchesTodoSide(db: Repository, id: string, current: Schedule, shift: TodoShift, side: Schedule) {
+export function matchesTodoSide(
+  db: Parameters<typeof todoSnapshot>[0],
+  id: string,
+  current: Schedule,
+  shift: TodoShift,
+  side: Schedule,
+) {
   return current.reading.due_at === side.reading.due_at && isDeepStrictEqual(todoSnapshot(db, id), shift.next);
 }
 
 export function compatibleShift(
-  db: Repository,
+  db: Parameters<typeof todoSnapshot>[0],
   id: string,
   shift: TodoShift,
   current: Schedule,

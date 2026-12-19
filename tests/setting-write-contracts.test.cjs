@@ -133,3 +133,54 @@ test('worker validates setting writes and keeps sync settings saves atomic', {ti
   await req('syncSaveSettings',{...validSync(),secret:{pass:''}});
   assert.deepEqual(db.getSetting('syncSecret'),{pass:''});
 }));
+
+test('窗口设置与 Worker 内部配置分开，禁止通用写入覆盖学习或同步凭据', async () => {
+  const handlers = new Map(), forwarded = [];
+  const code = require('esbuild').buildSync({
+    entryPoints: [resolve('src/app/main-requests.ts')], bundle:true, platform:'node',
+    format:'cjs', packages:'external', write:false,
+  }).outputFiles[0].text;
+  const mod = { exports: {} };
+  new Function('module','exports','require',code)(mod,mod.exports,name =>
+    name === 'electron' ? {ipcMain:{handle:(name,fn)=>handlers.set(name,fn)}} : name === 'sharp' ? {} : require(name));
+  mod.exports.registerMainRequests({
+    actions:{allowed:new Set(['settingGet','settingSet']),relationViewActions:new Set(),zoneViewActions:new Set(),studyViewActions:new Set()},
+    windows:{isOurWindow:()=>true},
+    worker:{call:async(action, payload)=>{forwarded.push([action,payload.key])}, notifyLocalChange:()=>{}},
+  });
+  const request = (action,key) => handlers.get('reading:request')({sender:{}},action,{key,value:1});
+  for(const action of ['settingGet','settingSet']){
+    for(const key of ['studySettings','backupSettings','syncSettings','syncSecret','syncDeviceName',
+      'syncPointHistoryV1:x','kindPointMove:x','syncResolution:example.json','cardViewState:','cardReadingPoints:','unknown']){
+      await assert.rejects(request(action,key),/Invalid request|无效请求/i);
+    }
+  }
+  assert.deepEqual(forwarded,[]);
+  for(const key of ['browserFilterLayout','browserSplit','browserEditorWidth','browserColumns','browserColumnWidths',
+    'contextMenuLayouts','defaultTopicFolder','diaryFolder','directoryCollapsed','fontSize','sidebarWidth',
+    'lastNode','directoryTypes','cardReadingPoints:id','cardViewState:id','highlights:id','cardSplit:id']){
+    for(const action of ['settingGet','settingSet']){
+      await request(action,key);
+      assert.deepEqual(forwarded.at(-1),[action,key]);
+    }
+  }
+});
+
+test('内部备份和同步配置保留，Worker 通用动作拒绝未授权的键', async()=>open('settings-access',async(req,db)=>{
+  const snapshot=()=>db.query('SELECT key,value FROM settings ORDER BY key').all();
+  const initial=snapshot();
+  for(const key of ['studySettings','syncSecret','syncDeviceName','syncDecision:x','kindPointMove:x','unknown']){
+    await assert.rejects(req('settingSet',{key,value:1}),/Invalid request/i);
+  }
+  for(const key of ['studySettings','kindPointMove:x','unknown']){
+    await assert.rejects(req('settingGet',{key}),/Invalid request/i);
+  }
+  assert.deepEqual(snapshot(),initial);
+  for(const key of ['backupSettings','syncSettings']){
+    await req('settingSet',{key,value:{enabled:false}});
+    assert.deepEqual(await req('settingGet',{key}),{enabled:false});
+  }
+  for(const key of ['syncDeviceName','syncSecret']){
+    assert.deepEqual(await req('settingGet',{key}),db.getSetting(key));
+  }
+}));

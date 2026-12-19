@@ -8,7 +8,7 @@ const {once}=require('node:events');
 const {Worker}=require('node:worker_threads');
 const {DatabaseClient,createSyncService,createSharingHost,readLibraryRegistry,setActiveLibrary,createLibraryEntry,Repository,syncPeerPost}=require('../dist/storage-test.cjs');
 
-async function setup(t){
+async function setup(t,strict=false,channels={}){
  const root=fs.mkdtempSync(join(os.tmpdir(),'kn-share-'));
  const secret=randomUUID();
  const services=[],clients=[];
@@ -32,7 +32,7 @@ async function setup(t){
   const counts=[];
   let client;
   async function connect(path){
-   client=new DatabaseClient(new Worker(resolve('dist/worker.cjs'),{workerData:{libraryDir:path,contentSync:true}}),()=>{});
+   client=new DatabaseClient(new Worker(resolve('dist/worker.cjs'),{workerData:{libraryDir:path,contentSync:true,...(strict?{expectedSchema:48}:{})}}),()=>{});
    clients.push(client);await client.ready;return client;
   }
   const call=async(action,payload)=>{
@@ -42,6 +42,7 @@ async function setup(t){
     return null;
    }
    if(client)return client.request(action,payload);
+   if(action==='syncPriorityScale')return 'ascending-v1';
    if(action==='syncPendingCounts')return {dirty:0,staged:0,pending:0};
    if(action==='syncReplayPending'||action==='syncSettingsReceive')return {applied:[],conflicts:[]};
    if(action==='syncIdsAll')return payload?.digestOnly?'same':{ids:[]};
@@ -52,7 +53,7 @@ async function setup(t){
   const invoke=(key,payload,sender='manager')=>handlers.get('sync:'+key)({sender},payload);
   async function start(){
    registry();
-   service=createSyncService({stateDir,dataDir,sharing,call,contentSync:true,libraryId:()=>current().id,
+   service=createSyncService({stateDir,dataDir,sharing,call,restore:channels[name],contentSync:true,requirePriorityScale:strict,libraryId:()=>current().id,
     libraryRoot:()=>current().path,isLibrarySyncEnabled:()=>current().syncEnabled!==false,
     isMainWindow:s=>s==='main',isSyncWindow:s=>s==='manager',isEditingElsewhere:()=>false,
     isDatabaseRunning:()=>true,waitForDatabase:async()=>{},getVersion:()=>'test',writeLog:()=>{}});
@@ -63,7 +64,7 @@ async function setup(t){
   const id=(await invoke('status',{light:true})).deviceId;
   const shares=(action='list',extra={})=>invoke('shares',{action,...extra});
   const device={deviceId:id,name,addresses:[address]};
-  return {name,id,stateDir,dataDir,parent,connect,address,counts,device,invoke,shares,registry,current,
+  return {name,id,stateDir,dataDir,parent,connect,async disconnect(){await client.close();client=undefined},address,counts,device,invoke,shares,registry,current,
    pick:fn=>{pick=fn},stop:()=>service.suspend(),start,async restart(){await service.suspend();await start()},
    async switchTo(id){await service.suspend();setActiveLibrary(stateDir,id);await service.loadSettings()},
    pair:device=>invoke('devices',{action:'add',device}),
@@ -207,4 +208,173 @@ test('long invitation history compacts without dropping active authorization or 
  assert.ok(remaining.length<=66);
  assert.equal(remaining.find(row=>row.inviteId===inv.inviteId).status,'revoked');
  t.diagnostic('After compaction: '+remaining.length+' records');
+});
+
+test('整库回溯核对按设备和授权保存，离线重开、再次回溯与撤销共享不沿用旧结论',async t=>{
+ const {openLibraryV48,writeSnapshot,restoreSnapshot}=require('../dist/storage-test.cjs');
+ const {a,b,secret}=await setup(t,true);
+ const [inv]=await a.invite(b);
+ await b.shares('accept',{inviteId:inv.inviteId,name:'Study'});
+ const incoming=b.registry().libraries.find(r=>r.sharedId===inv.sharedId);
+ await b.switchTo(incoming.id);
+ const left=join(a.dataDir,'library'),right=join(incoming.path,'library');
+ for(const dir of [left,right]){
+   const {repository}=await openLibraryV48(dir,join(a.parent,'upgrade'),Date.now());
+   repository.close();
+ }
+ const snap=await writeSnapshot(left,a.parent);
+ await restoreSnapshot(snap,left,async()=>{});
+ await a.connect(left);await b.connect(right);
+ await a.restart();await b.restart();
+ const checks=async peer=>(await peer.invoke('status',{light:true})).status.restoreChecks;
+ const first=await checks(a);
+ assert.equal(first.sharedId,inv.sharedId);
+ assert.match(first.generation,/^[a-f0-9]{64}$/);
+ await b.invoke('now',undefined,'main');
+ assert.equal((await checks(b)).generation,null);
+ assert.equal((await checks(b)).peers[0].matched,false);
+ assert.equal((await checks(a)).peers[0].matched,false);
+ await b.stop();await b.disconnect();
+ await restoreSnapshot(snap,right,async()=>{});
+ await b.connect(right);await b.start();
+ const result=await b.invoke('now',undefined,'main');
+ assert.equal(result.status.okPeers,1,JSON.stringify(result.status.peers));
+ for(const [peer,other] of [[a,b],[b,a]]){
+   const saved=await checks(peer);
+   assert.equal(saved.generation,first.generation);
+   assert.equal(saved.peers.length,1);
+   assert.equal(saved.peers[0].inviteId,inv.inviteId);
+   assert.equal(saved.peers[0].deviceId,other.id);
+   assert.equal(saved.peers[0].matched,true);
+ }
+ const data={version:'test',priorityScale:'ascending-v1',deviceId:b.id,restoreGeneration:'f'.repeat(64)};
+ const route={sharedId:inv.sharedId,deviceId:b.id,targetId:a.id,inviteId:randomUUID()};
+ await assert.rejects(syncPeerPost(a.address,secret)('/sync/ping',{share:route,data}),{status:403});
+ assert.equal((await checks(a)).peers[0].matched,true);
+ await b.stop();
+ const prior=await checks(a);
+ await a.restart();assert.deepEqual(await checks(a),prior);
+ await a.stop();await a.disconnect();
+ await restoreSnapshot(snap,left,async()=>{});
+ await a.connect(left);await a.start();
+ assert.notEqual((await checks(a)).generation,first.generation);
+ assert.deepEqual((await checks(a)).peers,[]);
+ await b.start();
+ await a.invoke('now',undefined,'main');
+ assert.equal((await checks(a)).peers[0].matched,false);
+ assert.equal((await checks(b)).peers[0].matched,false);
+ await a.shares('revoke',{inviteId:inv.inviteId});
+ await a.restart();assert.deepEqual((await checks(a)).peers,[]);
+});
+
+test('离线设备按共享授权接收分块快照，先备份再恢复，重连只同步回溯后的编辑',{timeout:45000},async t=>{
+ const {openLibraryV48,writeSnapshot,restoreSnapshot,createRestoreChannel,distributeRestore,saveBeforeRestore,validateSnapshot}=require('../dist/storage-test.cjs');
+ const channels={};
+ const {a,b}=await setup(t,true,channels);
+ const [inv]=await a.invite(b);
+ await b.shares('accept',{inviteId:inv.inviteId,name:'Study'});
+ const incoming=b.registry().libraries.find(r=>r.sharedId===inv.sharedId);
+ await b.switchTo(incoming.id);
+ const left=join(a.dataDir,'library'),right=join(incoming.path,'library');
+ await a.stop();await b.stop();
+ const {repository:db}=await openLibraryV48(left,join(a.parent,'upgrade'),Date.now());
+ const card=db.create({kind:'topic',title:'恢复点',content:'快照正文',parentId:db.ensureDefaultFolder()}).node;
+ const bytes=require('node:crypto').randomBytes(1250000),asset=require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+ fs.mkdirSync(join(left,'assets'),{recursive:true});fs.writeFileSync(join(left,'assets',asset),bytes);
+ db.registerAsset({id:asset,filename:'test.bin',mime:'application/octet-stream',size:bytes.length,relativePath:asset});
+ db.setSetting('syncDeviceName','source-PC');
+ db.close();
+ const snap=await writeSnapshot(left,a.parent);
+ const {repository:old}=await openLibraryV48(right,join(b.parent,'upgrade'),Date.now());
+ const stale=old.create({kind:'folder',title:'离线旧数据'}).node;
+ old.setSetting('syncDeviceName','receiving-PC');old.close();
+ for(let n=0;n<2;n++)await restoreSnapshot(snap,left,async()=>{},distributeRestore(inv.sharedId));
+ const source=new Repository(left);
+ source.save({id:card.id,revision:source.getNode(card.id).revision,content:'恢复后新编辑',answer:''});
+ const generation=source.getSetting('localRestoreGeneration');source.close();
+ const completed=Promise.withResolvers();
+ let backup,blocks=0,offline=true,interruptions=0;
+ const sender=createRestoreChannel(()=>left,async()=>assert.fail('旧端不能覆盖新端'),completed.reject);
+ channels.A={...sender,read:async(...args)=>{
+   if(offline&&args[3]>0){interruptions++;throw Error('offline')}
+   blocks++;return sender.read(...args)
+ }};
+ channels.B=createRestoreChannel(()=>right,async(sharedId,received)=>{
+   received.check();
+   assert.equal(sharedId,inv.sharedId);
+   assert.equal(received.offer.generation,generation);
+   const {DatabaseSync}=require('node:sqlite');
+   const staged=new DatabaseSync(join(received.folder,'library','library.sqlite'),{readOnly:true});
+   try{assert.equal(staged.prepare("SELECT COUNT(*) n FROM settings WHERE key IN ('syncSecret','syncDeviceName','backupSettings','syncSettings')").get().n,0)}finally{staged.close()}
+   await b.stop();await b.disconnect();
+   await restoreSnapshot(received.folder,right,async()=>{backup=await saveBeforeRestore(right)},distributeRestore(sharedId,received));
+   completed.resolve();
+ },completed.reject);
+ const origin=await a.connect(left);const offlineClient=await b.connect(right);await a.start();await b.start();
+ await b.invoke('now',undefined,'main').catch(()=>null);
+ assert.ok(interruptions>0);
+ assert.equal(backup,undefined);
+ assert.equal((await offlineClient.request('get',{id:stale.id})).title,'离线旧数据');
+ offline=false;
+ const queued=await b.invoke('now',undefined,'main').catch(()=>null);
+ if(queued){assert.equal(queued.status.okPeers,0);assert.equal(queued.status.failedPeers,0)}
+ await completed.promise;
+ assert.ok(blocks>=4);
+ const before=new Repository(await validateSnapshot(backup));
+ try{assert.equal(before.getNode(stale.id).title,'离线旧数据')}finally{before.close()}
+ const restored=new Repository(right);
+ try{
+   assert.equal(restored.getSetting('localRestoreGeneration'),generation);
+   assert.equal(restored.getSetting('syncDeviceName'),'receiving-PC');
+   assert.equal(restored.getNode(card.id).content,'快照正文');
+   assert.equal(restored.getNode(stale.id),null);
+   assert.deepEqual(fs.readFileSync(join(right,'assets',asset)),bytes);
+ }finally{restored.close()}
+ const client=await b.connect(right);await b.start();
+ const result=await b.invoke('now',undefined,'main');
+ assert.equal(result.status.okPeers,1,JSON.stringify(result.status.peers));
+ assert.equal((await client.request('get',{id:card.id})).content,'恢复后新编辑');
+ assert.equal(result.status.restoreChecks.peers[0].matched,true);
+ // 两端分别拉取，接收端后续编辑也应能回到发起端。
+ await b.stop();await b.disconnect();
+ const edit=new Repository(right);
+ try{edit.save({id:card.id,revision:edit.getNode(card.id).revision,content:'接收端回传',answer:''})}finally{edit.close()}
+ await b.connect(right);await b.start();
+ assert.equal((await a.invoke('now',undefined,'main')).status.okPeers,1);
+ assert.equal((await origin.request('get',{id:card.id})).content,'接收端回传');
+});
+test('整库分发拒绝分叉、其他共享库、传输中断、内容损坏和提交前撤销，原库不变',async t=>{
+ const {openLibraryV48,writeSnapshot,restoreSnapshot,createRestoreChannel,distributeRestore}=require('../dist/storage-test.cjs');
+ const root=fs.mkdtempSync(join(os.tmpdir(),'kn-distribute-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const sharedId=randomUUID(),left=join(root,'left'),right=join(root,'right');
+ for(const dir of [left,right]){
+   const {repository}=await openLibraryV48(dir,join(root,'upgrade'),Date.now());
+   repository.create({kind:'folder',title:dir===left?'来源':'原库'});
+   repository.close();
+ }
+ const snap=await writeSnapshot(left,join(root,'out'));
+ await restoreSnapshot(snap,left,async()=>{},distributeRestore(sharedId));
+ const generation=JSON.parse(fs.readFileSync(join(left,'recovery.json'))).generation;
+ const original=fs.readFileSync(join(right,'library.sqlite'));
+ const fail=Promise.withResolvers();
+ let revoked=false;
+ const channel=createRestoreChannel(()=>left,async(id,r)=>{
+   await restoreSnapshot(r.folder,right,async()=>{revoked=true},distributeRestore(id,r));
+   fail.reject(Error('unexpected replacement'));
+ },fail.resolve);
+ assert.equal(await channel.read(randomUUID(),generation,null,0),null);
+ assert.equal(await channel.read(sharedId,generation,'f'.repeat(64),0),null);
+ assert.equal(await channel.read(sharedId,generation,generation,0),null);
+ const read=offset=>channel.read(sharedId,generation,null,offset);
+ await assert.rejects(channel.receive(sharedId,null,async offset=>{
+   const block=await read(offset);
+   block.bytes=(block.bytes[0]==='A'?'B':'A')+block.bytes.slice(1);
+   return block;
+ },()=>{}));
+ let n=0;
+ await assert.rejects(channel.receive(sharedId,null,offset=>{if(++n>1)throw Error('offline');return read(offset)},()=>{}),/offline/);
+ await channel.receive(sharedId,null,read,commit=>{if(commit&&revoked)throw Error('revoked')});
+ assert.match((await fail.promise).message,/revoked/);
+ assert.deepEqual(fs.readFileSync(join(right,'library.sqlite')),original);
 });

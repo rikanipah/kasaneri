@@ -94,7 +94,6 @@ export async function newNode(
       deps.services.recordUndo({
         run: async applied => {
           await deps.services.save();
-          await deps.services.request('restoreMove', { id: wrapId, parentId: target, expectedParentId: node.id });
           const undone = (await deps.services.request('undoCreation', { id: node.id })) as {
             parentId: string | null;
             study?: StudySnapshot;

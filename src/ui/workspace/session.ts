@@ -391,11 +391,11 @@ export class StudySession {
     burySessionCard(this.actionHost());
   }
 
-  pauseCard(): void {
+  toggleRetentionHold(): void {
     toggleSessionCardHold(this.actionHost());
   }
 
-  pauseReview(): void {
+  pauseReviewToTodo(): void {
     pauseSessionReview(this.actionHost());
   }
 

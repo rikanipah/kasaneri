@@ -1,5 +1,17 @@
 /** 统计单个学习日的复习额度和去重待办推送用量。 */
 import type { Repository } from '../../core/model';
+import type { StudyLock } from './deck-scope';
+
+type QuotaQuery =
+  | `SELECT r.review_deck_id AS folder_id,${string}`
+  | `SELECT DISTINCT l.node_id AS node_id, n.folder_id AS folder_id${string}`
+  | `SELECT t.review_deck_id AS id,${string}`
+  | `${StudyLock['cte']}SELECT r.review_deck_id AS id,${string}`;
+
+export type QuotaReader = {
+  readonly query: ((sql: QuotaQuery) => Pick<ReturnType<Repository['query']>, 'all'>) &
+    ((sql: `SELECT total FROM review_due_day_totals WHERE ${string}`) => Pick<ReturnType<Repository['query']>, 'get'>);
+};
 
 export type QuotaUsageRow = {
   folder_id: unknown;
@@ -13,7 +25,7 @@ export type DailyReadingPushRow = {
   folder_id: unknown;
 };
 
-export function queryDailyQuotaUsage(repository: Repository, start: number): QuotaUsageRow[] {
+export function queryDailyQuotaUsage(repository: QuotaReader, start: number): QuotaUsageRow[] {
   return repository
     .query(`SELECT r.review_deck_id AS folder_id,
     SUM(CASE WHEN l.before_stage=0 THEN 1 ELSE 0 END) AS newCount,
@@ -26,7 +38,7 @@ export function queryDailyQuotaUsage(repository: Repository, start: number): Quo
     .all(start) as QuotaUsageRow[];
 }
 
-export function queryDailyReadingPushNodes(repository: Repository, start: number, end: number): DailyReadingPushRow[] {
+export function queryDailyReadingPushNodes(repository: QuotaReader, start: number, end: number): DailyReadingPushRow[] {
   return repository
     .query(`SELECT DISTINCT l.node_id AS node_id, n.folder_id AS folder_id
     FROM reading_log l LEFT JOIN nodes n ON n.id=l.node_id

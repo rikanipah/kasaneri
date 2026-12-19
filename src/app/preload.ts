@@ -131,7 +131,8 @@ const bridge: ReadingBridge = {
   librariesPreview: (id, name) => ipcRenderer.invoke('reading:libraries-preview', id, name),
   librariesRename: (id, name) => ipcRenderer.invoke('reading:libraries-rename', id, name),
   librariesSetSync: (id, enabled) => ipcRenderer.invoke('reading:libraries-set-sync', id, enabled),
-  librariesRemove: id => ipcRenderer.invoke('reading:libraries-remove', id),
+  librariesRemove: (id, mode, sharedId, path) =>
+    ipcRenderer.invoke('reading:libraries-remove', id, mode, sharedId, path),
   librariesSwitch: id => ipcRenderer.invoke('reading:libraries-switch', id),
   librariesExport: target => ipcRenderer.invoke('reading:libraries-export', target),
   librariesExportToLibrary: targetLibraryId =>

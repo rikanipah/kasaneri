@@ -17,7 +17,7 @@ import { adjacentMarkup, latexMarkdownExtension } from './markdown-ext';
 import { hasGiantPipeTable, shouldUseFastSyntaxMode } from './decorations';
 import { indentationWidth } from './widgets';
 import { exitEmptyQuote } from './quotes';
-import { indentList } from './list-indent';
+import { exitEmptyTask, indentList } from './list-indent';
 import { moveTableCell } from './widgets/table';
 import { readLegacyDocument } from '../../core/attachment-document';
 
@@ -112,7 +112,7 @@ export class SyntaxController {
     return [
       EditorState.tabSize.of(indentationWidth),
       indentUnit.of(' '.repeat(indentationWidth)),
-      Prec.highest(keymap.of([{ key: 'Enter', run: exitEmptyQuote }])),
+      Prec.highest(keymap.of([{ key: 'Enter', run: view => exitEmptyQuote(view) || exitEmptyTask(view) }])),
       keymap.of([
         { key: 'Enter', run: continueIndentedParagraph },
         {

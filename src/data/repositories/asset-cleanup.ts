@@ -2,7 +2,7 @@
 import { lstatSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Repository } from '../database';
-import { extractNodeAssetIds } from './asset-repo';
+import { extractNodeAssetIds, hasSnapshotAssets } from './asset-repo';
 
 type Store = Pick<Repository, 'dataDir' | 'db' | 'query' | 'transaction'>;
 type Job = {
@@ -227,11 +227,14 @@ export class AssetCleanup {
   }
 
   private references(batch: Batch): Map<string, { live: boolean; referenced: boolean; same: boolean }> {
+    const snapshots = hasSnapshotAssets(this.store)
+      ? "OR EXISTS(SELECT 1 FROM local_snapshot_assets WHERE asset_id=(j.value->>'$.id'))"
+      : '';
     const result = new Map<string, { live: boolean; referenced: boolean; same: boolean }>();
     for (const row of this.store
       .query(`SELECT j.value->>'$.id' AS id,a.rowid AS existing,
         a.rowid=(j.value->>'$.row') AND a.relative_path=(j.value->>'$.path') AND a.size=(j.value->>'$.size') AS same,
-        EXISTS(SELECT 1 FROM node_assets WHERE asset_id=(j.value->>'$.id')) AS referenced
+        EXISTS(SELECT 1 FROM node_assets WHERE asset_id=(j.value->>'$.id')) ${snapshots} AS referenced
       FROM json_each(?) j LEFT JOIN assets a ON a.id=(j.value->>'$.id')`)
       .iterate(JSON.stringify(batch.jobs))) {
       result.set(String(row.id), { live: row.existing != null, referenced: !!row.referenced, same: !!row.same });

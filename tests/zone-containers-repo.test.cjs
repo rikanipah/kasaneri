@@ -136,7 +136,7 @@ test('both zone trees page containers before flat cards and delete branches with
   }finally{db.close();}
 });
 
-test('all ten zone actions route through the worker and reject malformed requests',{timeout:10000},async t=>{
+test('zone actions route through the worker, restore removed containers and reject malformed requests',{timeout:10000},async t=>{
   const root=temporaryRoot(t);
   const worker=new Worker(path.join(__dirname,'../dist/worker.cjs'),{workerData:{libraryDir:path.join(root,'library')}});
   const client=new DatabaseClient(worker,()=>{});
@@ -152,16 +152,107 @@ test('all ten zone actions route through the worker and reject malformed request
     const second=await request('zoneCreateContainer',{parentId:first,title:'第二层'});
     await request('zoneRenameContainer',{id:second,title:'改名'});
     await request('zoneMoveContainer',{id:second,parentId:null});
-    await request('zoneMoveCards',{cardIds:[card.id],containerId:second});
+    assert.equal(await request('zoneMoveCards',{cardIds:[card.id],containerId:second,peerId:null,after:false}),undefined);
     assert.ok((await request('zoneContainers')).some(row=>row.id===second&&row.title==='改名'));
     assert.deepEqual((await request('zoneChildren',{parentId:second})).items.map(row=>row.id),[card.id]);
     assert.ok((await request('zoneBranches')).some(branch=>branch.parentId===second));
     assert.equal((await client.request('systemFolderCounts'))[second],1);
-    await request('zoneRemoveContainer',{id:second});
+    const snapshot=await request('zoneRemoveContainer',{id:second});
     assert.equal((await request('zonePath',{id:card.id})).at(-1).parentId,SYSTEM_DEFAULT);
     assert.equal((await client.request('get',{id:card.id})).parentId,folder.id);
+    assert.equal(await request('zoneRestoreContainer',{snapshot}),undefined);
+    assert.equal((await request('zonePath',{id:card.id})).at(-1).parentId,second);
+    assert.deepEqual((await request('zoneChildren',{parentId:second})).items.map(row=>row.id),[card.id]);
     await assert.rejects(request('zoneContainers',{zone:'other'}),/无效请求/);
     await assert.rejects(request('zoneChildren',{cursor:{id:card.id,position:'1'}}),/无效请求/);
     await assert.rejects(request('zoneMoveCards',{cardIds:[false],containerId:first}),/无效请求/);
+    await assert.rejects(request('zoneMoveCards',{ids:[card.id],containerId:first,position:1}),/无效请求/);
+    await assert.rejects(request('zoneMoveCards',{cardIds:[card.id],containerId:first,after:1}),/无效请求/);
+    await assert.rejects(request('zoneRestoreContainer',{}),/无效请求/);
+    assert.equal((await request('zonePath',{id:card.id})).at(-1).parentId,second);
   }finally{await client.close();}
+});
+
+test('review tree branch continuations preserve order, visibility and legacy worker limits',async t=>{
+  const libraryDir=path.join(temporaryRoot(t),'library');
+  const db=new Repository(libraryDir);
+  const parentId=REVIEW_DEFAULT;
+  const ids=Array.from({length:2300},(_,i)=>'card-'+String(i).padStart(4,'0'));
+  const expected=[];
+  try{
+    await StudyService.create(db);
+    const folder=add(db,null,'folder');
+    expected.push(db.zones.createContainer('review','first',parentId),db.zones.createContainer('review','second',parentId));
+    const now=Date.now(),iso=new Date(now).toISOString();
+    db.transaction(()=>{
+      const node=db.query("INSERT INTO nodes(id,parent_id,kind,title,content,answer,position,revision,metadata,created_at,updated_at,folder_id,study_ready,push_ready,priority) VALUES(?,?,'cloze',?,'Q','A',0,1,'{}',?,?,?,1,1,NULL)");
+      const review=db.query("INSERT INTO review_cards(node_id,algorithm,algorithm_version,state,due_at,enabled,revision,updated_at,stage,buried_until,learning_step,day_learning,review_deck_id,reps,lapses,scheduled_days,stability,difficulty,last_review_at) VALUES(?,'fsrs','ts-fsrs/6.0.0:FSRS-6','{}',?,1,1,?,2,0,0,0,?,2,0,10,4,5,?)");
+      for(const id of [...ids].reverse()){
+        node.run(id,folder.id,id,iso,iso,folder.id);
+        review.run(id,now,now,parentId,now-10000);
+      }
+      db.query("INSERT INTO node_tags(node_id,tag) VALUES(?,'hold')").run(ids[248]);
+    });
+    expected.push(...ids.filter(id=>id!==ids[248]));
+  }finally{db.close();}
+  const worker=new Worker(path.join(__dirname,'../dist/worker.cjs'),{workerData:{libraryDir}});
+  const client=new DatabaseClient(worker,()=>{});
+  try{
+    await client.ready;
+    const page=(cursor,limit,reviewTreeContinuation)=>client.request('zoneChildren',{zone:'review',parentId,cursor,limit,reviewTreeContinuation});
+    const first=await page(null,9999,true);
+    assert.equal(first.items.length,250);
+    assert.equal((await page(first.cursor,2048)).items.length,250);
+    assert.equal((await page(first.cursor,2048,1)).items.length,250);
+    assert.equal((await page(first.cursor,17,true)).items.length,17);
+    const second=await page(first.cursor,9999,true);
+    assert.equal(second.items.length,2048);
+    const tail=await page(second.cursor,2048,true);
+    assert.equal(tail.items.length,3);
+    assert.equal(tail.cursor,null);
+    assert.deepEqual([...first.items,...second.items,...tail.items].map(row=>row.id),expected);
+    const exact=await page({position:0,id:expected[252]},2048,true);
+    assert.equal(exact.cursor,null);
+    assert.deepEqual(exact.items.map(row=>row.id),expected.slice(253));
+  }finally{await client.close();}
+});
+
+test('复习树大续页按 UTF-16 标题预算分页，超长首行及末行不截断、不空翻', async t => {
+  const db = new Repository(path.join(temporaryRoot(t), 'library'));
+  try {
+    await StudyService.create(db);
+    const unit = 1024 * 1024;
+    const titles = ['首条', '甲'.repeat(unit), '📖'.repeat(unit / 2), '乙', '丙'.repeat(2 * unit + 1), '尾'];
+    const insert = db.query('INSERT INTO review_decks(id,parent_id,title,position,created_at,updated_at) VALUES(?,?,?,?,1,1)');
+    const ids = titles.map((title, i) => {
+      const id = 'review-deck:long-' + i;
+      insert.run(id, REVIEW_DEFAULT, title, i);
+      return id;
+    });
+    const page = (cursor, limit = 2048, large = true) =>
+      db.zones.children('review', REVIEW_DEFAULT, cursor, limit, large);
+    const first = page(null, 1);
+    assert.deepEqual(first.cursor, { position: 0, id: ids[0] });
+    const large = page(first.cursor);
+    assert.deepEqual(large.items.map(row => row.id), ids.slice(1, 3));
+    assert.deepEqual(large.cursor, { position: 2, id: ids[2] });
+    const small = page(large.cursor);
+    assert.deepEqual(small.cursor, { position: 3, id: ids[3] });
+    const single = page(small.cursor);
+    assert.deepEqual(single.cursor, { position: 4, id: ids[4] });
+    const last = page(single.cursor);
+    assert.equal(last.cursor, null);
+    const rows = [first, large, small, single, last].flatMap(part => part.items);
+    assert.deepEqual(rows.map(row => row.id), ids);
+    assert.ok(rows.every((row, i) => row.title === titles[i]));
+    assert.equal(page(first.cursor, 250).items.length, 5);
+    assert.equal(page(first.cursor, 2048, false).items.length, 5);
+    db.query('DELETE FROM review_decks WHERE id=?').run(ids[5]);
+    const oversizedLast = page(small.cursor);
+    assert.equal(oversizedLast.cursor, null);
+    assert.equal(oversizedLast.items.length, 1);
+    assert.ok(oversizedLast.items[0].title === titles[4]);
+  } finally {
+    db.close();
+  }
 });

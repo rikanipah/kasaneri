@@ -55,3 +55,60 @@ test('复习评分与卡片信息都按卡片所属牌组的参数计算',async(
   assert.ok(dueA>dueB,'A 卡（80% 记忆率）间隔应长于 B 卡（90% 记忆率）：'+dueA+' vs '+dueB);
  }finally{db.close();}
 });
+
+test('只读预览四档评分，评分日志写入中断时回滚排程，原会话可重试', async t => {
+  const root = mkdtempSync(join(os.tmpdir(), 'grade-preview-'));
+  const db = new Repository(root);
+  t.after(() => {
+    db.close();
+    require('node:fs').rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const now = new Date(2026, 2, 15, 12).getTime();
+  const service = await StudyService.create(db, () => now);
+  const config = service.config();
+  await service.saveConfig({
+    ...config,
+    settings: { ...config.settings, enableShortTerm: false, reviewFuzz: false, loadBalance: false },
+  });
+  const parentId = db.create({ kind: 'folder', title: '评分' }).node.id;
+  await service.hierarchyChanged();
+  const id = db.create({ kind: 'cloze', parentId, title: '题', content: '题', answer: '答' }).node.id;
+  service.register(id);
+  service.setEnabled(id, true);
+  const { sessionId, item } = service.start(null, 'cards');
+  assert.equal(item.id, id);
+  const read = () => ({
+    card: db.query('SELECT * FROM review_cards WHERE node_id=?').get(id),
+    log: db.query('SELECT rating,after_state FROM review_log WHERE node_id=?').all(id),
+    operations: db.query('SELECT count(*) AS n FROM study_operations WHERE node_id=?').get(id).n,
+  });
+  const changes = () => db.query('SELECT total_changes() AS n').get().n;
+  const before = read();
+  const initial = changes();
+  db.db.exec('PRAGMA query_only=ON');
+  try {
+    assert.throws(() => db.query('UPDATE review_cards SET revision=revision+1 WHERE node_id=?').run(id), { errcode: 8 });
+    const preview = service.snapshot('cards').item.preview;
+    assert.deepEqual(preview.map(option => option.rating), [1, 2, 3, 4]);
+    assert.deepEqual(preview, item.preview);
+    assert.equal(changes(), initial);
+  } finally {
+    db.db.exec('PRAGMA query_only=OFF');
+  }
+  const grade = () => service.grade({ sessionId, token: item.token, revision: item.revision, rating: 3 });
+  db.db.exec("CREATE TEMP TRIGGER fail_grade AFTER INSERT ON review_log BEGIN SELECT RAISE(ABORT,'grade interrupted'); END");
+  try {
+    assert.throws(grade, /grade interrupted/);
+  } finally {
+    db.db.exec('DROP TRIGGER fail_grade');
+  }
+  assert.deepEqual(read(), before);
+  assert.deepEqual(service.snapshot('cards').item.preview, item.preview);
+  grade();
+  const after = read();
+  assert.equal(after.card.due_at, item.preview.find(option => option.rating === 3).dueAt);
+  assert.equal(after.card.revision, before.card.revision + 1);
+  assert.deepEqual(after.log.map(row => row.rating), [3]);
+  assert.equal(after.log[0].after_state, after.card.state);
+  assert.equal(after.operations, before.operations + 1);
+});

@@ -197,7 +197,7 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
       recordBatchUndo(ids, changes);
       await deps.refreshCounts();
       await remember();
-      deps.message(t('已重置待办进度，可按 Ctrl+Z 撤销。'));
+      deps.message(t('已重置卡片待办数据，可按 Ctrl+Z 撤销。'));
       return true;
     },
     moveTree: (nodes, parentId, peerId, allowCardParent, afterPeer) => {

@@ -47,7 +47,11 @@ export const lineSelection = layer({
     const width = Math.max(2, parseFloat(getComputedStyle(view.contentDOM).fontSize) * 0.3);
     const scroll = view.scrollDOM.getBoundingClientRect();
     const origin = view.documentTop - scroll.top + view.scrollDOM.scrollTop;
-    const lines = view.viewportLineBlocks;
+    // 表前后可落光标时，CodeMirror 会把空文字行与表格合成一行。拆开后按实际块绘制。
+    const lines = view.viewportLineBlocks.flatMap(block => {
+      const parts = block.type;
+      return typeof parts === 'number' ? [block] : parts;
+    });
     const tables = new Map<number, HTMLElement>();
     for (const wrapper of view.contentDOM.querySelectorAll<HTMLElement>('.reading-rich-markdown')) {
       const table = wrapper.querySelector('table');

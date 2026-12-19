@@ -1,5 +1,5 @@
 /** 从已落盘的阅读点历史生成只读清单。不调用交换、保存或裁决路径。 */
-import type { Repository } from '../../core/model';
+import type { Material } from '../../core/model';
 import { readingPointCardIds } from '../store';
 import { pointEvidence, type PointEvent } from './reading-point-exchange';
 
@@ -7,7 +7,15 @@ import type { PointIssue, PointPageCursor, PointPage, Branch } from '../../core/
 type History = { events: unknown[]; shown: string[]; document: string | null };
 const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
-function project(db: Repository, cardId: string): PointIssue[] {
+type IssueReader = {
+  getNode(
+    id: string,
+    includeDeleted?: boolean,
+  ): Readonly<Pick<Material, 'title' | 'content' | 'answer' | 'documents'>> | null;
+  getSetting(key: ReturnType<typeof pointEvidence.historyKey | typeof pointEvidence.pointKey>): unknown;
+};
+
+function project(db: IssueReader, cardId: string): PointIssue[] {
   const node = db.getNode(cardId);
   const stored = node ?? db.getNode(cardId, true);
   const base = {
@@ -115,7 +123,11 @@ function project(db: Repository, cardId: string): PointIssue[] {
 }
 
 /** 一次最多扫描 64 卡，卡内按点号断页。空结果仍可能需要翻页。 */
-export function listReadingPointIssues(db: Repository, after: PointPageCursor | null = null, limit = 32): PointPage {
+export function listReadingPointIssues(
+  db: IssueReader & Parameters<typeof readingPointCardIds>[0],
+  after: PointPageCursor | null = null,
+  limit = 32,
+): PointPage {
   if (
     !Number.isSafeInteger(limit) ||
     limit < 1 ||

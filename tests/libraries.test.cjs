@@ -55,7 +55,7 @@ test('多库注册表：默认库兼容、新建拒绝重名、切换、重命�
     // 5. 删除非活跃库并清理其目录
     const secondDir = resolveLibraryPaths(dataDir, second.created).libraryDir;
     assert.ok(existsSync(secondDir));
-    const afterRemove = removeLibraryEntry(stateDir, dataDir, second.created.id);
+    const afterRemove = removeLibraryEntry(stateDir, dataDir, second.created.id, 'delete');
     assert.equal(afterRemove.libraries.some(item => item.id === second.created.id), false);
     assert.equal(existsSync(secondDir), false);
 

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { t } from '../core/i18n';
 import {
+  bindDirectory,
   assertOutsideLibraries,
   assertSeparateDirectories,
   physicalPath,
@@ -18,6 +19,7 @@ import {
   readLibraryRegistry,
   registerLibraryAtPath,
   resolveLibraryPaths,
+  saveLibraryRegistry,
   setActiveLibrary,
 } from './libraries';
 import { migrateLibraryFolder, migrateStateFiles } from './paths';
@@ -90,10 +92,12 @@ export async function prepareLibraryStartup(
   let dataDir = saved?.dataDir ?? baseDir;
   // 不生成 total 条目、不迁移扁平库、不创建 library 子目录，直到确认已有库或用户明确提交。
   const preview = readLibraryRegistry(stateDir, false);
+  if (preview.legacyRoot && choose && !saved) dataDir = preview.legacyRoot;
   const active = preview.libraries.find(entry => entry.id === preview.activeId)!;
   const activeDir = resolveLibraryPaths(dataDir, active).libraryDir;
   const legacyDefault = active.id === DEFAULT_LIBRARY_ID && !active.path;
   const found = existsSync(join(activeDir, 'library.sqlite')) || (legacyDefault && !!existingLibrary(dataDir));
+  if (legacyDefault && preview.legacyRoot) checkedLibraryPaths(dataDir, preview, active.id);
   let chosen: StartupConfiguration | null = null;
   if (saved?.initialOptions !== undefined) {
     // 只有本次初设登记的同一命名库才能继续写入备份与同步设置。
@@ -135,7 +139,7 @@ export async function prepareLibraryStartup(
       throw Error(t('所选文件夹中找不到 Kasaneri 资料库（library.sqlite）。'));
     }
   }
-  if (chosen || saved) migrateStateFiles(dataDir, stateDir);
+  if (!preview.firstRemoved && (chosen || saved)) migrateStateFiles(dataDir, stateDir);
   // 仅对确有旧平铺文件的目录执行迁移，避免打开其他活动库时顺带创建空库。
   if (legacyDefault && existsSync(join(dataDir, 'library.sqlite'))) {
     migrateLibraryFolder(dataDir, join(dataDir, 'library'));
@@ -154,5 +158,12 @@ export async function prepareLibraryStartup(
   const registry = readLibraryRegistry(stateDir);
   const entry = registry.libraries.find(item => item.id === registry.activeId)!;
   const paths = checkedLibraryPaths(dataDir, registry, entry.id);
+  // 已有旧库沿用原布局。首次核验后将本机根路径和库内身份绑定，后台打开也使用同一检查。
+  if (choose && entry.id === DEFAULT_LIBRARY_ID && !entry.path && !registry.legacyRoot) {
+    readSnapshotSchemaVersion(join(paths.libraryDir, 'library.sqlite'));
+    bindDirectory(paths.libraryDir, entry.sharedId);
+    registry.legacyRoot = resolve(dataDir);
+    saveLibraryRegistry(stateDir, registry);
+  }
   return { dataDir, entry, paths, chosen };
 }

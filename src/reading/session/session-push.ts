@@ -1,6 +1,6 @@
 /** 会话排程依赖和优先度变更的原子写入。 */
 import { randomUUID } from 'node:crypto';
-import { applyReadingAction, type ReadingActionInput } from '../actions';
+import { applyReadingAction, type ReadingActionContext, type ReadingActionInput } from '../actions';
 import { t } from '../../core/i18n';
 import type { PriorityEvent } from '../../core/model';
 import type { PushContext } from '../push';
@@ -8,6 +8,10 @@ import { changeTodoPriority } from '../schedule';
 import type { ReadingSessionPort, ReadingSessionState, ReadingRow } from './types';
 
 export function sessionPushContext(env: ReadingSessionPort): PushContext {
+  return { repository: env.store.repository, settings: env.settings() };
+}
+
+function readingActionContext(env: ReadingSessionPort): ReadingActionContext {
   const { store } = env;
   return {
     repository: store.repository,
@@ -54,7 +58,13 @@ export function savePriority(
     store.repository.reading.recordPriorityChange(id, current.priority, priority, now, eventId, undo);
     if (store.repository.ascendingTodoPriority) store.recordPriorityHistory(id, now, eventId, undo);
     if (store.repository.ascendingTodoPriority)
-      changeTodoPriority(sessionPushContext(env), id, store.getRawReadingStateRow(id), priority ?? 0, now);
+      changeTodoPriority(
+        { repository: store.repository, settings: env.settings() },
+        id,
+        store.getRawReadingStateRow(id),
+        priority ?? 0,
+        now,
+      );
     if (!store.updateNodePriority(id, priority)) throw Error(t('项目已删除。'));
     if (position !== undefined) store.updateReadingPosition(id, position);
   });
@@ -68,7 +78,7 @@ export function writeReadingAction(
   const { node, before, eventId, sessionId, now, position } = input;
   if (position !== undefined) env.store.updateReadingPosition(node.id, position);
   const snapshot = env.store.withOperationSnapshot(node.id, before);
-  applyReadingAction(sessionPushContext(env), input);
+  applyReadingAction(readingActionContext(env), input);
   const after = env.store.getRawReadingStateRow(node.id)!;
   if (input.action !== 'soon')
     env.store.insertStudyOperation({

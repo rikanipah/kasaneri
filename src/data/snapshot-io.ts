@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
+import type { RestoreLine } from '../core/model';
 import { t } from '../core/i18n';
 import { BASE_LIBRARY_SCHEMA, LIBRARY_SCHEMA_VERSION } from '../core/library-schema';
 import { assertLayoutV48 } from './migrations';
@@ -93,14 +94,103 @@ export function upgradeStagedSnapshot(sqliteFile: string): boolean {
   return true;
 }
 
+// 次数只继承当前设备，避免再次恢复同一旧快照时与上次恢复后的记录混合。
+function restoreLocalState(file: string) {
+  if (!existsSync(file)) return { counts: [], settings: [], generation: null };
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  try {
+    const counts = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='local_restore_counts'").get()
+      ? db.prepare('SELECT source,uses FROM local_restore_counts').all()
+      : [];
+    const settings = db
+      .prepare(
+        "SELECT key,value FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','backupSettings')",
+      )
+      .all();
+    const prior = db.prepare("SELECT value FROM settings WHERE key='localRestoreGeneration'").get();
+    const generation = prior ? JSON.parse(String(prior.value)) : null;
+    if (generation !== null && (typeof generation !== 'string' || !/^[a-f0-9]{64}$/.test(generation)))
+      throw Error(t('资料库完整性校验失败。'));
+    return { counts, settings, generation };
+  } finally {
+    db.close();
+  }
+}
+
 /** 快照恢复后轮换同步流标识并清空来源对端确认游标。 */
-export function resetRestoredSyncCursors(sqliteFile: string): void {
+export function resetRestoredSyncCursors(
+  sqliteFile: string,
+  live: string,
+  source: string,
+  incoming?: RestoreLine,
+): RestoreLine {
   const restored = new DatabaseSync(sqliteFile);
   try {
     restored.exec('BEGIN IMMEDIATE');
     const saveSetting = restored.prepare(
       'INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
     );
+    // 离线端可能漏掉中间多次回溯。保留已使用的代次，避免下一次手动回溯重用旧编号。
+    const distributed = incoming ? restored.prepare('SELECT source,uses FROM local_restore_counts').all() : [];
+    restored.exec(
+      'DROP TABLE IF EXISTS local_restore_counts; CREATE TABLE local_restore_counts(source TEXT PRIMARY KEY,uses INTEGER NOT NULL)',
+    );
+    const remember = restored.prepare('INSERT INTO local_restore_counts VALUES(?,?)');
+    // 只继承本机连接、设备名和备份位置，避免把来源电脑的配置带到接收端。
+    restored.exec("DELETE FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','backupSettings')");
+    let readable = true;
+    let local;
+    try {
+      local = restoreLocalState(live);
+    } catch {
+      // 旧库无法读取时隔离同步，不能把未知历史当作首次导入。
+      readable = false;
+    }
+    if (local) {
+      for (const row of local.counts) remember.run(row.source, row.uses);
+      for (const row of local.settings) saveSetting.run(row.key, row.value);
+    }
+    if (!readable || !existsSync(live)) {
+      saveSetting.run('syncSettings', JSON.stringify({ startEnabled: false, enabled: false, peers: [] }));
+      saveSetting.run('backupSettings', JSON.stringify({ enabled: false }));
+    }
+    const parent = local?.generation ?? null;
+    if (incoming) {
+      if (
+        !readable ||
+        !incoming.parents.includes(parent) ||
+        incoming.generation === parent ||
+        !Number.isSafeInteger(incoming.uses) ||
+        incoming.uses < 1 ||
+        !/^[a-f0-9]{64}$/.test(incoming.source)
+      )
+        throw Error(t('资料库完整性校验失败。'));
+      source = incoming.source;
+    }
+    const prior = Number(
+      restored.prepare('SELECT uses FROM local_restore_counts WHERE source=?').get(source)?.uses ?? 0,
+    );
+    const uses = incoming?.uses ?? prior + 1;
+    const generation = createHash('sha256')
+      .update(readable ? source + ':' + uses : randomUUID())
+      .digest('hex');
+    if (incoming && (generation !== incoming.generation || uses <= prior)) throw Error(t('资料库完整性校验失败。'));
+    const merge = restored.prepare(
+      'INSERT INTO local_restore_counts VALUES(?,?) ON CONFLICT(source) DO UPDATE SET uses=max(uses,excluded.uses)',
+    );
+    for (const row of distributed) {
+      if (
+        typeof row.source !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(row.source) ||
+        typeof row.uses !== 'number' ||
+        !Number.isSafeInteger(row.uses) ||
+        row.uses < 1
+      )
+        throw Error(t('资料库完整性校验失败。'));
+      merge.run(row.source, row.uses);
+    }
+    merge.run(source, uses);
+    saveSetting.run('localRestoreGeneration', JSON.stringify(generation));
     saveSetting.run('syncContentIndexId', JSON.stringify(randomUUID()));
     saveSetting.run('syncOpIndexId', JSON.stringify(randomUUID()));
     restored.prepare("DELETE FROM settings WHERE key GLOB 'syncContentAck:*'").run();
@@ -108,11 +198,23 @@ export function resetRestoredSyncCursors(sqliteFile: string): void {
       restored.prepare('DELETE FROM sync_op_peer_cursor').run();
     }
     restored.exec('COMMIT');
+    return incoming ?? { generation, source, uses, parents: readable ? [parent] : [] };
   } catch (error) {
     if (restored.isTransaction) restored.exec('ROLLBACK');
     throw error;
   } finally {
     restored.close();
+  }
+}
+
+/** 仅用于资料库包的暂存副本。异机的选择不能充当本机人工裁决。 */
+export function omitPackageEditChoices(sqliteFile: string): void {
+  const db = new DatabaseSync(sqliteFile);
+  try {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='settings'").get())
+      db.prepare("DELETE FROM settings WHERE key GLOB 'syncContentEditChoice:*'").run();
+  } finally {
+    db.close();
   }
 }
 
@@ -124,6 +226,18 @@ export function rotatePackageSyncOpIndex(sqliteFile: string): void {
       JSON.stringify(createHash('sha256').update(randomUUID()).digest('hex').slice(0, 16)),
     );
   } catch {
+  } finally {
+    db.close();
+  }
+}
+
+/** 仅清理用于分发的快照副本，连接配置和设备身份不随快照发送。 */
+export function prepareDistributedCopy(file: string) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(
+      "DELETE FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','backupSettings','localRestoreGeneration') OR key GLOB 'syncContentEditChoice:*'; VACUUM",
+    );
   } finally {
     db.close();
   }

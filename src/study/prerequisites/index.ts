@@ -46,11 +46,6 @@ function isMasteredRow(
   return Number.isFinite(interval) && interval >= limits.reviewDays;
 }
 
-const liveClozeCard = (
-  alias: string,
-) => `EXISTS(SELECT 1 FROM nodes ${alias} WHERE ${alias}.id=o.${alias === 'p' ? 'prerequisite_id' : 'dependent_id'}
-  AND ${alias}.kind='cloze' AND ${alias}.deleted_at IS NULL)`;
-
 export class CardDependencies {
   private readonly thresholds: (
     id: string,
@@ -79,11 +74,11 @@ export class CardDependencies {
   }
 
   prerequisites(id: string): string[] {
-    return queryRequiredPrerequisites(this.repository, id, `${liveClozeCard('p')} AND ${liveClozeCard('d')}`);
+    return queryRequiredPrerequisites(this.repository, id);
   }
 
   list(id: string) {
-    const rows = queryPrerequisiteRows(this.repository, id, `${liveClozeCard('p')} AND ${liveClozeCard('d')}`);
+    const rows = queryPrerequisiteRows(this.repository, id);
     if (!rows.length) return [];
     const ids = rows.map(row => row.prerequisiteId);
     const mastery = this.masteryRows(ids);
@@ -141,7 +136,7 @@ export class CardDependencies {
   }
 
   blocked(): Set<string> {
-    const edges = queryAllRequiredDependencyEdges(this.repository, `${liveClozeCard('p')} AND ${liveClozeCard('d')}`);
+    const edges = queryAllRequiredDependencyEdges(this.repository);
     const downstream = new Map<string, string[]>();
     for (const edge of edges) {
       const children = downstream.get(edge.prerequisiteId) ?? [];

@@ -24,7 +24,7 @@ export function validOrigin(o: TodoOrigin | undefined): o is TodoOrigin {
 export function rememberTodoStart(db: Repository, id: string, due: number, origin: TodoOrigin) {
   if (!db.ascendingTodoPriority || db.getSetting('todoStartUnavailable:' + id)) return;
   db.setSetting('todoOrigin:' + id, origin);
-  if (!db.getSetting('todoStart:' + id) && !localClearId(db, id)) db.setSetting('todoStart:' + id, { due, origin });
+  if (!db.getSetting(`todoStart:${id}`) && !localClearId(db, id)) db.setSetting('todoStart:' + id, { due, origin });
 }
 
 export function bindTodoStart(versionId: string, data: Initial): Seed {
@@ -50,9 +50,13 @@ export function validTodoStart(versionId: string, value: CardContent) {
   );
 }
 
-export function captureTodoStart(db: Repository, id: string) {
+type TodoStartReader = Parameters<typeof localClearId>[0] & {
+  readonly ascendingTodoPriority: boolean;
+  getSetting(key: `todoStart:${string}`): unknown;
+};
+export function captureTodoStart(db: TodoStartReader, id: string) {
   if (!db.ascendingTodoPriority) return;
-  const seed = db.getSetting('todoStart:' + id) as Initial | null;
+  const seed = db.getSetting(`todoStart:${id}`) as Initial | null;
   if (seed && !localClearId(db, id)) return { todoStart: { ...seed, checksum: '' } };
 }
 

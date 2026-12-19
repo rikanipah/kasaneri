@@ -35,7 +35,7 @@ function loadTsModule(relPath) {
   return mod.exports;
 }
 
-const { enrollSessionCard } = loadTsModule('src/ui/workspace/session-actions.ts');
+const { enrollSessionCard, pauseSessionReview } = loadTsModule('src/ui/workspace/session-actions.ts');
 const { renderStudyBar } = loadTsModule('src/ui/primitives/study-controls.ts');
 const { showContextMenu } = loadTsModule('src/ui/primitives/context-menu.ts');
 const { highlightBrowserSelection } = loadTsModule('src/ui/browser/browser-layout.ts');
@@ -180,6 +180,56 @@ function createWorkerDispatch(db, study) {
     if (!handler) throw Error(`Missing worker handler: ${action}`);
     return handler(ctx, payload, payload);
   };
+}
+
+for (const stale of [false, true]) {
+  test('暂停撤销按原卡回读界面标记，' + (stale ? '新排程保留待办暂停' : '正常恢复复习'), async t => {
+    const { db, cleanup } = createTempRepo();
+    t.after(cleanup);
+    const now = Date.now() + 60000;
+    const study = await StudyService.create(db, () => now);
+    const dispatch = createWorkerDispatch(db, study);
+    const parentId = db.create({ kind: 'folder', title: '暂停撤销' }).node.id;
+    await study.hierarchyChanged();
+    const { id } = db.create({ parentId, kind: 'cloze', title: '原卡', content: '题目', answer: '答案' }).node;
+    study.register(id);
+    study.setEnabled(id, true);
+    let task, undo, message;
+    const patches = [];
+    const noop = () => {};
+    const host = {
+      study: study.startDeck(parentId, 'cards'),
+      studyRequest: dispatch,
+      present: noop,
+      deps: {
+        views: { tree: () => ({ reveal: noop }) },
+        ui: { hideStudyMenu: noop, applyCardBadge: noop, flashCardNotice: noop },
+        state: { patchCardFlags: (key, flags) => patches.push([key, flags]) },
+        services: {
+          enqueue: fn => { task = fn(); }, save: noop, recordUndo: entry => { undo = entry; },
+          message: text => { message = text; },
+        },
+      },
+    };
+    assert.equal(host.study.item.id, id);
+    pauseSessionReview(host);
+    await task;
+    assert.equal(undo.cardId, id);
+    assert.deepEqual(patches, [[id, study.nodeState(id)]]);
+    const due = () => db.query('SELECT due_at FROM review_cards WHERE node_id=?').get(id).due_at;
+    if (stale) db.query('UPDATE review_cards SET enabled=1,due_at=due_at+100,revision=revision+1 WHERE node_id=?').run(id);
+    const expectedDue = due();
+    let applied = 0;
+    await undo.run(() => applied++);
+    assert.equal(applied, 1);
+    assert.equal(Boolean(host.study.pauseUndoStale), stale);
+    assert.equal(due(), expectedDue);
+    const actual = study.nodeState(id);
+    assert.deepEqual(patches.slice(1), [[id, actual]]);
+    assert.equal(actual.reviewEnabled, !stale);
+    assert.equal(actual.pushEnabled, stale);
+    assert.match(message, stale ? /保持待办暂停/ : /恢复暂停前的排程/);
+  });
 }
 
 function makeCompletedCard(db, study, folderId, kind, title, content, priority = 8) {

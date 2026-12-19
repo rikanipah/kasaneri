@@ -324,14 +324,14 @@ test('T02-UI-2: 活动待办会话内 Alt+Q/W/E 包父卡携带凭据、留在 B
       'B 进入处理后待评价',
     );
 
-    // 前端撤销这次包父卡（restoreMove + undoCreation）
+    // 前端撤销这次包父卡（undoCreation）
     assert.equal(ui.state.undoStack.length, 1);
     const applyCountBeforeUndo = ui.state.applyCalls;
     const countsBeforeUndo = ui.state.counts;
     const presentsBeforeUndo = ui.state.presentCalls;
     await ui.state.undoStack.pop().run(() => {});
     const actions = ui.state.calls.map(call => call.action);
-    assert.ok(actions.includes('restoreMove'), '撤销应先还原 B 的位置');
+    assert.ok(!actions.includes('restoreMove'), '撤销父卡不能单独提交移位');
     assert.ok(actions.includes('undoCreation'), '撤销应删除新父卡');
     assert.equal(await req('openCard', { id: parentCard.id }), null, '新父卡应被移除');
     assert.equal((await req('get', { id: cardB.id })).parentId, folder.id, 'B 回到原文件夹');
@@ -629,7 +629,7 @@ test('T02-UI-6: 活动待办会话内制卡后 Ctrl+Z 撤销（undoCreation）�
   }
 });
 
-test('T02-UI-7: newNode wrapId 包父卡撤销（restoreMove + undoCreation）恢复位置与会话快照', { timeout: 20000 }, async () => {
+test('T02-UI-7: newNode wrapId 包父卡撤销（undoCreation）恢复位置与会话快照', { timeout: 20000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 't02-ui7-'));
   const libDir = join(root, 'library');
   const client = await startClient(root, 'library');
@@ -817,3 +817,209 @@ test('复习卡留存后改型或撤销改型，重开库取消留存只进入�
     }
   }
 });
+
+test('留存判断和待办暂停的菜单、快捷键、会话动作和协议保持对应', async () => {
+  const { API } = await import('typescript/unstable/sync');
+  const { SyntaxKind: K } = await import('typescript/unstable/ast');
+  const ui = join(REPO, 'src/ui');
+  const html = require('node:fs').readFileSync(join(ui, 'index.html'), 'utf8');
+  const files = ['app-boot', 'app-shortcuts', 'session', 'session-actions'].map(name =>
+    join(ui, 'workspace', name + '.ts'),
+  );
+  const config = join(REPO, 'session-actions.virtual.json');
+  const project = JSON.stringify({ files, compilerOptions: { noResolve: true, noLib: true, types: [] } });
+  const api = new API({ fs: { readFile: name => resolve(name) === config ? project : undefined } });
+  try {
+    const snapshot = api.updateSnapshot({ openProjects: [config] });
+    const { program } = snapshot.getProjects()[0];
+    const [boot, shortcuts, session, handlers] = files.map(file => program.getSourceFile(file));
+    const one = (nodes, predicate, label) => {
+      const found = nodes.filter(predicate);
+      assert.equal(found.length, 1, label);
+      return found[0];
+    };
+    const named = (nodes, name) => one(nodes, node => node.name?.text === name, name);
+    const expressions = fn => fn.body.statements.filter(s => s.kind === K.ExpressionStatement).map(s => s.expression);
+    const buttonBindings = expressions(named(boot.statements, 'bindAppChromeAndBoot'));
+    const install = one(expressions(named(shortcuts.statements, 'bindAppShortcuts')),
+      e => e.expression?.text === 'installShortcuts', 'installShortcuts');
+    const dispatch = named(install.arguments[0].properties, 'dispatch').initializer;
+    assert.equal(dispatch.body.expression.expression.text, 'commands');
+    const actions = one(named(shortcuts.statements, 'studyCommands').body.statements,
+      s => s.kind === K.ReturnStatement, 'studyCommands').expression.properties;
+    const methods = named(session.statements, 'StudySession').members;
+    const presentation = expressions(named(methods, 'applyPresentation'));
+    for (const [id, title, key, method, handler, action] of [
+      ['study-pause', '留存判断', 'stopCard', 'toggleRetentionHold', 'toggleSessionCardHold', 'setCardHold'],
+      ['study-pause-review', '待办暂停', 'pauseReview', 'pauseReviewToTodo', 'pauseSessionReview', 'pauseCard'],
+    ]) {
+      const button = one([...html.matchAll(/<button\b[^>]*>([^<]*)<\/button>/g)],
+        match => match[0].includes('id="' + id + '"'), id);
+      assert.equal(button[1], title);
+      const hint = name => one(presentation, e =>
+        e.expression?.text === name && e.arguments[0]?.text === id, id + ' ' + name).arguments;
+      const label = hint('hint');
+      assert.equal(label[1].expression.text, 't');
+      assert.equal(label[1].arguments[0].text, title);
+      assert.equal(label[2].text, key);
+      assert.equal(hint('menuKey')[1].text, key);
+      const click = one(buttonBindings, e => e.operatorToken?.kind === K.EqualsToken &&
+        e.left.name?.text === 'onclick' && e.left.expression.expression?.text === '$' &&
+        e.left.expression.arguments[0].text === id, id + ' onclick');
+      const buttonCall = click.right.body.expression;
+      assert.equal(buttonCall.expression.expression.text, 'deps');
+      assert.equal(buttonCall.expression.name.text, 'session');
+      assert.equal(buttonCall.name.text, method, id);
+      const shortcutCall = named(actions, key).initializer.body.expression;
+      assert.equal(shortcutCall.expression.text, 'session');
+      assert.equal(shortcutCall.name.text, method, key);
+      assert.deepEqual(expressions(named(methods, method)).map(e => e.expression?.text), [handler]);
+      const calls = new Set();
+      function visit(node) {
+        if (node.kind === K.CallExpression && node.expression.name?.text === 'studyRequest' &&
+            node.expression.expression?.text === 'host') calls.add(node.arguments[0].text);
+        node.forEachChild(visit);
+      }
+      visit(named(handlers.statements, handler).body);
+      assert.deepEqual([...calls].filter(c => c === 'setCardHold' || c === 'pauseCard'), [action]);
+    }
+    snapshot.dispose();
+  } finally {
+    api.close();
+  }
+});
+
+test('快捷键按当前配置分发，会话评分、暂停、留存、单次按键和撤销互不串用', async t => {
+  const { ui, mock } = require('./browser-shell.cjs');
+  const { bindAppShortcuts } = await ui();
+  mock(t);
+  const handlers = [], calls = [];
+  document.addEventListener = (name, fn) => {
+    if (name === 'keydown') handlers.push(fn);
+  };
+  document.querySelector = () => null;
+  const state = { study: { item: { id: 'card', kind: 'fsrs' } }, currentCardId: 'card', mode: 'review', hasTaggableCard: true };
+  const shortcuts = {
+    undoReview: 'Ctrl+Z', stopCard: 'Shift+-', pauseReview: 'Shift+1', buryCard: '=',
+    again: '1', hard: '2', good: '3', easy: '4', cardTags: 'Ctrl+P',
+  };
+  const session = {
+    study: state.study,
+    grade: rating => calls.push(rating),
+    toggleRetentionHold: () => calls.push('hold'),
+    pauseReviewToTodo: () => calls.push('pause'),
+    bury: () => calls.push('bury'),
+  };
+  bindAppShortcuts({
+    state: { getState: () => state, getConfiguration: () => ({ shortcuts }) },
+    ui: { session, ignoreKeysOn: () => null },
+    services: { undoLatest: () => calls.push('undo'), redoLatest: () => calls.push('redo'), hideStudyMenu() {} },
+    navigation: {}, actions: { toggleCardTags: () => calls.push('tags') },
+  });
+  const key = (code, flags = {}) => {
+    let stopped = false;
+    for (const listener of handlers) {
+      listener({ code, key: code, target: { closest: selector => selector === '#workspace' ? {} : null },
+        preventDefault() {}, stopImmediatePropagation() { stopped = true; }, ...flags });
+      if (stopped) break;
+    }
+  };
+  key('Digit1');
+  session.answerShown = true;
+  for (let i = 1; i <= 4; i++) key('Digit' + i);
+  assert.deepEqual(calls.splice(0), [1, 2, 3, 4].map(rating => ({ rating })));
+  key('Minus', { shiftKey: true });
+  key('Digit1', { shiftKey: true });
+  shortcuts.stopCard = 'F8';
+  key('Minus', { shiftKey: true });
+  key('F8');
+  key('F8', { isComposing: true });
+  state.editing = true;
+  key('F8');
+  state.editing = false;
+  assert.deepEqual(calls.splice(0), ['hold', 'pause', 'hold']);
+  for (const repeat of [false, true]) {
+    key('Equal', { repeat });
+    key('KeyP', { ctrlKey: true, repeat });
+  }
+  key('KeyZ', { ctrlKey: true });
+  key('KeyY', { ctrlKey: true });
+  key('KeyZ', { ctrlKey: true, shiftKey: true });
+  shortcuts.cardTags = 'Ctrl+Y';
+  key('KeyY', { ctrlKey: true });
+  assert.deepEqual(calls, ['bury', 'tags', 'undo', 'redo', 'redo', 'tags']);
+});
+
+for (const mode of ['排程冲突', '写入失败', '子卡替换', '父卡移位', '普通父卡']) {
+  test('新建父卡撤销整体保护：' + mode, { timeout: 20000 }, async t => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { openLibraryV48 } = require(join(REPO, 'dist', 'storage-test.cjs'));
+    const root = mkdtempSync(join(tmpdir(), 'wrap-undo-'));
+    const dir = join(root, 'library');
+    let client;
+    t.after(async () => {
+      await client?.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    });
+    (await openLibraryV48(dir, join(root, 'backup'))).repository.close();
+    client = await startClient(root, 'library');
+    const { folder, card, req } = await setupDeck(client, 'Undo', 'Original body');
+    const snap = await req('reviewStart', { folderId: folder.id, mode: 'reading' });
+    const ui = createUi(client, snap);
+    ui.setDraft((await req('openCard', { id: card.id })).note);
+    if (mode === '普通父卡') {
+      const child = (await req('create', { parentId: card.id, kind: 'topic', content: 'Child' })).node;
+      await assert.rejects(req('undoCreation', { id: card.id, wrapId: child.id, parentId: folder.id }), /已有下级/);
+      assert.equal((await req('get', { id: child.id })).parentId, card.id);
+      return;
+    }
+    if (mode === '写入失败') {
+      ui.creators.createParentAbove('topic', ui.state.draft, 'question', 0, 4, true);
+      await ui.drain();
+    } else {
+      await newNode(ui.nodeDeps, 'topic', folder.id, undefined, undefined, { wrapId: card.id });
+    }
+    const parentId = (await req('get', { id: card.id })).parentId;
+    assert.notEqual(parentId, folder.id);
+    const undo = ui.state.undoStack.pop();
+    const sql = fn => {
+      const db = new DatabaseSync(join(dir, 'library.sqlite'));
+      try { return fn(db); } finally { db.close(); }
+    };
+    let childId = card.id, outerId = folder.id;
+    if (mode === '排程冲突') {
+      const { sessionId, item } = ui.sessionView.study;
+      await req('reviewGrade', { sessionId, token: item.token, revision: item.revision, action: 'dismiss' });
+    } else if (mode === '写入失败') {
+      sql(db => db.exec("CREATE TRIGGER stop_undo BEFORE UPDATE ON creation_undo BEGIN SELECT RAISE(ABORT,'stop-undo'); END"));
+    } else if (mode === '子卡替换') {
+      await req('move', { id:card.id, parentId:folder.id });
+      childId = (await req('create', { parentId, kind:'topic', content:'Replacement' })).node.id;
+    } else {
+      outerId = (await req('create', { parentId: null, kind:'folder', title:'Other' })).node.id;
+      await req('move', { id:parentId, parentId:outerId });
+    }
+    const before = readState(dir, card.id);
+    let applied = false;
+    await assert.rejects(undo.run(() => { applied = true; }),
+      mode === '写入失败' ? /stop-undo/ : mode === '排程冲突' ? /排程已变化/ : /原始操作已改变/);
+    assert.equal(applied, false);
+    assert.equal(ui.callsOf('restoreMove').length, 0);
+    assert.equal((await req('get', { id: childId })).parentId, parentId);
+    assert.equal((await req('get', { id: parentId })).parentId, outerId);
+    assert.deepEqual(readState(dir, card.id), before);
+    await client.close();
+    client = undefined;
+    sql(db => {
+      assert.equal(db.prepare('SELECT parent_id FROM nodes WHERE id=?').get(childId).parent_id, parentId);
+      assert.equal(db.prepare('SELECT undone_at FROM creation_undo WHERE node_id=?').get(parentId).undone_at, null);
+      if (mode === '写入失败') db.exec('DROP TRIGGER stop_undo');
+    });
+    if (mode !== '写入失败') return;
+    client = await startClient(root, 'library');
+    await client.request('undoCreation', { id: parentId });
+    assert.equal((await client.request('get', { id:card.id })).parentId, folder.id);
+    assert.equal(await client.request('get', { id:parentId }), null);
+    await assert.rejects(client.request('undoCreation', { id:parentId }), /已撤销/);
+  });
+}

@@ -1,3 +1,4 @@
+import { mobileCacheCheck } from './mobile-attachment';
 import type { SyncOpRequest } from '../../core/action-contracts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { syncTraffic } from './traffic';
@@ -6,23 +7,32 @@ import type { BuildIdentity } from '../../core/build-identity';
 /** 验证同步 HTTP 请求，分派内容、操作和设置通道。 */
 import { t } from '../../core/i18n';
 import { ASCENDING_TODO_PRIORITY_SCALE, isTodoPriorityScale } from '../../core/priority-queue';
-import type { LibraryShare, ShareRoute } from '../../core/model';
+import { serveRestore, restorePath } from './restore-transfer';
+import type { RestoreChannel, LibraryShare, ShareRoute } from '../../core/model';
 import { isStudyDecision } from '../conflicts';
 import { CONTENT_ASSET_PATH, CONTENT_BATCH_SIZE, isVersionId } from '../content-sync';
 import { type EventIndexListing, eventBucketReply, eventIndexDigestReply, type SyncConflict } from '../op-reducers';
-import { POINTS_PATH, validPointCursor } from './point-transport';
-import { CONTENT_CAPABILITIES, CONTENT_IDS_PATH, CONTENT_READ_PATH } from './content-transport';
-import { SYNC_PRIORITY_BLOCKED } from './error-message';
+import { POINTS_PATH, POINTS_PUSH_PATH, pointRequest } from './point-transport';
+import {
+  contentListRequest,
+  receiveContentChange,
+  contentCapabilities,
+  CONTENT_IDS_PATH,
+  isContentChange,
+  contentRequestLimit,
+  isContentPath,
+} from './content-transport';
+import { RESTORE_BLOCKED, SYNC_PRIORITY_BLOCKED } from './error-message';
 import {
   type createSyncRequestVerifier,
   deviceProof,
   SYNC_CLOCK_TOLERANCE_MS,
   SYNC_PROTOCOL_HEADER,
 } from './request-auth';
-
-import type { SyncRequest } from './sync-request';
+import { libraryDeclaration, readPeer, type SyncRequest } from './sync-request';
 
 export type ServerDependencies = {
+  readRestore?: RestoreChannel['read'];
   sharing?: {
     allow: (route?: ShareRoute) => boolean;
     receive: (message: ShareRoute & Pick<LibraryShare, 'name' | 'status'>) => unknown;
@@ -38,14 +48,11 @@ export type ServerDependencies = {
   deviceId: string;
   promoteLegacyDecisions: () => Promise<void>;
   writeConflicts: (items: SyncConflict[], peer: string) => Promise<void>;
-
   requestSync?: () => void;
-
   peerSeen?: (peer: { remoteIp: string; deviceId?: string; name?: string; port?: number; nudge: boolean }) => void;
-
   settingsChanged?: () => void;
-
   stateChanged?: () => void;
+  restoreChecked?: (route: ShareRoute, matched: boolean) => void;
   onError: (error: unknown) => void;
 };
 
@@ -110,23 +117,20 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
       const controlPath = req.url === '/sync/share';
       const settingsPath = req.url === '/sync/settings' || req.url === '/sync/clear-history';
       const dataPath = !controlPath && req.url !== '/sync/health' && req.url !== '/sync/notify';
-      const contentPath =
-        req.url === '/sync/content/ack' ||
-        req.url === POINTS_PATH ||
-        req.url === CONTENT_IDS_PATH ||
-        req.url === CONTENT_READ_PATH ||
-        req.url === CONTENT_ASSET_PATH;
+      const contentPath = isContentPath(req.url);
       // 普通请求必须固定在接收时的前台代次，慢请求不能随切库漂移。
       const foreground = select?.();
       if ((controlPath || contentPath || settingsPath) && req.method !== 'POST') {
         res.writeHead(405).end();
         return;
       }
+      // 阅读点和附件分片按各自的上限接收，其他控制请求保持原限额。
+      const requestLimit = contentRequestLimit(req.url);
       const chunks: Buffer[] = [];
       let size = 0;
       for await (const chunk of req.iterator({ destroyOnReturn: false })) {
         size += chunk.length;
-        if ((controlPath || contentPath || settingsPath) && size > 32768) {
+        if ((controlPath || contentPath || settingsPath || req.url === restorePath) && size > requestLimit) {
           res.writeHead(413, { connection: 'close' }).end();
           return;
         }
@@ -253,16 +257,34 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         res.writeHead(403).end();
         return;
       }
-      if (dataPath && initial.requirePriorityScale && (await call('syncPriorityScale')) !== declared?.priorityScale) {
-        res.writeHead(SYNC_PRIORITY_BLOCKED).end();
-        return;
+      if (dataPath && initial.requirePriorityScale) {
+        const local = await libraryDeclaration(call);
+        if (local.priorityScale !== declared?.priorityScale) return void res.writeHead(SYNC_PRIORITY_BLOCKED).end();
+        if (req.url === restorePath) {
+          if (!route || req.method !== 'POST' || !lease.deps.readRestore) return void res.writeHead(403).end();
+          const reply = await serveRestore(lease.deps.readRestore, route, secret, local.restoreGeneration, payload);
+          if (!permitted()) return void res.writeHead(403).end();
+          return syncJson(req, res, reply);
+        }
+        const matched = local.restoreGeneration === declared?.restoreGeneration;
+        if (route && req.url === '/sync/ping' && route.deviceId === payload.deviceId)
+          lease.deps.restoreChecked?.(route, matched);
+        if (!matched) return void res.writeHead(RESTORE_BLOCKED).end();
       }
       if (contentPath) {
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
           res.writeHead(400).end();
           return;
         }
-        if (req.url === '/sync/content/ack') {
+        if (isContentChange(req.url)) {
+          const reply = await receiveContentChange(req.url, payload, call);
+          if (!reply) {
+            res.writeHead(400).end();
+            return;
+          }
+          syncJson(req, res, reply);
+          stateChanged?.();
+        } else if (req.url === '/sync/content/ack') {
           const { deviceId, indexId, seq } = payload;
           if (typeof deviceId !== 'string' || typeof indexId !== 'string' || !Number.isSafeInteger(seq)) {
             res.writeHead(400).end();
@@ -270,37 +292,32 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
           }
           syncJson(req, res, { ok: await call('syncContentAcknowledge', { deviceId, indexId, seq }) });
           stateChanged?.();
-        } else if (req.url === POINTS_PATH) {
-          const { after } = payload;
-          if (after !== null && !validPointCursor(after)) {
+        } else if (req.url === POINTS_PATH || req.url === POINTS_PUSH_PATH) {
+          const request = pointRequest(req.url, payload);
+          if (!request) {
             res.writeHead(400).end();
             return;
           }
-          syncJson(req, res, await call('syncPointsExport', { after }));
+          syncJson(req, res, await call(request.action, request.input));
+          if (req.url === POINTS_PUSH_PATH) stateChanged?.();
         } else if (req.url === CONTENT_IDS_PATH) {
-          const since = payload.since;
-          if (since !== undefined) {
-            if (typeof since !== 'number' || !Number.isSafeInteger(since) || since < 0) {
-              res.writeHead(400).end();
-              return;
-            }
-            syncJson(req, res, await call('syncContentList', { since }));
-          } else {
-            const after = payload.after ?? null;
-            if (after !== null && !isVersionId(after)) {
-              res.writeHead(400).end();
-              return;
-            }
-            syncJson(req, res, await call('syncContentList', { after }));
+          const request = contentListRequest(payload);
+          if (!request) {
+            res.writeHead(400).end();
+            return;
           }
+          syncJson(req, res, await call('syncContentList', request));
           stateChanged?.();
         } else if (req.url === CONTENT_ASSET_PATH) {
           const { id, offset } = payload;
-          if (!isVersionId(id) || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
-            res.writeHead(400).end();
-            return;
-          }
-          syncJson(req, res, { chunk: await call('syncContentAssetRead', { id, offset }) });
+          const result =
+            payload.ids !== undefined
+              ? await mobileCacheCheck(payload, secret, call)
+              : isVersionId(id) && typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0
+                ? { chunk: await call('syncContentAssetRead', { id, offset }) }
+                : null;
+          if (!result) res.writeHead(400).end();
+          else syncJson(req, res, result);
         } else {
           const ids = payload.ids;
           if (!Array.isArray(ids) || ids.length > CONTENT_BATCH_SIZE || !ids.every(isVersionId)) {
@@ -315,21 +332,15 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
       if (req.url === '/sync/health') {
         syncJson(req, res, { app: 'leafloop', now: Date.now() });
       } else if (req.url === '/sync/ping') {
-        const remoteIp = String(req.socket.remoteAddress || '').replace(/^::ffff:/i, '');
-        const peerDeviceId =
-          typeof payload?.deviceId === 'string' && payload.deviceId.trim() ? payload.deviceId.trim() : undefined;
-        const peerName = typeof payload?.name === 'string' && payload.name.trim() ? payload.name.trim() : undefined;
-        const peerPort =
-          typeof payload?.port === 'number' && Number.isSafeInteger(payload.port) && payload.port > 0
-            ? Number(payload.port)
-            : undefined;
+        const peer = readPeer(req, payload);
         const peerOpIndex = typeof payload?.opIndex === 'string' ? payload.opIndex.trim() : '';
-        peerSeen?.({ remoteIp, deviceId: peerDeviceId, name: peerName, port: peerPort, nudge: false });
-        const capability = await opStreamCapability(call, peerDeviceId ?? '', peerOpIndex);
+        peerSeen?.({ ...peer, nudge: false });
+        const capability = await opStreamCapability(call, peer.deviceId ?? '', peerOpIndex);
         syncJson(req, res, {
           app: 'leafloop',
           version: getVersion(),
           priorityScale: declared?.priorityScale,
+          restoreGeneration: declared?.restoreGeneration,
           build: getBuild?.() ?? undefined,
           deviceId: deviceId,
           now: Date.now(),
@@ -342,18 +353,11 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
           eventReceipts: 1,
           discardReceipts: 1,
           ...(capability ?? {}),
-          ...(allowContent ? CONTENT_CAPABILITIES : {}),
+          ...contentCapabilities(allowContent, declared?.priorityScale),
         });
       } else if (req.url === '/sync/notify') {
-        const remoteIp = String(req.socket.remoteAddress || '').replace(/^::ffff:/i, '');
-        const peerDeviceId =
-          typeof payload?.deviceId === 'string' && payload.deviceId.trim() ? payload.deviceId.trim() : undefined;
-        const peerName = typeof payload?.name === 'string' && payload.name.trim() ? payload.name.trim() : undefined;
-        const peerPort =
-          typeof payload?.port === 'number' && Number.isSafeInteger(payload.port) && payload.port > 0
-            ? Number(payload.port)
-            : undefined;
-        peerSeen?.({ remoteIp, deviceId: peerDeviceId, name: peerName, port: peerPort, nudge: true });
+        const peer = readPeer(req, payload);
+        peerSeen?.({ ...peer, nudge: true });
         requestSync?.();
         syncJson(req, res, { ok: true });
       } else if (req.url === '/sync/settings') {

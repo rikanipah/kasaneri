@@ -9,6 +9,9 @@ const {
   DatabaseClient,
   Repository,
   StudyService,
+  listOptimizationDecks,
+  optimizationGlobalSummary,
+  optimizationFingerprint,
   optimizeParameters,
   retentionReport,
 } = require('../dist/storage-test.cjs');
@@ -46,7 +49,7 @@ async function fixture(t, at) {
     ),
   );
   const input = { folderId: parent, modelVersion: 'FSRS-6', enableShortTerm: true, currentWeights: null };
-  return { dir, db, parent, child, input };
+  return { dir, db, parent, child, input, folder, study: s };
 }
 test('指定时区、固定偏移、零点、自定义日切及无效日期', async t => {
   const at = Date.parse('2026-12-14T20:00:00Z');
@@ -132,3 +135,60 @@ for (const [date, utc, hour] of [
     assert.equal(result.reviewCount, 65);
   });
 }
+
+test('训练与统计在只读库中执行，单卡与多卡的语句执行次数相同', async t => {
+  const { StatementSync } = require('node:sqlite');
+  const at = Date.parse('2026-12-14T20:00:00Z');
+  for (const cards of [1, 4]) {
+    const { db, parent, child, input, folder, study } = await fixture(t, at);
+    for (let i = 1; i < cards; i++) {
+      const card = db.create({ kind: 'cloze', parentId: folder.id, title: 'Q' + i }).node;
+      study.register(card.id);
+      db.zones.moveCards('review', [card.id], child);
+      db.query(`INSERT INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details)
+        SELECT ? || event_id,?,reviewed_at,rating,algorithm_version,before_state,after_state,details
+        FROM review_log WHERE event_id LIKE 'log:%'`).run(i + ':', card.id);
+    }
+    const expected = 66 * cards;
+    const changes = () => db.query('SELECT total_changes() AS n').get().n;
+    const before = changes();
+    db.db.exec('PRAGMA query_only=ON');
+    try {
+      assert.throws(() => db.query("UPDATE review_log SET rating=1 WHERE event_id='log:0'").run(), { errcode: 8 });
+      // 在语句执行处计数，复用同一条预编译语句的逐卡查询也会被发现。
+      const calls = [];
+      const methods = ['all', 'iterate', 'get', 'run'].map(method => {
+        const execute = StatementSync.prototype[method];
+        return t.mock.method(StatementSync.prototype, method, function (...args) {
+          calls.push(method);
+          return execute.apply(this, args);
+        });
+      });
+      try {
+        const check = (...sequence) => assert.deepEqual(calls.splice(0), sequence);
+        assert.equal(optimizationGlobalSummary(db).count, expected);
+        check('all');
+        assert.equal(listOptimizationDecks(db).find(row => row.folderId === parent).count, expected);
+        check('all', 'all');
+        assert.equal(listOptimizationDecks(db, () => at).find(row => row.folderId === child).count, expected - cards);
+        check('iterate', 'all', 'all');
+        assert.match(optimizationFingerprint(db, input), /^[a-f0-9]{64}$/);
+        check('iterate');
+        const candidate = await optimizeParameters(db, input);
+        assert.equal(candidate.reviewCount, expected);
+        assert.equal(candidate.cardCount, cards);
+        check('iterate');
+        assert.equal(retentionReport(db, { folderId: parent }).overall.total, expected);
+        check('all');
+        await assert.rejects(optimizeParameters(db, { ...input, maxRows: 8 }), /可用复习记录太少|too few/i);
+        check('iterate');
+      } finally {
+        for (const method of methods) method.mock.restore();
+      }
+      assert.equal(db.query('PRAGMA query_only').get().query_only, 1);
+      assert.equal(changes(), before);
+    } finally {
+      db.db.exec('PRAGMA query_only=OFF');
+    }
+  }
+});

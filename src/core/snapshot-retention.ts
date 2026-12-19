@@ -7,6 +7,23 @@ export function isSnapshotName(name: string): boolean {
   return snapshotName.test(name);
 }
 
+function snapshotTime(name: string) {
+  const stamp = snapshotName.exec(name)?.[1];
+  if (!stamp) return NaN;
+  const iso = stamp.slice(0, 11) + stamp.slice(11, 19).replaceAll('-', ':') + '.' + stamp.slice(20);
+  const time = Date.parse(iso);
+  return Number.isFinite(time) && new Date(time).toISOString() === iso ? time : NaN;
+}
+
+// 按成功写出的快照时间计算完整天数。时钟回拨时本次不清理。
+export function expiredSnapshots(names: string[], current: string, days: number) {
+  const now = snapshotTime(current);
+  if (!Number.isSafeInteger(days) || days < 1 || !Number.isFinite(now)) return [];
+  const entries = names.map(name => ({ name, time: snapshotTime(name) }));
+  if (entries.some(entry => entry.time > now)) return [];
+  return entries.filter(entry => now - entry.time >= days * 86400000).map(entry => entry.name);
+}
+
 export function snapshotsToPrune(names: string[], keepLast: number): string[] {
   const keep = Math.floor(Number(keepLast) || 0);
   if (!(keep > 0)) return [];

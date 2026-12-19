@@ -25,30 +25,36 @@ type Evidence = {
     seen: { clearId: string | null; previous: string | null } | null;
   };
 };
-type Entry = { key: string; value: string; evidence: Evidence };
+type Entry = { key: `clearRatingPending:${string}`; value: string; evidence: Evidence };
 type Choice = { cardId: string; token: string; choice: 'discard' | 'keep' };
 type Replay = (db: Repository, id: string, facts: Rating[]) => void;
 const eventPattern = /^[-\w:]{8,80}$/;
 const clearPattern = /^clear:[\da-f-]{36}$/i;
 const changed = () => Error(t('清除冲突已变化，请刷新后再试。'));
 
-function groups(db: Repository, only?: string) {
+function groups(db: Parameters<typeof pendingClearRows>[0], only?: string) {
   const result = new Map<string, Entry[]>();
   for (const row of pendingClearRows(db)) {
     const evidence = JSON.parse(row.value) as Evidence;
     const cardId = evidence?.fact?.cardId;
-    if (typeof cardId !== 'string' || !cardId || row.key !== 'clearRatingPending:' + evidence.fact.eventId)
-      throw changed();
+    if (typeof cardId !== 'string' || !cardId) throw changed();
+    const key = `clearRatingPending:${evidence.fact.eventId}` as const;
+    if (row.key !== key) throw changed();
     if (only !== undefined && only !== cardId) continue;
     const entries = result.get(cardId) ?? [];
-    entries.push({ ...row, evidence });
+    entries.push({ key, value: row.value, evidence });
     result.set(cardId, entries);
   }
   return result;
 }
 
 // 时间戳只作一致性校验，不能用来给并发分叉强行排序。相同毫秒仍可按明确前驱串联。
-function ordered(db: Repository, cardId: string, clearId: string, entries: Entry[]): Rating[] | null {
+function ordered(
+  db: Parameters<typeof knownClearedReview>[0],
+  cardId: string,
+  clearId: string,
+  entries: Entry[],
+): Rating[] | null {
   const ids = new Set(entries.map(row => row.evidence.fact.eventId));
   const successors = new Map<string | null, Rating>();
   let root: string | null | undefined;
@@ -92,7 +98,11 @@ function ordered(db: Repository, cardId: string, clearId: string, entries: Entry
   return sequence.length === entries.length ? sequence : null;
 }
 
-function plan(db: Repository, cardId: string, entries: Entry[]) {
+type ClearPlanReader = Parameters<typeof localClearId>[0] &
+  Parameters<typeof clearReviewBase>[0] &
+  Parameters<typeof clearEventFree>[0] &
+  Parameters<typeof knownClearedReview>[0];
+function plan(db: ClearPlanReader, cardId: string, entries: Entry[]) {
   const clearId = localClearId(db, cardId);
   const base = clearId && clearReviewBase(db, cardId, clearId);
   const hash = createHash('sha256').update(JSON.stringify([cardId, clearId, base]));
@@ -126,7 +136,7 @@ function batchDigest(cardId: string, clearId: string, entries: Entry[]) {
 }
 
 /** 仅用于已获得本地清除身份的库。返回值在执行前仍须重新校验令牌。 */
-export function pendingClearProofs(db: Repository) {
+export function pendingClearProofs(db: ClearPlanReader & Parameters<typeof pendingClearRows>[0]) {
   const proofs = new Map<string, { token: string; count: number; canKeep: boolean }>();
   for (const [cardId, entries] of groups(db)) {
     const { clearId, token, free, facts } = plan(db, cardId, entries);
@@ -136,7 +146,9 @@ export function pendingClearProofs(db: Repository) {
   return proofs;
 }
 
-export function listClearRatings(db: Repository) {
+export function listClearRatings(
+  db: Parameters<typeof pendingClearProofs>[0] & Readonly<Pick<Repository, 'ascendingTodoPriority' | 'transaction'>>,
+) {
   if (!db.ascendingTodoPriority) return [];
   return db.transaction(() =>
     Array.from(groups(db), ([cardId, entries]) => {
@@ -158,7 +170,7 @@ export function resolveClearRatings(db: Repository, input: Choice, replay: Repla
   )
     throw changed();
   return db.transaction(() => {
-    const decisionKey = 'clearRatingDecision:' + token;
+    const decisionKey = `clearRatingDecision:${token}` as const;
     const settled = db.getSetting(decisionKey) as { cardId: string; clearId: string; choice: string } | null;
     if (settled) {
       if (settled.cardId === cardId && settled.clearId === localClearId(db, cardId) && settled.choice === choice)
@@ -181,7 +193,7 @@ export function resolveClearRatings(db: Repository, input: Choice, replay: Repla
       const digest = batchDigest(cardId, clearId, entries);
       if (db.getSetting('clearRatingDispute:' + digest)) throw changed();
       const proof = { ...receipt, digest, count: entries.length };
-      if (!insertClearDecision(db, 'clearRatingExchange:' + digest, proof)) throw changed();
+      if (!insertClearDecision(db, `clearRatingExchange:${digest}`, proof)) throw changed();
     }
   });
 }
@@ -198,7 +210,7 @@ function applyFacts(
   for (const row of entries) {
     const id = row.evidence.fact.eventId;
     if (!retired && choice === 'discard' && !retireDiscardedRating(db, id)) throw changed();
-    if (!insertClearDecision(db, 'clearRatingResolved:' + id, receipt)) throw changed();
+    if (!insertClearDecision(db, `clearRatingResolved:${id}`, receipt)) throw changed();
   }
   if (choice === 'keep') {
     if (!facts) throw Error(t('无法安全保留这些评价，请核对复习历史。'));
@@ -249,11 +261,11 @@ export function resolveRetiredRatings(
     )
       throw changed();
     ids.add(fact.eventId);
-    return { key: 'clearRatingPending:' + fact.eventId, value: JSON.stringify(raw), evidence: record };
+    return { key: `clearRatingPending:${fact.eventId}` as const, value: JSON.stringify(raw), evidence: record };
   });
   const facts = ordered(db, cardId, clearId, entries);
   if (!facts) throw changed();
   applyFacts(db, { cardId, clearId, choice }, entries, facts, replay, true);
-  if (localClearId(db, cardId) !== clearId || !insertClearDecision(db, 'clearRatingExchange:' + digest, proof))
+  if (localClearId(db, cardId) !== clearId || !insertClearDecision(db, `clearRatingExchange:${digest}`, proof))
     throw changed();
 }

@@ -19,7 +19,7 @@ const jobs = new Map<string, Promise<{ relativePath: string; mime: string }>>();
 let sequence = Promise.resolve();
 
 export function imagePreview(
-  repository: Repository,
+  repository: Pick<Repository, 'getAsset' | 'dataDir'>,
   id: string,
   bound = 1600,
 ): Promise<{ relativePath: string; mime: string }> {

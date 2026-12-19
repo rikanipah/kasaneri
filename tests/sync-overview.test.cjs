@@ -24,6 +24,18 @@ const model = bundle('views',"export * from './ui/preferences/sync-overview/mode
 const {syncRow}=bundle('background',"export {syncRow} from './sync/runtime/worker-pool';");
 const client = bundle('client',"export * from './sync/auth-transport/traffic';export {syncPeerPost} from './sync/auth-transport/peers';");
 const library={id:'one',name:'First',sharedId:'abc',createdAt:'2025-02-01'};
+test('回溯核对限定当前库和有效邀请，匹配、不同和离线设备分别显示',()=>{
+ const checks={sharedId:'abc',generation:'1'.repeat(64),peers:[
+  {deviceId:'a',inviteId:'i',matched:true,at:1},{deviceId:'b',inviteId:'j',matched:false,at:2},
+  {deviceId:'c',inviteId:'old',matched:true,at:3}]};
+ const shares=['a','b','c','d'].map((deviceId,i)=>({sharedId:'abc',deviceId,inviteId:['i','j','new','k'][i],status:i===3?'revoked':'accepted'}));
+ const state=runtime();state.status.restoreChecks=checks;
+ const display=()=>model.libraryRows(state,shares,100000)(library,true);
+ assert.deepEqual(display().restoreDevices.map(d=>d.check?.matched),[true,false,undefined]);
+ assert.equal(display().badge.title,'部分设备的恢复记录不同');
+ assert.deepEqual(model.libraryRows(state,shares)(library,false).restoreDevices,[]);
+ checks.sharedId='other';assert.deepEqual(display().restoreDevices,[]);
+});
 const runtime=(extra={})=>({
   config:{enabled:true,peers:[{name:'peer',address:'local'}]},
   status:{lastCheck:99999,lastOk:99999,okPeers:1,error:'',logs:[]},

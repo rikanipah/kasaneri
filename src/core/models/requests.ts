@@ -25,7 +25,6 @@ export type StudyRequestOverrides = {
     output: ConfigurationSnapshot;
   };
   nodeStudy: { input: { id: string }; output: StrictCardFlags | null };
-  setCardHold: { input: { id: string; hold: boolean; undoGroup?: string }; output: string | undefined };
   setStudyEnabled: {
     input: { id: string; enabled: boolean; memoryMode?: 'preserve' | 'new' };
     output: StudyChangeRecord | null;
@@ -39,16 +38,6 @@ export type StudyRequestOverrides = {
     };
     output: StudySnapshot | undefined;
   };
-  buryCard: {
-    input: { sessionId: string; token: string; revision: number };
-    output: { change: StudyChangeRecord; study: StudySnapshot };
-  };
-  pauseCard: {
-    input: { sessionId: string; token: string; revision: number };
-    output: { change: StudyChangeRecord | null; study: StudySnapshot };
-  };
-  undoBuryCard: { input: { change: StudyChangeRecord; sessionId: string }; output: StudySnapshot | null };
-  undoPauseCard: { input: { change: StudyChangeRecord | null; sessionId?: string }; output: StudySnapshot | null };
   enrollReadingCard: {
     input: {
       sessionId: string;

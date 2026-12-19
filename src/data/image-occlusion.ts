@@ -13,13 +13,38 @@ import {
 import type { Material } from '../core/model';
 import type { Repository } from './database';
 
-function sectionText(note: Material, section: ImageOcclusionInput['section']): string {
+type SectionCard = Pick<Material, 'id' | 'revision' | 'content' | 'answer'>;
+type SectionWriter = { readonly save: (input: SectionCard & { anchors?: never; documents?: never }) => void };
+type SectionAccess = SectionWriter & Pick<Repository, 'transaction'>;
+
+const linkedCardsSql = `
+        SELECT id,json_extract(anchor,'$.quote') AS box FROM nodes
+        WHERE source_id=? AND kind='cloze' AND deleted_at IS NULL AND
+          (json_extract(anchor,'$.quote') IN(SELECT value FROM json_each(?)) OR anchor IS NULL)
+        ORDER BY position,id
+      `;
+
+type SaveAccess = SectionAccess & {
+  readonly getNode: (id: string) => Material | null;
+  readonly getAsset: (id: string) => { mime: string; filename: string } | null;
+  readonly createImageOcclusionCard: (
+    ...args: Parameters<Repository['createImageOcclusionCard']>
+  ) => Pick<Material, 'id'>;
+  readonly query: (sql: typeof linkedCardsSql) => Pick<ReturnType<Repository['query']>, 'all'>;
+};
+
+type UndoAccess = SectionAccess & {
+  readonly getNode: (id: string) => SectionCard | null;
+  readonly undoCreation: (id: string) => void;
+};
+
+function sectionText(note: SectionCard, section: ImageOcclusionInput['section']): string {
   return section === 'answer' ? note.answer : note.content;
 }
 
 function saveSection(
-  repository: Repository,
-  note: Material,
+  repository: SectionWriter,
+  note: SectionCard,
   section: ImageOcclusionInput['section'],
   text: string,
 ): void {
@@ -33,7 +58,7 @@ function saveSection(
 }
 
 export function saveImageOcclusion(
-  repository: Repository,
+  repository: SaveAccess,
   input: ImageOcclusionInput,
   register: (id: string) => void,
 ): ImageOcclusionUndo {
@@ -71,14 +96,7 @@ export function saveImageOcclusion(
     const linked = new Map<string, string>();
     if (embed.boxes.length) {
       const boxes = new Set(embed.boxes.map(box => box.id));
-      const rows = repository
-        .query(`
-        SELECT id,json_extract(anchor,'$.quote') AS box FROM nodes
-        WHERE source_id=? AND kind='cloze' AND deleted_at IS NULL AND
-          (json_extract(anchor,'$.quote') IN(SELECT value FROM json_each(?)) OR anchor IS NULL)
-        ORDER BY position,id
-      `)
-        .all(source.id, JSON.stringify([...boxes]));
+      const rows = repository.query(linkedCardsSql).all(source.id, JSON.stringify([...boxes]));
       for (const row of rows) {
         const id = String(row.id);
         if (row.box !== null) {
@@ -127,7 +145,7 @@ export function saveImageOcclusion(
   });
 }
 
-export function undoImageOcclusion(repository: Repository, undo: ImageOcclusionUndo): void {
+export function undoImageOcclusion(repository: UndoAccess, undo: ImageOcclusionUndo): void {
   repository.transaction(() => {
     for (const change of undo.changes) {
       const note = repository.getNode(change.id);

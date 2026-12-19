@@ -16,7 +16,7 @@ async function fixture(t, mode) {
   const s = await StudyService.create(db), cfg = s.config();
   await s.saveConfig({ settings: { ...cfg.settings, fsrsVersion: "FSRS-6", fsrsWeights: [], ignoreRevlogsBefore: "2025-01-01", loadBalance: true, rescheduleOnChange: true, dayStartHour: 4 }, shortcuts: cfg.shortcuts });
   const deck = (name, parent2) => db.zones.createContainer("review", name, parent2);
-  const parent = deck("Parent"), child = deck("Child", parent), peer = deck("Peer"), leaf = deck("Inherited", parent);
+  const parent = deck("Parent"), child = deck("Child", parent), peer = deck("Peer"), leaf = deck("Inherited", mode === "interrupted" ? null : parent);
   const decks = [parent, child, peer, leaf], parentId = db.ensureDefaultFolder(), mature = [], base = new Date(2024, 4, 1, 12).getTime();
   await s.hierarchyChanged();
   await s.saveDeckConfig({ folderId: child, overrides: { desiredRetention: 0.91 } });
@@ -29,9 +29,10 @@ async function fixture(t, mode) {
     return id;
   };
   db.transaction(() => {
+    // 同级组使用不同的评价分布，确保上级组在全局组保存后仍有独立候选。
     for (let i = 0; i < 30; i++) {
       const id = card("Train" + i, decks[Math.floor(i / 10)]);
-      for (let j = 0; j < 10; j++) insert.run("train-" + i + "-" + j, id, Date.UTC(2025, 0, 2 + j * j, 12, i), j ? 1 + (i + j) % 4 : 3, JSON.stringify({ state: j ? 2 : 1 }), "{}");
+      for (let j = 0; j < 10; j++) insert.run("train-" + i + "-" + j, id, Date.UTC(2025, 0, 2 + j * j, 12, i), j ? (i >= 20 ? 4 : 1 + (i + j) % 4) : 3, JSON.stringify({ state: j ? 2 : 1 }), "{}");
     }
     // 排程样本早于训练截止日，不干扰候选训练。
     for (const [i, deckId] of decks.entries()) {
@@ -98,6 +99,7 @@ async function fixture(t, mode) {
   }
   assert.equal(train.phase, "ready");
   assert.equal(train.results[0].status, "staged");
+  assert.equal(train.results[1].status, "staged");
   const staged = JSON.parse(progress()).items.map((x) => x.prior.candidate);
   let preview = await call("preview", train);
   assert.equal(preview.phase, "preview");
@@ -108,7 +110,7 @@ async function fixture(t, mode) {
   assert.deepEqual(approved.changes.map((x) => x.id).sort(), [...mature].sort());
   const owners = new Map(approved.owners.map((x) => [x.deckId, x.folderId]));
   for (let j = 0; j < 4; j++) {
-    const nearest = [j === 3 ? null : staged[j + 1] ? decks[j] : null, ...[1, 3].includes(j) && staged[1] ? [parent] : []].find(Boolean) ?? null;
+    const nearest = [j === 3 ? null : staged[j + 1] ? decks[j] : null, ...(j === 1 || (j === 3 && mode !== "interrupted")) && staged[1] ? [parent] : []].find(Boolean) ?? null;
     assert.equal(owners.get(decks[j]), nearest);
   }
   // 每一步只可修改本次批准归属的卡片，逐行比对完整状态及到期日。
@@ -221,7 +223,10 @@ async function fixture(t, mode) {
       const again = await call("preview", resume);
       const remaining = plan();
       assert.equal(again.phase, "preview");
-      assert.ok(!remaining.changes.some((x) => x.id === mature[2]));
+      // 独立继承全局的卡已保存。其余卡按批准时的实际归属检查，不假设某个小牌组必定跳过。
+      assert.equal(owners.get(leaf), null);
+      const pending = approved.changes.filter(x => owners.get(x.deckId) !== null);
+      assert.deepEqual(remaining.changes.map(x => x.id).sort(), pending.map(x => x.id).sort());
       const token = await call("confirm", again);
       let next = token;
       for (let j = 0; j < 4; j++) {

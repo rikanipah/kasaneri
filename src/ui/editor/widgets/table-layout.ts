@@ -9,6 +9,8 @@ export const tableLayoutScope = Facet.define<string, string>({ combine: values =
 type Layout = {
   pinned: () => boolean;
   custom: () => boolean;
+  fit: () => void;
+  equalize: () => void;
   toggle: () => void;
   reset: () => void;
   destroy: () => void;
@@ -16,7 +18,7 @@ type Layout = {
 export const layouts = new WeakMap<HTMLElement, Layout>();
 
 // 本机只记录摘要。先匹配原位未变的表，再匹配移动的表，最后处理原位编辑。
-type Slot = { hash: string; layout?: { pinned: boolean; widths: (number | null)[] } };
+type Slot = { hash: string; layout?: { fit?: boolean; pinned: boolean; widths: (number | null)[] } };
 function digest(text: string) {
   let a = 2166136261,
     b = 5381;
@@ -113,13 +115,15 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
   const controller = new AbortController();
   const { signal } = controller;
   let pinned = false;
+  let fit = false;
   const widths = new Map<number, number>();
   try {
     const slots = store.read();
     const saved = slots[index]?.layout;
     if (saved && !view.state.readOnly) store.write(slots);
     pinned = saved?.pinned === true;
-    if (Array.isArray(saved?.widths) && saved.widths.length === headers.length) {
+    fit = saved?.fit === true;
+    if (!fit && Array.isArray(saved?.widths) && saved.widths.length === headers.length) {
       saved.widths.forEach((width: unknown, i: number) => {
         if (typeof width === 'number' && Number.isFinite(width) && width >= 24 && width <= 2400) widths.set(i, width);
       });
@@ -134,7 +138,9 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
       if (target < 0) return;
       const slots = current.read();
       slots[target].layout =
-        !pinned && !widths.size ? undefined : { pinned, widths: Array.from(headers!, (_, i) => widths.get(i) ?? null) };
+        !pinned && !fit && !widths.size
+          ? undefined
+          : { pinned, ...(fit ? { fit } : {}), widths: Array.from(headers!, (_, i) => widths.get(i) ?? null) };
       current.write(slots, true);
     } catch {}
   }
@@ -158,6 +164,23 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
         td.classList.add('md-sized');
       }
     }
+  };
+  wrapper.classList.toggle('md-fit-page', fit);
+  const setWidths = (values: number[], fill = false) => {
+    fit = fill;
+    wrapper.classList.toggle('md-fit-page', fit);
+    for (const i of widths.keys()) size(i);
+    widths.clear();
+    values.forEach((value, i) => {
+      const w = Math.min(2400, Math.max(24, value));
+      widths.set(i, w);
+      size(i, w);
+    });
+  };
+  const applyLayout = (values: number[], fill = false) => {
+    setWidths(values, fill);
+    save();
+    view.requestMeasure();
   };
   for (const [i, w] of widths) size(i, w);
   const observer = new MutationObserver(() => {
@@ -195,18 +218,19 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
   view.scrollDOM.addEventListener('scroll', schedule, { passive: true, signal });
   layouts.set(wrapper, {
     pinned: () => pinned,
-    custom: () => widths.size > 0,
+    custom: () => fit || widths.size > 0,
+    fit: () => applyLayout([], true),
+    equalize: () => {
+      const min = parseFloat(getComputedStyle(head).fontSize) * 3;
+      const width = Math.max(min, (table.getBoundingClientRect().width - 1) / headers.length);
+      applyLayout(Array.from(headers, () => width));
+    },
     toggle: () => {
       pinned = !pinned;
       pin();
       save();
     },
-    reset: () => {
-      for (const i of widths.keys()) size(i);
-      widths.clear();
-      save();
-      view.requestMeasure();
-    },
+    reset: () => applyLayout([]),
     destroy: () => {
       controller.abort();
       observer.disconnect();
@@ -216,7 +240,7 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
     },
   });
   if (view.state.readOnly) return;
-  let drag: { id: number; column: number; start: number; width: number; next: number } | undefined;
+  let drag: { wasFit: boolean; id: number; column: number; start: number; width: number; next: number } | undefined;
   const edge = (e: MouseEvent) => {
     const h = (e.target as Element).closest('th');
     if (!h || !head.contains(h) || (e.target as Element).closest('button')) return;
@@ -229,6 +253,8 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
       Math.max(parseFloat(getComputedStyle(head).fontSize) * 3, Math.min(2400, drag.width + x - drag.start)),
     );
     if (width === drag.next) return;
+    // 从自适应切换为手动列宽时，保留其余列在拖动前的实际尺寸。
+    if (fit) setWidths(Array.from(headers, h => h.getBoundingClientRect().width));
     drag.next = width;
     size(drag.column, width);
   };
@@ -252,7 +278,7 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
       e.preventDefault();
       e.stopPropagation();
       const width = h.getBoundingClientRect().width;
-      drag = { id: e.pointerId, column: h.cellIndex, start: e.clientX, width, next: width };
+      drag = { wasFit: fit, id: e.pointerId, column: h.cellIndex, start: e.clientX, width, next: width };
       head.setPointerCapture(e.pointerId);
     },
     { capture: true, signal },
@@ -262,7 +288,7 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
     e => {
       if (!drag || drag.id !== e.pointerId) return;
       updateWidth(e.clientX);
-      if (drag.width !== drag.next) {
+      if (drag.width !== drag.next || (drag.wasFit && !fit)) {
         widths.set(drag.column, drag.next);
         save();
         view.requestMeasure();
@@ -274,7 +300,8 @@ export function installTableLayout(wrapper: HTMLElement, view: EditorView, table
   head.addEventListener(
     'lostpointercapture',
     () => {
-      if (drag) size(drag.column, widths.get(drag.column));
+      if (drag?.wasFit) setWidths([], true);
+      else if (drag) size(drag.column, widths.get(drag.column));
       drag = undefined;
     },
     { signal },

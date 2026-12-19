@@ -5,7 +5,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { DefaultScheduler } = require('ts-fsrs');
 const { migrateFSRS6Parameters } = require('ts-fsrs/models/fsrs-6');
-const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
+const { openLibraryV48, StudyService, wrapFsrs6Scheduler } = require('../dist/storage-test.cjs');
 
 for (const length of [17, 19]) {
   for (const tagged of [true, false]) {
@@ -56,10 +56,10 @@ for (const length of [17, 19]) {
           }
           const migrated = migrateFSRS6Parameters(weights);
           assert.equal(migrated.length, 21);
-          const scheduler = await DefaultScheduler({
+          const scheduler = wrapFsrs6Scheduler(await DefaultScheduler({
             version: 'FSRS-6', weights: migrated, desiredRetention: 0.9, maximumInterval: 3650,
             enableFuzz: false, enableShortTerm: false, learningSteps: [], relearningSteps: [], allowModelOverride: false,
-          });
+          }));
           cases.push({ id, scheduler, weights });
         }
         const original = raw();
@@ -82,8 +82,17 @@ for (const length of [17, 19]) {
             study.grade({ sessionId, token: item.token, revision: item.revision, rating });
             study.stop('cards');
             const row = read(), actual = JSON.parse(row.state);
+            const q = Math.fround;
+            const quantize = (value, scale, low, high) =>
+              Math.min(high, Math.max(low, q(Math.round(q(q(value) * scale)) / scale)));
             for (const key of ['state', 'stability', 'difficulty', 'scheduledDays', 'reps', 'lapses']) {
-              assert.equal(actual[key], expected[key], key);
+              const expectedValue =
+                key === 'stability'
+                  ? quantize(expected[key], 10000, q(0.001), 36500)
+                  : key === 'difficulty'
+                    ? quantize(expected[key], 1000, 1, 10)
+                    : expected[key];
+              assert.equal(actual[key], expectedValue, key);
             }
             assert.equal(row.algorithm_version, 'ts-fsrs/6.0.0:FSRS-6');
             assert.equal(row.due_at, Date.parse(actual.dueAt));

@@ -8,9 +8,23 @@ import { migrateRelationsV48 } from './migrate-relations-v48';
 import { rebuildDueTotals } from './migrate-due-totals';
 
 const receipt = 'libraryUpgradeV48';
-export function assertLayoutV48(db: DatabaseSync) {
-  const query = (sql: string) => db.prepare(sql);
-  const row = query("SELECT json_extract(value,'$.at') AS at FROM settings WHERE key=?").get(receipt);
+const readReceipt = "SELECT json_extract(value,'$.at') AS at FROM settings WHERE key=?";
+const missingSchema =
+  'SELECT 1 FROM json_each(?) j WHERE NOT EXISTS(SELECT 1 FROM main.sqlite_schema s WHERE s.name=j.value) LIMIT 1';
+const checkReceipts =
+  "SELECT count(*) AS n FROM settings WHERE key IN ('todoAlgorithmV1','holdUpgradeV1') AND json_extract(value,'$.at')=?";
+type LayoutSql =
+  | typeof readReceipt
+  | typeof missingSchema
+  | typeof checkReceipts
+  | Parameters<Parameters<typeof hasDirectedRelations>[0]['query']>[0];
+type LayoutReader = Parameters<typeof hasAscendingPriorityLayout>[0] & {
+  readonly prepare: (sql: LayoutSql) => Pick<ReturnType<DatabaseSync['prepare']>, 'get'>;
+};
+
+export function assertLayoutV48(db: LayoutReader) {
+  const query = (sql: LayoutSql) => db.prepare(sql);
+  const row = query(readReceipt).get(receipt);
   const required = [
     'idx_nodes_priority_desc',
     'idx_nodes_blank_number',
@@ -32,12 +46,8 @@ export function assertLayoutV48(db: DatabaseSync) {
     !Number.isSafeInteger(row.at) ||
     !hasAscendingPriorityLayout(db) ||
     !hasDirectedRelations({ query }) ||
-    query(
-      'SELECT 1 FROM json_each(?) j WHERE NOT EXISTS(SELECT 1 FROM main.sqlite_schema s WHERE s.name=j.value) LIMIT 1',
-    ).get(JSON.stringify(required)) ||
-    query(
-      "SELECT count(*) AS n FROM settings WHERE key IN ('todoAlgorithmV1','holdUpgradeV1') AND json_extract(value,'$.at')=?",
-    ).get(row.at)?.n !== 2
+    query(missingSchema).get(JSON.stringify(required)) ||
+    query(checkReceipts).get(row.at)?.n !== 2
   )
     throw Error('资料库升级凭据或表结构不完整。');
 }

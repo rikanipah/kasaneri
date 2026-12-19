@@ -28,7 +28,7 @@ export interface CardDownstream {
 
 /** 装配编辑器、会话、撤销桥与卡片创建器，并挂载节点/关系控制器。 */
 export function mountCardController(k: WorkspaceCore, downstream: CardDownstream) {
-  const { $, request, directoryMove, trashRequest, enqueue, message } = k;
+  const { $, request, trashRequest, enqueue, message } = k;
   const save = (): Promise<void> => workspaceEditor.save();
   let relationLayer!: ReturnType<typeof mountRelationController>;
   let relationsPanel!: ReturnType<typeof createMemoryTree>;
@@ -39,47 +39,63 @@ export function mountCardController(k: WorkspaceCore, downstream: CardDownstream
     },
   });
 
+  let savedCard: string | undefined;
   const workspaceEditor = new WorkspaceEditor($('workspace'), {
-    request,
-    onLeaveCard: (id, position) => {
-      void viewStateStore.record(id, position).catch(() => {});
+    drafts: {
+      request,
+      onSaved: () => {
+        savedCard = workspaceEditor.current?.note.id;
+        void refreshAnchors();
+      },
+      onAutosave: () =>
+        void enqueue(async () => {
+          await save();
+          await downstream.shellLayer().panels.refreshCounts();
+        }),
+      onChange: (draft, section, value, typing, composition, anchors, points) =>
+        undo.recordTextChange(draft, section, value, typing, composition, anchors, points),
     },
-    onReadingPointsChanged: () => outline.refresh(),
-    onSaved: () => void refreshAnchors(),
-    onAutosave: () =>
-      void enqueue(async () => {
-        await save();
-        await downstream.shellLayer().panels.refreshCounts();
+    view: {
+      onLeaveCard: (id, position) => {
+        void viewStateStore.record(id, position).catch(() => {});
+      },
+      onError: message,
+      writeSplit: payload => request('settingSet', payload),
+    },
+    outline: {
+      onAddReadingPoint: (section, sourceFrom, sourceTo) =>
+        workspaceEditor.editors?.[section]?.addReadingPointAt({ sourceFrom, sourceTo }),
+      refresh: () => outline.refresh(),
+    },
+    navigation: {
+      onNavigate: target => void enqueue(() => editorMount.open(target)),
+      onNavigateChoice: (ids, at, types) => void downstream.treeLayer().showLinkPicker(ids, at, types),
+    },
+    selection: {
+      onAnchorContext: (event, ids, section) => relationLayer.anchorActions.showAnchorMenu(event, ids, section),
+      onSelectionContext: (event, section, from, to) =>
+        void relationLayer.anchorActions.showSelectionAnchorMenu(event, section, from, to),
+      onSelectionDrag: createSelectionDragHandler({
+        onlyRelated: () => k.windowFlags.mode === 'system',
+        services: { request, enqueue, save, recordUndo: entry => undo.recordUndo(entry) },
+        currentDraft: () => workspaceEditor.current,
+        relations: {
+          previewDrop: (point, onlyRelated) => relationsPanel.previewTextSelectionDrop(point, onlyRelated),
+          dropAt: (x, y, onlyRelated) => relationsPanel.dropTextSelectionAt(x, y, onlyRelated),
+        },
+        refresh: {
+          afterLink: branch => relationLayer.relations.refreshAfterLink(branch),
+          anchors: () => refreshAnchors(),
+        },
       }),
-    onChange: (draft, section, value, typing, composition, anchors, points) =>
-      undo.recordTextChange(draft, section, value, typing, composition, anchors, points),
-    onStructureChange: () => outline.refresh(),
-    onNavigate: target => void enqueue(() => editorMount.open(target)),
-    onNavigateChoice: (ids, at, types) => void downstream.treeLayer().showLinkPicker(ids, at, types),
-    onInsertMenu: (event, attachment, fileLink, addReadingPoint) =>
-      downstream.shellLayer().panels.cardMenus.showEditorInsertMenu(event, attachment, fileLink, addReadingPoint),
-    onAddReadingPoint: (section, sourceFrom, sourceTo) =>
-      workspaceEditor.editors?.[section]?.addReadingPointAt({ sourceFrom, sourceTo }),
-    onAnchorContext: (event, ids, section) => relationLayer.anchorActions.showAnchorMenu(event, ids, section),
-    onSelectionContext: (event, section, from, to) =>
-      void relationLayer.anchorActions.showSelectionAnchorMenu(event, section, from, to),
-    onSelectionDrag: createSelectionDragHandler({
-      onlyRelated: () => k.windowFlags.mode === 'system',
-      services: { request, enqueue, save, recordUndo: entry => undo.recordUndo(entry) },
-      currentDraft: () => workspaceEditor.current,
-      relations: {
-        previewDrop: (point, onlyRelated) => relationsPanel.previewTextSelectionDrop(point, onlyRelated),
-        dropAt: (x, y, onlyRelated) => relationsPanel.dropTextSelectionAt(x, y, onlyRelated),
-      },
-      refresh: {
-        afterLink: branch => relationLayer.relations.refreshAfterLink(branch),
-        anchors: () => refreshAnchors(),
-      },
-    }),
-    onImageContext: (draft, section, event, image) =>
-      downstream.shellLayer().panels.cardMenus.showWorkspaceAttachmentMenu(draft, section, event, image),
-    onAttachments: files => window.reading.importFiles(files),
-    onError: message,
+    },
+    attachments: {
+      onInsertMenu: (event, attachment, fileLink, addReadingPoint) =>
+        downstream.shellLayer().panels.cardMenus.showEditorInsertMenu(event, attachment, fileLink, addReadingPoint),
+      onImageContext: (draft, section, event, image) =>
+        downstream.shellLayer().panels.cardMenus.showWorkspaceAttachmentMenu(draft, section, event, image),
+      onAttachments: files => window.reading.importFiles(files),
+    },
   });
   k.setDraftReader(() => workspaceEditor.current);
 
@@ -145,6 +161,12 @@ export function mountCardController(k: WorkspaceCore, downstream: CardDownstream
       navHistory: k.navHistory,
     },
     views: {
+      async refreshSavedBranch(next) {
+        const id = savedCard;
+        if (!id || id === next) return;
+        await downstream.treeLayer().tree.refreshSavedBranch(id);
+        if (savedCard === id) savedCard = undefined;
+      },
       tree: () => downstream.treeLayer().tree,
       browser: () => downstream.shellLayer().browser,
       relationsPanel: () => relationsPanel,
@@ -230,7 +252,7 @@ export function mountCardController(k: WorkspaceCore, downstream: CardDownstream
   });
 
   const cardCreators = createCardCreators({
-    services: { request, directoryMove, trashRequest, enqueue, save, open: id => editorMount.open(id), message },
+    services: { request, trashRequest, enqueue, save, open: id => editorMount.open(id), message },
     editor: {
       currentDraft: () => workspaceEditor.current,
       focusQuestionEditor: () => workspaceEditor.editors?.question.view.focus(),

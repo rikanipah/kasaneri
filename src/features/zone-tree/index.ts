@@ -207,6 +207,8 @@ export function createZoneTreeAdapter(zone: ZoneKind, options: Options) {
       const route = treeActions[action];
       if (!route) throw Error(action);
       const { parentId, cursor, limit, id } = payload ?? {};
+      if (review && action === 'children' && parentId && cursor && limit === 250)
+        return write<T>(route, { parentId, cursor, limit: 2048, reviewTreeContinuation: true });
       return write<T>(route, { parentId, cursor, limit, id });
     },
     search: (query: string) => options.request<TreeNode[]>('search', { query, kind: review ? 'cloze' : 'material' }),

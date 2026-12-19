@@ -12,15 +12,43 @@ import {
   readOcclusionInput,
   readOcclusionUndo,
   readSaveInput,
-  savedOcclusionCards,
   signedHighlightMove,
-  validateOcclusionUndo,
 } from '../../data/contracts';
-import { saveImageOcclusion, undoImageOcclusion } from '../../data/image-occlusion';
-import { asStr, type WorkerActionHandler } from '../context';
+import { asStr, type WorkerHandlers } from '../context';
 import { withReadingPointSave } from '../../sync/content-sync';
 
-export const ANCHOR_HANDLERS: { [key: string]: WorkerActionHandler } = {
+export const ANCHOR_HANDLERS: WorkerHandlers<{
+  anchors: { repository: 'anchors' };
+  setAnchor: { repository: 'setAnchor' };
+  setDirectedHighlight: {
+    repository: 'transaction' | 'setDirectedHighlight';
+    relations: 'addPrerequisite';
+    study: 'invalidate';
+  };
+  removeHighlight: { repository: 'removeHighlight' };
+  pasteHighlight: {
+    repository: 'pasteHighlight' | 'getNode';
+    study: 'register' | 'hierarchyChanged';
+    directory: 'invalidate';
+  };
+  undoHighlightPaste: {
+    repository: 'undoHighlightPaste' | 'getNode';
+    study: 'register' | 'hierarchyChanged';
+    directory: 'invalidate';
+  };
+  save: { repository: 'save'; points: 'save'; study: 'register' | 'invalidate'; ops: 'scheduleFtsFlush' };
+  convertHighlight: { relations: 'convertHighlight'; study: 'invalidate' };
+  saveImageOcclusion: {
+    study: 'register' | 'invalidate';
+    directory: 'invalidate';
+    ops: 'saveImageOcclusion' | 'savedOcclusionCards';
+  };
+  undoImageOcclusion: {
+    study: 'invalidate';
+    directory: 'invalidate';
+    ops: 'validateOcclusionUndo' | 'undoImageOcclusion' | 'savedOcclusionCards';
+  };
+}> = {
   anchors: (ctx, _payload, body) => ctx.repository.anchors(asStr(body.id)),
   setAnchor: (ctx, payload) => ctx.repository.setAnchor(readAnchorSet(payload)),
   setDirectedHighlight: (ctx, payload) => {
@@ -61,7 +89,13 @@ export const ANCHOR_HANDLERS: { [key: string]: WorkerActionHandler } = {
     const result =
       body.readingPointChange === undefined
         ? ctx.repository.save(input)
-        : withReadingPointSave(ctx.repository, input.id, () => ctx.repository.save(input), body.readingPointChange);
+        : withReadingPointSave(
+            ctx.repository,
+            input.id,
+            () => ctx.repository.save(input),
+            body.readingPointChange,
+            input.revision,
+          );
     ctx.study.register(input.id);
     ctx.study.invalidate();
     ctx.ops.scheduleFtsFlush();
@@ -69,10 +103,10 @@ export const ANCHOR_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   saveImageOcclusion: (ctx, payload) => {
     const input = readOcclusionInput(payload);
-    const undo = saveImageOcclusion(ctx.repository, input, id => ctx.study.register(id));
+    const undo = ctx.ops.saveImageOcclusion(input, id => ctx.study.register(id));
     const publication: ImageOcclusionPublication = {
       undo: { ...undo, sourceId: input.id, assetId: parseAssetEmbed(input.token)!.assetId },
-      saved: savedOcclusionCards(ctx.repository, undo.changes),
+      saved: ctx.ops.savedOcclusionCards(undo.changes),
       parents: undo.created.length ? [input.id] : [],
     };
     ctx.directory.invalidate();
@@ -81,10 +115,10 @@ export const ANCHOR_HANDLERS: { [key: string]: WorkerActionHandler } = {
   },
   undoImageOcclusion: (ctx, payload) => {
     const undo = readOcclusionUndo(payload);
-    const parents = validateOcclusionUndo(ctx.repository, undo);
-    undoImageOcclusion(ctx.repository, undo);
+    const parents = ctx.ops.validateOcclusionUndo(undo);
+    ctx.ops.undoImageOcclusion(undo);
     const publication: ImageOcclusionPublication = {
-      saved: savedOcclusionCards(ctx.repository, undo.changes),
+      saved: ctx.ops.savedOcclusionCards(undo.changes),
       parents,
     };
     ctx.directory.invalidate();

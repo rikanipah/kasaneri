@@ -9,7 +9,8 @@
 import { t } from '../../core/i18n';
 
 export const SYNC_PRIORITY_BLOCKED = 412;
-
+export const RESTORE_BLOCKED = 428;
+export const restoreNotice = () => t('两端整库恢复记录不同，已暂停同步。请核对两端使用的快照和恢复次数。');
 type FetchCause = {
   code?: string;
   errno?: string | number;
@@ -40,6 +41,7 @@ export function syncErrorMessage(reason: unknown): string {
   const where = error.path ? ' [' + error.path + ']' : '';
   const detail = fetchCauseDetail(error);
   const code = error.cause?.code ?? '';
+  if (error.status === RESTORE_BLOCKED) return restoreNotice();
   if (error.status === 401) return t('口令不一致（401），请核对两台设备的同步口令。');
   if (error.status === 408) return t('同步请求时间超出容差，请校准两端系统时间。');
   if (error.status === 409) return t('对端拒绝了重复的同步请求。');

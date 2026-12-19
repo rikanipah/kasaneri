@@ -103,3 +103,28 @@ test('优先度撤销先于正文和原操作到达，错误身份和额外字�
   assert.equal(b.db.getNode(id).priority,5);
   assert.equal(applySyncOps(b.db,[original,undo]).applied,0);
 });
+
+test('归零使用操作端默认值，旧凭据仍按 5，接收端设置保持独立',async t=>{
+  const {a,b,id,content,history}=await pair(t);
+  await content();
+  for(const [peer,defaultPriority] of [[a,8],[b,3]]){
+    const {settings,shortcuts}=peer.s.config();
+    await peer.s.saveConfig({settings:{...settings,defaultPriority},shortcuts});
+  }
+  a.s.clearMemoryHistory(id);
+  assert.equal(a.db.getNode(id).priority,8);
+  const markers=collectClearMarkers(a.db);
+  assert.equal(markers[0].resetPriority,8);
+  assert.equal(applyClearMarkers(b.db,markers).applied,1);
+  assert.equal(b.db.getNode(id).priority,8);
+  assert.equal(b.s.config().settings.defaultPriority,3);
+  assert.deepEqual(history(a),history(b));
+  assert.equal(history(a).length,1);
+  const {settings,shortcuts}=a.s.config();
+  await a.s.saveConfig({settings:{...settings,defaultPriority:5},shortcuts});
+  a.s.clearMemoryHistory(id);
+  const legacy=collectClearMarkers(a.db);
+  assert.equal(Object.hasOwn(legacy[0],'resetPriority'),false);
+  assert.equal(applyClearMarkers(b.db,legacy).applied,1);
+  assert.equal(b.db.getNode(id).priority,5);
+});

@@ -1,19 +1,101 @@
 /** 分页拉取内容版本及附件，持久化进度后发送接收回执。 */
+import { mobileAttachmentPath, receiveMobileAttachment } from './mobile-attachment';
+import { receiveImageText } from './image-text';
+import type { SyncRequest } from './sync-request';
+import { POINTS_PAGE_BYTES, POINTS_PATH, POINTS_PUSH_PATH } from './point-transport';
 import { t } from '../../core/i18n';
 import type { SyncPendingItem } from '../../core/model';
-import { CONTENT_BATCH_SIZE, isVersionId, type ContentVersion } from '../content-sync';
-import { CONTENT_ASSET_CHUNK, CONTENT_ASSET_PATH } from '../content-sync';
+import {
+  CONTENT_BATCH_SIZE,
+  isVersionId,
+  type ContentVersion,
+  type DeletionReceipt,
+  type DeletionReceiptReason,
+} from '../content-sync';
+import { ASCENDING_TODO_PRIORITY_SCALE } from '../../core/priority-queue';
+import { CONTENT_ASSET_CHUNK, CONTENT_ASSET_PATH, deletionRequest } from '../content-sync';
 
 export const CONTENT_CAPABILITIES = {
   readingPoints: 1,
+  readingPointsPush: 1,
   contentVersions: 1,
   contentAssets: 1,
   contentAnchorRanges: 1,
   contentSeq: 1,
   contentAck: 1,
 };
+export function contentCapabilities(allowed: boolean, priorityScale: unknown) {
+  if (!allowed) return {};
+  const deletion = priorityScale === ASCENDING_TODO_PRIORITY_SCALE ? 1 : undefined;
+  return {
+    ...CONTENT_CAPABILITIES,
+    imageText: deletion,
+    imageLayout: deletion,
+    contentDelete: deletion,
+    contentDeleteHistory: deletion,
+  };
+}
 export const CONTENT_IDS_PATH = '/sync/content/ids';
 export const CONTENT_READ_PATH = '/sync/content/read';
+export const CONTENT_DELETE_PATH = '/sync/content/delete';
+export function contentRequestLimit(path?: string) {
+  if (path === mobileAttachmentPath) return 512 * 1024;
+  return path === POINTS_PUSH_PATH ? POINTS_PAGE_BYTES + 32768 : 32768;
+}
+export function isContentChange(
+  path?: string,
+): path is typeof mobileAttachmentPath | typeof CONTENT_DELETE_PATH | '/sync/content/image-text' {
+  return path === mobileAttachmentPath || path === '/sync/content/image-text' || path === CONTENT_DELETE_PATH;
+}
+const contentPaths = new Set([
+  mobileAttachmentPath,
+  '/sync/content/ack',
+  '/sync/content/image-text',
+  POINTS_PATH,
+  POINTS_PUSH_PATH,
+  CONTENT_IDS_PATH,
+  CONTENT_READ_PATH,
+  CONTENT_ASSET_PATH,
+  CONTENT_DELETE_PATH,
+]);
+export const isContentPath = (path: string | undefined) => !!path && contentPaths.has(path);
+
+// 删除及原样恢复要求双方明确声明使用当前优先度方向。
+export function readContentDeletion(payload: {
+  priorityScale?: unknown;
+  deletion?: unknown;
+  restore?: unknown;
+  historyDigest?: unknown;
+}) {
+  if (payload.priorityScale !== ASCENDING_TODO_PRIORITY_SCALE) return null;
+  return deletionRequest(payload.deletion, payload.restore, payload.historyDigest);
+}
+
+export type DeletionReport = {
+  receipt: DeletionReceipt;
+  editMirrorId?: string;
+  historyDigest?: string;
+  reason?: DeletionReceiptReason;
+};
+
+export function deletionReply(
+  { receipt, editMirrorId, historyDigest, reason }: DeletionReport,
+  checkEditMirror: unknown,
+  includeReason?: unknown,
+) {
+  const base: DeletionReceipt = {
+    nodeId: receipt.nodeId,
+    deletionId: receipt.deletionId,
+    status: receipt.status,
+    headId: receipt.headId,
+    ...(receipt.moved === undefined ? {} : { moved: receipt.moved }),
+  };
+  const withHistory = historyDigest ? { ...base, historyDigest } : base;
+  const result = includeReason === true && reason !== undefined ? { ...withHistory, reason } : withHistory;
+  if (checkEditMirror === true && base.status === 'conflict' && base.headId === null && isVersionId(editMirrorId))
+    return { ...result, editMirrorId };
+  return result;
+}
 
 export const ASSET_PARALLEL_CHUNKS = 3;
 
@@ -224,4 +306,28 @@ export async function pullContentVersions(
     pending: report.pending,
     waiting: report.waiting ?? [],
   };
+}
+
+export function contentListRequest({ since, after }: { since?: unknown; after?: unknown }) {
+  if (since !== undefined) {
+    return typeof since === 'number' && Number.isSafeInteger(since) && since >= 0 ? { since } : null;
+  }
+  return after == null || isVersionId(after) ? { after: after ?? null } : null;
+}
+
+export async function receiveContentChange(
+  path: string,
+  payload: SyncRequest,
+  call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
+) {
+  if (path === mobileAttachmentPath)
+    return payload.priorityScale === ASCENDING_TODO_PRIORITY_SCALE ? receiveMobileAttachment(payload, call) : null;
+  if (path === '/sync/content/image-text') {
+    return payload.priorityScale === ASCENDING_TODO_PRIORITY_SCALE ? receiveImageText(payload, call) : null;
+  }
+  if (path !== CONTENT_DELETE_PATH) return null;
+  const request = readContentDeletion(payload);
+  if (!request) return null;
+  const report = await call<DeletionReport>('syncContentDelete', request);
+  return deletionReply(report, payload.checkEditMirror, payload.includeReason);
 }

@@ -35,7 +35,12 @@ function safeRelativePath(id: string, path: string): boolean {
   return path === id || (path.startsWith(id) && /^\.[a-z0-9.]{1,11}$/u.test(path.slice(id.length)));
 }
 
-export function localContentAsset(repository: Repository, id: string): { asset: Asset; path: string } | null {
+type AssetReader = Readonly<Pick<Repository, 'dataDir' | 'getAsset'>>;
+type AssetReceiver = AssetReader & {
+  readonly sync: Pick<Repository['sync'], 'upsertSyncedAsset'>;
+};
+
+export function localContentAsset(repository: AssetReader, id: string): { asset: Asset; path: string } | null {
   if (!isVersionId(id)) return null;
   const asset = repository.getAsset(id);
   if (!asset || !safeRelativePath(id, asset.relativePath)) return null;
@@ -50,7 +55,7 @@ export function localContentAsset(repository: Repository, id: string): { asset: 
 
 export class ContentAssets {
   private transfers = new Map<string, Transfer>();
-  constructor(private repository: Repository) {}
+  constructor(private readonly repository: AssetReceiver) {}
   private get directory() {
     return join(this.repository.dataDir, 'assets');
   }

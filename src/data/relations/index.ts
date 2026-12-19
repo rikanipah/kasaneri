@@ -12,14 +12,16 @@ import type {
   RelationRole,
 } from '../../core/model';
 import {
-  recordMemoryEvent,
   hasDirectedRelations,
-  relatedSlot,
+  recordMemoryEvent,
+  recordPrerequisiteRelation,
   recordRelatedRelation,
+  relatedSlot,
   saveRelatedHighlight,
 } from '../../sync/op-reducers';
 import type { Repository } from '../database';
 import {
+  bindMemoryEdges,
   deleteRelationEdge,
   insertRelationEdge,
   type MemoryEdge,
@@ -27,7 +29,12 @@ import {
   memoryPathExists,
   type RestorableRelation,
 } from './edges';
-import { listRequiredPrerequisitesForIds, requireMemoryPrerequisite, searchRelationCandidates } from './prerequisites';
+import {
+  bindCandidateReader,
+  listRequiredPrerequisitesForIds,
+  requireMemoryPrerequisite,
+  searchRelationCandidates,
+} from './prerequisites';
 import { removeAllBranchRelations, removeCurrentRelations, restoreSavedRelations } from './relation-cleanup';
 import { buildRelationTree } from './tree-query';
 
@@ -35,7 +42,55 @@ export type { MemoryEdge, RestorableRelation };
 export { buildRelationTree, listRequiredPrerequisitesForIds };
 
 export class CardRelations {
-  constructor(private readonly repository: Repository) {}
+  // 批量恢复和拆边会反复使用同一组操作，按实例绑定一次。
+  private readonly deleteEdge: (edge: CardRelationKey) => boolean;
+  private readonly insert: (edge: CardRelationKey) => boolean;
+  private readonly readEdges: ReturnType<typeof bindMemoryEdges>;
+
+  private readonly requireMemoryPrerequisite: (prerequisiteId: string, dependentId: string) => boolean;
+  private readonly candidates: ReturnType<typeof bindCandidateReader>;
+  private readonly currentHost: Parameters<typeof removeCurrentRelations>[1];
+  private readonly restoreHost: Parameters<typeof restoreSavedRelations>[1];
+  private readonly branchHost: Parameters<typeof removeAllBranchRelations>[1];
+
+  constructor(private readonly repository: Repository) {
+    const db = repository;
+    this.readEdges = bindMemoryEdges(db);
+    this.deleteEdge = deleteRelationEdge.bind(null, {
+      query: sql => db.query(sql),
+      directed: () => hasDirectedRelations(db),
+      removed: (a, b, kind) =>
+        recordMemoryEvent(db, {
+          scope: 'relation',
+          a,
+          b,
+          state: 'off',
+          payload: { kind, ...(kind === 'related' && a > b ? { reverseSlot: true } : {}) },
+        }),
+    });
+    this.requireMemoryPrerequisite = requireMemoryPrerequisite.bind(null, {
+      query: sql => db.query(sql),
+      record: (dependentId, prerequisiteId) => recordPrerequisiteRelation(db, dependentId, prerequisiteId),
+    });
+    this.candidates = bindCandidateReader(db);
+    this.currentHost = { remove: (id, edge) => this.remove(id, edge) };
+    this.branchHost = { deleteEdge: this.deleteEdge };
+    this.restoreHost = {
+      deleteEdge: this.deleteEdge,
+      record: (a, b) => recordRelatedRelation(db, a, b),
+      highlight: (a, b, anchor, role) => saveRelatedHighlight(db, a, b, anchor, role),
+      addMemoryChild: (a, b) => this.addMemoryChild(a, b),
+      restoreMemoryEdges: (edges, removed) => this.restoreMemoryEdges(edges, removed),
+      addRelated: (a, b, role) => this.addRelated(a, b, role),
+    };
+    this.insert = insertRelationEdge.bind(null, {
+      query: sql => db.query(sql),
+      directed: () => hasDirectedRelations(db),
+      childSlot: (a, b) => relatedSlot(db, a, b, 'child'),
+      related: (a, b) => recordRelatedRelation(db, a, b),
+      added: (a, b, kind) => recordMemoryEvent(db, { scope: 'relation', a, b, state: 'on', payload: { kind } }),
+    });
+  }
 
   list(id: string): CardRelation[] {
     return this.repository
@@ -99,10 +154,6 @@ export class CardRelations {
     return role === 'child'
       ? this.requireMemoryPrerequisite(targetId, id)
       : this.requireMemoryPrerequisite(id, targetId);
-  }
-
-  private requireMemoryPrerequisite(prerequisiteId: string, dependentId: string): boolean {
-    return requireMemoryPrerequisite(this.repository, prerequisiteId, dependentId);
   }
 
   addHighlightMemoryRelation({
@@ -342,7 +393,7 @@ export class CardRelations {
   }
 
   private memoryEdgesAmong(ids: Set<string>): MemoryEdge[] {
-    return memoryEdgesAmong(this.repository, ids);
+    return memoryEdgesAmong(this.readEdges, ids);
   }
 
   convertHighlight(input: ConvertHighlightInput): boolean {
@@ -396,29 +447,15 @@ export class CardRelations {
   }
 
   removeCurrent(id: string): { removed: RestorableRelation[]; promoted: CardRelationKey[] } {
-    return removeCurrentRelations(this.repository, this.cleanupHost(), id);
+    return removeCurrentRelations(this.repository, this.currentHost, id);
   }
 
   restore(removed: RestorableRelation[], promoted: CardRelationKey[]): boolean {
-    return restoreSavedRelations(this.repository, this.cleanupHost(), removed, promoted);
+    return restoreSavedRelations(this.repository, this.restoreHost, removed, promoted);
   }
 
   removeAll(id: string): number {
-    return removeAllBranchRelations(this.repository, this.cleanupHost(), id);
-  }
-
-  private cleanupHost() {
-    return {
-      remove: (id: string, edge: CardRelationKey) => this.remove(id, edge),
-      deleteEdge: (edge: CardRelationKey) => this.deleteEdge(edge),
-      addMemoryChild: (parentId: string, childId: string) => this.addMemoryChild(parentId, childId),
-      restoreMemoryEdges: (edges: MemoryEdge[], removed: MemoryEdge[]) => this.restoreMemoryEdges(edges, removed),
-      addRelated: (a: string, b: string, role?: RelationRole) => this.addRelated(a, b, role),
-    };
-  }
-
-  private deleteEdge(edge: CardRelationKey): boolean {
-    return deleteRelationEdge(this.repository, edge);
+    return removeAllBranchRelations(this.repository, this.branchHost, id);
   }
 
   remove(id: string, { parentId, childId, kind }: CardRelationKey): boolean {
@@ -444,16 +481,12 @@ export class CardRelations {
     });
   }
 
-  private insert(edge: CardRelationKey): boolean {
-    return insertRelationEdge(this.repository, edge);
-  }
-
   search(
     id: string,
     query: string,
     onlyTests = false,
     scope: 'all' | 'parent' | 'child' | 'sibling' = 'all',
   ): CardRelationCandidate[] {
-    return searchRelationCandidates(this.repository, id, query, onlyTests, scope);
+    return searchRelationCandidates(this.candidates, id, query, onlyTests, scope);
   }
 }

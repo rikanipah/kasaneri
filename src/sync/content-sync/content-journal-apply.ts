@@ -1,4 +1,5 @@
 /** 内容版本应用、依赖拓扑调度与孤儿历史垃圾回收。 */
+import { matchesDeletionHistory } from './content-deletion';
 import { applyAdjustment } from './content-adjustment';
 import { planKindTransition, receiveTodoStart } from '../op-reducers';
 import { planReadingPointMove } from './content-reading-points';
@@ -16,6 +17,7 @@ import {
   deleteContentVersions,
   deleteDirtyNode,
   deletePendingNode,
+  deleteSetting,
   findOrphanNodes,
   isPurgedNode,
   nodeExists,
@@ -44,8 +46,17 @@ export interface ContentJournalApplyHost {
   missingAttachments(content: string, answer: string): string[];
 }
 
+type GarbageStore = Pick<Repository, 'getSetting' | 'transaction'> &
+  Parameters<typeof findOrphanNodes>[0] &
+  Parameters<typeof deleteContentLocal>[0] &
+  Parameters<typeof deleteContentPending>[0] &
+  Parameters<typeof deleteDirtyNode>[0] &
+  Parameters<typeof deleteContentDeletedSchedule>[0] &
+  Parameters<typeof deleteSetting<`syncContentEditChoice:${string}` | `syncDeletionGuard:${string}`>>[0] &
+  Parameters<typeof deleteContentVersions>[0];
+
 export function collectJournalGarbage(
-  host: ContentJournalApplyHost,
+  host: { readonly repository: GarbageStore; indexId(): string },
   {
     olderThanMs = 90 * 24 * 60 * 60 * 1000,
     limit = 500,
@@ -76,6 +87,8 @@ export function collectJournalGarbage(
       deleteContentPending(host.repository, nodeId);
       deleteDirtyNode(host.repository, nodeId);
       deleteContentDeletedSchedule(host.repository, nodeId);
+      deleteSetting(host.repository, `syncContentEditChoice:${nodeId}`);
+      deleteSetting(host.repository, `syncDeletionGuard:${nodeId}`);
       versions += deleteContentVersions(host.repository, nodeId);
     }
   });
@@ -267,10 +280,16 @@ export function applyVersion(
   const current = host.repository.getNode(nodeId);
   if (!value) {
     if (nodeId === 'folder:unfiled') return { status: 'pending', reason: 'deletion' };
+    const key = `syncDeletionGuard:${nodeId}` as const;
+    const guard = host.repository.getSetting(key) as { head: string; digest?: string } | null;
+    if (current && guard?.head === head.id && !matchesDeletionHistory(host.repository, nodeId, guard.digest)) {
+      return { status: 'pending', reason: 'deletion' };
+    }
     if (current?.hasChildren) {
       const ids = readLiveChildIds(host.repository, nodeId).map(row => String(row.id));
       return { status: 'pending', reason: 'children', ids };
     }
+    if (guard) deleteSetting(host.repository, key);
     if (current) host.repository.removeSyncedNode(current);
     host.setLocalVersion(head, true);
     return { status: 'applied', versionId: head.id };

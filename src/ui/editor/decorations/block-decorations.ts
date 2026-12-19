@@ -6,6 +6,7 @@ import { RichWidget } from '../widgets';
 import { quoteCallouts, QuoteCalloutMarker, hiddenCalloutBody, foldedCallouts } from '../quotes';
 import { attachmentField } from '../attachments';
 import { parseGrid } from '../widgets/table-enhanced';
+import { blockParagraphPosition } from '../block-paragraph';
 import { EDITABLE_TABLE_LINES } from '../widgets/table-source';
 import { scanPipeTablesInWindow, IntervalSet } from './fast-scan';
 import { buildMathHighlight, collectPlacedAnchors } from './anchor-decorations';
@@ -92,11 +93,13 @@ export function collectBlockRanges(
       result.push(Decoration.widget({ widget, block: true, side: 1 }).range(to));
       return;
     }
+    const paragraphEdges = (type === 'markdown' || type === 'media') && widget.editable;
     result.push(
       Decoration.replace({
         widget,
         block: true,
-        inclusiveEnd: type !== 'markdown' || !editable || to !== state.doc.length,
+        inclusiveStart: !paragraphEdges || blockParagraphPosition(state, from, -1) !== from,
+        inclusiveEnd: !paragraphEdges || blockParagraphPosition(state, to, 1) !== to,
       }).range(from, to),
     );
     replaced.add(from, to);

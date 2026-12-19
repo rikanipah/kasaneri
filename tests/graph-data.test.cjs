@@ -93,3 +93,113 @@ test('体系区提取卡图谱：只返回提取卡、支持体系目录子树�
   await call('rename', { id: m1, title: '提取A' });
   assert.equal((await call('get', { id: m1 })).title, '提取A');
 });
+
+test('局部图谱跨批次保持体系遍历顺序、关联方向和度数，查询次数按批增长', (t) => {
+  for (const indexed of [false, true]) checkLocalOrder(t, indexed);
+});
+
+function checkLocalOrder(t, indexed) {
+  const { DatabaseSync } = require('node:sqlite');
+  const { queryGraphData } = require('../dist/storage-test.cjs');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE nodes(id TEXT PRIMARY KEY, title TEXT, deleted_at INTEGER, kind TEXT);
+    CREATE TABLE system_folders(id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, deleted_at INTEGER, position INTEGER);
+    CREATE TABLE system_cards(node_id TEXT PRIMARY KEY, folder_id TEXT, parent_card_id TEXT);
+    CREATE INDEX system_cards_parent_card ON system_cards(parent_card_id);
+    CREATE TABLE card_relations(parent_id TEXT, child_id TEXT, kind TEXT, PRIMARY KEY(parent_id,child_id,kind)) WITHOUT ROWID;
+    CREATE INDEX card_relations_child ON card_relations(child_id,kind,parent_id);
+    INSERT INTO nodes VALUES ('root','Root',NULL,'material'),('leaf','Leaf',NULL,'material'),('gone','Trash',1,'material');
+    INSERT INTO system_cards VALUES ('root','f',NULL),('leaf','f','k001'),('gone','f','root');
+    INSERT INTO card_relations VALUES ('root','k001','related'),('k001','root','related'),
+      ('k001','root','sibling'),('root','gone','related');
+  `);
+  const children = Array.from({ length: 260 }, (_, i) => 'k' + String(260 - i).padStart(3, '0'));
+  const add = db.prepare("INSERT INTO nodes(id,title,deleted_at,kind) VALUES (?,?,NULL,'material')");
+  const link = db.prepare("INSERT INTO system_cards VALUES (?,'f','root')");
+  // 索引与统计信息均可能改变体系子卡的驱动表，让建卡顺序和移入顺序相反。
+  if (indexed) db.exec(`
+    ALTER TABLE nodes ADD COLUMN push_ready INTEGER DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN folder_id TEXT DEFAULT 'f';
+    CREATE INDEX nodes_push_ready ON nodes(kind,deleted_at,push_ready,folder_id);
+  `);
+  for (const id of indexed ? [...children].reverse() : children) add.run(id, id);
+  for (const id of children) link.run(id);
+  for (const analyzed of [false, true]) {
+    if (analyzed) db.exec('PRAGMA query_only=OFF; ANALYZE');
+    db.exec('PRAGMA query_only=ON');
+    let calls = 0;
+    const reader = {
+      query(sql) {
+        const stmt = db.prepare(sql);
+        return Object.fromEntries(['all', 'get', 'iterate'].map(method => [method, (...args) => {
+          calls++;
+          return stmt[method](...args);
+        }]));
+      },
+    };
+    const result = queryGraphData(reader, { scope: 'local', centerId: 'root', depth: 2 });
+    assert.ok(calls <= 20, String(calls));
+    const ordered = db.prepare(`
+      SELECT sc.node_id AS id FROM system_cards sc JOIN nodes n ON n.id = sc.node_id
+      WHERE sc.parent_card_id = ? AND n.deleted_at IS NULL AND n.kind = 'material'
+    `).all('root').map(row => row.id);
+    if (!indexed) assert.deepEqual(ordered, children);
+    assert.deepEqual(new Set(ordered), new Set(children));
+    const ids = ['root', ...ordered, 'leaf'];
+    assert.deepEqual(result.nodes.map(n => n.id), ids);
+    assert.deepEqual(result.nodes.map(n => n.degree), [261, ...ordered.map(id => id === 'k001' ? 3 : 1), 1]);
+    // 双向边与同级边只留旧查询首先遇到的一条，统计信息会影响 SQLite 的遍历方向。
+    const json = JSON.stringify(ids);
+    const first = db.prepare(`
+      SELECT parent_id AS source, child_id AS target FROM card_relations
+      WHERE kind IN ('related','sibling') AND parent_id IN (SELECT value FROM json_each(?))
+        AND child_id IN (SELECT value FROM json_each(?))
+    `).get(json, json);
+    assert.deepEqual(result.edges, [
+      ...ordered.map(target => ({ source: 'root', target, kind: 'nested' })),
+      { source: 'k001', target: 'leaf', kind: 'nested' },
+      { ...first, kind: 'related' },
+    ]);
+  }
+}
+
+
+test('全局图谱在正负、偏移和稀疏行号下保持节点、嵌套边、关联方向和打包顺序', t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { queryGraphData } = require('../dist/storage-test.cjs');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE nodes(id TEXT PRIMARY KEY, title TEXT, deleted_at INTEGER, kind TEXT);
+    CREATE TABLE system_folders(id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, deleted_at INTEGER, position INTEGER);
+    CREATE TABLE system_cards(node_id TEXT PRIMARY KEY, folder_id TEXT, parent_card_id TEXT);
+    CREATE TABLE card_relations(parent_id TEXT, child_id TEXT, kind TEXT);
+    INSERT INTO system_folders VALUES ('f',NULL,'F',NULL,1),('g',NULL,'G',NULL,2);
+    INSERT INTO system_cards VALUES ('a','f',NULL),('b','f','a'),('c','f','b'),('d','g','c'),('e','f','d');
+    INSERT INTO card_relations VALUES ('b','a','related'),('a','b','sibling'),('c','d','related');
+  `);
+  const reader = { query: sql => db.prepare(sql) };
+  const insert = db.prepare("INSERT INTO nodes(rowid,id,title,deleted_at,kind) VALUES (?,?,?,NULL,'material')");
+  function graphs(rowids) {
+    db.exec('PRAGMA query_only=OFF; DELETE FROM nodes');
+    rowids.forEach((rid, index) => insert.run(rid, 'abcde'[index], 'abcde'[index]));
+    db.exec('PRAGMA query_only=ON');
+    return [
+      queryGraphData(reader, { centerId: 'b' }),
+      queryGraphData(reader, { folderId: 'f', packed: true }),
+      queryGraphData(reader, { folderId: 'missing' }),
+    ];
+  }
+  const expected = graphs([1, 2, 3, 4, 5]);
+  assert.equal(expected[0].edges.filter(edge => edge.kind === 'nested').length, 4);
+  assert.equal(expected[1].packedEdges.src.length, 3);
+  assert.equal(expected[2].nodes.length, 0);
+  for (const ids of [
+    [-2, -1, 0, 1, 2],
+    [16000000, 16000001, 16000002, 16000003, 16000004],
+    [1, 2, 5000, 6000, 16000000],
+    [-90000000, 0, 1, 2, 90000000],
+  ]) assert.deepEqual(graphs(ids), expected);
+});

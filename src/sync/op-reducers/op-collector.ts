@@ -1,6 +1,6 @@
 /** 增量同步操作收集、排程列计算与顽固卡标签副作用应用。 */
-import type { Repository } from '../../core/model';
 import {
+  type EventRowsReader,
   readReadingLogRows,
   readReviewLogRows,
   readStudyChangeRows,
@@ -43,7 +43,7 @@ export function opRow(table: 'review_log' | 'reading_log', row: SyncLogRow): Syn
   };
 }
 
-export function collectSyncOps(repository: Repository, ids: string[]): SyncOp[] {
+export function collectSyncOps(repository: EventRowsReader, ids: string[]): SyncOp[] {
   const result: SyncOp[] = [];
   if (!ids.length) return result;
   const unique = [...new Set(ids.map(String))].slice(0, 5000);
@@ -63,7 +63,7 @@ export function collectSyncOps(repository: Repository, ids: string[]): SyncOp[] 
 }
 
 export function syncedReviewColumns(
-  repository: Repository,
+  repository: Parameters<typeof syncedDayLearning>[0],
   after: ParsedFsrsAfterState,
   referenceNow: number,
   dueAt: number,
@@ -74,7 +74,14 @@ export function syncedReviewColumns(
   return { stage, learningStep, dayLearning };
 }
 
-export function applyLeechEffect(repository: Repository, op: SyncOp, side: 'previous' | 'after' = 'after'): void {
+export function applyLeechEffect(
+  repository: Parameters<typeof setNodeTag>[0] &
+    Parameters<typeof setReviewCardEnabled>[0] &
+    Parameters<typeof setReadingStateEnabled>[0] &
+    Parameters<typeof updateReadingProgress>[0],
+  op: SyncOp,
+  side: 'previous' | 'after' = 'after',
+): void {
   const parsed = parseLeechEffect(op, side);
   if (!parsed) return;
   const { value, toggleChanged } = parsed;

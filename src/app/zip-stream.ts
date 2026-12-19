@@ -1,6 +1,6 @@
 /** 流式 ZIP/ZIP64 打包与解包，避免整文件常驻内存并突破 65,535 条目与 4 GiB 限制。 */
-import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, open, readdir, rename, rm, stat, type FileHandle } from 'node:fs/promises';
+import { type BigIntStats, createReadStream, createWriteStream } from 'node:fs';
+import { lstat, mkdir, open, readdir, rename, rm, stat, type FileHandle } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { Writable } from 'node:stream';
 import { createDeflateRaw, createInflateRaw } from 'node:zlib';
@@ -213,7 +213,7 @@ function buildCentralHeader(
 export async function packDirectoryToZipStream(
   sourceDir: string,
   targetFile: string,
-  options?: { forceZip64?: boolean; beforePublish?: () => Promise<void> },
+  options?: { forceZip64?: boolean; beforePublish?: (file: BigIntStats) => Promise<void> },
 ): Promise<void> {
   const out = resolve(targetFile);
   await mkdir(dirname(out), { recursive: true });
@@ -302,10 +302,16 @@ export async function packDirectoryToZipStream(
 
     await cdHandle.close();
     cdHandle = null;
+    const identity = options?.beforePublish && (await outHandle.stat({ bigint: true }));
     await outHandle.close();
     outHandle = null;
     await rm(cdTmp, { force: true });
-    if (options?.beforePublish) await options.beforePublish();
+    if (options?.beforePublish && identity) {
+      const file = await lstat(tmp, { bigint: true });
+      if (!file.isFile() || identity.dev !== file.dev || identity.ino !== file.ino || identity.size !== file.size)
+        throw Error(t('移除导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
+      await options.beforePublish(file);
+    }
     await rename(tmp, out);
   } catch (err) {
     if (cdHandle) await cdHandle.close().catch(() => {});

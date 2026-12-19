@@ -298,6 +298,13 @@ export class DirectoryTree {
     }
   }
 
+  async refreshSavedBranch(id: string) {
+    if (!this.options.recentCards) return;
+    const node = this.nodes.get(id);
+    if (node) await this.refresh([node.parentId]);
+    else await this.refreshOpenBranches();
+  }
+
   async refreshOpenBranches(): Promise<void> {
     await this.refresh([
       null,
@@ -308,11 +315,13 @@ export class DirectoryTree {
   async refresh(parentIds: Array<string | null>, expandId?: string): Promise<void> {
     if (expandId) this.expanded.add(expandId);
 
-    const branches = new Set(parentIds);
+    const requested = new Set(parentIds);
+    const branches = new Set(requested);
 
-    for (const id of parentIds) {
+    for (const id of branches) {
       const node = id ? this.nodes.get(id) : undefined;
-      if (node) branches.add(node.parentId);
+      if (node && (requested.has(id) || (this.options.recentCards && node.kind !== 'folder')))
+        branches.add(node.parentId);
     }
     for (const parentId of branches) {
       const cachedParent = typeof parentId === 'string' ? this.nodes.get(parentId) : undefined;
@@ -340,7 +349,10 @@ export class DirectoryTree {
       const branch = this.cache.get(this.key(parentId))!;
       const position = branch.items.findIndex(item => item.id === node.id);
       if (position === -1) branch.items.push(node);
-      else branch.items[position] = node;
+      else {
+        if (this.options.recentCards) node.branchTime = branch.items[position].branchTime;
+        branch.items[position] = node;
+      }
       if (!this.options.preserveBranchOrder)
         branch.items.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
       this.nodes.set(node.id, node);
@@ -365,6 +377,8 @@ export class DirectoryTree {
   }
 
   update(node: TreeNode): void {
+    if (this.options.recentCards && node.branchTime === undefined)
+      node = { ...node, branchTime: this.nodes.get(node.id)?.branchTime };
     if (this.options.allowCardNesting === false) {
       const projected = this.nodes.get(node.id);
       if (!projected || projected.kind !== node.kind) return;
@@ -383,7 +397,11 @@ export class DirectoryTree {
 
     const pinned = this.options.pinnedRootId === undefined ? 'folder:unfiled' : this.options.pinnedRootId;
     const branchRows = (id: string | null) =>
-      sortTreeRows(this.cache.get(this.key(id))?.items ?? [], id === null ? pinned : null, node => node.hasChildren);
+      sortTreeRows(
+        this.cache.get(this.key(id))?.items ?? [],
+        id === null ? pinned : null,
+        this.options.preserveBranchOrder ? 'browser' : this.options.recentCards ? 'recent' : 'name',
+      );
     const stack = [
       { parentId: null as string | null, depth: 0, ancestors: [] as boolean[], index: 0, items: branchRows(null) },
     ];

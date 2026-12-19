@@ -5,7 +5,9 @@ const {tmpdir}=require('node:os');
 const {join}=require('node:path');
 const {DefaultScheduler}=require('ts-fsrs');
 const {migrateFSRS6Parameters}=require('ts-fsrs/models/fsrs-6');
-const {Repository,StudyService}=require('../dist/storage-test.cjs');
+const {Repository,StudyService,wrapFsrs6Scheduler}=require('../dist/storage-test.cjs');
+const f32=Math.fround;
+const quantizeFsrs6=(v,n,lo,hi)=>Math.min(hi,Math.max(lo,f32(Math.round(f32(f32(v)*n))/n)));
 
 function compareScheduler(version,enableShortTerm,customWeights=false){
   return async()=>{
@@ -32,13 +34,14 @@ function compareScheduler(version,enableShortTerm,customWeights=false){
         repository.save({id:node.id,revision:0,content:'Question',answer:'Answer'});
         service.register(node.id);
         service.setEnabled(node.id,true);
-        const scheduler=await DefaultScheduler({
+        const rawScheduler=await DefaultScheduler({
           version,desiredRetention:settings.desiredRetention,enableShortTerm,
           ...(customWeights?{weights:version==='FSRS-6'?migrateFSRS6Parameters(weights):weights}:{}),
           learningSteps:enableShortTerm?settings.learningSteps:[],
           relearningSteps:enableShortTerm?settings.relearningSteps:[],
           maximumInterval:settings.maximumInterval,enableFuzz:false,allowModelOverride:false,
         });
+        const scheduler=version==='FSRS-6'?wrapFsrs6Scheduler(rawScheduler):rawScheduler;
         const read=()=>repository.query('SELECT state,due_at,stage FROM review_cards WHERE node_id=?').get(node.id);
         for(const rating of [1,2,3,3,4,2,1,3,4,1,2,4]){
           const before=JSON.parse(read().state);
@@ -53,7 +56,9 @@ function compareScheduler(version,enableShortTerm,customWeights=false){
           const keys=['stability','difficulty','reps','lapses','learningStep','state','lastReviewAt'];
           if(version==='FSRS-7')keys.push('stabilityFast');
           for(const key of keys){
-            const value=key==='lastReviewAt'?expected[key].toISOString():expected[key];
+            let value=key==='lastReviewAt'?expected[key].toISOString():expected[key];
+            if(version==='FSRS-6'&&key==='stability')value=quantizeFsrs6(value,10000,f32(0.001),36500);
+            if(version==='FSRS-6'&&key==='difficulty')value=quantizeFsrs6(value,1000,1,10);
             assert.equal(actual[key],value,'rating '+rating+', '+key);
           }
           assert.equal(actual.scheduledDays,expected.scheduledDays,'preserve the model interval');
@@ -110,9 +115,10 @@ test('learned cards follow the selected model across FSRS-6 and FSRS-7 switches 
         enableShortTerm:false,learningSteps:[],relearningSteps:[],
         rescheduleOnChange:false,leechThreshold:0},shortcuts:config.shortcuts});
       const before=read(),raw=JSON.parse(before.state);
-      const reference=await DefaultScheduler({version,desiredRetention:config.settings.desiredRetention,
+      const rawReference=await DefaultScheduler({version,desiredRetention:config.settings.desiredRetention,
         maximumInterval:config.settings.maximumInterval,enableShortTerm:false,enableFuzz:false,
         learningSteps:[],relearningSteps:[],allowModelOverride:false});
+      const reference=version==='FSRS-6'?wrapFsrs6Scheduler(rawReference):rawReference;
       const card={...raw,stabilityFast:raw.stabilityFast??raw.stability,dueAt:new Date(raw.dueAt),
         lastReviewAt:raw.lastReviewAt?new Date(raw.lastReviewAt):null};
       const expected=reference.review({card,grade:rating,now:new Date(now)}).card;
@@ -121,7 +127,10 @@ test('learned cards follow the selected model across FSRS-6 and FSRS-7 switches 
       service.grade({sessionId:snapshot.sessionId,token:snapshot.item.token,revision:snapshot.item.revision,rating});
       const actual=JSON.parse(read().state);
       for(const key of ['stability','difficulty','state','reps','lapses','scheduledDays']){
-        assert.equal(actual[key],expected[key],version+' '+key);
+        let value=expected[key];
+        if(version==='FSRS-6'&&key==='stability')value=quantizeFsrs6(value,10000,f32(0.001),36500);
+        if(version==='FSRS-6'&&key==='difficulty')value=quantizeFsrs6(value,1000,1,10);
+        assert.equal(actual[key],value,version+' '+key);
       }
       if(version==='FSRS-7')assert.equal(actual.stabilityFast,expected.stabilityFast);
       assert.equal(read().algorithm_version,'ts-fsrs/6.0.0:'+version);

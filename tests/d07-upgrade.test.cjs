@@ -133,3 +133,24 @@ test('D07 active desktop startup prepares the library before the actual worker s
  }
  assert.equal(fs.readdirSync(out).length,1);
 });
+
+test('47 版验证备份期间主库和历史库均禁止并发写入，失败后释放写锁', async t => {
+  const { openWithBackupV48 } = require('../dist/storage-test.cjs');
+  const { dir } = fixture(t);
+  seed(dir);
+  raw(dir, db => db.exec("DELETE FROM settings WHERE key='ankiTrainingContextV1'"));
+  const before = fingerprint(dir);
+  const writers = ['library.sqlite', 'history.sqlite'].map(name => new DatabaseSync(join(dir, name), { timeout: 0 }));
+  try {
+    const stop = Error('停止校验');
+    await assert.rejects(openWithBackupV48(dir, async () => {
+      assert.deepEqual(fingerprint(dir), before);
+      for (const writer of writers) assert.throws(() => writer.exec('BEGIN IMMEDIATE'), { errcode: 5 });
+      throw stop;
+    }, now), error => error === stop);
+    assert.deepEqual(fingerprint(dir), before);
+    for (const writer of writers) writer.exec('BEGIN IMMEDIATE; ROLLBACK');
+  } finally {
+    for (const writer of writers) writer.close();
+  }
+});

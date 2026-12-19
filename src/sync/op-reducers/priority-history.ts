@@ -20,7 +20,19 @@ function details(historyId: string, undo: boolean) {
   return JSON.stringify({ action: undo ? 'priorityUndo' : 'priority', historyId });
 }
 
-function store(db: Repository, nodeId: string, at: number, historyId: string, undo: boolean, local: boolean) {
+type PriorityHistoryAccess = Parameters<typeof readStudyChangeRows>[0] &
+  Parameters<typeof insertStudyOperation>[0] &
+  Parameters<typeof appendSyncOp>[0] &
+  Parameters<typeof markStudyOperationUndone>[0];
+
+function store(
+  db: PriorityHistoryAccess,
+  nodeId: string,
+  at: number,
+  historyId: string,
+  undo: boolean,
+  local: boolean,
+) {
   const id = identity(nodeId, historyId, undo);
   const original = identity(nodeId, historyId, false);
   const reverse = identity(nodeId, historyId, true);
@@ -39,11 +51,21 @@ function store(db: Repository, nodeId: string, at: number, historyId: string, un
   return true;
 }
 
-export function recordPriorityHistory(db: Repository, nodeId: string, at: number, historyId: string, undo: boolean) {
+export function recordPriorityHistory(
+  db: PriorityHistoryAccess,
+  nodeId: string,
+  at: number,
+  historyId: string,
+  undo: boolean,
+) {
   if (!store(db, nodeId, at, historyId, undo, true) && !undo) throw Error(t('卡片的排程已变化，无法撤销。'));
 }
 
-export function applyPriorityHistory(db: Repository, op: SyncOp, clockLimit: number) {
+export function applyPriorityHistory(
+  db: PriorityHistoryAccess & Pick<Repository, 'ascendingTodoPriority'>,
+  op: SyncOp,
+  clockLimit: number,
+) {
   if (
     !db.ascendingTodoPriority ||
     op.kind !== 'schedule' ||

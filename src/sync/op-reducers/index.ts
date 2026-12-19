@@ -14,7 +14,14 @@ export * from './clear-choice-batch';
 export * from './clear-choice-confirmation';
 export * from './event-index';
 export * from './local-changes';
-export { retiredConflict, hasDirectedRelations, relatedSlot, anchorPair, localScheduleEvent } from '../store';
+export {
+  retiredConflict,
+  applyTemporaryRemoval,
+  hasDirectedRelations,
+  relatedSlot,
+  anchorPair,
+  localScheduleEvent,
+} from '../store';
 export * from './clear-resolution';
 export * from './clear-exchange';
 export { clearRatingEvidence } from './clear-inbox';

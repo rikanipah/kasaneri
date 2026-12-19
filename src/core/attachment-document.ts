@@ -16,7 +16,7 @@ export interface CardDocuments {
   answer: AttachmentDocument;
 }
 
-export function readLegacyDocument(source: string): AttachmentDocument {
+export function readLegacyDocument(source: string, exact = false): AttachmentDocument {
   if (!source.includes('![[asset:')) return { text: source, objects: [] };
   const matches = [...source.matchAll(assetEmbeds)];
   if (!matches.length) return { text: source, objects: [] };
@@ -39,7 +39,7 @@ export function readLegacyDocument(source: string): AttachmentDocument {
       if (literal) continue;
     }
     const embed = parseAssetEmbed(match[0]);
-    if (!embed) continue;
+    if (!embed || (exact && formatAssetEmbed(embed) !== match[0])) continue;
     const seg = source.slice(cursor, offset);
     if (seg) {
       parts.push(seg);

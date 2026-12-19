@@ -1,6 +1,6 @@
 /** 资料库导入导出与合库 IPC 注册。 */
 
-import { lstatSync } from 'node:fs';
+import { type BigIntStats, lstatSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,10 +17,19 @@ import type { WindowHost } from '../window-host';
 
 type CardMoveLease = { assertValid: () => void; release: () => void };
 
+type TransferWindows = Readonly<Pick<WindowHost, 'windowOf' | 'isWorkspaceWindow'>> & {
+  readonly getMainWindow: () =>
+    | { isDestroyed(): boolean; readonly webContents: Pick<WebContents, 'reloadIgnoringCache'> }
+    | undefined;
+  readonly broadcastMain: (
+    ...args: ['reading:node-removed', null, null] | ['reading:study-changed', false, true, true]
+  ) => void;
+};
+
 export interface TransferIpcContext {
   stateDir: string;
   getPaths: () => { dataDir: string; libraryDir: string };
-  windows: WindowHost;
+  readonly windows: TransferWindows;
   locks: {
     snapshot: <T>(run: () => Promise<T>) => Promise<T>;
     target: <T>(id: string, run: () => Promise<T>) => Promise<T>;
@@ -255,6 +264,7 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
 
           let removedCount = 0;
           let outPath: string | undefined;
+          let packed: BigIntStats | undefined;
           let outTargetName: string | undefined;
           let outCards = staged.cards;
           let outFolders = staged.folders;
@@ -262,7 +272,13 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
           let outReviews = staged.reviews;
 
           if (target === 'file') {
-            outPath = await exportLibraryPackage(stagedLibDir, sourceName, destinationFile, verifyMove, include);
+            const beforePublish =
+              verifyMove &&
+              (async (file: BigIntStats) => {
+                packed = file;
+                await verifyMove();
+              });
+            outPath = await exportLibraryPackage(stagedLibDir, sourceName, destinationFile, beforePublish, include);
           } else {
             if (!targetEntry) throw Error(t('找不到指定的资料库。'));
             if (verifyMove) await verifyMove();
@@ -285,7 +301,20 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
             verifySource(active);
             if (target === 'file') {
               if (!outPath || !verifyMove) throw Error(t('无效请求。'));
+              let stamp: string;
               try {
+                // 重命名会改变 ctime。先核对临时包身份，再固定发布签章，避免复核选区期间误认替换文件。
+                const written = lstatSync(outPath, { bigint: true });
+                if (
+                  !packed ||
+                  !written.isFile() ||
+                  written.dev !== packed.dev ||
+                  written.ino !== packed.ino ||
+                  written.mtimeNs !== packed.mtimeNs ||
+                  written.size !== packed.size
+                )
+                  throw Error(t('无效请求。'));
+                stamp = [written.dev, written.ino, written.ctimeNs, written.mtimeNs, written.size].join(':');
                 await verifyMove();
               } catch (cause) {
                 // 文件发布与删源不是同一步；已写文件留给用户，不能误报成未导出。
@@ -296,8 +325,6 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
                   { cause },
                 );
               }
-              const written = lstatSync(outPath, { bigint: true });
-              const stamp = [written.dev, written.ino, written.ctimeNs, written.mtimeNs, written.size].join(':');
               const removed = await call<{ removed: number }>('removeExportedCards', {
                 cardIds: staged.exportedCardIds,
                 folderIds: staged.removableFolderIds,

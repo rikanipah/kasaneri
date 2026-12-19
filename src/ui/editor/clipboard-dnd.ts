@@ -12,6 +12,7 @@ import type { AssetEmbed, ImageBox } from '../../core/image-occlusion';
 import type { Asset } from '../../core/model';
 import { webImageUrl } from '../../core/web-image';
 import { attachmentField, mapAttachments, setAttachmentObjects } from './attachments';
+import { expanded, sourceAttachments } from './source-attachments';
 import { clipboardAttachmentType } from './core-setup';
 import { beginEditorInput } from './write-hold';
 
@@ -74,7 +75,7 @@ export function insertDocumentIntoEditor(
   document: AttachmentDocument,
 ): void {
   const state = view.state;
-  const sanitized = projectAttachmentDocument(document);
+  const sanitized = state.facet(sourceAttachments) ? expanded(document) : projectAttachmentDocument(document);
   const changes = state.changes({ from, to, insert: sanitized.text });
   const objects = mapAttachments(state.field(attachmentField), changes)
     .concat(sanitized.objects.map(entry => projectAttachmentObject(entry, from)))

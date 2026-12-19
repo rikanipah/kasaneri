@@ -10,7 +10,7 @@ import {
 import type { CardRelationKey, CardSavedBroadcast, ChildrenPage, RelationRole, ZoneKind } from '../../core/model';
 import { validRelatedAnchor } from '../../sync/op-reducers';
 import type { CardRelations, MemoryEdge, RestorableRelation } from '../relations';
-import type { Repository } from '../database';
+import type { Material } from '../../core/model';
 import { flag, id, invalid, listOf, nonNegInt, record, section, studyRecord } from './primitives';
 
 export function zoneKind(value: unknown): ZoneKind {
@@ -106,7 +106,12 @@ function changesOnlyImage(before: string, after: string, assetId: string, inSour
   return false;
 }
 
-export function validateOcclusionUndo(repository: Repository, snapshot: ImageOcclusionSnapshot): Array<string | null> {
+type NodeReader<K extends keyof Material> = { getNode(id: string): Pick<Material, K> | null };
+
+export function validateOcclusionUndo(
+  repository: NodeReader<'id' | 'kind' | 'sourceId' | 'content' | 'parentId'>,
+  snapshot: ImageOcclusionSnapshot,
+): Array<string | null> {
   const source = repository.getNode(snapshot.sourceId);
   if (!source || source.kind === 'folder') throw Error(t('图片或卡片已变化，无法撤销遮挡。'));
   for (const change of snapshot.changes) {
@@ -132,7 +137,7 @@ export function validateOcclusionUndo(repository: Repository, snapshot: ImageOcc
 }
 
 export function savedOcclusionCards(
-  repository: Repository,
+  repository: NodeReader<'revision' | 'content' | 'answer' | 'documents'>,
   changes: ImageOcclusionUndo['changes'],
 ): CardSavedBroadcast[] {
   return [...new Set(changes.map(c => c.id))].flatMap(cardId => {

@@ -139,3 +139,36 @@ test('Worker 重置待办兼容单张，批量请求一次还原且拒绝混合�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('批量重置只在成功后接回搜索框焦点，不抢新输入或其他控件的焦点', async t => {
+  const { ui, mock } = require('./browser-shell.cjs');
+  const { bindBrowserFooter } = await ui();
+  const { el } = mock(t);
+  const query = el('browser-query'), reset = el('browser-reset-todo');
+  const doc = query.ownerDocument = { activeElement: query };
+  reset.focus = () => { doc.activeElement = reset; };
+  const nodes = ['a', 'b'].map(id => ({id, kind: 'topic'}));
+  let task, mode;
+  bindBrowserFooter({
+    element: el, selectedCards: () => nodes, selectedIds: new Set(['a','b']),
+    runAction: fn => { task = fn(); },
+    async resetTodo(ids) {
+      assert.deepEqual(ids, ['a','b']);
+      if (mode === 'error') throw Error('interrupted');
+      return mode !== 'cancel';
+    },
+    async reload() {
+      if (mode === 'input') query.value = 'abc';
+      if (mode === 'other') doc.activeElement = el('other');
+    }
+  });
+  for (mode of ['cancel','error','input','other','success']) {
+    doc.activeElement = query;
+    query.value = 'a';
+    reset.onclick();
+    if (mode === 'error') await assert.rejects(task, /interrupted/);
+    else await task;
+    assert.equal(doc.activeElement, mode === 'success' ? reset : mode === 'other' ? el('other') : query);
+    assert.equal(query.value, mode === 'input' ? 'abc' : 'a');
+  }
+});

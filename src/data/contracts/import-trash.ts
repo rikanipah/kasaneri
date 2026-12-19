@@ -24,6 +24,23 @@ export type TrashRequest = <K extends keyof TrashActions>(
     : [payload: TrashActions[K]['input']]
 ) => Promise<TrashActions[K]['output']>;
 
+export function readFileSnapshotLimit(input: unknown): number {
+  if (input === undefined) return 300;
+  const value = record(input);
+  if (Object.keys(value).some(key => key !== 'limit')) invalid();
+  const { limit = 300 } = value;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 300) invalid();
+  return limit;
+}
+
+export function readFileSnapshotRestore(input: unknown) {
+  const value = record(input);
+  if (Object.keys(value).some(key => !['id', 'nodeId', 'revision'].includes(key))) invalid();
+  const { revision } = value;
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) invalid();
+  return { id: id(value.id), nodeId: id(value.nodeId), revision };
+}
+
 export function readTrashId(input: unknown): string {
   return id(record(input).id);
 }

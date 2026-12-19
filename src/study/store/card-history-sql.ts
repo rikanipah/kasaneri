@@ -1,10 +1,10 @@
 /** 合并三类卡片历史，先按类别、时间和稳定次序分页，再读取本页快照。 */
-import type { Repository } from '../../core/model';
+import type { StatisticsReader } from './analytics-sql';
 import { t } from '../../core/i18n';
 import { studyClearSession } from '../../sync/store';
 import type { CardInfoHistoryRow } from './sql-rows';
 
-export function queryHistoryPage(db: Repository, id: string, session: string, offset: number, category = 'all') {
+export function queryHistoryPage(db: StatisticsReader, id: string, session: string, offset: number, category = 'all') {
   if (!['all', 'review', 'operation', 'todo'].includes(category)) throw Error(t('筛选条件无效。'));
   const args = [id, session, studyClearSession, id, id, id, category, category];
   const history = `WITH ops AS (
@@ -40,12 +40,11 @@ export function queryHistoryPage(db: Repository, id: string, session: string, of
       FROM review_log WHERE node_id=? AND CASE WHEN json_valid(details) THEN
         json_extract(details,'$.leechEffect.previous.reviewEnabled')=1 AND
         json_extract(details,'$.leechEffect.after.reviewEnabled')=0 ELSE 0 END
-  ), filtered AS (SELECT * FROM entries WHERE ?='all' OR category=?)`;
-  const total = Number(db.query(history + ' SELECT COUNT(*) AS n FROM filtered').get(...args)!.n);
+  ), filtered AS (SELECT * FROM entries WHERE ?='all' OR category=?)` as const;
+  const total = Number(db.query(`${history} SELECT COUNT(*) AS n FROM filtered`).get(...args)!.n);
   const historyRows = db
     .query(
-      history +
-        `, page AS (
+      `${history}, page AS (
     SELECT * FROM filtered ORDER BY at DESC, seq DESC, id DESC, source DESC LIMIT 100 OFFSET ?
   ) SELECT p.*,r.rating,
     CASE p.source WHEN 'review' THEN r.details WHEN 'todo' THEN d.action

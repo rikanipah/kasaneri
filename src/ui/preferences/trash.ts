@@ -183,6 +183,6 @@ export class TrashDialog {
       this.list.append(row);
     }
     if (!this.note.textContent)
-      this.note.textContent = t('自动清理：超过保留天数后永久删除（保留天数在 设置 → 垃圾桶 里调整）。');
+      this.note.textContent = t('自动清理：超过保留天数后永久删除（保留天数在 设置 → 快照与回收站 里调整）。');
   }
 }

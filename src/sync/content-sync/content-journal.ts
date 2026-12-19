@@ -1,5 +1,8 @@
 /** 记录内容版本、接收进度和回执，应用版本并回收孤儿历史。 */
-import { fromRow, watchedColumns, versionIdBatch } from './content-rows';
+import { applyDeletion, deletionRequest } from './content-deletion';
+import { rememberEditChoice } from './content-edit-choice';
+import { removeWithChildren } from './content-promotion';
+import { fromRow, versionIdBatch } from './content-rows';
 import { captureAdjustment } from './content-adjustment';
 import { captureTodoStart, captureTransition, localClearId } from '../op-reducers';
 import { t } from '../../core/i18n';
@@ -135,7 +138,7 @@ export class ContentJournal {
 
   private capture(nodeId: string, published: boolean): ContentVersion | null {
     const db = this.repository;
-    const row = readNodeContentRow<ContentRow>(db, watchedColumns, nodeId);
+    const row = readNodeContentRow<ContentRow>(db, nodeId);
     const value: CardContent | null =
       row && !row.deleted_at
         ? {
@@ -196,6 +199,25 @@ export class ContentJournal {
       }
       return changed;
     });
+  }
+
+  receiveDeletion(raw: unknown, restore: unknown, protectedIds?: unknown, historyDigest?: unknown) {
+    const request = deletionRequest(raw, restore, historyDigest);
+    const validIds =
+      protectedIds === undefined || (Array.isArray(protectedIds) && protectedIds.every(id => typeof id === 'string'));
+    if (!request || !validIds) throw Error(t('收到无效的卡片版本。'));
+    const { nodeId } = request.deletion;
+    const editing = Array.isArray(protectedIds) && protectedIds.includes(nodeId);
+    return this.repository.transaction(() =>
+      applyDeletion(
+        this,
+        this.repository,
+        request,
+        editing,
+        () => this.localVersion(nodeId),
+        () => this.captureIfDirty(nodeId),
+      ),
+    );
   }
 
   receive(versions: readonly ContentVersion[]) {
@@ -381,8 +403,12 @@ export class ContentJournal {
           conflict.ids.some(id => !expected.has(id))
         )
           throw Error(t('结构冲突已变化，请刷新后再试。'));
-        removal = this.repository.remove(nodeId, 'single');
-        for (const id of conflict.ids) this.captureIfDirty(id);
+        removal = removeWithChildren(
+          this.repository,
+          heads[0],
+          conflict.ids,
+          id => this.capture(id, false) ?? this.localVersion(id),
+        );
       }
       const version = makeContentVersion(nodeId, [headId], value);
       this.insert(version);
@@ -400,7 +426,7 @@ export class ContentJournal {
       const { missing, heads } = this.inspect(nodeId);
       const selected = pickConflictHead(heads, missing, expectedHeads, choice);
       const version = makeContentVersion(nodeId, heads.map(head => head.id).sort(), selected.value);
-      this.insert(version);
+      if (this.insert(version)) rememberEditChoice(this.repository, heads, version, selected.id);
       this.queue(nodeId);
       return version;
     });

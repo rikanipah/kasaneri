@@ -168,3 +168,68 @@ test('L01 占用默认路径时建议未用库名，确认后目标被抢占也�
   const old = choose({ path: choice.dataDir });
   assert.equal((await boot(null, async () => old)).dataDir, choice.dataDir);
 });
+
+const { linuxDataDirectory, usesLibraryChooser, checkedLibraryPaths, setLibrarySyncEnabled } = require('../dist/storage-test.cjs');
+const { renameSync } = require('node:fs');
+
+test('Linux 无库引导、取消、初设与显式路径分离', async t => {
+  const { root, state, parent, seed, choose } = fixture(t);
+  for (const platform of ['linux', 'win32']) {
+    assert.equal(usesLibraryChooser(platform, undefined), true);
+    assert.equal(usesLibraryChooser(platform, parent), false);
+  }
+  const boot = (saved, ask) => prepareLibraryStartup(state, linuxDataDirectory(root), saved, ask);
+  assert.equal(await boot(null, async () => null), null);
+  assert.equal(existsSync(join(root, 'kasaneri')), false);
+  assert.equal(existsSync(state), false);
+  const first = await boot(null, async () => choose({ mode: 'create', name: 'Alpha', path: parent }));
+  assert.equal(first.dataDir, join(parent, 'Alpha'));
+  assert.equal((await boot(first.chosen, unexpected)).entry.sharedId, first.entry.sharedId);
+  await seed(first.paths.libraryDir);
+  assert.equal((await boot({ dataDir: first.dataDir }, unexpected)).entry.sharedId, first.entry.sharedId);
+});
+
+for (const flat of [true, false]) for (const fallback of ['leafloop', 'incremental-reading']) {
+  test('Linux 已登记库失踪不接管旧目录、同名替代库或后台同步 '+fallback+' flat='+flat, async t => {
+    const { root, state, seed } = fixture(t);
+    const original = join(root, 'kasaneri'), parked = join(root,'parked'), other = join(root, fallback);
+    const boot = () => prepareLibraryStartup(state, linuxDataDirectory(root), null, unexpected);
+    await seed(flat ? original : join(original, 'library'));
+    const first = await boot();
+    setLibrarySyncEnabled(state,first.entry.id,false);
+    const before = readFileSync(join(state,'libraries.json'));
+    renameSync(original,parked);
+    await seed(join(other,'library'));
+    const file = join(other,'library','library.sqlite'), contents = readFileSync(file);
+    await assert.rejects(boot(),/库目录不存在/);
+    assert.deepEqual(readFileSync(file),contents);
+    assert.equal(existsSync(join(other,'library','.kasaneri-identity.json')),false);
+    assert.equal(existsSync(original),false);
+    assert.throws(()=>checkedLibraryPaths(other,readLibraryRegistry(state),first.entry.id), /身份不一致/);
+    renameSync(other,original);
+    await assert.rejects(boot(),/身份不一致/);
+    assert.throws(()=>checkedLibraryPaths(original,readLibraryRegistry(state),first.entry.id), /身份不一致/);
+    assert.deepEqual(readFileSync(join(state,'libraries.json')),before);
+    renameSync(original,other);
+    renameSync(parked,original);
+    const recovered = await boot();
+    assert.equal(recovered.entry.sharedId, first.entry.sharedId);
+    assert.equal(recovered.entry.syncEnabled,false);
+    assert.deepEqual(readFileSync(file),contents);
+  });
+}
+for (const name of ['leafloop', 'incremental-reading']) {
+  test('Linux 无登记时识别旧库，之后优先恢复原路径 '+name, async t => {
+    const { root, state, seed } = fixture(t);
+    const dir=join(root,name);
+    const boot=()=>prepareLibraryStartup(state,linuxDataDirectory(root),null,unexpected);
+    await seed(dir);
+    const first=await boot();
+    assert.equal(first.dataDir,dir);
+    await seed(join(root,'kasaneri','library'));
+    const second=await boot();
+    assert.equal(second.dataDir,dir);
+    assert.equal(second.entry.sharedId,first.entry.sharedId);
+    assert.equal(second.paths.libraryDir,join(dir,'library'));
+  });
+}

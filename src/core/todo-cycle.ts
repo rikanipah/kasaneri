@@ -32,7 +32,12 @@ export function pendingDays(value: unknown): number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 3650 ? value : 1;
 }
 
-export function todoOrigin(settings: StudySettings, paused = false): TodoOrigin {
+export function todoOrigin(
+  settings: Readonly<
+    Pick<StudySettings, 'readingPendingDays' | 'readingInitialDays' | 'readingLaterDays' | 'newCardSortBaseDays'>
+  >,
+  paused = false,
+): TodoOrigin {
   const pending = pendingDays(settings.readingPendingDays);
   return {
     read: Math.max(1, settings.readingInitialDays),

@@ -25,7 +25,7 @@ export function syncToken(passphrase: string, method: string, path: string, body
     .digest('hex');
 }
 
-function requestToken(
+export function requestToken(
   passphrase: string,
   method: string,
   path: string,

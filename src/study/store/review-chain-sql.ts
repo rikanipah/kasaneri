@@ -1,6 +1,7 @@
 /** 从当前复习状态倒查重置后的有效评价，重置前的记录仍保留在普通统计中。 */
 import { knownReviewAlgorithm, memoryTime, validLearnedMemory } from '../../core/memory-gap';
-import type { Repository } from '../../core/model';
+import type { StatementSync } from 'node:sqlite';
+import type { reviewDeckScope } from './deck-scope';
 
 type Snapshot = {
   reps: number;
@@ -46,8 +47,11 @@ function predecessor(expected: Snapshot, row: Event): Snapshot | null {
   return time(prior) <= row.at ? prior : null;
 }
 
+const historySql = `SELECT node_id AS id,reviewed_at AS at,before_state AS prior,after_state AS next,rating,algorithm_version AS algorithm
+    FROM review_log WHERE node_id IN (SELECT value FROM json_each(?)) AND undone_at IS NULL
+    ORDER BY node_id DESC,reviewed_at DESC,rowid DESC`;
 export function verifiedReviewIds(
-  repository: Repository,
+  repository: { readonly query: (sql: typeof historySql) => Pick<StatementSync, 'iterate'> },
   cards: { id: string; state: string; stage: number }[],
 ): Set<string> {
   const expected = new Map<string, Snapshot>();
@@ -58,11 +62,7 @@ export function verifiedReviewIds(
   }
   if (!expected.size) return verified;
   // 同一毫秒按写入顺序回溯，事件 ID 的字典序不代表发生顺序。
-  const rows = repository
-    .query(`SELECT node_id AS id,reviewed_at AS at,before_state AS prior,after_state AS next,rating,algorithm_version AS algorithm
-    FROM review_log WHERE node_id IN (SELECT value FROM json_each(?)) AND undone_at IS NULL
-    ORDER BY node_id DESC,reviewed_at DESC,rowid DESC`)
-    .iterate(JSON.stringify([...expected.keys()])) as Iterable<Event>;
+  const rows = repository.query(historySql).iterate(JSON.stringify([...expected.keys()])) as Iterable<Event>;
   for (const row of rows) {
     const current = expected.get(row.id);
     if (!current) continue;
@@ -89,24 +89,25 @@ export type ReviewCardRescheduleRow = {
 };
 
 /** 均衡会读取本批已写回的负载，按稳定卡号分批，避免不同库的物理行序改变落日。 */
-export function* listReviewCardsForReschedule(
-  repository: Repository,
-  filter: string,
-  args: unknown[],
-): Iterable<ReviewCardRescheduleRow> {
-  // 主键索引顺序扫描，按键取详情，避免每页按阶段过滤后重新排序剩余卡。
-  const query =
-    repository.query(`SELECT r.node_id AS id,r.stage,r.eligible,r.algorithm_version,r.state,r.due_at,r.review_deck_id AS deckId
+type ScopeFilter = ReturnType<typeof reviewDeckScope>['filter'];
+const pageSql = (filter: ScopeFilter) =>
+  `SELECT r.node_id AS id,r.stage,r.eligible,r.algorithm_version,r.state,r.due_at,r.review_deck_id AS deckId
     FROM review_cards k CROSS JOIN review_cards r ON r.node_id=k.node_id
     CROSS JOIN nodes n ON n.id=r.node_id
     WHERE k.node_id>? AND n.kind='cloze' AND n.deleted_at IS NULL AND r.enabled=1 AND r.stage=2 ${filter}
-    ORDER BY k.node_id LIMIT 128`);
+    ORDER BY k.node_id LIMIT 128` as const;
+export function* listReviewCardsForReschedule(
+  repository: Parameters<typeof verifiedReviewIds>[0] & {
+    readonly query: (sql: ReturnType<typeof pageSql>) => Pick<StatementSync, 'all'>;
+  },
+  filter: ScopeFilter,
+  args: readonly string[],
+): Iterable<ReviewCardRescheduleRow> {
+  // 主键索引顺序扫描，按键取详情，避免每页按阶段过滤后重新排序剩余卡。
+  const query = repository.query(pageSql(filter));
   let cursor = '';
   while (true) {
-    const cards = query.all(cursor, ...(args as Array<string | number | null>)) as Omit<
-      ReviewCardRescheduleRow,
-      'historyComplete'
-    >[];
+    const cards = query.all(cursor, ...args) as Omit<ReviewCardRescheduleRow, 'historyComplete'>[];
     if (!cards.length) break;
     const verified = verifiedReviewIds(repository, cards);
     for (const card of cards) yield { ...card, historyComplete: verified.has(card.id) };

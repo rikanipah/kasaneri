@@ -1,8 +1,8 @@
 /** 协调工作区编辑草稿、自动保存与编辑器生命周期。 */
 import { type AttachmentDocument, cardDocuments } from '../../core/attachment-document';
-import { ReadingPointSaves } from './reading-point-saves';
+import { type PointSaveRequest, ReadingPointSaves } from './reading-point-saves';
 import { t } from '../../core/i18n';
-import type { HighlightVisibility, OpenedCard, ReadingBridge } from '../../core/model';
+import type { HighlightVisibility, OpenedCard } from '../../core/model';
 import {
   type AttachmentTarget,
   type EditorMode,
@@ -20,21 +20,9 @@ import { type Draft, isDirty, type Presentation } from '../primitives';
 
 type Section = EditorOptions['section'];
 type MountedEditors = { question: ReadingEditor; answer?: ReadingEditor };
-type WorkspaceEditorDeps = Pick<
-  EditorOptions,
-  | 'onNavigate'
-  | 'onNavigateChoice'
-  | 'onAnchorContext'
-  | 'onSelectionContext'
-  | 'onSelectionDrag'
-  | 'onInsertMenu'
-  | 'onAddReadingPoint'
-  | 'onAttachments'
-  | 'onError'
-> & {
-  request: ReadingBridge['request'];
+type DraftWrites = {
+  request: PointSaveRequest;
   onSaved: () => void;
-  onStructureChange: () => void;
   onAutosave: () => void;
   onChange: (
     draft: Draft,
@@ -45,11 +33,19 @@ type WorkspaceEditorDeps = Pick<
     anchors?: TextAnchorEdit[],
     points?: TextPointEdit,
   ) => void;
-  onImageContext: (draft: Draft, section: Section, event: MouseEvent, image: AttachmentTarget) => void;
-  /** 切走或关闭卡片前记录最近视图位置（本机 settings 键，不触碰修订与排程）。 */
-  onLeaveCard: (id: string, position: number) => void;
-  /** 显式阅读点新增/重命名/删除后的本机持久化回调。 */
-  onReadingPointsChanged: (id: string, points: readonly StoredReadingPoint[]) => void;
+};
+type WorkspaceEditorDeps = {
+  drafts: DraftWrites;
+  view: Pick<EditorOptions, 'onError'> & {
+    onLeaveCard: (id: string, position: number) => void;
+    writeSplit: (payload: { key: `cardSplit:${string}`; value: number }) => Promise<unknown>;
+  };
+  outline: Pick<EditorOptions, 'onAddReadingPoint'> & { refresh: () => void };
+  navigation: Pick<EditorOptions, 'onNavigate' | 'onNavigateChoice'>;
+  selection: Pick<EditorOptions, 'onAnchorContext' | 'onSelectionContext' | 'onSelectionDrag'>;
+  attachments: Pick<EditorOptions, 'onInsertMenu' | 'onAttachments'> & {
+    onImageContext: (draft: Draft, section: Section, event: MouseEvent, image: AttachmentTarget) => void;
+  };
 };
 type MountOptions = {
   mode: EditorMode;
@@ -113,7 +109,7 @@ export class WorkspaceEditor {
   recordLeavePosition(): void {
     const id = this.activeDraft?.note.id;
     if (!id || !this.activeEditors) return;
-    this.deps.onLeaveCard(id, this.readingPosition());
+    this.deps.view.onLeaveCard(id, this.readingPosition());
   }
 
   /** 汇总当前卡片题面与答案编辑区的全部阅读点。 */
@@ -230,12 +226,12 @@ export class WorkspaceEditor {
     this.saving = this.pointSaves.persist(
       draft,
       () => this.activeEditors,
-      this.deps.request,
+      this.deps.drafts.request,
       () => {
         this.flushEditorChanges();
         clearTimeout(this.timer);
       },
-      this.deps.onSaved,
+      this.deps.drafts.onSaved,
     );
     try {
       await this.saving;
@@ -262,7 +258,7 @@ export class WorkspaceEditor {
     anchors?: TextAnchorEdit[],
     points?: TextPointEdit,
   ): void {
-    this.deps.onChange(draft, section, value, typing, composition, anchors, points);
+    this.deps.drafts.onChange(draft, section, value, typing, composition, anchors, points);
     if (section === 'answer') {
       draft.answer = value;
       draft.documents = { ...draft.documents, answer: document };
@@ -272,7 +268,7 @@ export class WorkspaceEditor {
     }
     clearTimeout(this.timer);
     const delayMs = draft.documents.content.text.length + draft.documents.answer.text.length > 2_000_000 ? 1500 : 350;
-    this.timer = setTimeout(this.deps.onAutosave, delayMs);
+    this.timer = setTimeout(this.deps.drafts.onAutosave, delayMs);
   }
 
   mount(opened: OpenedCard, options: MountOptions) {
@@ -318,11 +314,11 @@ export class WorkspaceEditor {
           if (this.activeDraft === draft && this.activeEditors) {
             const points = this.collectReadingPoints();
             this.pointSaves.pending.set(draft, points);
-            this.deps.onReadingPointsChanged(draft.note.id, points);
+            this.deps.outline.refresh();
             // 等编辑器完成本次事务，正文与点位共用同一保存队列。
             queueMicrotask(() => {
               if (this.activeDraft === draft && this.pointSaves.pending.get(draft) === points && !isDirty(draft))
-                this.deps.onAutosave();
+                this.deps.drafts.onAutosave();
             });
           }
         },
@@ -331,7 +327,7 @@ export class WorkspaceEditor {
         mode: options.mode,
         audioAutoplay: options.audioAutoplay,
         snapshot: section === 'answer' ? draft.answerState : draft.questionState,
-        onStructureChange: this.deps.onStructureChange,
+        onStructureChange: this.deps.outline.refresh,
         beforeChange: () => {
           // 题面/答案共用撤销栈；切换编辑区域时先派发另一侧较早的输入。
           if (this.activeDraft === draft) {
@@ -340,17 +336,16 @@ export class WorkspaceEditor {
         },
         onChange: (value, typing, document, composition, anchors, points) =>
           this.change(draft, section, value, typing, document, composition, anchors, points),
-        onNavigate: this.deps.onNavigate,
-
-        onNavigateChoice: this.deps.onNavigateChoice,
-        onInsertMenu: this.deps.onInsertMenu,
-        onAddReadingPoint: this.deps.onAddReadingPoint,
-        onAnchorContext: this.deps.onAnchorContext,
-        onSelectionContext: this.deps.onSelectionContext,
-        onSelectionDrag: this.deps.onSelectionDrag,
-        onImageContext: (event, image) => this.deps.onImageContext(draft, section, event, image),
-        onAttachments: this.deps.onAttachments,
-        onError: this.deps.onError,
+        onNavigate: this.deps.navigation.onNavigate,
+        onNavigateChoice: this.deps.navigation.onNavigateChoice,
+        onInsertMenu: this.deps.attachments.onInsertMenu,
+        onAddReadingPoint: this.deps.outline.onAddReadingPoint,
+        onAnchorContext: this.deps.selection.onAnchorContext,
+        onSelectionContext: this.deps.selection.onSelectionContext,
+        onSelectionDrag: this.deps.selection.onSelectionDrag,
+        onImageContext: (event, image) => this.deps.attachments.onImageContext(draft, section, event, image),
+        onAttachments: this.deps.attachments.onAttachments,
+        onError: this.deps.view.onError,
       });
       prepared.push(editor);
       return editor;
@@ -374,7 +369,7 @@ export class WorkspaceEditor {
           card.style.gridTemplateRows = `minmax(0,${ratio}fr) var(--split-size) minmax(0,${100 - ratio}fr)`;
           rule.setAttribute('aria-valuenow', String(Math.round(ratio)));
         };
-        const storeSplit = () => void this.deps.request('settingSet', { key: 'cardSplit:' + note.id, value: ratio });
+        const storeSplit = () => void this.deps.view.writeSplit({ key: `cardSplit:${note.id}`, value: ratio });
         const pane = (section: 'question' | 'answer') => {
           const area = document.createElement('section');
           area.className = 'card-pane ' + section;

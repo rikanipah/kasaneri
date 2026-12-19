@@ -31,6 +31,7 @@ export const LOCAL_CHANGE_ACTIONS: ReadonlySet<string> = new Set([
   'removeSelection',
   'setRetentionBatch',
   'undoCreation',
+  'fileSnapshotRestore',
   'trashRestore',
   'trashPurge',
   'trashCleanup',

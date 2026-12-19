@@ -38,8 +38,9 @@ test('筛选评价独立分组，与总量和耗时守恒，排除撤销与非�
  assert.equal(stats.todayDetail.answerCount,5);
  assert.equal(stats.todayDetail.answerMillis,1050);
  assert.equal(stats.todayDetail.filteredCount,1);
- assert.equal(stats.reviews.count[0].filtered,1);
- assert.equal(stats.reviews.time[0].filtered,400);
+ // 五次有效评价均在日切整点，复习图的次数与耗时归前日，日历与留存仍归当日。
+ assert.deepEqual(stats.reviews.count,{'-1':{filtered:1,learn:1,relearn:1,young:1,mature:1}});
+ assert.deepEqual(stats.reviews.time,{'-1':{filtered:400,learn:150,relearn:0,young:200,mature:300}});
  assert.equal(stats.calendar['2026-01-05'],5);
  assert.deepEqual(stats.trueRetention.today,{youngPassed:2,youngFailed:1,maturePassed:1,matureFailed:0});
  }

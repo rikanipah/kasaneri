@@ -9,6 +9,8 @@ import {
   hasDirectedRelations,
   projectLegacyRelation,
   reserveRelatedSlot,
+  applyTemporaryRemoval,
+  reconcileConvertedSlot,
   insertDependencyOverride,
   insertMemoryEvent,
   insertMemoryRelation,
@@ -117,11 +119,8 @@ export function applyMemoryOp(
     edge.b,
     edge.scope === 'relation' ? relationKind(edge.payload) : null,
   ) as Pick<MemoryRow, 'updated_at' | 'event_id'> | undefined;
-  if (known && (at < known.updated_at || (at === known.updated_at && op.id <= known.event_id))) {
-    storeReceivedMemoryEvent(repository, op, edge, at);
-    return 'skipped';
-  }
-  if (edge.state === 'on') {
+  const stale = known && (at < known.updated_at || (at === known.updated_at && op.id <= known.event_id));
+  if (!stale && edge.state === 'on') {
     const deleted = readDeletedEndpoint(repository, edge.a, edge.b);
     if (deleted) {
       rememberDiscardedMemoryEvent(repository, op.id, String(deleted.node_id));
@@ -130,11 +129,47 @@ export function applyMemoryOp(
     // 正文失败时流式游标仍可前进。只等缺失的端点，绝不能把无效数据或写库失败当作正文未达。
     if (!hasParentNode(repository, edge.a) || !hasParentNode(repository, edge.b)) return 'deferred';
   }
+  const role = edge.payload.role;
+  if (
+    op.id.startsWith('memory:v48:') &&
+    edge.scope === 'relation' &&
+    edge.a < edge.b &&
+    edge.payload.kind === 'related' &&
+    (role === 'parent' || role === 'child') &&
+    hasDirectedRelations(repository)
+  ) {
+    return repository.transaction(() => {
+      if (!storeReceivedMemoryEvent(repository, op, edge, at)) return 'skipped';
+      const available = reconcileConvertedSlot(repository, edge.a, edge.b, role, at);
+      if (stale || (edge.state === 'on' && !available)) return 'skipped';
+      writeRelation(repository, edge);
+      return 'applied';
+    });
+  }
+  if (stale) {
+    storeReceivedMemoryEvent(repository, op, edge, at);
+    return 'skipped';
+  }
   if (edge.scope === 'relation' && relationKind(edge.payload) === 'memory' && hasDirectedRelations(repository)) {
     if (edge.payload.kind !== undefined && edge.payload.kind !== 'memory') return 'skipped';
     return repository.transaction(() => {
       if (!storeReceivedMemoryEvent(repository, op, edge, at)) return 'skipped';
       projectLegacyRelation(repository, edge.a, edge.b, edge.state === 'on', at, op.id);
+      return 'applied';
+    });
+  }
+  if (
+    edge.scope === 'relation' &&
+    edge.a > edge.b &&
+    edge.state === 'off' &&
+    edge.payload.kind === 'related' &&
+    edge.payload.reverseSlot &&
+    hasDirectedRelations(repository)
+  ) {
+    return repository.transaction(() => {
+      if (!storeReceivedMemoryEvent(repository, op, edge, at)) return 'skipped';
+      writeRelation(repository, edge);
+      applyTemporaryRemoval(repository, edge.b, edge.a);
       return 'applied';
     });
   }

@@ -1,23 +1,32 @@
 /** 计算牌组每日复习、新卡与渐进阅读配额。 */
-import type { DailySlots } from '../../core/model';
-import type { StudySettings } from '../../core/settings';
+import type { DailySlots, FolderInfo } from '../../core/model';
+import type { StudySettings, ReviewSettings } from '../../core/settings';
 import { dayStartMs, nextDayStartMs, scheduledIntervalDays } from '../../core/study-day';
-import type { Repository } from '../../core/model';
 import type { DeckProfiles } from '../../folders/decks';
-import { queryDailyQuotaUsage, queryDailyReadingPushNodes } from '../store';
+import { queryDailyQuotaUsage, queryDailyReadingPushNodes, type QuotaReader } from '../store';
 
 export type { DailySlots };
 export { scheduledIntervalDays };
 
 export interface QuotaContext {
-  repository: Repository;
-  settings: StudySettings;
-  profiles: DeckProfiles;
-  now(): number;
-  active(): { mode: 'cards' | 'reading'; folderId: string | null };
+  readonly repository: QuotaReader;
+  readonly settings: Readonly<
+    Pick<
+      StudySettings,
+      'dayStartHour' | 'todayExtraDay' | 'todayExtraNew' | 'todayExtraReview' | 'newCardsIgnoreReviewLimit'
+    >
+  >;
+  readonly profiles: Readonly<Pick<DeckProfiles, 'hasReadingLimitOverride'>> & {
+    readonly folders: ReadonlyMap<string, Readonly<Pick<FolderInfo, 'parentId'>>>;
+    readonly resolve: (
+      id: string | null,
+    ) => Readonly<Pick<ReviewSettings, 'newPerDay' | 'reviewPerDay' | 'readingPerDay'>>;
+  };
+  readonly now: () => number;
+  readonly active: () => { readonly mode: 'cards' | 'reading'; readonly folderId: string | null };
 }
 
-export function deckChain(profiles: DeckProfiles, folderId: string | null): string[] {
+export function deckChain(profiles: Pick<QuotaContext['profiles'], 'folders'>, folderId: string | null): string[] {
   const ids: string[] = [];
   for (let id = folderId; id && profiles.folders.has(id); id = profiles.folders.get(id)!.parentId) ids.push(id);
   return ids;
@@ -99,9 +108,11 @@ export function dailySlots(
 }
 
 export function quotaChain(
-  context: QuotaContext,
+  context: Pick<QuotaContext, 'active'> & {
+    readonly profiles: Pick<QuotaContext['profiles'], 'folders' | 'hasReadingLimitOverride'>;
+  },
   folderId: string | null,
-  slots: Map<string | null, DailySlots>,
+  slots: ReadonlyMap<string | null, DailySlots>,
 ): DailySlots[] {
   const chain: Array<string | null> = deckChain(context.profiles, folderId);
   const active = context.active();

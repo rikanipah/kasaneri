@@ -1,5 +1,5 @@
 /** 普通导入的全局学习参数。历史、单卡排程和设备偏好独立保存。 */
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { t } from '../../core/i18n';
 import {
   DEFAULT_SETTINGS,
@@ -9,23 +9,59 @@ import {
   SYNC_SETTING_KEYS,
   type StudySettings,
 } from '../../core/settings';
-import type { Repository } from '../database';
 
-const keys: readonly (keyof StudySettings)[] = [
+const readStudy = "SELECT value FROM settings WHERE key='studySettings'";
+const findTable = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?";
+const readDecks = `SELECT d.id,d.parent_id,s.overrides FROM review_decks d
+     LEFT JOIN deck_settings s ON s.folder_id=d.id WHERE d.deleted_at IS NULL`;
+const readPreset = 'SELECT overrides,updated_at FROM deck_settings WHERE folder_id=?';
+const writePreset = 'INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)';
+
+type StudySource = { prepare(sql: typeof readStudy): Pick<StatementSync, 'get'> };
+type SchemaSource = { prepare(sql: typeof findTable): Pick<StatementSync, 'get'> };
+type DeckSource = StudySource &
+  SchemaSource & {
+    prepare(sql: typeof readDecks): Pick<StatementSync, 'iterate'>;
+  };
+type StudyTarget = {
+  getSetting(key: 'studySettings'): unknown;
+  setSetting(key: 'studySettings', value: StudySettings): void;
+  recordSyncedSettingChanges(previous: StudySettings, next: StudySettings): void;
+};
+type PresetSource = {
+  readonly db: StudySource;
+  getSetting(key: 'dailyLimitValuesV1'): unknown;
+  query(sql: typeof readPreset): Pick<StatementSync, 'get'>;
+};
+type PresetTarget = {
+  setSetting(key: 'studySettings', value: ImportedFields): void;
+  setSetting(key: 'dailyLimitValuesV1', value: true): void;
+  query(sql: typeof writePreset): Pick<StatementSync, 'run'>;
+};
+
+const keys = [
   ...SYNC_SETTING_KEYS,
   'showHardRating',
   'showEasyRating',
   'buryNew',
   'buryReview',
   'buryLearning',
-];
+] as const satisfies readonly (keyof StudySettings)[];
+type ImportedKey = (typeof keys)[number];
+type ImportedFields = Partial<Pick<StudySettings, ImportedKey>> & {
+  [K in Exclude<keyof StudySettings, ImportedKey>]?: never;
+};
 
-function sourceFields(source: DatabaseSync): Partial<StudySettings> {
-  const row = source.prepare("SELECT value FROM settings WHERE key='studySettings'").get();
+function allowedFields(stored: Partial<Pick<StudySettings, ImportedKey>>): ImportedFields {
+  return Object.fromEntries(keys.filter(key => Object.hasOwn(stored, key)).map(key => [key, stored[key]]));
+}
+
+function sourceFields(source: StudySource): ImportedFields {
+  const row = source.prepare(readStudy).get();
   if (!row) return {};
   const stored = JSON.parse(String(row.value));
   if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw Error(t('牌组复习设置无效。'));
-  return Object.fromEntries(keys.filter(key => Object.hasOwn(stored, key)).map(key => [key, stored[key]]));
+  return allowedFields(stored);
 }
 
 function checked(settings: Partial<StudySettings>): StudySettings {
@@ -34,29 +70,33 @@ function checked(settings: Partial<StudySettings>): StudySettings {
   return result;
 }
 
-// 合并方持有源快照和目标事务。只选实际提供的键，避免默认值冲掉接收端配置。
-export function adoptStudyParameters(source: DatabaseSync, target: Repository): void {
-  const fields = sourceFields(source);
-  if (!Object.keys(fields).length) return;
-  const previous = normalizeSettings(target.getSetting('studySettings'));
-  const next = checked({ ...previous, ...fields });
-  target.setSetting('studySettings', next);
-  target.recordSyncedSettingChanges(previous, next);
+// 只有绑定端可写整份配置。即使调用方提供额外字段，也只合并迁移清单内的值。
+export function bindStudyWriter(target: StudyTarget) {
+  return (input: ImportedFields) => {
+    const fields = allowedFields(input);
+    if (!Object.keys(fields).length) return;
+    const previous = normalizeSettings(target.getSetting('studySettings'));
+    const next = checked({ ...previous, ...fields });
+    target.setSetting('studySettings', next);
+    target.recordSyncedSettingChanges(previous, next);
+  };
 }
 
-function hasTable(db: DatabaseSync, name: string) {
-  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+// 沿用调用方的源快照和目标事务。
+export function adoptStudyParameters(source: StudySource, apply: ReturnType<typeof bindStudyWriter>): void {
+  apply(sourceFields(source));
+}
+
+function hasTable(db: SchemaSource, name: string) {
+  return !!db.prepare(findTable).get(name);
 }
 
 // 在合并提交或新库登记之前检查最终继承的模型，防止载入调度器时才发现参数错配。
-export function validateImportedDecks(db: DatabaseSync): void {
+export function validateImportedDecks(db: DeckSource): void {
   if (!hasTable(db, 'deck_settings') || !hasTable(db, 'review_decks')) return;
   const global = checked(sourceFields(db));
   const decks = new Map<string, { parent: string | null; fields: ReturnType<typeof normalizeReviewOverrides> }>();
-  for (const row of db
-    .prepare(`SELECT d.id,d.parent_id,s.overrides FROM review_decks d
-     LEFT JOIN deck_settings s ON s.folder_id=d.id WHERE d.deleted_at IS NULL`)
-    .iterate()) {
+  for (const row of db.prepare(readDecks).iterate()) {
     decks.set(String(row.id), {
       parent: row.parent_id ? String(row.parent_id) : null,
       fields: row.overrides == null ? null : normalizeReviewOverrides(JSON.parse(String(row.overrides))),
@@ -86,7 +126,7 @@ export function setNewLibraryParameters(file: string, adopt: boolean): void {
   const db = new DatabaseSync(file);
   try {
     db.exec('BEGIN IMMEDIATE');
-    const row = db.prepare("SELECT value FROM settings WHERE key='studySettings'").get();
+    const row = db.prepare(readStudy).get();
     const stored = row ? JSON.parse(String(row.value)) : {};
     const settings = checked({
       ...stored,
@@ -106,7 +146,16 @@ export function setNewLibraryParameters(file: string, adopt: boolean): void {
   }
 }
 
-function clearParameterTables(db: DatabaseSync) {
+function clearParameterTables(
+  db: SchemaSource & {
+    exec(
+      sql:
+        | 'DELETE FROM deck_settings'
+        | 'DELETE FROM settings_meta'
+        | "DELETE FROM settings WHERE key GLOB 'settingsSyncConflict:*'",
+    ): void;
+  },
+) {
   if (hasTable(db, 'deck_settings')) db.exec('DELETE FROM deck_settings');
   if (hasTable(db, 'settings_meta')) db.exec('DELETE FROM settings_meta');
   db.exec("DELETE FROM settings WHERE key GLOB 'settingsSyncConflict:*'");
@@ -117,7 +166,7 @@ export function omitPackageParameters(file: string): void {
   const db = new DatabaseSync(file);
   try {
     db.exec('PRAGMA secure_delete=ON; BEGIN IMMEDIATE');
-    const row = db.prepare("SELECT value FROM settings WHERE key='studySettings'").get();
+    const row = db.prepare(readStudy).get();
     if (row) {
       const stored = JSON.parse(String(row.value));
       if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw Error(t('牌组复习设置无效。'));
@@ -133,12 +182,12 @@ export function omitPackageParameters(file: string): void {
 }
 
 // 选卡只携带全局学习参数和实际引用的牌组继承链，不能带走无关牌组或设备设置。
-export function copySelectedParameters(source: Repository, target: Repository, decks: Set<string>): void {
+export function copySelectedParameters(source: PresetSource, target: PresetTarget, decks: ReadonlySet<string>): void {
   const fields = sourceFields(source.db);
   if (Object.keys(fields).length) target.setSetting('studySettings', fields);
   if (source.getSetting('dailyLimitValuesV1')) target.setSetting('dailyLimitValuesV1', true);
-  const read = source.query('SELECT overrides,updated_at FROM deck_settings WHERE folder_id=?');
-  const write = target.query('INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)');
+  const read = source.query(readPreset);
+  const write = target.query(writePreset);
   for (const id of decks) {
     const row = read.get(id);
     if (row) write.run(id, row.overrides, row.updated_at);

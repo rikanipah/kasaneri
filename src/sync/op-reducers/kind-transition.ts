@@ -7,7 +7,7 @@ import { clearTodoExtras, localClearId, readSchedule, takeTodoSnapshot, type Sch
 
 type Evidence = NonNullable<CardContent['kindTransition']>;
 type Receipt = { event: string; reading: Schedule['reading']; todo: unknown[] };
-const marker = (id: string) => 'kindTransition:' + id;
+const marker = (id: string) => `kindTransition:${id}` as const;
 const receipt = (id: string) => 'kindPrior:' + id;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const validHash = (s: string) => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
@@ -44,7 +44,7 @@ export function validTransition(versionId: string, value: CardContent) {
   );
 }
 
-function basis(db: Repository, id: string, schedule: Schedule, todo: unknown[]) {
+function basis(db: Parameters<typeof localClearId>[0], id: string, schedule: Schedule, todo: unknown[]) {
   return hash([id, localClearId(db, id), schedule, todo]);
 }
 
@@ -73,7 +73,11 @@ export function forgetTransition(db: Repository, id: string) {
   deleteSetting(db, receipt(id));
 }
 
-export function captureTransition(db: Repository, id: string, kind: NodeKind) {
+type TransitionReader = {
+  readonly ascendingTodoPriority: boolean;
+  getSetting(key: ReturnType<typeof marker>): unknown;
+};
+export function captureTransition(db: TransitionReader, id: string, kind: NodeKind) {
   if (!db.ascendingTodoPriority || kind === 'folder') return;
   const edge = db.getSetting(marker(id)) as Evidence | null;
   if (edge && edge.reverse === (kind === 'cloze')) return { kindTransition: edge };
