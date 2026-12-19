@@ -26,6 +26,11 @@ jobs:
       - name: Build
         env:
           KASANERI_RATCHET_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: npm run build
+        run: |
+          base="$KASANERI_RATCHET_BASE"
+          if [[ "$base" =~ ^[0-9a-f]{40}$ && ! "$base" =~ ^0+$ ]] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$base"
+          fi
+          npm run build
       - name: Run unit tests
         run: npm test
