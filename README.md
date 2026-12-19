@@ -4,7 +4,7 @@
 
 # Kasaneri
 
-[文档目录](docs/README.md) · [0.9.1 更新](docs/releases/v0.9.1.md) · [安卓端 kndroid](https://github.com/rikanipah/kndroid)
+[文档目录](docs/README.md) · [安卓端 kndroid](https://github.com/rikanipah/kndroid)
 
 # 注意
 
@@ -95,7 +95,7 @@ Kasaneri 把学习流程拆成**三个独立窗口分区（待办 / 复习 / 体
 
 ### 待办区
 
-参考 SuperMemo 渐进阅读，排程算法暂参考 Foliole 并结合目录分散与优先级调整。
+优化待办排程，暂且采用自设算法。
 
 | 操作 | 后续安排 |
 | --- | --- |
