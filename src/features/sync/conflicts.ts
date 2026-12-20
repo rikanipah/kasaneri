@@ -65,20 +65,7 @@ export function createConflictList(deps: ConflictListDeps): ConflictList {
         .join(' · ');
       header.append(title, meta);
       const values = document.createElement('div');
-      values.className = 'sync-setting-conflict-values';
-      const localLine = document.createElement('div');
-      localLine.className = 'sync-setting-conflict-side';
-      const localTime =
-        item.local.updatedAt > 1 ? '（' + new Date(item.local.updatedAt).toLocaleString(getLocale()) + '）' : '';
-      localLine.textContent = t('本机：{0}{1}', formatChoice(item, item.local.value), localTime);
-      const remoteLine = document.createElement('div');
-      remoteLine.className = 'sync-setting-conflict-side';
-      const remoteTime =
-        item.remote.updatedAt > 1 ? '（' + new Date(item.remote.updatedAt).toLocaleString(getLocale()) + '）' : '';
-      remoteLine.textContent = t('对端：{0}{1}', formatChoice(item, item.remote.value), remoteTime);
-      values.append(localLine, remoteLine);
-      const actions = document.createElement('div');
-      actions.className = 'sync-setting-conflict-actions';
+      values.className = 'sync-setting-compare';
       const keepLocal = document.createElement('button');
       keepLocal.type = 'button';
       keepLocal.textContent = t('保留本机');
@@ -101,8 +88,43 @@ export function createConflictList(deps: ConflictListDeps): ConflictList {
       };
       keepLocal.onclick = () => void resolve('local');
       useRemote.onclick = () => void resolve('remote');
-      actions.append(keepLocal, useRemote);
-      row.append(header, values, actions);
+
+      const makePane = (
+        sideLabel: string,
+        valueText: string,
+        updatedAt: number,
+        btn: HTMLButtonElement,
+        diffCls: string,
+      ) => {
+        const pane = document.createElement('div');
+        pane.className = 'sync-setting-pane';
+        const top = document.createElement('div');
+        top.className = 'sync-setting-pane-head';
+        const lbl = document.createElement('span');
+        lbl.textContent = sideLabel;
+        const ts = document.createElement('small');
+        ts.textContent = updatedAt > 1 ? new Date(updatedAt).toLocaleString(getLocale()) : '';
+        top.append(lbl, ts);
+        const val = document.createElement('div');
+        val.className = `sync-setting-value ${diffCls}`;
+        val.textContent = valueText;
+        const foot = document.createElement('div');
+        foot.className = 'sync-setting-pane-foot';
+        foot.append(btn);
+        pane.append(top, val, foot);
+        return pane;
+      };
+      values.append(
+        makePane(t('本机'), formatChoice(item, item.local.value), item.local.updatedAt, keepLocal, 'is-local-diff'),
+        makePane(
+          item.peer ? t('对端 · {0}', item.peer) : t('对端'),
+          formatChoice(item, item.remote.value),
+          item.remote.updatedAt,
+          useRemote,
+          'is-remote-diff',
+        ),
+      );
+      row.append(header, values);
       fragment.append(row);
     }
     host.replaceChildren(fragment);

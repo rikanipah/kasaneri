@@ -26,10 +26,15 @@ export function gradeTreeCard(host: SessionActionHost, id: string, action: 'read
       if (host.study?.item?.id === id || !canGradeTreeReading(flags)) return;
       const position = views.current()?.note.id === id ? readingAndMode.currentReadingPosition() : undefined;
       const eventId = await host.studyRequest('gradeTreeReading', { id, action, position });
+      let held = false;
       const refresh = async () => {
         const latest = await host.studyRequest('nodeStudy', { id });
         if (latest) state.patchCardFlags(id, latest);
         if (views.current()?.note.id === id) ui.applyCardBadge();
+        if (action === 'later') {
+          await services.refreshLater(held !== Boolean(latest?.hold));
+          held = Boolean(latest?.hold);
+        }
         await services.refreshCounts();
       };
       services.recordUndo({
@@ -41,7 +46,15 @@ export function gradeTreeCard(host: SessionActionHost, id: string, action: 'read
         },
       });
       await refresh();
-      services.message(action === 'read' ? t('读完') : action === 'later' ? t('稍后') : t('完成'));
+      services.message(
+        held
+          ? t('已加入留存判断：先放进暂存点，之后可在浏览卡片里取消或删除。')
+          : action === 'read'
+            ? t('读完')
+            : action === 'later'
+              ? t('稍后')
+              : t('完成'),
+      );
     } finally {
       host.busy = false;
       host.renderControls();

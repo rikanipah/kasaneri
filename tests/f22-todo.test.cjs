@@ -22,6 +22,9 @@ async function fixture(t){
 }
 test('连续评价的六条曲线按期取整，预览等于实写，重开延续',async t=>{
  const f=await fixture(t);
+ // 本例连续评价 20 次只检验间隔曲线，留存中断和恢复由 later-threshold 单独覆盖。
+ const config=f.s.config();
+ await f.s.saveConfig({...config,settings:{...config.settings,laterThreshold:0}});
  const cases=[[10,'read',[1,2,3,5,10,19,54]],[5,'read',[1,2,3,6,15,39,157]],[0,'read',[1,2,3,7,22,66,294]],[10,'later',[1,1,2,2,2,2,2]],[5,'later',[1,1,2,2,3,3,3]],[0,'later',[1,1,2,3,4,4,5]]];
  for(const [p,action,want] of cases){
   const id=f.make(action+p,p);f.s.start(f.parentId,'reading');const actual=[];

@@ -45,13 +45,13 @@ test('首建可编辑名称与父目录，选目录取消不清空，重复提�
   assert.equal(h.el('#library-path').value,'D:\\Root');
   h.fill('#library-name','   ');await h.submit();
   assert.equal(h.calls.length,2);
-  h.fill('#library-name','  Notes-01  ');h.fill('#library-path','D:\\Other\\');
-  h.el('#backup').checked=false;
-  assert.equal(h.el('#preview').textContent,'D:\\Other\\Notes-01');
+  h.fill('#library-name','学习 ノート');h.fill('#library-path','D:\\Other\\');
+  assert.doesNotMatch(read('ui/onboarding.html'), /id="backup"|自动备份新资料库/);
+  assert.equal(h.el('#preview').textContent,'D:\\Other\\学习 ノート');
   await Promise.all([h.submit(),h.submit()]);
   assert.deepEqual(h.calls.slice(1),[
     ['onboarding:choose','create'],
-    ['onboarding:submit',{mode:'create',name:'Notes-01',path:'D:\\Other\\',backup:false,sync:true}],
+    ['onboarding:submit',{mode:'create',name:'学习 ノート',path:'D:\\Other\\',backup:false,sync:true}],
   ]);
 });
 test('中英文切换模式，保留各自路径，打开已有库不传新库设置',async()=>{
@@ -82,29 +82,70 @@ test('晚到的默认值不覆盖用户输入，失败可纠正并重试，退�
   const exit=setup();await tick();await exit.el('#cancel').onclick();
   assert.deepEqual(exit.calls.map(c=>c[0]),['onboarding:defaults','onboarding:cancel']);
 });
-test('后建先保存再选择目录，重入、保存失败和取消均不切库，确认时切至所建库',async()=>{
-  const el=()=>({children:[],replaceChildren(){this.children=[]},append(...items){this.children.push(...items)},
-    setAttribute(){},classList:{add(){},remove(){}},getBoundingClientRect(){return {left:0,bottom:0}}});
-  const menu=el(),button=el(),calls=[];
-  const registry={activeId:'old',libraries:[{name:'Existing',id:'old',layout:'named'}]};
-  let action='fail';
-  const reading={
-    librariesList:async()=>registry,
-    librariesCreate:async(name,dir)=>{
-      calls.push([name,dir]);
-      return action==='cancel'?{cancelled:true}:{registry,created:{id:'new'}};
+test('后建先保存再选择目录，重入、保存失败和取消均不切库，确认时切至所建库', async () => {
+  const el = () => ({
+    children: [],
+    replaceChildren() {
+      this.children = [];
     },
-    librariesSwitch:async id=>calls.push(id),
+    append(...items) {
+      this.children.push(...items);
+    },
+    setAttribute() {},
+    classList: { add() {}, remove() {} },
+    getBoundingClientRect() {
+      return { left: 0, bottom: 0 };
+    },
+  });
+  const menu = el(),
+    button = el(),
+    calls = [];
+  const registry = { activeId: 'old', libraries: [{ name: 'Existing', id: 'old', layout: 'named' }] };
+  let action = 'fail';
+  const reading = {
+    librariesList: async () => registry,
+    manageLibraries: async () => {
+      calls.push('manage');
+      return action === 'cancel' ? null : { action: 'switch', id: 'new' };
+    },
+    librariesSwitch: async id => calls.push(id),
   };
-  const {mountLibrarySwitcher}=load('ui/preferences/library-switcher.ts',{
-    '../../core/i18n':{t:s=>s},'../primitives':{icon:()=>'',positionMenu(){}},
-  },{window:{reading},document:{createElement:el},MouseEvent:class {}});
-  mountLibrarySwitcher({menu,button,enabled:true,ask:async()=> ' Notes-01 ',message:s=>calls.push(s),
-    save:async()=>{calls.push('save');if(action==='fail')throw Error('save failed')}});
-  button.onclick();await tick();
-  const create=menu.children.find(item=>item.textContent==='新建资料库…');
-  create.onclick();await tick();assert.deepEqual(calls.splice(0),['save','save failed']);
-  action='cancel';create.onclick();await tick();assert.deepEqual(calls.splice(0),['save',['Notes-01','__pick__']]);
-  action='ok';create.onclick();create.onclick();await tick();
-  assert.deepEqual(calls,['save',['Notes-01','__pick__'],'save','new']);
+  const { mountLibrarySwitcher } = load(
+    'ui/preferences/library-switcher.ts',
+    {
+      '../../core/i18n': { t: s => s },
+      '../primitives': { icon: () => '', positionMenu() {} },
+    },
+    { window: { reading }, document: { createElement: el }, MouseEvent: class {} },
+  );
+  mountLibrarySwitcher({
+    menu,
+    button,
+    enabled: true,
+    ask: async () => ' 学习 ノート ',
+    message: s => calls.push(s),
+    save: async () => {
+      calls.push('save');
+      if (action === 'fail') throw Error('save failed');
+    },
+  });
+  button.onclick();
+  await tick();
+  assert.deepEqual(
+    menu.children.filter(item => item.onclick).map(item => item.textContent),
+    ['✓ Existing', '管理资料库…'],
+  );
+  const create = menu.children.find(item => item.textContent === '管理资料库…');
+  create.onclick();
+  await tick();
+  assert.deepEqual(calls.splice(0), ['save', 'save failed']);
+  action = 'cancel';
+  create.onclick();
+  await tick();
+  assert.deepEqual(calls.splice(0), ['save', 'manage']);
+  action = 'ok';
+  create.onclick();
+  create.onclick();
+  await tick();
+  assert.deepEqual(calls, ['save', 'manage', 'save', 'new']);
 });

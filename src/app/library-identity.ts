@@ -5,13 +5,37 @@ import { t } from '../core/i18n';
 
 const MARKER = '.kasaneri-identity.json';
 
+export function libraryLabel(value: unknown): string | undefined {
+  if (value === undefined || value === '') return undefined;
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > 80 || /[\x00-\x1f\x7f]/u.test(value))
+    throw Error(t('显示名称应为 1 至 80 个字符。'));
+  return value.trim();
+}
+
+function libraryNameError(name: string) {
+  if (typeof name !== 'string' || !name || Array.from(name).length > 64) return t('库名需要 1 至 64 个字符。');
+  if (name !== name.trim() || name.endsWith('.')) return t('库名首尾不能有空格，末尾不能有句点。');
+  if (/[<>:"/\\|?*\x00-\x1f\p{Cs}]/u.test(name))
+    return t('库名不能包含控制字符或下列符号 < > : " / \\ | ? *');
+  // Windows 设备名加扩展名后仍然保留。
+  const stem = name.split('.', 1)[0].trimEnd();
+  if (/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/i.test(stem))
+    return t('库名不能使用 Windows 保留名称。');
+}
+
 export function validLibraryName(name: string): boolean {
-  return /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(name) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name);
+  return !libraryNameError(name);
 }
 
 export function requireLibraryName(name: string): string {
-  if (!validLibraryName(name)) throw Error(t('库名请使用英文字母、数字、短横线或下划线，不能使用系统保留名。'));
+  const error = libraryNameError(name);
+  if (error) throw Error(error);
   return name;
+}
+
+export function numberedLibraryName(base: string, index: number): string {
+  const suffix = '-' + index;
+  return Array.from(base).slice(0, 64 - suffix.length).join('') + suffix;
 }
 
 export function validSharedId(value: unknown): value is string {

@@ -102,7 +102,11 @@ export function chainRows(ancestors: readonly SyncStructureNodeRef[]): Structure
   }));
 }
 
-export function renderStructureCompare(item: SyncStructureConflict, allowPromote = true): HTMLElement {
+export function renderStructureCompare(
+  item: SyncStructureConflict,
+  allowPromote = true,
+  actions?: { local?: HTMLElement[]; incoming?: HTMLElement[] },
+): HTMLElement {
   const compare = document.createElement('div');
   compare.className = 'sync-structure-compare';
 
@@ -156,6 +160,12 @@ export function renderStructureCompare(item: SyncStructureConflict, allowPromote
     });
     localPane.append(localTitle, renderStructureTree(rows));
   }
+  if (actions?.local?.length) {
+    const foot = document.createElement('div');
+    foot.className = 'sync-compare-pane-foot';
+    foot.append(...actions.local);
+    localPane.append(foot);
+  }
 
   const incomingPane = document.createElement('div');
   incomingPane.className = 'sync-structure-pane is-incoming';
@@ -192,10 +202,23 @@ export function renderStructureCompare(item: SyncStructureConflict, allowPromote
       conflict: true,
       tag: t('对端已删除'),
     });
-    const pendingNote = document.createElement('p');
-    pendingNote.className = 'sync-structure-note';
-    pendingNote.textContent = t('子卡处理尚未写回');
-    incomingBlock.append(renderStructureTree(rows), pendingNote);
+    const children = preview?.local.children ?? item.blockingCards ?? [];
+    children.forEach((child, childIndex) => {
+      rows.push({
+        node: child,
+        depth: ancestors.length + 1,
+        ancestors: Array(ancestors.length + 1).fill(true),
+        last: childIndex === children.length - 1,
+        tag: t('子卡待处理'),
+      });
+    });
+    incomingBlock.append(renderStructureTree(rows));
+    if (!children.length) {
+      const pendingNote = document.createElement('p');
+      pendingNote.className = 'sync-structure-note';
+      pendingNote.textContent = t('子卡处理尚未写回');
+      incomingBlock.append(pendingNote);
+    }
   }
   incomingPane.append(incomingTitle, incomingBlock);
 
@@ -223,6 +246,12 @@ export function renderStructureCompare(item: SyncStructureConflict, allowPromote
     rows.push({ node: targetRef, depth: 0, ancestors: [], last: true, conflict: true, tag: t('进入垃圾桶') });
     promote.append(promoteTitle, renderStructureTree(rows));
     incomingPane.append(promote);
+  }
+  if (actions?.incoming?.length) {
+    const foot = document.createElement('div');
+    foot.className = 'sync-compare-pane-foot';
+    foot.append(...actions.incoming);
+    incomingPane.append(foot);
   }
 
   compare.append(localPane, incomingPane);

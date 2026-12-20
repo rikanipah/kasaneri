@@ -143,9 +143,14 @@ test('S03 整库及选卡导出勾选框，实际打包、跨库写入与取消�
           try {
             assert.equal(
               db.getSetting('studySettings')?.readingPerDay,
-              choice ? 37 : dir === pkg.libraryDir ? undefined : 9,
+              dir === pkg.libraryDir ? (choice ? 37 : undefined) : 9,
             );
             const card = db.query("select id,parent_id from nodes where title='Source'").get();
+            if (dir === target.libraryDir) {
+              const batch = db.query('SELECT b.title,b.parent_id FROM nodes f JOIN nodes b ON b.id=f.parent_id WHERE f.id=?').get(card.parent_id);
+              assert.equal(batch.title, '导入(1)');
+              assert.equal(batch.parent_id, 'folder:unfiled');
+            }
             assert.equal(
               db.getSetting('readingPendingGrade:' + card.id).childId,
               db.query("SELECT id FROM nodes WHERE parent_id=? AND title='摘录'").get(card.id).id,

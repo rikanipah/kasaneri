@@ -196,6 +196,7 @@ export interface CardInfoPayload extends CardCurvePage {
   prerequisites?: PrerequisiteState;
   tags: string[];
   leechCount?: number;
+  laterCount?: number;
   reviewEnabled: boolean;
   pushEnabled: boolean;
   reviewCount: number | null;

@@ -74,10 +74,13 @@ async function syncWithPeer(
   signal: AbortSignal,
   onConnect: () => void,
   expectedId?: string,
+  delivery?: PeerSyncContext['sync']['delivery'],
 ): Promise<{ deviceId: string }> {
   const route = shareRoute(state, expectedId);
   try {
-    const result = await runSyncWithPeer(peerContext(state), base, signal, onConnect, expectedId, route);
+    const context = peerContext(state);
+    context.sync.delivery = delivery;
+    const result = await runSyncWithPeer(context, base, signal, onConnect, expectedId, route);
     if (route && !signal.aborted && result.deviceId === route.targetId)
       recordRestoreCheck(state, route.targetId, route.inviteId, true);
     return result;
@@ -121,14 +124,15 @@ async function syncPeerWithRetry(
   signal: AbortSignal,
   onConnect: () => void,
   expectedId?: string,
+  delivery?: PeerSyncContext['sync']['delivery'],
 ): Promise<{ deviceId: string }> {
   try {
-    return await syncWithPeer(state, address, signal, onConnect, expectedId);
+    return await syncWithPeer(state, address, signal, onConnect, expectedId, delivery);
   } catch (error) {
     if (signal.aborted || !transient(error)) throw error;
     await new Promise(resolve => setTimeout(resolve, 1500));
     if (signal.aborted) throw error;
-    return await syncWithPeer(state, address, signal, onConnect, expectedId);
+    return await syncWithPeer(state, address, signal, onConnect, expectedId, delivery);
   }
 }
 
@@ -210,7 +214,7 @@ export function notifyLocalChange(state: RuntimeState, action?: string): void {
 
 export function runSyncCycle(state: RuntimeState): Promise<void> {
   if (state.activeSyncCycle) return state.activeSyncCycle;
-  const peers = sharedPeers(state);
+  const peers = sharedPeers(state).filter(peer => !peer.paused || state.devices.pinnedId(peer.address));
   if (!state.config.enabled || !librarySyncAllowed(state) || !peers.length) return Promise.resolve();
   state.cycleController = new AbortController();
   state.activeSyncCycle = performSyncCycle(state, [...peers], state.cycleController.signal).finally(() => {
@@ -245,15 +249,28 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
     list.push(peer);
     devices.set(key, list);
   }
+  let delivery: NonNullable<PeerSyncContext['sync']['delivery']> = {};
+  let initialPull = state.status.pulled;
   const record = (address: string, name: string, ok: boolean, message: string) => {
     const hit = peerResults.find(item => item.address === address);
-    const result = { name, address, ok, at: Date.now(), message };
+    const result = {
+      name,
+      address,
+      ok,
+      at: Date.now(),
+      message,
+      received: delivery.received,
+      awaiting: delivery.awaiting,
+      pulled: state.status.pulled - initialPull,
+    };
     if (hit) Object.assign(hit, result);
     else peerResults.push(result);
   };
   try {
     for (const configured of devices.values()) {
       if (signal.aborted) break;
+      delivery = {};
+      initialPull = state.status.pulled;
       const pinned = state.devices.pinnedId(configured[0].address);
       const bound = pinned ? state.devices.list().find(device => device.deviceId === pinned) : undefined;
       if (pinned && !bound) {
@@ -311,8 +328,8 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
             at: Date.now(),
             peer: name,
             ok: false,
-            pulled: 0,
-            pushed: 0,
+            pulled: state.status.pulled - initialPull,
+            pushed: delivery.received ?? 0,
             ms: Date.now() - startedAt,
             message,
             kind,
@@ -335,6 +352,8 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
           }
           attempted++;
           const startedAt = Date.now();
+          delivery = {};
+          initialPull = state.status.pulled;
           state.status.activePeer = peer.address;
           try {
             const reachable = await syncPeerWithRetry(
@@ -346,6 +365,7 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
                 state.status.connected = true;
               },
               bound?.deviceId,
+              delivery,
             );
             if (reachable?.deviceId) state.deviceIdByName.set(name, reachable.deviceId);
             state.peerBackoff.delete(peer.address);

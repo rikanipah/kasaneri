@@ -38,6 +38,7 @@ export interface MemoryTreeCard {
 }
 
 export interface MemoryTreeRowItem {
+  relationTime?: number | null;
   key: string;
   id: string;
   title: string;

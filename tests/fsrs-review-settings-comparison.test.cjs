@@ -59,11 +59,11 @@ function *nodes(root) {
 const headline = {
   zh: {
     option: '同时比较当前参数', run: '优化全局默认参数', deck: '一键优化本牌组参数',
-    fill: '填入优化参数', batch: '一键全局优化（逐个牌组）',
+    fill: '应用优化参数', batch: '一键全局优化（逐个牌组）',
   },
   en: {
     option: 'Also compare with current parameters', run: 'Optimize global defaults', deck: 'Optimize this deck',
-    fill: 'Fill optimized parameters', batch: 'Optimize each deck',
+    fill: 'Apply optimized parameters', batch: 'Optimize each deck',
   },
 };
 

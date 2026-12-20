@@ -16,7 +16,7 @@ const clearReviewBaseSql = `SELECT r.revision,r.state,r.review_deck_id,r.algorit
     WHERE n.id=? AND n.kind='cloze' AND n.deleted_at IS NULL AND c.undone_at IS NULL
       AND r.enabled=1 AND r.stage=0 AND r.reps=0 AND r.last_review_at IS NULL AND r.buried_until=0
       AND s.enabled=0 AND s.last_read_at IS NULL AND s.reps=0 AND r.due_at=c.reviewed_at
-      AND NOT EXISTS (SELECT 1 FROM node_tags WHERE node_id=n.id AND tag IN ('hold','buried','leech'))
+      AND NOT EXISTS (SELECT 1 FROM node_tags WHERE node_id=n.id AND tag IN ('hold','buried','leech','later'))
       AND NOT EXISTS (SELECT 1 FROM review_log WHERE node_id=n.id)
       AND NOT EXISTS (SELECT 1 FROM reading_log WHERE node_id=n.id)
       AND NOT EXISTS (SELECT 1 FROM study_operations WHERE node_id=n.id AND event_id<>c.event_id)`;

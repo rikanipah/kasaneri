@@ -1,5 +1,6 @@
 /** 资料库生命周期宿主：管理 Worker 启停、切换、快照、备份与同步服务。 */
 
+import { checkBeforeOpen } from './read-only';
 import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -7,9 +8,10 @@ import { Worker } from 'node:worker_threads';
 import { app, dialog, type IpcMain } from 'electron';
 import { parseBuildIdentity } from '../../core/build-identity';
 import { getLocale, t } from '../../core/i18n';
-import type { TrashActions } from '../../data/contracts';
+import { monitorMain, startTrashCleanup } from './maintenance';
 import { createSyncService } from '../../sync/runtime';
-import { createBackupService, defaultBackupConfig } from '../backup';
+import { registerBackupIpc } from './backup-ipc';
+import { backupLocations } from '../backup-extras';
 import { DatabaseClient } from '../database-client';
 import {
   checkedLibraryPaths,
@@ -21,9 +23,9 @@ import {
   removeLibraryEntry,
   renameLibraryEntry,
   setActiveLibrary,
-  setLibrarySyncEnabled,
 } from '../libraries';
 import { requireLibraryName } from '../library-identity';
+import { registerLibraryManager, recoverLibraryMove } from './manager';
 import { registerRecovery } from './recovery';
 import { readStartupConfiguration, saveStartupConfiguration, showOnboarding } from '../onboarding';
 import { usesLibraryChooser } from '../paths';
@@ -31,11 +33,12 @@ import { prepareLibraryStartup } from '../startup-library';
 import { prepareLibraryV48 } from '../open-library-v48';
 import { writeSnapshot } from '../snapshot';
 import type { WindowHost } from '../window-host';
+import { createLibraryWindows, type WorkspaceIpcFactory } from './workspaces';
 import { createSharingHost } from './sharing';
-import { registerSyncStorage } from './sync-storage';
 import { registerLibraryTransferIpc, type TransferIpcContext } from './transfer-ipc';
 
 export interface LibraryHostOptions {
+  createIpcHost: WorkspaceIpcFactory;
   baseDir: string;
   defaultDataDir: string;
   dataDirectoryOverride: string | undefined;
@@ -67,13 +70,14 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   let dataDir = dataDirectoryOverride || defaultDataDir;
   let libraryDir = join(dataDir, 'library');
   let trashDir = join(dataDir, 'trash');
+  let flushArchives: (() => Promise<void>) | undefined;
   let database: DatabaseClient | undefined;
   let shuttingDown = false;
   let librarySwitching = false;
   let namedRoot: string | undefined;
   // 新库加载服务时已允许访问数据库，但切换尚未完成，仍需防止再次切库。
   let switchInProgress = false;
-  let backupService: ReturnType<typeof createBackupService> | undefined;
+  let workspaces: ReturnType<typeof createLibraryWindows> | undefined;
   let syncService: ReturnType<typeof createSyncService> | undefined;
   let restoreChannel: ReturnType<typeof registerRecovery>;
   let snapshotQueue = Promise.resolve();
@@ -87,6 +91,8 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
 
   async function closeDatabase(): Promise<void> {
     const client = database;
+    await flushArchives?.();
+    flushArchives = undefined;
     database = undefined;
     await client?.close();
   }
@@ -111,6 +117,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     database = client;
     try {
       await client.ready;
+      flushArchives = monitorMain(stateDir, dataDir, libraryDir, trashDir, writeLog);
     } catch (error) {
       await closeDatabase().catch(() => {});
       throw error;
@@ -138,16 +145,25 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     { call, prepareCardMove }: TransferIpcContext['services'],
   ): void {
     broadcastMainFn = windows.broadcastMain;
-    registerSyncStorage(ipcMain, windows, () => ({
-      owner: activeDatabase(),
-      path: libraryDir,
-      libraryId: readLibraryRegistry(stateDir).activeId,
-    }));
-
-    ipcMain.handle('reading:libraries-list', event => {
-      if (!windows.isOurWindow(event.sender) && !windows.isSyncWindow(event.sender)) throw Error(t('无效请求。'));
-      return readLibraryRegistry(stateDir);
-    });
+    const secondary = createLibraryWindows(
+      ipcMain,
+      options.createIpcHost,
+      () => ({
+        owner: activeDatabase(),
+        path: libraryDir,
+        libraryId: readLibraryRegistry(stateDir).activeId,
+      }),
+      {
+        sync: () => syncService,
+        baseDir,
+        stateDir,
+        dataDir: () => dataDir,
+        primary: windows,
+        writeLog,
+        locks: { snapshot: withSnapshot, target: withTarget },
+      },
+    );
+    workspaces = secondary;
 
     ipcMain.handle('reading:libraries-create', async (event, name: unknown, customPath: unknown) => {
       const owner = windows.windowOf(event.sender);
@@ -188,8 +204,9 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     });
 
     ipcMain.handle('reading:libraries-preview', async (event, id: unknown, name: unknown) => {
-      const owner = windows.windowOf(event.sender);
-      if (!owner || !windows.isWorkspaceWindow(owner) || typeof id !== 'string' || typeof name !== 'string')
+      const host = secondary.owner(event.sender) ?? windows;
+      const owner = host.windowOf(event.sender);
+      if (!owner || !host.isWorkspaceWindow(owner) || typeof id !== 'string' || typeof name !== 'string')
         throw Error(t('无效请求。'));
       const plan = previewLibraryMigration(stateDir, dataDir, id, name);
       await dialog.showMessageBox(owner, {
@@ -209,24 +226,11 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       return { registry, entry };
     });
 
-    ipcMain.handle('reading:libraries-set-sync', async (event, id: unknown, enabled: unknown) => {
-      if (
-        (!windows.isOurWindow(event.sender) && !windows.isSyncWindow(event.sender)) ||
-        typeof id !== 'string' ||
-        typeof enabled !== 'boolean'
-      ) {
-        throw Error(t('无效请求。'));
-      }
-      const result = setLibrarySyncEnabled(stateDir, id, enabled);
-      await syncService?.refreshLibrarySyncState(id);
-      return result;
-    });
-
     ipcMain.handle(
       'reading:libraries-remove',
       (event, id: unknown, mode: unknown, sharedId: unknown, path: unknown) => {
         if (
-          !windows.isOurWindow(event.sender) ||
+          (!windows.isOurWindow(event.sender) && !secondary.owner(event.sender)) ||
           typeof id !== 'string' ||
           (mode !== 'detach' && mode !== 'delete') ||
           typeof sharedId !== 'string' ||
@@ -239,17 +243,27 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
 
     ipcMain.handle('reading:libraries-switch', async (event, id: unknown) => {
       if (!windows.isOurWindow(event.sender) || typeof id !== 'string') throw Error(t('无效请求。'));
+      if (await secondary.settled()) {
+        await secondary.open(id);
+        return readLibraryRegistry(stateDir);
+      }
       return changeLibrary(id);
     });
+
+    async function startSelectedLibrary() {
+      await bootDatabase();
+      librarySwitching = false;
+      await syncService?.loadSettings();
+    }
 
     async function changeLibrary(id: string, renameTo?: string) {
       if (shuttingDown || librarySwitching || switchInProgress) throw Error(t('资料库正在切换。'));
       const current = readLibraryRegistry(stateDir);
-      if (current.activeId === id && !renameTo) return current;
+      if (current.activeId === id && !renameTo && database?.available) return current;
       const targetEntry = current.libraries.find(entry => entry.id === id);
       if (!targetEntry) throw Error(t('资料库不存在。'));
 
-      checkedLibraryPaths(dataDir, current, id);
+      const check = checkedLibraryPaths(dataDir, current, id);
       if (renameTo && targetEntry.layout !== 'named') throw Error(t('旧库迁移预览'));
       const previousDataDir = dataDir;
       const previousRoot = namedRoot;
@@ -262,10 +276,11 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       let committed = false;
       try {
         await snapshotQueue;
+        if (!(await checkBeforeOpen(check.libraryDir, stateDir, dataDir))) return current;
         if (shuttingDown || librarySwitching) throw Error(t('资料库正在关闭或重启。'));
+        if (await secondary.settled()) throw Error(t('资料库正在切换。'));
         finish = await windows.prepareLibrarySwitch();
         librarySwitching = true;
-        await backupService?.stop();
         await syncService?.suspend(id);
         await closeDatabase();
         const next = renameTo
@@ -281,11 +296,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
         }
         libraryDir = nextPaths.libraryDir;
         trashDir = nextPaths.trashDir;
-        await bootDatabase();
-        librarySwitching = false;
-        await syncService?.loadSettings();
-        await backupService?.loadSettings();
-        backupService?.start();
+        await startSelectedLibrary();
         committed = true;
         return next;
       } catch (error) {
@@ -293,23 +304,24 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
         librarySwitching = true;
         await syncService?.suspend(previousId).catch(problem => writeLog(t('同步'), problem));
         await closeDatabase().catch(problem => writeLog(t('资料库进程'), problem));
-        if (renamed) renameLibraryEntry(stateDir, id, targetEntry.name, dataDir);
-        if (dataDir !== previousDataDir) {
-          dataDir = previousDataDir;
-          saveStartupConfiguration(startupFile, { dataDir });
-        }
-        namedRoot = previousRoot;
-        libraryDir = previousLibraryDir;
-        trashDir = previousTrashDir;
         try {
+          if (renamed) renameLibraryEntry(stateDir, id, targetEntry.name, dataDir);
+          if (dataDir !== previousDataDir) {
+            dataDir = previousDataDir;
+            saveStartupConfiguration(startupFile, { dataDir });
+          }
+          namedRoot = previousRoot;
+          libraryDir = previousLibraryDir;
+          trashDir = previousTrashDir;
           setActiveLibrary(stateDir, previousId);
-          await bootDatabase();
+          await startSelectedLibrary();
+        } catch (rollbackError) {
           librarySwitching = false;
-          await syncService?.loadSettings();
-          await backupService?.loadSettings();
-          backupService?.start();
-        } catch {
-          librarySwitching = false;
+          writeLog(t('资料库进程'), error);
+          writeLog(t('资料库进程'), rollbackError);
+          throw new Error(t('切换资料库失败，原资料库也未能完整恢复。请检查日志后重试。'), {
+            cause: new AggregateError([error, rollbackError]),
+          });
         }
         throw error;
       } finally {
@@ -319,9 +331,13 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     }
 
     function withTarget<T>(id: string, run: () => Promise<T>) {
-      return withSnapshot(() => (syncService ? syncService.withExclusiveLibrary(id, run) : run()));
+      return withSnapshot(() => {
+        if (secondary.has(id)) throw Error(t('请先关闭这个资料库的窗口。'));
+        return secondary.exclusive(id, run);
+      });
     }
 
+    registerLibraryManager(ipcMain, { stateDir, dataDir: () => dataDir, windows, withTarget, withSnapshot });
     registerLibraryTransferIpc(ipcMain, {
       stateDir,
       getPaths: () => ({ dataDir, libraryDir }),
@@ -337,6 +353,10 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     });
 
     restoreChannel = registerRecovery({
+      pauseLibrary: async libraryId => {
+        await syncService?.manage({ action: 'pause', libraryId });
+      },
+      forceTargets: shared => syncService?.forceTargets(shared) ?? [],
       stateDir,
       dataDir: () => dataDir,
       windows,
@@ -344,7 +364,11 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       withSnapshot,
       withTarget,
       exportSnapshot,
-      pauseSync: async () => syncService?.suspend(readLibraryRegistry(stateDir).activeId),
+      pauseSync: async () => {
+        const libraryId = readLibraryRegistry(stateDir).activeId;
+        await syncService?.manage({ action: 'pause', libraryId });
+        await syncService?.suspend(libraryId);
+      },
       resumeSync: async () => syncService?.loadSettings(),
       isShuttingDown: () => shuttingDown,
       setLibrarySwitching: value => {
@@ -367,6 +391,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   ): Promise<boolean> {
     const managedStartup = usesLibraryChooser(process.platform, dataDirectoryOverride);
     const saved = managedStartup ? readStartupConfiguration(startupFile) : null;
+    recoverLibraryMove(stateDir, saved?.dataDir ?? dataDir);
     const prepared = await prepareLibraryStartup(
       stateDir,
       dataDir,
@@ -381,13 +406,10 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     namedRoot = activeEntry?.layout === 'named' ? activeEntry.path : undefined;
     libraryDir = activePaths.libraryDir;
     trashDir = activePaths.trashDir;
+    if (!(await checkBeforeOpen(libraryDir, stateDir, dataDir, true))) return false;
     await bootDatabase();
     if (startup?.initialOptions) {
-      const { backup, sync } = startup.initialOptions;
-      await ipc.call('settingSet', {
-        key: 'backupSettings',
-        value: { ...defaultBackupConfig, enabled: backup },
-      });
+      const { sync } = startup.initialOptions;
       await ipc.call('settingSet', {
         key: 'syncSettings',
         value: { enabled: sync, startEnabled: sync, port: 38641, peers: [] },
@@ -404,6 +426,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     const createdSyncService = createSyncService({
       restore: restoreChannel,
       sharing: createSharingHost({
+        workspace: entry => workspaces?.background(entry),
         stateDir,
         dataDir: () => dataDir,
         baseDir,
@@ -412,6 +435,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       }),
       contentSync: true,
       requirePriorityScale: true,
+      pauseOnOpen: true,
       call: ipc.call,
       waitForDatabase: async () => activeDatabase().ready,
       dataDir,
@@ -436,39 +460,28 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     ipc.setNotifyLocalChange(action => createdSyncService.notifyLocalChange(action));
     await createdSyncService.loadSettings();
 
-    backupService = createBackupService({
-      libraryIdentity: () => {
+    registerBackupIpc(ipcMain, {
+      windows,
+      current: () => {
+        if (shuttingDown || librarySwitching || switchInProgress) throw Error(t('资料库正在切换。'));
         const registry = readLibraryRegistry(stateDir);
-        return registry.libraries.find(item => item.id === registry.activeId);
+        const entry = registry.libraries.find(item => item.id === registry.activeId);
+        if (!entry) throw Error(t('资料库不存在。'));
+        return { ...entry, library: libraryDir, locations: backupLocations(entry, stateDir, dataDir, trashDir) };
       },
-      dataDir,
-      libraryRoot: () => namedRoot,
       call: ipc.call,
-      isOurWindow: windows.isOurWindow,
-      exportSnapshot,
-      chooseFolder: () => windows.pickDirectory(t('选择备份文件夹'), true),
+      snapshot: withSnapshot,
+      paused: createdSyncService.withPausedLibrary,
     });
-    backupService.registerIpc(ipcMain);
-    await backupService.loadSettings();
-    backupService.start();
 
-    const runTrashCleanup = () => {
-      void ipc
-        .call<TrashActions['trashCleanup']['output']>('trashCleanup')
-        .then(result => {
-          if (result.purged > 0) createdSyncService.notifyLocalChange('trashCleanup');
-        })
-        .catch(() => {});
-    };
-    runTrashCleanup();
-    setInterval(runTrashCleanup, 6 * 3600 * 1000);
+    startTrashCleanup(ipc.call, action => createdSyncService.notifyLocalChange(action));
     return true;
   }
 
   async function shutdown(): Promise<void> {
     await syncService?.suspend().catch(error => writeLog(t('同步'), error));
-    await backupService?.stop();
     await snapshotQueue;
+    await workspaces?.shutdown();
     await closeDatabase().catch(error => writeLog(t('资料库进程'), error));
   }
 

@@ -1,6 +1,6 @@
 # 测试索引
 
-共 286 个单测文件，8 个辅助文件。文件数不代表测试覆盖率。
+共 298 个单测文件，8 个辅助文件。文件数不代表测试覆盖率。
 
 在仓库根目录安装依赖并构建后，运行 `npm test`。单独检查冲突恢复可运行 `node --test tests/recovery.test.cjs`。
 
@@ -21,6 +21,7 @@
 - [设置与启动](#设置与启动)（12）
 - [工程约束与综合流程](#工程约束与综合流程)（5）
 - [辅助文件](#辅助文件)（7）
+- [资料库管理与学习操作](#资料库管理与学习操作)（12）
 
 ## 同步冲突与恢复
 
@@ -390,3 +391,20 @@
 | 测试使用的存储接口 | [`storage-api.ts`](../../tests/storage-api.ts) |
 | 复习接口编译期检查 | [`study-contracts.typecheck.ts`](../../tests/study-contracts.typecheck.ts) |
 | 同步操作接口编译期检查 | [`sync-op-contracts.typecheck.ts`](../../tests/sync-op-contracts.typecheck.ts) |
+
+## 资料库管理与学习操作
+
+| 内容 | 文件 |
+| --- | --- |
+| 存档和回溯 | [`archives.test.cjs`](../../tests/archives.test.cjs) |
+| 强制同步前存档 | [`force-archive.test.cjs`](../../tests/force-archive.test.cjs) |
+| 主库与历史库匹配 | [`history-pair.test.cjs`](../../tests/history-pair.test.cjs) |
+| 分批导入 | [`import-batches.test.cjs`](../../tests/import-batches.test.cjs) |
+| 稍后累计阈值 | [`later-threshold.test.cjs`](../../tests/later-threshold.test.cjs) |
+| 资料库管理 | [`library-management.test.cjs`](../../tests/library-management.test.cjs) |
+| 切库失败恢复 | [`library-switch-recovery.test.cjs`](../../tests/library-switch-recovery.test.cjs) |
+| 恢复中断保护 | [`restore-journal.test.cjs`](../../tests/restore-journal.test.cjs) |
+| 学习资料导出 | [`study-files.test.cjs`](../../tests/study-files.test.cjs) |
+| 同步事件传递 | [`sync-event-delivery.test.cjs`](../../tests/sync-event-delivery.test.cjs) |
+| 树排序 | [`tree-order.test.cjs`](../../tests/tree-order.test.cjs) |
+| 整库备份 | [`whole-backup.test.cjs`](../../tests/whole-backup.test.cjs) |

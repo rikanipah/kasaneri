@@ -30,7 +30,7 @@ export function renderCardHistory(
   const table = document.createElement('table');
   const head = document.createElement('thead');
   const header = document.createElement('tr');
-  for (const name of [t('日期'), t('类别'), t('类型'), t('评价'), t('间隔'), 'D', t('用时'), t('状态'), t('批次')])
+  for (const name of [t('日期'), t('类别'), t('类型'), t('评价'), t('间隔'), 'D', t('用时'), t('状态'), t('操作')])
     header.append(host.el('th', name));
   head.append(header);
   const body = document.createElement('tbody');
@@ -39,6 +39,7 @@ export function renderCardHistory(
   const sentinel = host.el('div', '', 'card-history-sentinel');
   section.append(toolbar, scroll, sentinel);
   const types = [t('新卡'), t('学习'), t('复习'), t('重新学习')];
+  const ratings: Record<number, string> = { 1: t('重来'), 2: t('困难'), 3: t('良好'), 4: t('简单') };
   const styles = ['is-new', 'is-learn', 'is-review', 'is-relearn'];
   const root = host.embedded ?? host.content;
   let generation = 0,
@@ -64,10 +65,15 @@ export function renderCardHistory(
       const interval =
         days == null ? '—' : days >= 1 ? t('{0} 天', host.number(days)) : t('{0} 分', host.number(days * 1440));
       const groupId = typeof row.groupId === 'string' ? row.groupId : '';
-      const group = host.el('td', groupId.slice(-8) || '—');
+      const opLabel = review
+        ? row.rating != null && ratings[row.rating]
+          ? `${t('复习评分')} · ${ratings[row.rating]}`
+          : t('复习评分')
+        : row.label || t('排程变更');
+      const opCell = host.el('td', opLabel);
       if (groupId) {
         tr.dataset.groupId = groupId;
-        group.title = groupId;
+        opCell.title = groupId;
       }
       tr.append(
         host.el('td', host.date(row.at)),
@@ -78,7 +84,7 @@ export function renderCardHistory(
         host.el('td', row.difficulty == null ? '—' : host.number(((row.difficulty - 1) / 9) * 100) + '%'),
         host.el('td', row.seconds == null ? '—' : t('{0} 秒', host.number(row.seconds))),
         host.el('td', row.undone ? t('已撤销') : ''),
-        group,
+        opCell,
       );
       body.append(tr);
     }

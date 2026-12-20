@@ -503,6 +503,7 @@ function uiHost(t, responder, deck = null, inherit = false) {
     screen.append(group);
     return group;
   };
+  let commits = 0;
   const rerender = () => {
     screen = new Element('settings');
     group = screen;
@@ -516,6 +517,7 @@ function uiHost(t, responder, deck = null, inherit = false) {
       field: () => {},
       limitField: () => {},
       collect: () => {},
+      commit: async () => { commits++; },
       rerender,
       breakInherit: () => {
         broke++;
@@ -527,6 +529,7 @@ function uiHost(t, responder, deck = null, inherit = false) {
     state,
     events,
     profile,
+    get commits() { return commits; },
     get broke() {
       return broke;
     },
@@ -567,7 +570,7 @@ const baseResult = {
   },
 };
 
-test('单牌组健康检查未通过：显示告警，取消二次确认不填入，确认后才填入草稿', async t => {
+test('单牌组健康检查未通过：显示告警，取消二次确认不填入，确认后才应用', async t => {
   const failedResult = {
     ...baseResult,
     assessment: {
@@ -587,16 +590,18 @@ test('单牌组健康检查未通过：显示告警，取消二次确认不填�
   await h.settled();
   assert.match(h.text, /健康检查未通过/);
   h.setConfirm(false);
-  h.button('填入优化参数').onclick();
+  h.button('应用优化参数').onclick();
   assert.equal(h.state.pendingWeights, null);
   assert.equal(h.broke, 0);
-  assert.match(h.text, /已取消填入/);
+  assert.match(h.text, /已取消应用/);
   assert.equal(h.confirmCalls, 1);
+  assert.equal(h.commits, 0);
   h.setConfirm(true);
-  h.button('填入优化参数').onclick();
+  h.button('应用优化参数').onclick();
   assert.equal(h.textarea.value, '0.42, 0.57');
   assert.equal(h.broke, 1);
   assert.equal(h.confirmCalls, 2);
+  assert.equal(h.commits, 1);
 });
 
 test('单牌组拟合未改善：不弹确认也不填入候选参数', async t => {
@@ -617,7 +622,7 @@ test('单牌组拟合未改善：不弹确认也不填入候选参数', async t 
   const h = uiHost(t, () => blockedResult, { folderId: 'deck-2' }, true);
   h.button('一键优化本牌组参数').onclick();
   await h.settled();
-  h.button('填入优化参数').onclick();
+  h.button('应用优化参数').onclick();
   assert.equal(h.state.pendingWeights, null);
   assert.equal(h.textarea.value, '0.21, 0.55');
   assert.equal(h.broke, 0);

@@ -1,4 +1,5 @@
 /** 多库调度只保留活跃授权的轻量索引，开库和出站回合均经过同一租约池。 */
+import { createSessionState, syncPaths } from './session-data';
 import { t } from '../../core/i18n';
 import type { LibraryEntry, LibrarySyncRow, ShareRoute } from '../../core/model';
 import type { SyncTarget } from '../auth-transport';
@@ -26,6 +27,7 @@ export function createBackgroundSync(
   let entries: LibraryEntry[] = [];
   let foreground: RuntimeState | undefined;
   let globalPause = false;
+  let connectionRevision = 0;
   let stopped = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let wakeAt = Infinity;
@@ -33,6 +35,7 @@ export function createBackgroundSync(
   const live = (job: Job) => !stopped && jobs.get(job.entry.sharedId) === job;
   const pool = createWorkerPool(deps, identity, host, {
     live,
+    connection: () => foreground,
     wake: () => wake(Date.now()),
     request: job => {
       job.due = Math.min(job.due, Date.now() + 1000);
@@ -179,7 +182,7 @@ export function createBackgroundSync(
       });
       if (!grants.length) continue;
       next.add(sharedId);
-      const fingerprint = JSON.stringify([id, entry.path, entry.layout, grants]);
+      const fingerprint = JSON.stringify([id, entry.path, entry.layout, grants, connectionRevision]);
       const prior = jobs.get(sharedId);
       if (prior?.fingerprint === fingerprint) continue;
       if (prior) pending.push(retire(prior));
@@ -244,6 +247,9 @@ export function createBackgroundSync(
 
   async function manage(command: ManageCommand) {
     const id = command?.libraryId;
+    if (deps.pauseOnOpen && id && command.action === 'pause' && !entries.some(entry => entry.id === id)) {
+      entries = deps.sharing!.registry().libraries;
+    }
     if (id && !entries.some(entry => entry.id === id)) await reconcile(false);
     if (
       !command ||
@@ -290,7 +296,53 @@ export function createBackgroundSync(
     }
   }
 
+  // 已在同步的库借用现有租约。其余库只按需打开本地冲突存储，不读取口令或启动网络。
+  let local = Promise.resolve();
+  async function withConflicts<T>(entry: LibraryEntry, work: (state: RuntimeState) => Promise<T>) {
+    const job = jobs.get(entry.sharedId);
+    if (job && job.entry.id === entry.id) {
+      const lease = await pool.incoming(job);
+      if (!lease) throw Error(t('资料库暂不可用。'));
+      try {
+        return await work(lease.state);
+      } finally {
+        lease.release();
+      }
+    }
+    const run = local.then(() =>
+      exclusive(entry.id, async () => {
+        if (stopped || !foreground) throw Error(t('资料库正在切换。'));
+        const client = host.open(entry, 'conflicts');
+        try {
+          await client.ready;
+          const { state } = createSessionState(
+            {
+              ...deps,
+              ...syncPaths(deps, entry.id, entry.layout === 'named' ? entry.path : undefined),
+              libraryId: () => entry.id,
+              isLibrarySyncEnabled: () => false,
+              isDatabaseRunning: () => client.available,
+              waitForDatabase: () => client.ready,
+              call: (action, payload) => client.request(action, payload),
+            },
+            identity,
+          );
+          state.config.enabled = false;
+          return await work(state);
+        } finally {
+          await client.close();
+        }
+      }),
+    );
+    local = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
   async function suspend(nextId?: string) {
+    if (deps.pauseOnOpen && nextId) pausedLibraries.add(nextId);
     if (foreground) {
       const old = entries.find(entry => entry.sharedId === foreground?.sharedId);
       if (old) {
@@ -310,7 +362,7 @@ export function createBackgroundSync(
     clearTimeout(timer);
     wakeAt = Infinity;
     jobs.clear();
-    await Promise.all([pool.stop(), listener.stop()]);
+    await Promise.all([pool.stop(), listener.stop(), local]);
   }
 
   return {
@@ -321,8 +373,15 @@ export function createBackgroundSync(
     manage,
     exclusive,
     suspend,
+    withConflicts,
     globalPaused: () => globalPause,
+    connectionChanged: () => {
+      connectionRevision++;
+      return reconcile();
+    },
     async attach(state: RuntimeState) {
+      if (stopped && deps.pauseOnOpen)
+        for (const entry of deps.sharing!.registry().libraries) pausedLibraries.add(entry.id);
       stopped = false;
       switching.clear();
       foreground = state;

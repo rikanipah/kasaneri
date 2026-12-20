@@ -125,6 +125,8 @@ const bridge: ReadingBridge = {
 
   exportSnapshot: target => ipcRenderer.invoke('reading:snapshot:export', target),
   importSnapshot: source => ipcRenderer.invoke('reading:snapshot:import', source),
+  openLibraryWindow: id => ipcRenderer.invoke('reading:library-window', id),
+  manageLibraries: () => ipcRenderer.invoke('reading:manage-libraries'),
   librariesList: () => ipcRenderer.invoke('reading:libraries-list'),
   librariesCreate: (name, customPath) => ipcRenderer.invoke('reading:libraries-create', name, customPath),
   librariesOpenFolder: folderPath => ipcRenderer.invoke('reading:libraries-open-folder', folderPath),
@@ -138,7 +140,7 @@ const bridge: ReadingBridge = {
   librariesExportToLibrary: targetLibraryId =>
     ipcRenderer.invoke('reading:libraries-export-to-library', targetLibraryId),
   librariesExportCards: options => ipcRenderer.invoke('reading:libraries-export-cards', options),
-  librariesImportNew: source => ipcRenderer.invoke('reading:libraries-import-new', source),
+  librariesImportNew: (source, legacy) => ipcRenderer.invoke('reading:libraries-import-new', source, legacy),
   librariesImportMerge: source => ipcRenderer.invoke('reading:libraries-import-merge', source),
 
   syncConfigure: config => ipcRenderer.invoke('sync:configure', config),
@@ -159,7 +161,9 @@ const bridge: ReadingBridge = {
   syncResolveSettingsConflict: (key, choice) => ipcRenderer.invoke('sync:resolve-settings-conflict', key, choice),
 
   backupStatus: () => ipcRenderer.invoke('backup:status'),
-  backupConfigure: config => ipcRenderer.invoke('backup:configure', config),
+  forceSync: () => ipcRenderer.invoke('reading:force-sync'),
+  archives: (action, id) => ipcRenderer.invoke('archive:manage', action, id),
+  compareArchive: (id, offset) => ipcRenderer.invoke('archive:manage', 'compare', id, offset),
   backupChooseFolder: () => ipcRenderer.invoke('backup:choose'),
   backupNow: () => ipcRenderer.invoke('backup:now'),
 };

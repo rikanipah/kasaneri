@@ -27,6 +27,7 @@ export type SyncDependencies = {
   sharing?: SharingHost;
   contentSync?: boolean;
   requirePriorityScale?: boolean;
+  pauseOnOpen?: boolean;
   call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
   waitForDatabase: () => Promise<void>;
   isDatabaseRunning: () => boolean;
@@ -45,7 +46,16 @@ export type SyncDependencies = {
   writeLog: (scope: string, detail: unknown) => void;
 };
 
-export type SyncPeerResult = { name: string; address: string; ok: boolean; at: number; message: string };
+export type SyncPeerResult = {
+  name: string;
+  address: string;
+  ok: boolean;
+  at: number;
+  message: string;
+  received?: number;
+  awaiting?: number;
+  pulled?: number;
+};
 
 export type SyncLogEntry = {
   at: number;
@@ -79,6 +89,7 @@ export type SyncStatus = {
   structureConflicts?: number;
   settingsConflicts: number;
   pendingItems: SyncPendingItem[];
+  pendingCountsKnown?: boolean;
   dirtyContent: number;
   stagedOps: number;
   clearPending?: number;
@@ -115,6 +126,7 @@ export type SyncVerifier = ReturnType<typeof createSyncRequestVerifier>;
 export type ConflictFiles = ReturnType<typeof createConflictFiles>;
 
 export type RuntimeState = {
+  activity?: { sharedId: string; entry: SyncLogEntry }[];
   shares: ReturnType<typeof createShareBook>;
   sharedId?: string;
   retryShares?: () => Promise<void>;
@@ -196,6 +208,7 @@ export function runtimeIdentity(deps: SyncDependencies, changed?: () => void) {
   const deviceId = readDeviceId(deps.stateDir, deps.writeLog);
   return {
     deviceId,
+    activity: new Array<{ sharedId: string; entry: SyncLogEntry }>(),
     shares: createShareBook(deps.stateDir, deviceId, changed),
     devices: createDeviceBook(deps.stateDir, deviceId, changed),
     verify: createSyncRequestVerifier(join(deps.stateDir, 'sync-requests.sqlite')),
@@ -257,6 +270,10 @@ export function createRuntimeState(deps: SyncDependencies, identity: ReturnType<
 }
 
 export function pushSyncLog(state: RuntimeState, entry: SyncLogEntry): void {
+  if (state.activity && state.sharedId) {
+    state.activity.unshift({ sharedId: state.sharedId, entry });
+    if (state.activity.length > 30) state.activity.length = 30;
+  }
   state.status.logs.unshift(entry);
   if (state.status.logs.length > 30) state.status.logs.length = 30;
 }
@@ -290,6 +307,7 @@ export async function refreshSettingsConflicts(state: RuntimeState): Promise<voi
 
 export async function refreshPendingCounts(state: RuntimeState): Promise<void> {
   const { call, isDatabaseRunning, writeLog } = state.deps;
+  state.status.pendingCountsKnown = false;
   if (!isDatabaseRunning()) return;
   try {
     const counts = await call<{
@@ -300,6 +318,9 @@ export async function refreshPendingCounts(state: RuntimeState): Promise<void> {
       staged: number;
       pending: number;
     }>('syncPendingCounts');
+    state.status.pendingCountsKnown = [counts?.dirty, counts?.staged, counts?.pending].every(
+      n => Number.isSafeInteger(n) && n >= 0,
+    );
     state.status.dirtyContent = Number(counts?.dirty) || 0;
     state.status.clearPending = Number(counts?.clearPending) || 0;
     state.status.clearDisputes = Number(counts?.clearDisputes) || 0;

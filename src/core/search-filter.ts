@@ -9,7 +9,7 @@ import { tagFromLabel } from './tags';
  * 只认开头的连续前缀，例如 `@J 质量分数`；`@J质量分数` 也行，但 `@Jane` 不算（后面紧跟英文字母）。
  */
 const PREFIX_KINDS: Record<string, NodeKind> = { z: 'topic', j: 'cloze', t: 'material' };
-const RESERVED_TAGS = new Set(['hold', 'buried', 'leech']);
+const RESERVED_TAGS = new Set(['hold', 'buried', 'leech', 'later']);
 
 export interface CardSearchQuery {
   kinds: NodeKind[] | null;

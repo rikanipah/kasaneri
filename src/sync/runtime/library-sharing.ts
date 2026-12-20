@@ -7,6 +7,9 @@ import { verifyDevice } from './device-pairing';
 import { live, type ShareMessage, stale } from './share-book';
 import type { RuntimeState } from './state-store';
 
+function connected(state: RuntimeState) {
+  return state.config.enabled && !!state.passphrase;
+}
 function enabled(state: RuntimeState) {
   return state.config.enabled && !!state.passphrase && (state.deps.isLibrarySyncEnabled?.() ?? true);
 }
@@ -35,7 +38,7 @@ export function shareRoute(state: RuntimeState, deviceId?: string): ShareRoute |
   return { sharedId: row.sharedId, deviceId: state.deviceId, targetId: row.deviceId, inviteId: row.inviteId };
 }
 export function canTransfer(state: RuntimeState, route?: ShareRoute) {
-  if (!route) return !active(state).length;
+  if (!route) return (state.deps.isLibrarySyncEnabled?.() ?? true) && !active(state).length;
   return enabled(state) && validGrant(state, state.sharedId, route);
 }
 export function validGrant(
@@ -62,7 +65,7 @@ function interrupt(state: RuntimeState) {
   state.peerBackoff.clear();
 }
 export function receiveShare(state: RuntimeState, message: ShareMessage) {
-  if (!state.deps.sharing || !enabled(state) || !message || !paired(state, message.deviceId)) return stale();
+  if (!state.deps.sharing || !connected(state) || !message || !paired(state, message.deviceId)) return stale();
   const before = state.shares.list();
   const row = state.shares.receive(message);
   if (before !== state.shares.list()) interrupt(state);
@@ -81,7 +84,7 @@ export function registerShareIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSta
   async function deliver(row: LibraryShare) {
     const device = paired(state, row.deviceId),
       secret = state.passphrase;
-    if (!device || !enabled(state) || signal.aborted) return;
+    if (!device || !connected(state) || signal.aborted) return;
     const message: ShareMessage = {
       inviteId: row.inviteId,
       sharedId: row.sharedId,
@@ -99,7 +102,7 @@ export function registerShareIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSta
       await verifyDevice(address, device.deviceId, secret, signal);
       if (
         book.find(row.inviteId) !== row ||
-        !enabled(state) ||
+        !connected(state) ||
         state.passphrase !== secret ||
         paired(state, row.deviceId) !== device ||
         signal.aborted
@@ -183,13 +186,28 @@ export function registerShareIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSta
     }
     if (cmd.action === 'invite') {
       const entry = host.registry().libraries.find(e => e.sharedId === cmd.sharedId);
-      if (!entry || entry.syncEnabled === false || !paired(state, cmd.deviceId) || !enabled(state))
+      if (!entry || !paired(state, cmd.deviceId) || !connected(state))
         throw Error(t('请先启用当前库同步并设置两端相同的同步口令。'));
-      host.check(entry.id, entry.sharedId);
-      book.invite(entry.sharedId, cmd.deviceId, entry.name);
+      if (cmd.expectVacant && book.pair(cmd.sharedId, cmd.deviceId)) return stale();
+      if (entry.syncEnabled === false) {
+        if (!cmd.activate || !cmd.expectVacant || !host.activate || book.byLibrary(entry.sharedId).some(live))
+          return stale();
+        try {
+          host.activate(entry, () => book.invite(entry.sharedId, cmd.deviceId, entry.name));
+        } catch (error) {
+          const created = book.pair(entry.sharedId, cmd.deviceId);
+          if (created) book.replace(created, 'revoked', false);
+          throw error;
+        }
+      } else {
+        if (cmd.activate) return stale();
+        host.check(entry.id, entry.sharedId);
+        book.invite(entry.sharedId, cmd.deviceId, entry.name);
+      }
     } else if ('inviteId' in cmd) {
       const row = book.find(cmd.inviteId);
       if (!row || !live(row) || busy.has(row.inviteId)) return stale();
+      if (cmd.action === 'revoke' && cmd.expected && cmd.expected !== row.status) return stale();
       if (cmd.action === 'revoke') book.replace(row, 'revoked', true);
       else {
         if (row.direction !== 'in' || row.status !== 'pending') return stale();
@@ -201,7 +219,7 @@ export function registerShareIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSta
             if (
               signal.aborted ||
               !device ||
-              !enabled(state) ||
+              !connected(state) ||
               secret !== state.passphrase ||
               paired(state, row.deviceId) !== device ||
               book.find(row.inviteId) !== row

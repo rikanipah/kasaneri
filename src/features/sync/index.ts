@@ -5,13 +5,23 @@
 export const manifest = {
   id: 'sync',
   title: '同步',
-  publicExports: ['manifest', 'renderSync', 'SYNC_SETTING_LABELS', 'formatSyncedSettingValue', 'SyncPanelState'],
+  publicExports: [
+    'manifest',
+    'renderSync',
+    'connectionTest',
+    'createConflictManager',
+    'SYNC_SETTING_LABELS',
+    'formatSyncedSettingValue',
+    'SyncPanelState',
+  ],
   provides: ['SyncTab'],
   consumes: [],
   emits: ['sync:configured', 'sync:settings-resolved'],
   listens: [],
 } as const;
 
+export { connectionTest } from './panel-peers';
+export { createConflictManager } from './conflict-manager';
 export { renderSync } from './panel';
 export { SYNC_SETTING_LABELS, formatSyncedSettingValue } from './labels';
 

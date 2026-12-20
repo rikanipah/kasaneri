@@ -1,6 +1,7 @@
 /** 同步服务装配入口：拼装共享状态、对端协议、回合调度与 IPC 通道。 */
 
 import type { IpcMain } from 'electron';
+import type { LibraryEntry } from '../../core/model';
 import { t } from '../../core/i18n';
 import { createSessionState, readSyncSettings, syncPaths } from './session-data';
 import type { createConflictFiles } from '../conflicts';
@@ -39,6 +40,7 @@ function toIpcContext(state: RuntimeState, conflicts: ReturnType<typeof createCo
     config: {
       getConfig: () => state.config,
       effectivePeers: () => sharedPeers(state),
+      pairedId: address => state.devices.list().find(device => device.addresses.includes(address))?.deviceId,
       setConfig: next => {
         state.config = next;
       },
@@ -78,7 +80,17 @@ function toIpcContext(state: RuntimeState, conflicts: ReturnType<typeof createCo
       startSyncServer: () => startSyncServer(state),
       syncDiscoveryLifecycle: () => syncDiscoveryLifecycle(state),
       scheduleSync: nudgeAfter => scheduleSync(state, nudgeAfter),
-      runSyncCycle: () => runSyncCycle(state),
+      runSyncCycle: async () => {
+        // 手动请求到达时，正在执行的回合可能已经读完对端。等它结束，再拉取点击前的改动。
+        const pending = state.activeSyncCycle;
+        if (pending) {
+          const signal = state.cycleController?.signal;
+          await pending;
+          signal?.throwIfAborted();
+          state.peerBackoff.clear();
+        }
+        await runSyncCycle(state);
+      },
       nudgePeersToPull: () => nudgePeersToPull(state),
       clearPeerBackoff: () => state.peerBackoff.clear(),
       refreshPendingCounts: () => refreshPendingCounts(state),
@@ -157,7 +169,10 @@ export function createSyncService(deps: SyncDependencies) {
   let suspended = false;
   // 同一会话也可能重复加载；挂起即作废，不允许旧回执重新安装定时器。
   let loadGeneration = 0;
+  const exporting = new Set<string>();
   async function manage(command: ManageCommand) {
+    if (command.action === 'resume' && (!command.libraryId ? exporting.size > 0 : exporting.has(command.libraryId)))
+      throw Error(t('正在备份…'));
     const owner = current;
     owner.check();
     if (!background) throw Error(t('无效请求。'));
@@ -171,8 +186,83 @@ export function createSyncService(deps: SyncDependencies) {
     owner.check();
     return background.rows();
   }
+  const conflictActions = [
+    'sync:conflicts',
+    'sync:conflict-history',
+    'sync:point-issues',
+    'sync:clear-ratings',
+    'sync:choose-ratings',
+    'sync:resolve-conflict',
+    'sync:settings-conflicts',
+    'sync:resolve-settings-conflict',
+  ];
+  async function scopedConflict(
+    entry: LibraryEntry,
+    key: string,
+    event: Parameters<Handler>[0],
+    args: unknown[],
+    browser?: Pick<SyncDependencies, 'isEditingElsewhere' | 'isOurWindow'>,
+  ) {
+    const owner = current;
+    owner.check();
+    if (!background || !deps.sharing) throw Error(t('资料库暂不可用。'));
+    if (entry.sharedId === owner.session.state.sharedId) {
+      const handler = owner.handlers.get(key);
+      if (!handler || browser) throw Error(t('资料库正在切换。'));
+      return handler(event, ...args);
+    }
+    return background.withConflicts(entry, async state => {
+      owner.check();
+      if (entry.sharedId !== state.sharedId) throw Error(t('资料库正在切换。'));
+      const ctx = toIpcContext(state, state.conflicts!);
+      if (browser) {
+        ctx.windows.canHandleConflicts = sender => !!browser.isOurWindow?.(sender);
+        ctx.windows.isEditingElsewhere = browser.isEditingElsewhere;
+      }
+      let handler: Handler | undefined;
+      registerSyncIpc(
+        {
+          handle: (name, fn) => {
+            if (name === key) handler = fn;
+          },
+        },
+        ctx,
+      );
+      if (!handler) throw Error(t('无效请求。'));
+      return handler(event, ...args);
+    });
+  }
   return {
+    registerConflictBrowser(
+      ipc: Pick<IpcMain, 'handle'>,
+      entry: LibraryEntry,
+      browser: Pick<SyncDependencies, 'isEditingElsewhere' | 'isOurWindow'>,
+    ) {
+      for (const key of [...conflictActions, 'sync:choose-content', 'sync:discard-content', 'sync:resolve-structure']) {
+        ipc.handle(key, (event, ...args) => scopedConflict(entry, key, event, args, browser));
+      }
+    },
     manage,
+    forceTargets(sharedId: string) {
+      const state = current.session.state;
+      if (sharedId !== state.sharedId) return [];
+      const devices = new Map(state.devices.list().map(d => [d.deviceId, d.name]));
+      return state.shares
+        .byLibrary(sharedId)
+        .filter(s => s.status === 'accepted' && !s.queued && devices.has(s.deviceId))
+        .map(s => ({ name: devices.get(s.deviceId)!, id: s.deviceId, grant: s.inviteId }));
+    },
+    async withPausedLibrary<T>(id: string, run: () => Promise<T>) {
+      if (exporting.has(id)) throw Error(t('正在备份…'));
+      exporting.add(id);
+      try {
+        await manage({ action: 'pause', libraryId: id });
+        return await run();
+      } finally {
+        exporting.delete(id);
+      }
+    },
+    libraryRow: (id: string) => background?.rows().find(row => row.libraryId === id),
     withExclusiveLibrary: <T>(id: string, run: () => Promise<T>) =>
       background ? background.exclusive(id, run) : run(),
     registerIpc(ipc: Pick<IpcMain, 'handle'>) {
@@ -181,6 +271,13 @@ export function createSyncService(deps: SyncDependencies) {
           if (!deps.isSyncWindow?.(event.sender)) throw Error(t('无效请求。'));
           return manage(command);
         });
+      ipc.handle('sync:library-conflict', (event, sharedId: unknown, key: unknown, ...args: unknown[]) => {
+        if (!deps.isSyncWindow?.(event.sender) || typeof key !== 'string' || !conflictActions.includes(key))
+          throw Error(t('无效请求。'));
+        const entry = deps.sharing?.registry().libraries.find(row => row.sharedId === sharedId);
+        if (!entry) throw Error(t('资料库不存在。'));
+        return scopedConflict(entry, key, event, args);
+      });
       for (const key of current.handlers.keys()) {
         ipc.handle(key, async (event, ...args) => {
           const owner = current;
@@ -189,8 +286,23 @@ export function createSyncService(deps: SyncDependencies) {
           if (!handler) throw Error(t('无效请求。'));
           const result = await handler(event, ...args);
           owner.check();
-          if (key === 'sync:status' && background)
-            return { ...result, libraries: background.rows(), paused: background.globalPaused() };
+          if (key === 'sync:configure' && background) await background.connectionChanged();
+          if (key === 'sync:shares' && args[0]?.action === 'invite' && args[0]?.activate) {
+            await background?.reconcile();
+            if (args[0].sharedId === owner.session.state.sharedId) await owner.session.refreshLibrarySyncState();
+            owner.check();
+          }
+          if (key === 'sync:status' && background) {
+            const overview = deps.isSyncWindow?.(event.sender);
+            const names = new Map(deps.sharing?.registry().libraries.map(e => [e.sharedId, e.displayName || e.name]));
+            const logs = overview
+              ? identity.activity.flatMap(({ sharedId, entry }) => {
+                  const library = names.get(sharedId);
+                  return library ? [{ ...entry, library }] : [];
+                })
+              : undefined;
+            return { ...result, logs, libraries: background.rows(), paused: background.globalPaused() };
+          }
           return result;
         });
       }
@@ -213,6 +325,7 @@ export function createSyncService(deps: SyncDependencies) {
       const isCurrent = () => generation === loadGeneration;
       await background?.attach(owner.session.state);
       if (isCurrent()) await owner.session.loadSettings(isCurrent);
+      if (isCurrent()) await background?.connectionChanged();
     },
     async refreshLibrarySyncState(id?: string) {
       await background?.reconcile();
@@ -274,6 +387,7 @@ function createLibrarySession(deps: SyncDependencies, identity: ReturnType<typeo
     const { settingsConflicts, dirtyContent, stagedOps, clearPending, clearDisputes, clearRatings, contentPending } =
       snapshot.status;
     Object.assign(state.status, {
+      pendingCountsKnown: snapshot.status.pendingCountsKnown,
       settingsConflicts,
       dirtyContent,
       stagedOps,

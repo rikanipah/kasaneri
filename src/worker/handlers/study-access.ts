@@ -60,14 +60,14 @@ export type StudyHandlers = WorkerHandlers<{
   reviewFocus: { study: 'focus' };
   pauseCard: { study: 'pauseActive' };
   undoPauseCard: { study: 'undoPause' };
-  gradeTreeReading: { study: 'gradeTreeReading' };
-  reviewGrade: { study: 'grade' };
+  gradeTreeReading: { study: 'gradeTreeReading'; directory: 'invalidate' };
+  reviewGrade: { study: 'grade'; directory: 'invalidate' };
   reviewAgainDependents: { study: 'againDependents' };
   recordForgotten: { study: 'recordForgotten' };
   resetMemory: { study: 'resetMemory' };
   resetTodoMemory: { study: 'resetTodo' | 'resetTodoBatch' };
   clearMemoryHistory: { study: 'clearMemoryHistory' };
-  reviewUndo: { study: 'undo' };
+  reviewUndo: { study: 'undo'; directory: 'invalidate' };
 }> & {
   optimizeBatch: BatchAction<false>;
   optimizeBatchDraft: BatchAction<true>;

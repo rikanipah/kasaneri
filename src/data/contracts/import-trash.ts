@@ -118,6 +118,7 @@ export interface ImportAssetInput {
 }
 
 export interface MergeLibraryInput {
+  batch?: boolean;
   sourceLibraryDir: string;
   libraryName?: string;
   adoptParameters?: boolean;
@@ -129,6 +130,7 @@ export function readMergeLibrary(input: unknown): MergeLibraryInput {
   return {
     sourceLibraryDir: filePath(value.sourceLibraryDir),
     libraryName: value.libraryName,
+    batch: flag(value.batch),
     adoptParameters: flag(value.adoptParameters),
   };
 }

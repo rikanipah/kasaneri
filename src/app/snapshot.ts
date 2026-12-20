@@ -23,6 +23,11 @@ import { SNAPSHOT_PREFIX } from '../core/snapshot-retention';
 import { inspectSnapshotFiles, settleStagedAssets } from '../data/snapshot-integrity';
 import { copySnapshotDatabase, resetRestoredSyncCursors, upgradeStagedSnapshot } from '../data/snapshot-io';
 import { readSnapshotSchemaVersion } from './snapshot-schema';
+import { verifyBackupPair } from '../data/backup-state';
+import { replaceArchiveExtras } from './archive-restore';
+import { startReplacement } from './restore-journal';
+import type { BackupLocations } from './backup-extras';
+import { setArchiveHead } from '../data/archive-revision';
 
 const attachmentDirectories = ['assets', 'cache'];
 const snapshotEntries = [
@@ -170,7 +175,7 @@ async function checkSnapshotFiles(library: string, version: number): Promise<str
 export async function writeSnapshot(
   libraryDir: string,
   destination: string,
-  preparePackage?: (stagedDatabase: string) => void,
+  preparePackage?: (stagedDatabase: string, historySha256?: string) => void,
 ): Promise<string> {
   const parent = resolve(destination);
   await mkdir(parent, { recursive: true });
@@ -183,7 +188,8 @@ export async function writeSnapshot(
     // 先暂存附件，稍后的数据库读视图决定哪些内容必须匹配；缺少新文件时拒绝发布。
     await stageAttachments(libraryDir, library);
     await copySnapshotDatabase(join(libraryDir, 'library.sqlite'), database, history);
-    preparePackage?.(database);
+    const historySha256 = existsSync(history) ? await databaseHash(history) : undefined;
+    preparePackage?.(database, historySha256);
     const schemaVersion = readSnapshotSchemaVersion(database, true);
     if (schemaVersion >= 45) await settleCleanup(library);
     const now = new Date().toISOString();
@@ -193,7 +199,7 @@ export async function writeSnapshot(
       schemaVersion,
       assetsSha256: await checkSnapshotFiles(library, schemaVersion),
       librarySha256: await databaseHash(database),
-      ...(existsSync(history) ? { historySha256: await databaseHash(history) } : {}),
+      ...(historySha256 ? { historySha256 } : {}),
       exportedAt: now,
     };
     await writeFile(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
@@ -238,6 +244,7 @@ async function inspectSnapshot(folder: string) {
     if (historyHash !== manifest.historySha256) throw Error(t('快照校验失败（sha256 不匹配）。'));
   }
   if (version >= 45 && !manifest.librarySha256) throw Error(t('快照校验失败（sha256 不匹配）。'));
+  if (manifest.format === 'library-backup') verifyBackupPair(database, historyHash, Date.parse(manifest.exportedAt));
   if (manifest.schemaVersion !== undefined && manifest.schemaVersion !== version)
     throw Error(t('资料库完整性校验失败。'));
   const assetsSha256 = await checkSnapshotFiles(library, version);
@@ -269,10 +276,13 @@ export async function restoreSnapshot(
   libraryDir: string,
   closeLibrary: () => Promise<void>,
   distribution?: {
-    incoming?: RestoreLine;
+    incoming?: RestoreLine & { force?: true };
     beforeReplace: () => void;
     publish: (prepared: string, live: string, line: RestoreLine) => Promise<void>;
   },
+  extras?: BackupLocations,
+  head?: { id: string; revision: string },
+  force = distribution?.incoming?.force === true,
 ): Promise<string> {
   const live = resolve(libraryDir),
     parent = dirname(live);
@@ -302,16 +312,29 @@ export async function restoreSnapshot(
       distribution?.incoming,
     );
     await distribution?.publish(prepared, live, line);
+    if (head) setArchiveHead(stagedDatabase, head.id, head.revision);
     await closeLibrary();
     distribution?.beforeReplace();
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const previous = join(parent, `import-backup-${stamp}-${randomUUID().slice(0, 8)}`);
-    await rename(live, previous);
+    const journal = startReplacement(live, previous, prepared, extras, force);
     try {
-      await rename(prepared, live);
+      await rename(live, previous);
+    } catch (error) {
+      journal.finish();
+      throw error;
+    }
+    try {
+      if (extras) {
+        const remap = (path: string) =>
+          resolve(path).startsWith(live + sep) ? join(prepared, relative(live, path)) : path;
+        const target = { trash: remap(extras.trash), conflicts: remap(extras.conflicts) };
+        await replaceArchiveExtras(folder, target, () => rename(prepared, live), force, journal.key);
+      } else await rename(prepared, live);
     } catch (error) {
       try {
         await rename(previous, live);
+        journal.finish();
       } catch (rollbackError) {
         throw new Error(t('无法自动恢复原资料库。原资料库保存在 {0}', previous), {
           cause: new AggregateError([error, rollbackError]),
@@ -319,6 +342,7 @@ export async function restoreSnapshot(
       }
       throw error;
     }
+    journal.finish();
     return previous;
   } finally {
     if (dirname(stage) === parent && basename(stage).startsWith(prefix))

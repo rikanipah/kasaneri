@@ -53,6 +53,7 @@ test('满额后待办树菜单、快捷键与实际 Worker 不启动推送，保
     { id, action: 'read', source: 'push' },
   ])
     await assert.rejects(request('gradeTreeReading', bad));
+  const laterRefreshes = [];
   let queued,
     undo,
     refreshes = 0;
@@ -63,6 +64,7 @@ test('满额后待办树菜单、快捷键与实际 Worker 不启动推送，保
     save: noop,
     recordUndo: u => (undo = u),
     refreshCounts: () => refreshes++,
+    refreshLater: held => laterRefreshes.push(held),
     message: noop,
   };
   const host = {
@@ -140,6 +142,7 @@ test('满额后待办树菜单、快捷键与实际 Worker 不启动推送，保
     await queued;
   }
   assert.equal(refreshes, 4);
+  assert.deepEqual(laterRefreshes, [false]);
   const snap = await request('reviewRefresh', { mode: 'reading' });
   assert.equal(snap.sessionId, sessionId);
   assert.equal(snap.item, null);

@@ -1,10 +1,9 @@
 /** 装配设置窗口与页签，管理配置草稿及保存。 */
 import { collectSettings, collectLimits, lockBatchSettings } from './collect-settings';
 import { contextMenuPreferences } from './context-menu-settings';
-import { renderSync, SyncPanelState } from '../../features/sync';
 import { createHint, createSection } from './preference-kit';
 import { t } from '../../core/i18n';
-import { renderFileSnapshots, backupKeywords } from './file-snapshots';
+import { renderFileSnapshots, backupKeywords, backupTabs } from './file-snapshots';
 import { renderBackup } from '../../features/backup';
 import { openAttachmentManager, renderTrash } from '../../features/trash';
 import {
@@ -19,7 +18,7 @@ import {
   type StudySettings,
   type ReviewSettings,
 } from '../../core/settings';
-import { isReviewDeckId, type TreeNode, type DeckConfiguration, type SettingsConflict } from '../../core/model';
+import { isReviewDeckId, type TreeNode, type DeckConfiguration } from '../../core/model';
 import { renderFilesTab, renderGeneralTab, renderShortcutsTab } from './preferences-general-tabs';
 import {
   createDailyLimitField,
@@ -41,7 +40,6 @@ export type PreferenceTab =
   | 'review'
   | 'reading'
   | 'files'
-  | 'sync'
   | 'backup'
   | 'trash'
   | 'shortcuts'
@@ -60,7 +58,6 @@ export class PreferencesDialog {
 
   private optimize: ReviewOptimizeState = { result: null, note: '', pendingWeights: null, busy: false };
 
-  readonly syncPanel = new SyncPanelState();
   private viewVersion = 0;
 
   private position = { x: 0, y: 0 };
@@ -71,7 +68,6 @@ export class PreferencesDialog {
       priority: number | null,
     ) => Promise<Configuration | null>,
     private applyDeck: (id: string, overrides: Partial<ReviewSettings> | null) => Promise<DeckConfiguration | null>,
-    private openConflicts: (nodeId?: string) => void,
     private beforeSnapshotExport: () => Promise<void>,
     private previewOptimization: NonNullable<ReviewSettingsHelpers['batchHost']>['preview'],
     private refreshOptimization: () => Promise<Configuration>,
@@ -84,31 +80,9 @@ export class PreferencesDialog {
     this.dialog.append(this.content);
     document.body.append(this.dialog);
 
-    try {
-      const saved = JSON.parse(localStorage.getItem('preferencesSize') || 'null') as {
-        width: number;
-        height: number;
-      } | null;
-      if (saved && saved.width > 360 && saved.height > 320) {
-        this.dialog.style.width = saved.width + 'px';
-        this.dialog.style.height = saved.height + 'px';
-      }
-    } catch {}
     window.addEventListener('resize', () => {
       if (this.dialog.open) this.moveDialog(this.position);
     });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    new ResizeObserver(() => {
-      if (!this.dialog.open) return;
-      const width = Math.round(this.dialog.getBoundingClientRect().width),
-        height = Math.round(this.dialog.getBoundingClientRect().height);
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        try {
-          localStorage.setItem('preferencesSize', JSON.stringify({ width, height }));
-        } catch {}
-      }, 500);
-    }).observe(this.dialog);
   }
   private moveDialog(position: { x: number; y: number }) {
     const { width, height } = this.dialog.getBoundingClientRect();
@@ -121,12 +95,7 @@ export class PreferencesDialog {
   }
   private placeDialog() {
     const rect = this.dialog.getBoundingClientRect();
-    let position = { x: (innerWidth - rect.width) / 2, y: (innerHeight - rect.height) / 2 };
-    try {
-      const saved = JSON.parse(localStorage.getItem('preferencesPosition') || 'null');
-      if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) position = saved;
-    } catch {}
-    this.moveDialog(position);
+    this.moveDialog({ x: (innerWidth - rect.width) / 2, y: (innerHeight - rect.height) / 2 });
   }
   open(tab: PreferenceTab, configuration: Configuration, node: TreeNode | null) {
     const version = ++this.viewVersion;
@@ -147,8 +116,7 @@ export class PreferencesDialog {
       this.dialog.showModal();
       this.placeDialog();
     };
-    if (tab === 'sync') void this.loadSync(version).then(show);
-    else show();
+    show();
   }
   openDeck(deck: DeckConfiguration, configuration: Configuration, node: TreeNode) {
     if (!isReviewDeckId(deck.folderId)) return;
@@ -177,17 +145,16 @@ export class PreferencesDialog {
     const SHELL: Array<[string, string, PreferenceTab[]]> = this.deck
       ? [[t('设置'), '', ['general', 'review']]]
       : [
-          [t('选项'), '', ['appearance', 'general', 'review', 'reading', 'files', 'sync', 'backup']],
+          [t('选项'), '', ['appearance', 'general', 'review', 'reading', 'files', 'backup']],
           [t('其它'), '', ['shortcuts', 'contextMenu']],
         ];
     const LABELS: { [key in PreferenceTab]: string } = {
       appearance: t('外观'),
       general: t('常规'),
       review: t(this.deck ? '复习设置' : '默认复习'),
-      reading: t(this.deck ? '待办设置' : '默认待办'),
+      reading: t(this.deck || this.node?.kind === 'folder' ? '待办设置' : '默认待办'),
       files: t('文件管理'),
-      sync: t('同步'),
-      backup: t('快照与回收站'),
+      backup: t('数据'),
       trash: t('垃圾桶'),
       shortcuts: t('快捷键'),
       contextMenu: t('右键菜单'),
@@ -217,15 +184,14 @@ export class PreferencesDialog {
         button.classList.toggle('is-active', key === this.tab);
         button.onclick = () => {
           const version = ++this.viewVersion;
-          if (key === this.tab && (key !== 'sync' || this.syncPanel.status)) return;
+          if (key === this.tab) return;
           const show = () => {
             if (version !== this.viewVersion || !this.dialog.open) return;
             this.collect();
             this.tab = key;
             this.render();
           };
-          if (key === 'sync') void this.loadSync(version).then(show);
-          else show();
+          show();
         };
         group.append(button);
       }
@@ -254,14 +220,6 @@ export class PreferencesDialog {
     const header = document.createElement('div');
     header.className = 'preference-header';
     header.append(title);
-    if (this.tab === 'review') {
-      const save = document.createElement('button');
-      save.type = 'button';
-      save.className = 'save-review-settings';
-      save.textContent = t('保存设置');
-      save.onclick = () => void commit();
-      header.append(save);
-    }
     main.append(header, close, body);
 
     header.style.cursor = 'move';
@@ -286,6 +244,7 @@ export class PreferencesDialog {
       window.addEventListener('pointercancel', stop);
     });
     let currentCard: HTMLElement | null = null;
+    let sectionHost = body;
     if (!this.deck && this.tab === 'shortcuts') {
       renderShortcutsTab(body, this.draft.shortcuts, () => commit());
     } else {
@@ -298,7 +257,9 @@ export class PreferencesDialog {
         set inherit(v) {
           owner.inherit = v;
         },
-        draftSettings: this.draft.settings,
+        get draftSettings() {
+          return owner.draft.settings;
+        },
         node: this.node,
         priority: this.priority,
         ascendingTodoPriority: this.draft.ascendingTodoPriority,
@@ -308,7 +269,7 @@ export class PreferencesDialog {
         commit: () => commit(),
       };
       const section = createSection(
-        () => body,
+        () => sectionHost,
         card => {
           currentCard = card;
         },
@@ -328,6 +289,7 @@ export class PreferencesDialog {
         renderReviewTab(host, section, hint, field, limitField, input =>
           renderReviewSettings(optimization, {
             ...input,
+            commit: () => commit(),
             rerender: () => {
               if (!this.dialog.open || this.optimize !== optimization || this.tab !== 'review') return;
               const top = this.content.querySelector('.preference-body')?.scrollTop || 0;
@@ -360,25 +322,11 @@ export class PreferencesDialog {
         });
       } else if (this.tab === 'reading') {
         renderGlobalReadingTab(host, section, hint, field, limitField);
-      } else if (this.tab === 'sync') {
-        renderSync(body, this.syncPanel, {
-          hint,
-          section,
-          rerender: () => {
-            if (this.tab === 'sync' && this.dialog.open) this.render();
-          },
-          openConflicts: nodeId => {
-            this.dialog.close();
-            this.openConflicts(nodeId);
-          },
-          reloadDraft: async isActive => {
-            const configuration = await window.reading.request<Configuration>('configGet');
-            if (isActive()) this.draft = structuredClone(configuration);
-          },
-        });
       } else if (this.tab === 'files') {
         renderFilesTab(() => currentCard || body, hint);
       } else if (this.tab === 'backup') {
+        const panels = backupTabs(body);
+        sectionHost = panels.trash;
         section(t('回收站'));
         renderTrash({
           hint,
@@ -387,8 +335,15 @@ export class PreferencesDialog {
           retentionDays: () => this.draft.settings.trashRetentionDays,
           closePreferences: () => this.dialog.close(),
         });
+        sectionHost = panels.files;
         renderFileSnapshots(section(t('单文件快照')), this.beforeSnapshotExport);
-        renderBackup(body, { hint, section, beforeSnapshotExport: this.beforeSnapshotExport });
+        sectionHost = panels.library;
+        renderBackup(sectionHost, {
+          hint,
+          section,
+          beforeSnapshotExport: this.beforeSnapshotExport,
+          transferPanels: panels,
+        });
       } else if (this.tab === 'contextMenu') {
         body.append(contextMenuPreferences());
       }
@@ -464,31 +419,6 @@ export class PreferencesDialog {
     };
     body.append(error);
     this.content.replaceChildren(nav, main);
-  }
-  private async loadSync(version: number) {
-    try {
-      const [state, conflicts] = await Promise.all([
-        window.reading.syncStatus(),
-        window.reading.syncSettingsConflicts().catch(() => [] as SettingsConflict[]),
-      ]);
-      if (version !== this.viewVersion) return;
-      this.syncPanel.status = state;
-      this.syncPanel.conflicts = conflicts;
-      this.syncPanel.draft = {
-        enabled: state.config.enabled,
-        startEnabled: state.config.startEnabled,
-        port: state.config.port,
-        peers: (state.config.peers || []).map((peer: string | { name?: string; address: string }) =>
-          typeof peer === 'string'
-            ? { name: peer, address: peer }
-            : { name: peer.name || peer.address, address: peer.address },
-        ),
-      };
-      this.syncPanel.hasPassphrase = Boolean(state.hasPassphrase);
-      this.syncPanel.name = state.deviceName || '';
-    } catch {
-      if (version === this.viewVersion) this.syncPanel.status = null;
-    }
   }
   private collect() {
     collectSettings(this.content, this.draft.settings, this.deck, this.inherit);

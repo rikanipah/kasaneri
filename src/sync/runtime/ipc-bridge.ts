@@ -8,6 +8,7 @@ import type { SettingsConflict, SettingsSnapshot, SyncConflictHistory, SyncConfl
 import { localAddresses, normalizePeers, SYNC_CLOCK_TOLERANCE_MS, syncPeerPost, syncTraffic } from '../auth-transport';
 import type { StoredScheduleConflict } from '../conflicts';
 import { checkConflictDeletion, isConflictFile } from '../conflicts';
+import { verifyDevice } from './device-pairing';
 import { isVersionId } from '../content-sync';
 import type { SyncConfigState, SyncFailureState, SyncStatus } from './state-store';
 
@@ -21,6 +22,7 @@ export type ContentHistoryEntry = {
 
 export type SyncIpcConfig = {
   getConfig: () => SyncConfigState;
+  pairedId?: (address: string) => string | undefined;
   effectivePeers?: () => SyncConfigState['peers'];
   setConfig: (next: SyncConfigState) => void;
   getPassphrase: () => string;
@@ -113,13 +115,21 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     };
   };
 
+  const canConfigure = (sender: WebContents) => ctx.windows.isMainWindow(sender) || ctx.windows.isSyncWindow?.(sender);
+  const canResolve = (sender: WebContents) =>
+    ctx.windows.canHandleConflicts(sender) || ctx.windows.isSyncWindow?.(sender);
+  ipcMain.handle('sync:configuration', async event => {
+    if (!ctx.windows.isSyncWindow?.(event.sender)) throw Error(t('无效请求。'));
+    return state();
+  });
   ipcMain.handle('sync:configure', async (event, payload: unknown) => {
-    if (!ctx.windows.isMainWindow(event.sender)) throw Error(t('无效请求。'));
+    if (!canConfigure(event.sender)) throw Error(t('无效请求。'));
     const input = (payload || {}) as {
       enabled?: unknown;
       startEnabled?: unknown;
       port?: unknown;
       peers?: unknown;
+      expectedPeers?: unknown;
       passphrase?: unknown;
       name?: unknown;
     };
@@ -127,6 +137,8 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       if (!ctx.database.isDatabaseRunning()) throw Error(t('资料库暂不可用。'));
       await ctx.database.waitForDatabase();
       const prevConfig = ctx.config.getConfig();
+      if (input.expectedPeers !== undefined && JSON.stringify(input.expectedPeers) !== JSON.stringify(prevConfig.peers))
+        throw Error(t('设备地址已变化，请重新打开编辑。'));
       const prevPassphrase = ctx.config.getPassphrase();
       const config: SyncConfigState = {
         enabled: typeof input.enabled === 'boolean' ? input.enabled : prevConfig.enabled,
@@ -181,7 +193,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   });
 
   ipcMain.handle('sync:now', async event => {
-    if (!ctx.windows.isMainWindow(event.sender)) throw Error(t('无效请求。'));
+    if (!canConfigure(event.sender)) throw Error(t('无效请求。'));
     ctx.lifecycle.clearPeerBackoff();
     await ctx.lifecycle.runSyncCycle();
     await ctx.lifecycle.nudgePeersToPull();
@@ -189,7 +201,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   });
 
   ipcMain.handle('sync:full-content', async event => {
-    if (!ctx.windows.isMainWindow(event.sender)) throw Error(t('无效请求。'));
+    if (!canConfigure(event.sender)) throw Error(t('无效请求。'));
     if (!ctx.contentSync) throw Error(t('卡片内容同步未启用。'));
     await ctx.database.waitForDatabase();
     const prepared = await ctx.database.call<{ queued: number; captured: number }>('syncContentPrepareFull');
@@ -203,7 +215,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   });
 
   ipcMain.handle('sync:point-issues', async (event, after: unknown) => {
-    if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
+    if (!canResolve(event.sender)) throw Error(t('无效请求。'));
     if (
       after !== null &&
       (!after ||
@@ -219,7 +231,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     ctx.records.syncStatus.structureConflicts = items.filter(item => item.kind === 'structure').length;
   };
   ipcMain.handle('sync:conflicts', async event => {
-    if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
+    if (!canResolve(event.sender)) throw Error(t('无效请求。'));
     const items = await ctx.records.listScheduleConflicts();
     if (ctx.contentSync) {
       const contentItems = await ctx.database.call<SyncConflictItem[]>('syncContentConflicts');
@@ -230,7 +242,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   });
 
   ipcMain.handle('sync:conflict-history', async event => {
-    if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
+    if (!canResolve(event.sender)) throw Error(t('无效请求。'));
     const content = ctx.records.readContentHistory();
     const schedule: SyncConflictHistory['schedule'] = [];
     try {
@@ -279,11 +291,11 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   });
 
   ipcMain.handle('sync:clear-ratings', event => {
-    if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
+    if (!canResolve(event.sender)) throw Error(t('无效请求。'));
     return ctx.database.call('syncClearRatings');
   });
   ipcMain.handle('sync:choose-ratings', async (event, payload: unknown) => {
-    if (!ctx.windows.canHandleConflicts(event.sender)) throw Error(t('无效请求。'));
+    if (!canResolve(event.sender)) throw Error(t('无效请求。'));
     const cardId = (payload as { cardId?: unknown } | null)?.cardId;
     if (typeof cardId !== 'string' || !cardId) throw Error(t('无效请求。'));
     if (ctx.windows.isEditingElsewhere(event.sender, cardId)) throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
@@ -295,11 +307,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   });
 
   ipcMain.handle('sync:resolve-conflict', async (event, file: unknown, choice: unknown) => {
-    if (
-      !ctx.windows.canHandleConflicts(event.sender) ||
-      !isConflictFile(file) ||
-      (choice !== 'local' && choice !== 'incoming')
-    )
+    if (!canResolve(event.sender) || !isConflictFile(file) || (choice !== 'local' && choice !== 'incoming'))
       throw Error(t('无效的冲突选择。'));
     const conflict = await ctx.records.readScheduleConflict(file);
     const result = await ctx.database.call('syncResolveConflict', { file, choice, conflict });
@@ -315,7 +323,8 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     const { nodeId, choice } = payload as { nodeId?: unknown; choice?: unknown };
     if (typeof nodeId !== 'string' || !nodeId) throw Error(t('无效的冲突处理。'));
     if (ctx.windows.isEditingElsewhere(event.sender, nodeId)) throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
-    if (choice === 'incoming') await checkConflictDeletion(ctx.database, ctx.records.conflictsDir, nodeId);
+    if (choice === 'incoming' || choice === 'delete-subtree')
+      await checkConflictDeletion(ctx.database, ctx.records.conflictsDir, nodeId);
     const result = await ctx.database.call<{ status: string; title: string; versionId: string }>(
       'syncResolveStructure',
       payload,
@@ -331,7 +340,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
     await ctx.records.appendContentHistory({
       at: Date.now(),
       nodeId,
-      choice: choice === 'incoming' || choice === 'keep-deleted' ? 'discard' : 'version',
+      choice: choice === 'incoming' || choice === 'keep-deleted' || choice === 'delete-subtree' ? 'discard' : 'version',
       versionId: result.versionId,
       title: result.title,
     });
@@ -406,14 +415,15 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
 
   ipcMain.handle('sync:test-peer', async (event, address: unknown) => {
     const cfg = ctx.config.getConfig();
-    if (
-      !ctx.windows.isMainWindow(event.sender) ||
-      typeof address !== 'string' ||
-      !cfg.peers.some(peer => peer.address === address)
-    )
-      throw Error(t('请先添加该对端。'));
+    if (!canConfigure(event.sender) || typeof address !== 'string') throw Error(t('无效请求。'));
+    const pairedId = ctx.config.pairedId?.(address);
+    if (!pairedId && !cfg.peers.some(peer => peer.address === address)) throw Error(t('请先添加该对端。'));
     const started = Date.now();
     try {
+      if (pairedId) {
+        await verifyDevice(address, pairedId, ctx.config.getPassphrase(), AbortSignal.timeout(5000));
+        return { ok: true, message: t('连接正常 · {0} ms', Date.now() - started) };
+      }
       const reply = await syncPeerPost(address, ctx.config.getPassphrase())(
         '/sync/health',
         {},
@@ -446,6 +456,7 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
       const listener = ctx.config.listeningAddress?.();
       return {
         ...snapshot,
+        configuredPeers: ctx.config.getConfig().peers,
         traffic: syncTraffic.read(),
         uptime: process.uptime(),
         listening: !!listener,
@@ -458,18 +469,13 @@ export function registerSyncIpc(ipcMain: Pick<IpcMain, 'handle'>, ctx: SyncIpcCo
   });
 
   ipcMain.handle('sync:settings-conflicts', async event => {
-    if (!ctx.windows.isMainWindow(event.sender)) throw Error(t('无效请求。'));
+    if (!canConfigure(event.sender)) throw Error(t('无效请求。'));
     await ctx.database.waitForDatabase();
     return ctx.database.call<SettingsConflict[]>('syncSettingsConflicts');
   });
 
   ipcMain.handle('sync:resolve-settings-conflict', async (event, key: unknown, choice: unknown) => {
-    if (
-      !ctx.windows.isMainWindow(event.sender) ||
-      typeof key !== 'string' ||
-      !key ||
-      (choice !== 'local' && choice !== 'remote')
-    )
+    if (!canConfigure(event.sender) || typeof key !== 'string' || !key || (choice !== 'local' && choice !== 'remote'))
       throw Error(t('无效的设置冲突选择。'));
     await ctx.database.waitForDatabase();
     const resolved = await ctx.database.call<SettingsSnapshot>('syncSettingsResolve', {

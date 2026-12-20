@@ -382,12 +382,12 @@ export function importAnkiSource(
 
         report.history += repository.history(sourceKey, revRows, cardIdMap, existing);
 
+        report.media = mediaCache.size;
+        report.missingMedia = [...missingSet];
         repository.updateSource().run(now, JSON.stringify({ report }), sourceKey);
         repository.markSeeded();
       });
 
-      report.media = mediaCache.size;
-      report.missingMedia = [...missingSet];
       return report;
     } finally {
       ankiDb.close();

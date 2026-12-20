@@ -1,4 +1,5 @@
 /** 冲突面板内独立的只读区域。展开时才查本机，关闭后忽略在途结果。 */
+import type { LibraryConflicts } from '../../core/model';
 import { t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
 import type { PointIssue, PointPageCursor } from '../../core/model';
@@ -51,7 +52,7 @@ function pointRow(issue: PointIssue) {
   return row;
 }
 
-export function readingPointIssues() {
+export function readingPointIssues(api: LibraryConflicts = window.syncControls ?? window.reading) {
   const section = document.createElement('details');
   const summary = document.createElement('summary');
   summary.textContent = t('阅读点冲突与待补记录（只读）');
@@ -82,7 +83,7 @@ export function readingPointIssues() {
     status.classList.remove('error');
     status.textContent = t('正在处理…');
     try {
-      const page = await window.reading.syncPointIssues(cursor);
+      const page = await api.syncPointIssues(cursor);
       if (request !== serial || !section.open) return;
       body.append(...page.items.map(pointRow));
       count += page.items.length;

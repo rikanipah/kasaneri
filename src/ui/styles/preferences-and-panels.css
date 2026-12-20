@@ -374,7 +374,6 @@ body.browser-dragging #browser-scrollbar {visibility:hidden;}
 *::-webkit-scrollbar-thumb {min-height:var(--scrollbar-min-height,48px);min-width:var(--scrollbar-min-width,48px);}
 
 
-#preferences .save-review-settings {padding:5px 12px;border-radius:5px;background:var(--accent);color:white;}
 .reschedule-preview {width:min(520px,92vw);max-height:88vh;}
 .reschedule-preview[open] {display:flex;flex-direction:column;}
 .reschedule-preview-body {overflow:auto;line-height:1.55;font-size:13px;font-variant-numeric:tabular-nums;}

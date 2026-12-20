@@ -8,6 +8,7 @@ export type CardTagsDeps = {
   enqueue: (action: () => Promise<void>) => Promise<void>;
   currentCardId: () => string | null;
   flags: (id: string) => CardFlags | undefined;
+  refreshHold: () => Promise<void>;
   recordUndo?: (entry: { run: (applied: () => void) => Promise<void> }) => void;
 };
 
@@ -31,6 +32,7 @@ export function mountCardTags(deps: CardTagsDeps): CardTagsPanel {
     }
     const tags = await deps.request<string[]>('cardTags', { id });
 
+    const laterCount = tags.includes('later') ? await deps.request<number>('laterCount', { id }) : 0;
     const leechCount = tags.includes('leech') ? await deps.request<number>('leechCount', { id }) : 0;
     if (deps.currentCardId() !== id) return;
     list.replaceChildren();
@@ -48,11 +50,13 @@ export function mountCardTags(deps: CardTagsDeps): CardTagsPanel {
               ? t('待办搁置')
               : null;
       chip.textContent =
-        tag === 'leech' && leechCount
-          ? tag + '(' + leechCount + ')'
-          : tag === 'buried' && buriedLabel
-            ? buriedLabel
-            : tagLabel(tag);
+        tag === 'later' && laterCount
+          ? 'later(' + laterCount + ')'
+          : tag === 'leech' && leechCount
+            ? tag + '(' + leechCount + ')'
+            : tag === 'buried' && buriedLabel
+              ? buriedLabel
+              : tagLabel(tag);
       chip.title = tag;
       const remove = document.createElement('button');
       remove.type = 'button';
@@ -65,9 +69,11 @@ export function mountCardTags(deps: CardTagsDeps): CardTagsPanel {
             run: async applied => {
               await deps.request('addCardTag', { id, tag });
               applied();
+              if (tag === 'hold') await deps.refreshHold();
               await render();
             },
           });
+          if (tag === 'hold') await deps.refreshHold();
           await render();
         });
       chip.append(remove);

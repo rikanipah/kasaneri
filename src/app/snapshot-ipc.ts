@@ -1,3 +1,5 @@
+import { createArchive, unpackArchive } from './archives';
+import type { BackupLocations } from './backup-extras';
 /** 整库导入导出与窗口冻结、同步暂停、失败恢复。 */
 import { dialog, ipcMain } from 'electron';
 import { existsSync } from 'node:fs';
@@ -5,13 +7,15 @@ import { join } from 'node:path';
 import { t } from '../core/i18n';
 import type { WindowHost } from './window-host';
 import { distributeRestore, type ReceivedRestore } from './restore-distribution';
-import { restoreSnapshot, saveBeforeRestore } from './snapshot';
+import { restoreSnapshot } from './snapshot';
 
 export interface SnapshotIpcDeps {
+  locations: () => BackupLocations;
   libraryDir: () => string;
   sharedId: () => string;
   windows: Pick<WindowHost, 'windowOf' | 'isWorkspaceWindow' | 'prepareSnapshotRestore'>;
   snapshot: {
+    forceTargets: (shared: string) => { name: string; id: string; grant: string }[];
     withSnapshot: <T>(run: () => Promise<T>) => Promise<T>;
     exportSnapshot: (destination: string) => Promise<string>;
     pauseSync: () => Promise<void>;
@@ -49,12 +53,21 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
     if (!destination) return { ok: false, cancelled: true };
     return { ok: true, path: await deps.exportSnapshot(destination) };
   });
-  async function restore(sender: Electron.WebContents, payload: unknown, received?: ReceivedRestore) {
+  async function restore(
+    sender: Electron.WebContents,
+    payload: unknown,
+    received?: ReceivedRestore,
+    extras = false,
+    head?: { id: string; revision: string },
+    confirmed?: string,
+  ) {
     const sharedId = groupedDeps.sharedId();
     if (received && received.offer.sharedId !== sharedId) throw Error(t('共享状态已改变，请刷新。'));
     const owner = deps.windowOf(sender);
     if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
     const target = deps.libraryDir();
+    const locations = groupedDeps.locations();
+    const force = confirmed !== undefined || received?.offer.force === true;
     let navigated = false;
     const invalidate = () => {
       navigated = true;
@@ -88,26 +101,54 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
         let closing = false;
         try {
           received?.check();
+          if (confirmed !== undefined && JSON.stringify(deps.forceTargets(sharedId)) !== confirmed)
+            throw Error(t('共享状态已改变，请刷新。'));
           await deps.pauseSync();
           assertTarget();
           lease.assertValid();
-          await restoreSnapshot(
-            source,
-            target,
-            async () => {
+          if (confirmed !== undefined) {
+            deps.setLibrarySwitching(true);
+            closing = true;
+            await deps.closeDatabase();
+            const check = () => {
               assertTarget();
               lease.assertValid();
-              deps.setLibrarySwitching(true);
-              closing = true;
-              await deps.closeDatabase();
-              assertTarget();
-              lease.assertValid();
-              await saveBeforeRestore(target);
-              assertTarget();
-              lease.assertValid();
-            },
-            distributeRestore(sharedId, received),
-          );
+              if (JSON.stringify(deps.forceTargets(sharedId)) !== confirmed) throw Error(t('共享状态已改变，请刷新。'));
+            };
+            const archive = await createArchive(target, 'force', locations, check);
+            await unpackArchive(target, archive.id, async folder => {
+              check();
+              await restoreSnapshot(
+                folder,
+                target,
+                async () => check(),
+                distributeRestore(sharedId, undefined, true),
+                locations,
+                archive,
+                true,
+              );
+            });
+          } else
+            await restoreSnapshot(
+              source,
+              target,
+              async () => {
+                assertTarget();
+                lease.assertValid();
+                deps.setLibrarySwitching(true);
+                closing = true;
+                await deps.closeDatabase();
+                assertTarget();
+                lease.assertValid();
+                await createArchive(target, force ? 'force' : 'restore', locations);
+                assertTarget();
+                lease.assertValid();
+              },
+              distributeRestore(sharedId, received),
+              extras || force ? locations : undefined,
+              head,
+              force,
+            );
           restored = true;
         } catch (error) {
           if (closing && !deps.isShuttingDown() && existsSync(join(target, 'library.sqlite'))) {
@@ -132,7 +173,41 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
       sender.off('did-start-loading', invalidate);
     }
   }
-  ipcMain.handle('reading:snapshot:import', (event, payload: unknown) => restore(event.sender, payload));
+  ipcMain.handle('reading:force-sync', async event => {
+    const owner = deps.windowOf(event.sender);
+    if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
+    const shared = groupedDeps.sharedId();
+    const targets = deps.forceTargets(shared);
+    if (!targets.length) throw Error(t('当前库没有已接受共享的设备。'));
+    const result = await dialog.showMessageBox(owner, {
+      type: 'warning',
+      message: t('以此端为准强制同步各端'),
+      detail:
+        deps.libraryDir() +
+        '\n' +
+        targets.map(row => row.name).join('、') +
+        '\n\n' +
+        t(
+          '本机当前生效的卡片、排程和附件将覆盖其他共享端的独有改动。各端覆盖前先自动存档，清除待处理冲突。普通同步保持暂停，恢复同步后传递。本机将重启。',
+        ),
+      buttons: [t('取消'), t('确认以本机覆盖')],
+      cancelId: 0,
+      defaultId: 0,
+    });
+    if (result.response !== 1) return false;
+    if (groupedDeps.sharedId() !== shared || deps.windowOf(event.sender) !== owner) throw Error(t('资料库正在切换。'));
+    return (await restore(event.sender, 'force', undefined, false, undefined, JSON.stringify(targets))).ok;
+  });
+  ipcMain.handle('reading:snapshot:import', (event, payload: unknown) => {
+    if (typeof payload !== 'string' || !payload.startsWith('archive:')) return restore(event.sender, payload);
+    const owner = deps.windowOf(event.sender);
+    if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
+    const dir = deps.libraryDir();
+    return unpackArchive(dir, payload.slice(8), async (path, extras, version) => {
+      if (dir !== deps.libraryDir()) throw Error(t('资料库正在切换。'));
+      return restore(event.sender, path, undefined, extras, version);
+    });
+  });
   return (owner: Electron.BrowserWindow, received: ReceivedRestore) =>
     restore(owner.webContents, received.folder, received);
 }

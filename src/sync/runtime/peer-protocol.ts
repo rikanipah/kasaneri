@@ -26,6 +26,7 @@ import {
 } from '../op-reducers';
 import { verifyDevice } from './device-pairing';
 import type { ContentWait, SyncLogEntry, SyncStatus } from './state-store';
+import { streamSync, pushEvents } from './event-transfer';
 import { exchangeHistory } from './history-exchange';
 import { exchangeSettings } from './deck-settings';
 import { isTransientSyncError } from './transient-error';
@@ -65,6 +66,7 @@ export interface PeerSyncContext {
     recordFailure: (kind: SyncFailureKind, peer: string, address: string, message: string) => void;
   };
   sync: {
+    delivery?: { received?: number; awaiting?: number };
     writeConflicts: (conflicts: SyncConflict[], peer: string) => Promise<void>;
     promoteLegacyDecisions: () => Promise<void>;
     saveLastOk: (at: number) => void;
@@ -73,84 +75,6 @@ export interface PeerSyncContext {
 }
 
 /** 游标增量收发：日常同步只搬运本次新增的事件，与历史总量无关。 */
-async function streamSync(
-  ctx: PeerSyncContext,
-  post: <T = unknown>(path: string, body: unknown) => Promise<T>,
-  base: string,
-  signal: AbortSignal,
-  options: {
-    peerDevice: string;
-    peerIndex: string;
-    peerSeq: number;
-    peerCursor: number;
-    ownIndex: string;
-    ownMaxSeq: number;
-    studyChanges: boolean;
-  },
-): Promise<{ pulled: number; pushed: number }> {
-  let pulled = 0,
-    pushed = 0;
-  const stream: { call: SyncOpRequest } = ctx.state;
-  const page = { limit: 2000, ...(options.studyChanges ? { studyChanges: 1 as const } : {}) };
-
-  let cursor = await stream.call('syncOpCursor', {
-    deviceId: options.peerDevice,
-    indexId: options.peerIndex,
-  });
-  if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > options.peerSeq) cursor = 0;
-  for (;;) {
-    const reply = await post<{ ops?: unknown[]; nextSeq?: unknown; more?: unknown }>('/sync/ops/stream', {
-      ...page,
-      sinceSeq: cursor,
-      indexId: options.peerIndex,
-    });
-    signal.throwIfAborted();
-    const ops = Array.isArray(reply?.ops) ? reply.ops : [];
-    if (ops.length) {
-      const result = await ctx.state.call<{ applied: number; conflicts?: SyncConflict[] }>('syncApplyOps', { ops });
-      ctx.status.pulled += result.applied;
-      pulled += result.applied;
-      if (Array.isArray(result.conflicts) && result.conflicts.length)
-        await ctx.sync.writeConflicts(result.conflicts, base);
-    }
-    const next = Number(reply?.nextSeq ?? cursor);
-    if (!Number.isSafeInteger(next) || next < cursor) throw Error(t('同步游标异常。'));
-    if (next === cursor) break;
-    cursor = next;
-    await stream.call('syncOpCursor', { deviceId: options.peerDevice, indexId: options.peerIndex, seq: cursor });
-    if (reply?.more !== true) break;
-  }
-
-  let send = options.peerCursor;
-  if (!Number.isSafeInteger(send) || send < 0 || send > options.ownMaxSeq) send = 0;
-  for (;;) {
-    const window = await stream.call('syncOpsStream', {
-      ...page,
-      sinceSeq: send,
-      indexId: options.ownIndex,
-    });
-    const ops = Array.isArray(window?.ops) ? window.ops : [];
-    const next = Number(window?.nextSeq ?? send);
-    if (!Number.isSafeInteger(next) || next < send) break;
-    if (ops.length || next > send) {
-      const answer = await post<{ ok?: unknown; error?: unknown; detail?: unknown }>('/sync/push', {
-        ops,
-        deviceId: ctx.identity.deviceId,
-        opIndex: options.ownIndex,
-        opSeq: next,
-      });
-      if (answer && answer.ok === false && answer.error === 'clock-skew')
-        throw Error(String(answer.detail || t('对端时钟与推送数据不一致。')));
-      ctx.status.pushed += ops.length;
-      pushed += ops.length;
-    }
-    if (next <= send) break;
-    send = next;
-    if (window?.more !== true) break;
-  }
-  return { pulled, pushed };
-}
-
 export async function runSyncWithPeer(
   ctx: PeerSyncContext,
   base: string,
@@ -416,10 +340,7 @@ export async function runSyncWithPeer(
     for (let start = 0; start < toSend.length; start += 2000) {
       const batch = toSend.slice(start, start + 2000);
       const ops = await ctx.state.call<SyncOp[]>('syncOps', { ids: batch });
-      const answer = (await post('/sync/push', { ops })) as { ok?: unknown; error?: unknown; detail?: unknown } | null;
-      if (answer && answer.ok === false && answer.error === 'clock-skew')
-        throw Error(String(answer.detail || t('对端时钟与推送数据不一致。')));
-      ctx.status.pushed += ops.length;
+      await pushEvents(ctx, post, { ops });
       pushed += ops.length;
     }
   }
@@ -474,7 +395,10 @@ export async function runSyncWithPeer(
     }
   }
   signal.throwIfAborted();
-  if (contentError) throw contentError;
+  if (contentError) {
+    await ctx.sync.refreshPendingCounts();
+    throw contentError;
+  }
   ctx.status.at = Date.now();
   ctx.status.lastOk = Date.now();
   ctx.sync.saveLastOk(ctx.status.lastOk);

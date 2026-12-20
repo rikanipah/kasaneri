@@ -434,6 +434,7 @@ export const STUDY_HANDLERS: StudyHandlers = {
     if (!validStudyId(id) || (action !== 'read' && action !== 'later' && action !== 'dismiss')) invalidStudyRequest();
     if (position !== undefined && (typeof position !== 'number' || !Number.isFinite(position) || position < 0))
       invalidStudyRequest();
+    if (action === 'later') ctx.directory.invalidate();
     return ctx.study.gradeTreeReading({ id, action, position });
   },
   reviewGrade: (ctx, payload) => {
@@ -450,6 +451,7 @@ export const STUDY_HANDLERS: StudyHandlers = {
         !input.againChildren.every(card => validStudyId(card?.id) && validStudyRevision(card?.revision)))
     )
       invalidStudyRequest();
+    if (input.action === 'later') ctx.directory.invalidate();
     return ctx.study.grade(input);
   },
   reviewAgainDependents: (ctx, payload) => {
@@ -478,6 +480,7 @@ export const STUDY_HANDLERS: StudyHandlers = {
     return ctx.study.clearMemoryHistory(body.id);
   },
   reviewUndo: (ctx, payload, body) => {
+    ctx.directory.invalidate();
     if (payload == null) return ctx.study.undo();
     const { eventId, sessionId } = body;
     if (

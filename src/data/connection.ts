@@ -1,3 +1,4 @@
+import { assertHistoryPair } from './history-pair';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -57,6 +58,9 @@ export class SqlCore {
         'PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-131072; PRAGMA mmap_size=1073741824; PRAGMA temp_store=MEMORY;',
       );
       this.db.prepare('ATTACH DATABASE ? AS hist').run(history);
+      this.db.exec('BEGIN IMMEDIATE');
+      if (Number(this.db.prepare('PRAGMA user_version').get()?.user_version) >= 45) assertHistoryPair(this.db);
+      this.db.exec('COMMIT');
       this.db.exec('PRAGMA hist.journal_mode=WAL; PRAGMA hist.synchronous=NORMAL; PRAGMA hist.cache_size=-32768;');
       this.db.exec(`ATTACH DATABASE '${join(dataDir, 'fts.sqlite').replaceAll("'", "''")}' AS fts`);
       this.db.exec('PRAGMA fts.journal_mode=WAL; PRAGMA fts.synchronous=NORMAL; PRAGMA fts.cache_size=-32768;');

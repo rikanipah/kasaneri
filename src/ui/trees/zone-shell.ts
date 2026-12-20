@@ -2,6 +2,7 @@
 import { t } from '../../core/i18n';
 import { DEFAULT_REVIEW_DECK_ID, type ZoneKind } from '../../core/model';
 import type { CommandId } from '../../core/settings';
+import { mountRailOrder } from '../rail-order';
 import { setIcon } from '../primitives';
 import { renderStudyToggles } from '../primitives';
 
@@ -57,6 +58,7 @@ export function applyDirectoryButton(zone: ZoneKind | null, collapsed: boolean):
 export function mountZoneShell(deps: ZoneShellDeps): void {
   const { mode, zone } = deps.flags;
   const { services, state, actions } = deps;
+  if (mode === 'main' || mode === 'review' || mode === 'system') mountRailOrder(mode);
   const diary = element('open-diary');
   diary.hidden = mode !== 'main';
   if (mode === 'main') diary.onclick = () => void actions.openDiary();

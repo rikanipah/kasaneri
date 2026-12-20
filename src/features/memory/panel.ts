@@ -2,6 +2,8 @@
 import { t } from '../../core/i18n';
 import {
   bindTreeFilters,
+  mountTreeSort,
+  type TreeOrder,
   renderTitleWithMath,
   sortTreeRows,
   TreeSelection,
@@ -27,6 +29,7 @@ export class CardRelationsPanel {
   private readonly expandButton: HTMLButtonElement;
   private readonly filters: HTMLElement;
   private types: TreeType[] = [];
+  private order: TreeOrder = 'name';
   private readonly drag: MemoryPanelDragController;
   private snapshots: MemoryTreeSnapshot[] = [];
   private entries: Entry[] = [];
@@ -82,7 +85,10 @@ export class CardRelationsPanel {
       } catch {}
       this.renderTree();
     });
-    this.renderTree();
+    mountTreeSort(host, 'memory', order => {
+      this.order = order;
+      this.renderTree();
+    });
     this.drag = new MemoryPanelDragController({
       tree: this.tree,
       listViewport: this.listViewport,
@@ -202,7 +208,7 @@ export class CardRelationsPanel {
       const byItem = new Map(visible.map(card => [card.item, card]));
       const promoted = cards.filter(card => !byItem.has(card.item)).flatMap(card => card.children);
       for (const child of promoted) if ('item' in child) byItem.set(child.item, child);
-      return sortTreeRows([...byItem.keys()]).map(item => byItem.get(item)!);
+      return sortTreeRows([...byItem.keys()], null, this.order).map(item => byItem.get(item)!);
     };
     for (const heading of groups.values()) heading.children = prepare(heading.children);
     return [...groups.values()];

@@ -309,6 +309,7 @@ type ClearHistoryWriter = Parameters<typeof retireCardHistory>[0] &
     | ClearBurialSql
     | `DELETE FROM ${(typeof historyTables)[number]} WHERE node_id=?`
     | "DELETE FROM node_tags WHERE node_id=? AND tag='leech'"
+    | "DELETE FROM node_tags WHERE node_id=? AND tag='later'"
   >;
 
 export function clearCardStudyHistory(repository: ClearHistoryWriter, id: string): void {
@@ -319,6 +320,7 @@ export function clearCardStudyHistory(repository: ClearHistoryWriter, id: string
     repository.query(`DELETE FROM ${table} WHERE node_id=?`).run(id);
   }
   repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='leech'").run(id);
+  repository.query("DELETE FROM node_tags WHERE node_id=? AND tag='later'").run(id);
 }
 
 export type DirectChildAnchorRow = {

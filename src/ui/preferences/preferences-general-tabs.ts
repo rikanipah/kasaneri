@@ -1,7 +1,7 @@
 /** 设置窗口的快捷键、常规与文件管理页签构建。 */
 import { getLocale, parseLocale, t } from '../../core/i18n';
 import { COMMANDS, shortcutFromEvent, type Shortcuts, type StudySettings } from '../../core/settings';
-import { icon, type IconName } from '../primitives';
+import { renderRailSettings } from '../rail-order';
 import { preferenceHint } from './preference-kit';
 
 type FieldFn = (
@@ -133,34 +133,12 @@ export function renderGeneralTab(ctx: {
   field(t('重置单张卡片的待办数据前确认'), 'confirmTodoReset', 'checkbox');
   field(t('批量重置卡片待办数据前确认'), 'confirmBatchTodoReset', 'checkbox');
   const functions = section(t('功能栏'));
-  const descriptions: Array<[IconName, string]> = [
-    ['panel-right-close', t('待办树 / 复习树 / 体系树 · 展开或收起右侧树面板')],
-    ['graduation-cap', t('进入复习区 · 打开独立复习窗口管理牌组与 FSRS 复习')],
-    ['play', t('开始复习 · 在复习区启动或退出当前牌组 FSRS 复习')],
-    ['book-open', t('待办 · 按优先级阅读主题与提取')],
-    ['calendar-days', t('日记 · 打开或新建今天的主题卡')],
-    ['layers', t('进入体系区 · 打开独立体系窗口整理提取卡')],
-    ['corner-up-left', t('返回待办区 · 回到主窗口并聚焦当前卡片')],
-    ['panels-top-left', t('浏览卡片 · 打开当前分区对应的浏览窗口（待办 / 复习 / 体系）')],
-    ['square-plus', t('添加卡片 · 在复习区直接向指定牌组添加卡片')],
-    ['keyboard', t('快捷键 · 修改操作组合键')],
-    ['settings', t('设置 · 外观、默认复习与待办设置')],
-  ];
-  for (const [name, text] of descriptions) {
-    const row = document.createElement('div');
-    row.className = 'function-description';
-    const graphic = document.createElement('span');
-    graphic.innerHTML = icon(name);
-    const description = document.createElement('span');
-    description.textContent = text;
-    row.append(graphic, description);
-    functions.append(row);
-  }
+  renderRailSettings(functions);
   hint(
     t('待办区目录标题右侧的黄色、绿色、蓝色按钮分别筛选主题、提取和检测卡；复习树与体系树各自只显示检测卡或提取卡。'),
   );
 
-  const dataGroup = section(t('数据'));
+  const dataGroup = section(t('附件管理'));
   const dataRow = document.createElement('div');
   dataRow.className = 'preference-optimize';
 
@@ -176,23 +154,6 @@ export function renderGeneralTab(ctx: {
       .request<{ dir: string }>('assetUsage')
       .then(usage => window.reading.request('openPath', { path: usage.dir }));
   dataRow.append(assetButton, assetOpen);
-  const dataNote = preferenceHint('');
-  const ankiButton = document.createElement('button');
-  ankiButton.type = 'button';
-  ankiButton.textContent = t('导入或补导 Anki…');
-  ankiButton.onclick = async () => {
-    ankiButton.disabled = true;
-    try {
-      const result = await window.reading.request<{ cards: number; missingMedia: string[] } | null>('importAnkiBundle');
-      if (result)
-        dataNote.textContent = t('已核对 {0} 张 Anki 卡，仍缺 {1} 个附件。', result.cards, result.missingMedia.length);
-    } catch (reason) {
-      dataNote.textContent = String(reason);
-    } finally {
-      ankiButton.disabled = false;
-    }
-  };
-  dataRow.append(ankiButton, dataNote);
   dataGroup.append(dataRow);
 }
 

@@ -14,6 +14,8 @@ import {
   getScheduleTableRow,
   getUndoableStudyOperation,
   hasHoldTag,
+  currentHoldEntry,
+  setNodeTagFlag,
   pauseReviewAndEnableReading,
   queryAgainCandidates,
   queryChildStudyOperations,
@@ -58,14 +60,18 @@ export function restoreOperation(repository: Repository, event: StudyOperationRo
   const node = repository.getNode(String(event.node_id));
   if (!node) throw Error(t('这张卡片已删除。'));
   // 已完成和留存的两队列开关都为零，不能只比对开关后恢复旧评价。
-  if (hasHoldTag(repository, node.id)) throw Error(t('处于留存判断的卡片不提供此操作。'));
+  const before = JSON.parse(String(event.before_state)) as UndoOperationSnapshot;
+  const later = event.kind === 'reading' ? before._later : undefined;
+  if (hasHoldTag(repository, node.id)) {
+    if (!later?.holdEvent || currentHoldEntry(repository, node.id)?.event_id !== later.holdEvent)
+      throw Error(t('处于留存判断的卡片不提供此操作。'));
+  } else if (later?.holdEvent) throw Error(t('卡片的排程已变化，无法撤销。'));
   // 清除不可逆：按操作事件身份判定——清除会删除该卡全部操作记录，事件记录仍在即说明
   // 该操作产生于最近一次清除之后，可以撤销；记录缺失则是清除之前的旧操作，一律拒绝。
   assertOperationAfterClear(repository, node.id, String(event.event_id));
   const fsrs = event.kind === 'fsrs';
   const table = fsrs ? 'review_cards' : 'reading_state';
-  const before = JSON.parse(String(event.before_state)) as UndoOperationSnapshot,
-    after = JSON.parse(String(event.after_state)) as UndoOperationSnapshot;
+  const after = JSON.parse(String(event.after_state)) as UndoOperationSnapshot;
   const current = getScheduleTableRow(repository, table, node.id);
   if (
     !current ||
@@ -107,6 +113,8 @@ export function restoreOperation(repository: Repository, event: StudyOperationRo
     repository.ascendingTodoPriority && !fsrs && before._pendingGrade
       ? takeTodoSnapshot(repository, node.id)
       : undefined;
+  if (later?.holdEvent) setNodeTagFlag(repository, node.id, 'hold', false);
+  if (later?.added) setNodeTagFlag(repository, node.id, 'later', false);
   const undoneLog = restoreOperationRows(repository, {
     fsrs,
     nodeId: node.id,

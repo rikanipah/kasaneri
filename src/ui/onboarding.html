@@ -27,6 +27,67 @@
   button[type=submit]:hover { background: #9167e2; }
   button:disabled { opacity: .6; cursor: default; }
   :focus-visible { outline: 2px solid #ab8afb; outline-offset: 2px; }
+  @media (prefers-color-scheme: light) {
+    :root { color-scheme:light;background:#fafafa;color:#232329 }
+    p { color:#565461 }
+    .location input,button { background:white;border-color:#c6c4cf }
+    #preview { color:#5d3c9c }
+    #error { color:#ab2c3a }
+    button[type=submit] {color:white}
+  }
+  .chooser {
+    --side:light-dark(#f1f1f1,#282828);
+    --line:light-dark(#dedede,#383838);
+    --hover:light-dark(#e8e8e8,#303030);
+    --selected:light-dark(#e0e0e0,#363636);
+    display:grid; grid-template-columns:clamp(230px,35%,360px) minmax(0,1fr);
+    grid-template-rows:36px minmax(0,1fr); height:100dvh; padding:0;
+    background:light-dark(#fafafa,#1c1c1c); color:light-dark(#242424,#dadada);
+  }
+  .chooser * { box-sizing:border-box }
+  .chooser header {
+    grid-column:1/-1; display:flex; background:var(--side); border-bottom:1px solid var(--line);
+    -webkit-app-region:drag; user-select:none
+  }
+  .chooser h1 { flex:1; align-self:center; margin:0 12px; font-size:14px; font-weight:600; color:light-dark(#565656,#b0b0b0) }
+  .chooser header button {
+    -webkit-app-region:no-drag; display:grid; place-items:center; width:46px;
+    background:transparent; border:0; border-radius:0; padding:0; cursor:default
+  }
+  .chooser header button:hover,.chooser .open:hover,.chooser summary:hover { background:var(--hover) }
+  .chooser header button:last-child:hover { background:#b93636; color:white }
+  .chooser header svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round }
+  .chooser section,.chooser aside { overflow:auto; scrollbar-gutter:stable; scrollbar-width:thin }
+  .chooser section { padding:16px 2px 16px 8px; border-right:1px solid var(--line); background:var(--side) }
+  .chooser article { position:relative; margin-bottom:4px; overflow-wrap:anywhere }
+  .chooser .open {
+    display:block; width:100%; background:transparent; text-align:left;
+    padding:8px 34px 8px 12px; border:0; line-height:1.35; font-size:15px
+  }
+  .chooser .open[aria-current] { background:var(--selected) }
+  .chooser p { font-size:12px; line-height:1.4; margin-top:2px; color:light-dark(#5a5a5a,#b6b6b6) }
+  .chooser summary { cursor:pointer; border-radius:4px }
+  .chooser article>details>summary {
+    position:absolute; right:4px; top:10px; width:26px; line-height:32px; text-align:center;
+    font-size:18px; list-style:none; color:light-dark(#666,#949494)
+  }
+  .chooser article>details[open] { padding:6px 10px 10px }
+  .chooser details div { display:grid; gap:4px; margin:8px 0 }
+  .chooser details button { font-size:13px; padding:5px 8px }
+  .chooser details details { color:light-dark(#a62735,#ff9da9) }
+  .chooser aside { padding:16px clamp(16px,4vw,40px) }
+  .library-actions {
+    max-width:540px; margin:auto; padding:0 20px; border-radius:12px;
+    background:light-dark(#fff,#242424); box-shadow:0 0 0 1px light-dark(#e8e8e8,transparent)
+  }
+  .library-actions>div { display:flex; gap:16px; align-items:center; justify-content:space-between; padding:19px 0; font-size:14px }
+  .library-actions>div+div { border-top:1px solid var(--line) }
+  .library-actions button { flex:0 0 100px; padding:5px 10px; font-size:13px; border-radius:5px; box-shadow:0 2px 3px #0002 }
+  .library-actions>div:first-child button { color:white; background:#7950d6; border-color:transparent }
+  .library-actions>div:first-child button:hover { background:#855ce2 }
+  .chooser #error { margin:12px auto; max-width:540px; color:light-dark(#ab2c3a,#ffabab) }
+  .chooser #error:empty,.chooser [hidden] { display:none }
+  @media(prefers-color-scheme:light) { button:hover { background:#eee9fa } }
 </style>
 <main>
   <h1 data-i18n>设置资料库</h1>
@@ -36,11 +97,13 @@
       <label><input id="open" type="radio" name="mode"><span data-i18n>打开已有资料库</span></label>
     </div>
     <div id="name-fields">
-      <label data-i18n for="library-name">资料库名称</label>
+      <label data-i18n for="library-label">显示名称（可选，支持中文）</label>
+      <div class="location"><input id="library-label" maxlength="80" autocomplete="off"></div>
+      <label data-i18n for="library-name">目录名称</label>
       <div class="location">
         <input id="library-name" required spellcheck="false" placeholder="Study-01" aria-describedby="name-tip">
       </div>
-      <p id="name-tip" data-i18n>用英文字母或数字开头，可含短横线和下划线，最多 64 个字符。</p>
+      <p id="name-tip" data-i18n>支持中文、日文等多种语言，最多 64 个字符。请使用有效的 Windows 文件夹名。</p>
     </div>
     <label id="path-label" data-i18n for="library-path">选择存放新库的父文件夹</label>
     <div class="location">
@@ -50,7 +113,6 @@
     <p id="destination"><span data-i18n>资料库位置</span> · <output id="preview" for="library-path library-name"></output></p>
     <p id="existing-tip" hidden data-i18n>打开已有库会沿用其设置。</p>
     <fieldset id="options" data-i18n-attrs="aria-label" aria-label="新资料库设置">
-      <label><input id="backup" type="checkbox" checked><span data-i18n>自动备份新资料库</span></label>
       <label><input id="sync" type="checkbox" checked><span data-i18n>启用新资料库的桌面同步</span></label>
       <p data-i18n>新库的对端可稍后在同步设置中添加。</p>
     </fieldset>

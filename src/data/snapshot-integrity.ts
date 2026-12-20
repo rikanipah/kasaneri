@@ -1,4 +1,5 @@
 /** 校验分库快照的必需结构、跨库引用，按主键顺序流式读取附件清单。 */
+import { assertHistoryPair } from './history-pair';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { t } from '../core/i18n';
@@ -137,6 +138,7 @@ export function assertEmptyLegacyHistory(
 
 function verifyHistory(db: DatabaseSync, history: string): void {
   db.prepare('ATTACH DATABASE ? AS hist').run(history);
+  assertHistoryPair(db);
   assertHistorySchema(db);
   if (db.prepare('PRAGMA hist.integrity_check(1)').get()?.integrity_check !== 'ok') fail();
   if (db.prepare('PRAGMA hist.foreign_key_check').get()) fail();

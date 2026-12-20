@@ -3,6 +3,7 @@ export * from './folder-paths';
 export * from './selection-drag';
 export * from './tree';
 export * from './tree-controls';
+export * from './tree-sort';
 export * from './tree-hscroll';
 export * from './tree-splitter';
 export * from './zone-shell';

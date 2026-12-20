@@ -42,7 +42,7 @@ export const ONBOARDING_TOPICS: OnboardingTopic[] = [
   },
   {
     id: 'memory-tree',
-    title: { 'zh-CN': '关于关联树', en: 'Relationship Tree and Prerequisites' },
+    title: { 'zh-CN': '关于记忆树', en: 'Memory Tree and Prerequisites' },
     content: { 'zh-CN': memoryTreeZh, en: memoryTreeEn },
   },
   {

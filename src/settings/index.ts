@@ -1,4 +1,6 @@
 /** 定义默认设置、快捷键和参数校验规则。 */
+import { validateLaterFolders, type LaterFolders, type LaterRule } from './later';
+export { resolveLaterRule, type LaterRule } from './later';
 import { legacyDeckFields, type LegacyDeckFields } from './legacy';
 export { isLegacyDeckSetting, legacyDisplayFields } from './legacy';
 import { validStudyDate } from '../core/study-day';
@@ -23,6 +25,9 @@ export interface StudySettings {
 
   readingInitialDays: number;
   readingLaterDays: number;
+  laterThreshold: number;
+  laterAction: LaterRule['action'];
+  laterFolders: LaterFolders;
   readingPendingDays: number;
   newCardWaitDays: number;
   newCardSortBaseDays: number;
@@ -117,6 +122,9 @@ export const DEFAULT_SETTINGS: StudySettings = {
   leechAction: 'suspend',
   readingInitialDays: 1,
   readingLaterDays: 1,
+  laterThreshold: 8,
+  laterAction: 'hold',
+  laterFolders: {},
   readingPendingDays: 1,
   newCardWaitDays: 0,
   newCardSortBaseDays: 1,
@@ -258,12 +266,15 @@ export function normalizeSettings(input: unknown): StudySettings {
     ['trashRetentionDays', ...TRASH_RETENTION_RANGE, true],
     ['fontSize', 10, 48, true],
     ['letterSpacing', -1, 10],
+    ['laterThreshold', 0, 1000000, true],
     ['leechThreshold', 0, 1000000, true],
   ];
   if (!Number.isInteger(value.readingPendingDays)) throw Error(t('设置数值超出范围：{0}', 'readingPendingDays'));
   for (const [k, min, max, int] of rules) number(k, min, max, int);
   if (value.readingLaterDays === 0) value.readingLaterDays = 1;
   for (const key of DAILY_LIMIT_KEYS) if (value[key] !== null) number(key, 0, 10000, true);
+  value.laterFolders = validateLaterFolders(value.laterFolders);
+  if (!['hold', 'tag'].includes(value.laterAction)) throw Error(t('无效请求。'));
   if (!['suspend', 'tag'].includes(value.leechAction)) throw Error(t('难记卡片处理方式无效。'));
   if (typeof value.enableShortTerm !== 'boolean') throw Error(t('学习步骤设置无效。'));
   if (typeof value.confirmDelete !== 'boolean' || typeof value.confirmZoneDelete !== 'boolean')
@@ -352,6 +363,9 @@ const syncKeys = [
   'dayStartHour',
   'readingInitialDays',
   'readingLaterDays',
+  'laterThreshold',
+  'laterAction',
+  'laterFolders',
   'readingPendingDays',
   'readingEasyDays',
   'shareEasyDays',

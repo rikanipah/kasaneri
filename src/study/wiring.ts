@@ -1,6 +1,7 @@
 /** 双区会话路由与跨模式生命周期协调器。 */
 import { randomUUID } from 'node:crypto';
-import { holdUndoEvents } from './store';
+import { holdUndoEvents, setNodeTagFlag } from './store';
+import { applyLaterRule } from './later';
 import { bindClearReplayPool } from './clear-replay';
 import { assertHoldBatchAllowed } from '../core/hold-guard';
 import { t } from '../core/i18n';
@@ -203,6 +204,17 @@ export class StudyCoordinator {
   }
 
   setCardTag(id: string, tag: string, on: boolean): void {
+    if (tag.trim() === 'later') {
+      const db = this.env.store.repository;
+      db.transaction(() => {
+        const before = readSchedule(db, id);
+        if (!before) throw Error(t('卡片不存在。'));
+        setNodeTagFlag(db, id, 'later', on);
+        recordTagChange(db, id, this.env.now(), before, readSchedule(db, id)!);
+      });
+      this.env.cacheHub.invalidate();
+      return;
+    }
     runSetCardTag(
       this.env.store.repository,
       {
@@ -320,6 +332,7 @@ export function createStudySubsystems(repository: Repository, settings: StudySet
       nextReadingDueAt: folderId => store.nextReadingDueAt(folderId),
       updateReadingPosition: (id, position) => store.updateReadingPosition(id, position),
       updateNodePriority: (id, priority) => store.updateNodePriority(id, priority),
+      applyLaterRule: (id, at) => applyLaterRule(repository, pool.getSettings(), id, at),
       withOperationSnapshot: (id, before) => store.withOperationSnapshot(id, before),
       insertStudyOperation: input => store.insertStudyOperation(input),
       appendReadingOp: eventId => appendSyncOp(store.repository, 'reading', eventId),

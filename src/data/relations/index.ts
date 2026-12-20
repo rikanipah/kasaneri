@@ -1,4 +1,4 @@
-/** 读写手动关联树、关联与先修关系，并记录关系事件。 */
+/** 读写手动记忆树、关联与先修关系，并记录关系事件。 */
 import { t } from '../../core/i18n';
 import type {
   Anchor,
@@ -198,7 +198,7 @@ export class CardRelations {
         target = this.repository.getNode(targetId);
       if (!card || card.kind === 'folder' || !target || target.kind === 'folder') throw Error(t('卡片不存在。'));
       if (this.memoryPathExists(id, targetId) || this.memoryPathExists(targetId, id))
-        throw Error(t('这两张卡片已有关联树上下级关系。'));
+        throw Error(t('这两张卡片已有记忆树上下级关系。'));
       const [parentId, childId] = [id, targetId].sort();
       const edge = { parentId, childId, kind: 'sibling' } as const;
       return this.insert(edge) ? edge : null;

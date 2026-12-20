@@ -36,7 +36,11 @@ export const system = {
 } as const;
 
 export type ZoneTables = typeof review | typeof system;
-export type TreeRow = Omit<TreeNode, 'hasChildren'> & { hasChildren: number; cardRow: number };
+export type TreeRow = Omit<TreeNode, 'hasChildren'> & {
+  hasChildren: number;
+  cardRow: number;
+  createdAt: string | number;
+};
 export type Positioned = { id: string; position: number };
 
 export function zoneTables(zone: ZoneKind): ZoneTables {
@@ -55,7 +59,7 @@ const NOT_HOLD_SQL = "AND NOT EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id
 export function containerRows(zone: ZoneTables, excludeHold = false): string {
   const holdFilter = excludeHold ? ` ${NOT_HOLD_SQL}` : '';
   return `SELECT c.id,c.parent_id AS parentId,NULL AS folderId,NULL AS priority,NULL AS sourceId,
-    'folder' AS kind,c.title,c.position,0 AS cardRow,
+    'folder' AS kind,c.title,c.position,0 AS cardRow,c.created_at AS createdAt,NULL AS dueAt,
     (EXISTS(SELECT 1 FROM ${zone.containers} child WHERE child.parent_id=c.id AND child.deleted_at IS NULL)
       OR EXISTS(SELECT 1 FROM ${zone.memberships} m JOIN nodes n ON n.id=m.node_id
         WHERE m.${zone.containerId}=c.id AND n.kind='${zone.cardKind}' AND n.deleted_at IS NULL${holdFilter})) AS hasChildren
@@ -72,7 +76,8 @@ export function cardRows(zone: ZoneTables, excludeHold = false): string {
         })`
       : '0';
   return `SELECT n.id,${parentExpr} AS parentId,m.${zone.containerId} AS folderId,n.priority,n.source_id AS sourceId,
-    n.kind,n.title,${zone.cardPosition} AS position,1 AS cardRow,${hasChildrenExpr} AS hasChildren
+    n.kind,n.title,${zone.cardPosition} AS position,1 AS cardRow,
+    n.created_at AS createdAt,${zone === review ? 'CASE WHEN m.enabled THEN m.due_at END' : 'NULL'} AS dueAt,${hasChildrenExpr} AS hasChildren
     FROM ${zone.memberships} m JOIN nodes n ON n.id=m.node_id
     JOIN ${zone.containers} c ON c.id=m.${zone.containerId}
     WHERE n.kind='${zone.cardKind}' AND n.deleted_at IS NULL AND c.deleted_at IS NULL${holdFilter}`;
@@ -97,7 +102,7 @@ export const VISIBLE_SYSTEM_CARDS_CTE = `WITH RECURSIVE anc(node_id,cur_parent,f
 
 export function visibleSystemCardRows(): string {
   return `SELECT n.id,r.parent_id AS parentId,m.folder_id AS folderId,n.priority,n.source_id AS sourceId,
-    n.kind,n.title,m.position AS position,1 AS cardRow,
+    n.kind,n.title,m.position AS position,1 AS cardRow,n.created_at AS createdAt,NULL AS dueAt,
     EXISTS(SELECT 1 FROM resolved_system_cards ch WHERE ch.parent_id=n.id) AS hasChildren
     FROM resolved_system_cards r
     JOIN system_cards m ON m.node_id=r.node_id
@@ -124,8 +129,14 @@ export function zoneBranchesSql(zone: ZoneKind, tables: ZoneTables): string {
     : `${containerRows(tables, true)} UNION ALL ${cardRows(tables, true)} ORDER BY parentId,cardRow,position,id`;
 }
 
-export function treeNode({ cardRow: _, hasChildren, ...row }: TreeRow): TreeNode {
+// 位置路径只含结构信息，不能把本机排程和导入时间带入跨库路径比较。
+export function treeNode({ cardRow: _, hasChildren, createdAt: _created, dueAt: _due, ...row }: TreeRow): TreeNode {
   return { ...row, hasChildren: Boolean(hasChildren) };
+}
+
+export function displayNode(row: TreeRow): TreeNode {
+  const createdTime = typeof row.createdAt === 'number' ? row.createdAt : Date.parse(row.createdAt);
+  return { ...treeNode(row), createdTime, dueAt: row.dueAt };
 }
 
 const childrenSql = (zone: ZoneTables) =>

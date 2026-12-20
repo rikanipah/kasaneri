@@ -5,9 +5,14 @@ import { Worker } from 'node:worker_threads';
 import { getLocale, t } from '../../core/i18n';
 import type { LibraryEntry } from '../../core/model';
 import { DatabaseClient } from '../database-client';
-import { checkedLibraryPaths, createLibraryEntry, readLibraryRegistry } from '../libraries';
+import { checkedLibraryPaths, createLibraryEntry, readLibraryRegistry, setLibrarySyncEnabled } from '../libraries';
 
 type Options = {
+  workspace?: (entry: LibraryEntry) =>
+    | (Pick<DatabaseClient, 'ready' | 'available' | 'close'> & {
+        request<T = unknown>(action: string, payload?: unknown): Promise<T>;
+      })
+    | undefined;
   stateDir: string;
   dataDir: string | (() => string);
   baseDir: string;
@@ -15,7 +20,7 @@ type Options = {
   isBusy: () => boolean;
 };
 
-export function createSharingHost({ stateDir, dataDir: data, baseDir, pick, isBusy }: Options) {
+export function createSharingHost({ stateDir, dataDir: data, baseDir, pick, isBusy, workspace }: Options) {
   const dataDir = () => (typeof data === 'function' ? data() : data);
   const registry = () => readLibraryRegistry(stateDir);
   function check(id: string, sharedId: string) {
@@ -49,14 +54,14 @@ export function createSharingHost({ stateDir, dataDir: data, baseDir, pick, isBu
     }
     check(created.id, sharedId);
   }
-  function open(entry: LibraryEntry) {
+  function open(entry: LibraryEntry, purpose?: 'conflicts') {
     const current = registry();
     const row = current.libraries.find(item => item.id === entry.id);
     if (
       !row ||
       row.id === current.activeId ||
       row.sharedId !== entry.sharedId ||
-      row.syncEnabled === false ||
+      (row.syncEnabled === false && purpose !== 'conflicts') ||
       row.path !== entry.path ||
       row.layout !== entry.layout
     )
@@ -64,12 +69,25 @@ export function createSharingHost({ stateDir, dataDir: data, baseDir, pick, isBu
     const paths = checkedLibraryPaths(dataDir(), current, row.id);
     if (!existsSync(join(paths.libraryDir, 'library.sqlite')))
       throw Error(t('所选文件夹中找不到 Kasaneri 资料库（library.sqlite）。'));
-    return new DatabaseClient(
-      new Worker(join(baseDir, 'worker.cjs'), {
-        workerData: { ...paths, contentSync: true, locale: getLocale() },
-      }),
-      () => {},
+    return (
+      workspace?.(entry) ??
+      new DatabaseClient(
+        new Worker(join(baseDir, 'worker.cjs'), {
+          workerData: { ...paths, contentSync: true, locale: getLocale() },
+        }),
+        () => {},
+      )
     );
   }
-  return { registry, pick, create, check, background: { open } };
+  function activate(entry: LibraryEntry, invite: () => void) {
+    if (isBusy()) throw Error(t('资料库正在切换。'));
+    const current = registry();
+    const row = current.libraries.find(e => e.id === entry.id && e.sharedId === entry.sharedId);
+    if (!row || row.syncEnabled !== false) throw Error(t('共享状态已改变，请刷新。'));
+    checkedLibraryPaths(dataDir(), current, entry.id);
+    // 先写入待确认的授权，阻止旧地址在开关打开的瞬间获得访问权。
+    invite();
+    setLibrarySyncEnabled(stateDir, entry.id, true);
+  }
+  return { registry, pick, create, check, activate, background: { open } };
 }

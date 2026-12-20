@@ -1,9 +1,14 @@
 /** 清除后收到的离线评价只允许逐卡确认，不参与普通排程批量选择。 */
+import type { LibraryConflicts } from '../../core/model';
 import { t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
 import type { ClearRatingGroup } from '../../core/model';
 
-export function clearRatingPanel(host: HTMLElement, status: HTMLElement) {
+export function clearRatingPanel(
+  host: HTMLElement,
+  status: HTMLElement,
+  api: LibraryConflicts = window.syncControls ?? window.reading,
+) {
   let serial = 0;
   let busy = false;
   let rendered = '';
@@ -11,7 +16,7 @@ export function clearRatingPanel(host: HTMLElement, status: HTMLElement) {
     if (busy) return;
     const version = ++serial;
     try {
-      const groups = await window.reading.syncClearRatings();
+      const groups = await api.syncClearRatings();
       if (version !== serial || busy) return;
       const key = JSON.stringify(groups);
       if (key === rendered) return;
@@ -59,7 +64,11 @@ export function clearRatingPanel(host: HTMLElement, status: HTMLElement) {
         button.disabled = true;
         status.classList.remove('error');
         try {
-          await window.reading.syncChooseRatings({ cardId: group.cardId, token: group.token, choice });
+          await api.syncChooseRatings({
+            cardId: group.cardId,
+            token: group.token,
+            choice,
+          });
           status.textContent = choice === 'keep' ? t('已保留评价并重算排程。') : t('已舍弃离线评价。');
         } catch (reason) {
           status.classList.add('error');

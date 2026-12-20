@@ -7,15 +7,14 @@ import { workerErrorCounts, type WorkerReplyMessage } from '../core/action-contr
 import { DEFAULT_LOCALE, parseLocale, setLocale, t } from '../core/i18n';
 import type { UnknownObject } from '../data/contracts';
 import { writeDirectoryMove } from '../data/directory-moves';
+import { libraryInventory } from '../data/library-inventory';
 import { Repository } from '../data/database';
 import { CardRelations } from '../data/relations';
-import { seedDefaultLibrary } from '../data/seed-library';
-import { importVault } from '../data/transfer';
+import { importVault, writeStudyFiles } from '../data/transfer';
 import { DirectoryProjection } from '../folders/directory';
 import { runOptimizationBatch } from '../study/optimization-batch';
 import { StudyService } from '../study/study';
-import { ContentAssets } from '../sync/content-sync';
-import { ContentJournal } from '../sync/content-sync';
+import { ContentAssets, ContentJournal } from '../sync/content-sync';
 import { createEventIndexReader } from '../sync/op-reducers';
 import { bindRepositoryOperations } from './repository-operations';
 import { WORKER_ACTION_HANDLERS, isWorkerAction, type WorkerRuntimeContext } from './handlers';
@@ -76,10 +75,6 @@ function closeWorker(): void {
   repository.close();
 }
 
-function postReply(reply: WorkerReplyMessage): void {
-  port.postMessage(reply);
-}
-
 let runtimeContext: WorkerRuntimeContext | null = null;
 function getContext(): WorkerRuntimeContext {
   return (runtimeContext ??= {
@@ -103,6 +98,8 @@ function getContext(): WorkerRuntimeContext {
 
 const ready = (async () => {
   const libraryDir = workerData.libraryDir || workerData.dataDir;
+  if (workerData.studyExport) return port.postMessage(writeStudyFiles(libraryDir, workerData.studyExport));
+  if (workerData.inventoryOnly) return port.postMessage(libraryInventory(libraryDir));
   repository = new Repository(libraryDir, String(workerData.trashDir || join(libraryDir, '..', 'trash')));
   if (workerData.expectedSchema && repository.info().schemaVersion !== workerData.expectedSchema) {
     repository.close();
@@ -115,7 +112,6 @@ const ready = (async () => {
   catalog = new CardCatalog(repository);
   directory = new DirectoryProjection(repository);
   eventIndex = null;
-  seedDefaultLibrary(repository, id => study.register(id));
   relations = new CardRelations(repository);
   if (repository.nodes.hasUnindexedFts()) scheduleFtsFlush(200);
   port.postMessage({ ready: true, info: repository.info() });
@@ -135,6 +131,7 @@ const requiredRequestPayload = new Set([
   'search',
   'cardTags',
   'leechCount',
+  'laterCount',
   'asset',
   'preview',
 ]);
@@ -156,9 +153,7 @@ const taskQueue = new WorkerTaskQueue<unknown>(
   message => handleMessage(message),
   message => isLowPriorityAction(readWorkerMessage(message).action),
 );
-port.on('message', (message: unknown) => {
-  taskQueue.enqueue(message);
-});
+port.on('message', (message: unknown) => taskQueue.enqueue(message));
 
 async function handleMessage(message: unknown) {
   const { id, action, payload } = readWorkerMessage(message);
@@ -171,8 +166,12 @@ async function handleMessage(message: unknown) {
     if (!isWorkerAction(action)) throw Error(t('无效的数据操作。'));
     const handler = WORKER_ACTION_HANDLERS[action];
     const result = await handler(getContext(), payload, body);
-    postReply({ id, result });
+    port.postMessage({ id, result } satisfies WorkerReplyMessage);
   } catch (error) {
-    postReply({ id, error: error instanceof Error ? t(error.message) : String(error), ...workerErrorCounts(error) });
+    port.postMessage({
+      id,
+      error: error instanceof Error ? t(error.message) : String(error),
+      ...workerErrorCounts(error),
+    } satisfies WorkerReplyMessage);
   }
 }

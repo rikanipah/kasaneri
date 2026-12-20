@@ -58,11 +58,12 @@ export function bindRepositoryOperations(repository: Repository) {
       move: unknown,
       adoptParameters: boolean | undefined,
       refresh: () => Promise<void>,
+      batch?: boolean,
     ) {
       const target = new Repository(targetDir);
       try {
-        if (move === undefined) return mergeLibraryIntoRepository(target, stage, name, adoptParameters);
-        const result = mergeMovedCards(repository, target, stage, name, move, adoptParameters);
+        if (move === undefined) return mergeLibraryIntoRepository(target, stage, name, adoptParameters, batch);
+        const result = mergeMovedCards(repository, target, stage, name, move, adoptParameters, batch);
         await refresh();
         return result;
       } finally {

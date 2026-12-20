@@ -74,6 +74,9 @@ body.study-cards-mode .card-editor .cm-editor.is-over-text .cm-content {cursor:t
 .irtree-extracted-related {background:var(--highlight-related);}
 .irtree-extracted-prerequisite {background:var(--highlight-prerequisite);}
 
+:root {
+  --reading-point-rgb: 238, 129, 182;
+}
 #highlight-controls {display:flex;gap:6px;align-items:center;}
 #highlight-controls button {width:21px;height:21px;padding:4px;opacity:.35;}
 #highlight-controls button:before {content:'';display:block;height:13px;width:13px;border-radius:3px;background:var(--highlight-color);}
@@ -82,6 +85,9 @@ body.study-cards-mode .card-editor .cm-editor.is-over-text .cm-content {cursor:t
 #highlight-controls [data-highlight="topic"] {--highlight-color:#f2d680;}
 #highlight-controls [data-highlight="related"] {--highlight-color:#e06c5a;}
 #highlight-controls [data-highlight="prerequisite"] {--highlight-color:var(--prerequisite-color);}
+#highlight-controls [data-highlight="readingPoint"] {
+  --highlight-color: rgb(var(--reading-point-rgb));
+}
 #highlight-controls [data-highlight="all"] {--highlight-color:#eee;}
 #highlight-controls button[aria-pressed="true"] {opacity:1;}
 .study-left {gap:8px;}
@@ -346,5 +352,11 @@ body.compact-study-tools #study-priority {display:none;}
 #study-more-menu {position:absolute;right:0;bottom:38px;min-width:155px;z-index:40;padding:5px;background:var(--background-secondary);border:1px solid var(--border);border-radius:8px;box-shadow:0 5px 24px #0006;}
 #study-more-menu button {display:block;width:100%;padding:7px 10px;text-align:left;font-size:13px;}
 .study-empty {align-self:center;color:var(--text-muted);font-size:13px;}
-.cm-editor .reading-point-highlight {background:rgba(228,168,46,.22);border-bottom:1px dotted rgba(228,168,46,.75);border-radius:2px;}
-.cm-editor .reading-point-highlight.is-flashing {background:rgba(228,168,46,.45);}
+.cm-editor .reading-point-highlight {
+  background: rgba(var(--reading-point-rgb), .22);
+  border-bottom: 1px dotted rgba(var(--reading-point-rgb), .75);
+  border-radius: 2px;
+}
+.cm-editor .reading-point-highlight.is-flashing {
+  background: rgba(var(--reading-point-rgb), .45);
+}

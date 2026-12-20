@@ -1,9 +1,10 @@
-import { getLocale, t } from '../../core/i18n';
+import { t } from '../../core/i18n';
 import { preferenceHint } from '../../ui/preference-hint';
 import { errorText } from '../../core/errors';
+import { renderArchives } from './archives';
 
 /**
- * 备份与导入分区：自动备份（定时导出快照）+ 直接导入 Anki 到复习区与 Markdown 文件夹库到体系区。
+ * 整库备份与恢复，以及复习区和体系区的导入导出。
  */
 export const manifest = {
   id: 'backup',
@@ -16,6 +17,7 @@ export const manifest = {
 } as const;
 
 export type BackupHelpers = {
+  transferPanels?: { review: HTMLElement; markdown: HTMLElement };
   beforeSnapshotExport: () => Promise<void>;
   hint: (text: string) => void;
   section?: (title: string) => HTMLElement;
@@ -44,189 +46,86 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   const dataRow = document.createElement('div');
   dataRow.className = 'preference-optimize';
   const dataNote = preferenceHint('');
-  const exportButton = document.createElement('button');
-  exportButton.type = 'button';
-  exportButton.textContent = t('导出快照…');
-  exportButton.onclick = () =>
-    void (async () => {
-      exportButton.disabled = true;
+  const status = preferenceHint('');
+  dataNote.setAttribute('role', 'status');
+  backupCard.append(status, dataRow, dataNote);
+  const controls: HTMLButtonElement[] = [];
+  const button = (label: string, run: () => Promise<void>) => {
+    const control = document.createElement('button');
+    control.type = 'button';
+    control.textContent = label;
+    control.onclick = async () => {
+      for (const item of controls) item.disabled = true;
       dataNote.textContent = '';
       try {
-        await helpers.beforeSnapshotExport();
-        const result = await window.reading.exportSnapshot();
-        dataNote.textContent = result.cancelled ? t('已取消') : t('已导出到：{0}', result.path);
-      } catch (reason) {
-        dataNote.textContent = reason instanceof Error ? reason.message : String(reason);
+        await run();
+      } catch (error) {
+        dataNote.textContent = errorText(error);
       } finally {
-        exportButton.disabled = false;
+        for (const item of controls) item.disabled = false;
       }
-    })();
-  const importButton = document.createElement('button');
-  importButton.type = 'button';
-  importButton.textContent = t('导入快照…（替换资料库并重启）');
-  importButton.onclick = () =>
-    void (async () => {
-      if (
-        !window.confirm(
-          t(
-            '将暂停本库同步，在库目录旁的 pre-restore 文件夹保存当前快照，再替换本机资料库并重启。本机同步和备份设置保留。已共享的兼容电脑重连后也会先备份再自动回溯，快照之后的旧改动将被替换。恢复记录分叉时暂停同步。继续选择快照？',
-          ),
-        )
-      )
-        return;
-      importButton.disabled = true;
-      try {
-        const result = await window.reading.importSnapshot();
-        dataNote.textContent = result.cancelled ? t('已取消') : t('导入完成，正在重启…');
-      } catch (reason) {
-        dataNote.textContent = reason instanceof Error ? reason.message : String(reason);
-      } finally {
-        importButton.disabled = false;
-      }
-    })();
-  dataRow.append(exportButton, importButton);
-  backupCard.append(dataRow, dataNote);
-  hint(
-    t(
-      '快照包含 data\\library\\ 的全部内容（资料库 + 附件），可拷贝到 Windows/Linux 另一台机器后用「导入快照」恢复；导入会先备份当前资料库再替换。',
-    ),
-  );
-  hint(
-    t(
-      '自动备份 = 定时把 data\\library 的完整快照导出到你选的文件夹（内容与「导出快照」一致：数据库 + 附件 + 缓存）。建议放到另一块磁盘或网盘同步目录。',
-    ),
-  );
-  const status = preferenceHint(t('正在读取备份设置…'));
-  backupCard.append(status);
-  type BackupState = Awaited<ReturnType<typeof window.reading.backupStatus>>;
-  const render = (state: BackupState) => {
-    const last = state.config.lastAt ? new Date(state.config.lastAt).toLocaleString(getLocale()) : t('从未');
-    days.value = days.defaultValue = String(state.config.keepDays ?? '');
-    days.placeholder = state.config.keepLast ? t('最近 {0} 份', state.config.keepLast) : t('全部');
-    const keepDays = state.config.keepDays;
-    const keep = keepDays ?? state.config.keepLast;
-    const policy = keepDays === undefined ? t('最近 {0} 份', keep) : t('{0} 天', keep);
-    const pruned = state.status?.pruned ? t('（刚清理 {0} 份旧备份）', state.status.pruned) : '';
-    const error = state.status?.error ? t(' · 最近错误：{0}', state.status.error) : '';
-    status.textContent = t(
-      '文件夹：{0} · 间隔 {1} 小时 · 上次备份 {2} · 保留 {3}{4}{5}{6}',
-      state.config.folder || t('未选择'),
-      state.config.intervalHours || 24,
-      last,
-      keep > 0 ? policy : t('全部'),
-      pruned,
-      state.config.enabled ? t(' · 已启用') : t(' · 未启用'),
-      error,
-    );
+    };
+    controls.push(control);
+    dataRow.append(control);
+    return control;
   };
-  const row = (label: string, control: HTMLElement) => {
-    const line = document.createElement('label');
-    line.className = 'setting-row';
-    const text = document.createElement('span');
-    text.textContent = label;
-    line.append(text, control);
-    backupCard.append(line);
-  };
-  const enable = document.createElement('input');
-  enable.type = 'checkbox';
-  const interval = document.createElement('input');
-  interval.type = 'number';
-  interval.min = '1';
-  interval.max = '720';
-  const days = document.createElement('input');
-  days.type = 'number';
-  days.min = '0';
-  days.max = '3650';
-  const apply = async (patch: { enabled?: boolean; intervalHours?: number; keepDays?: number; folder?: string }) => {
-    try {
-      render(
-        await window.reading.backupConfigure({
-          enabled: enable.checked,
-          intervalHours: Math.max(1, Math.min(720, Number(interval.value) || 24)),
-          ...patch,
-        }),
-      );
-    } catch (reason) {
-      status.textContent = errorText(reason);
-    }
-  };
-  enable.onchange = () => void apply({});
-  interval.onchange = () => void apply({});
-  days.onchange = () => {
-    if (days.value === '' || !days.reportValidity()) {
-      days.value = days.defaultValue;
+  type State = Awaited<ReturnType<typeof window.reading.backupStatus>>;
+  function render(state: State) {
+    status.textContent = state.config.folder ? t('备份目录：{0}', state.config.folder) : t('首次备份时选择文件夹。');
+    open.hidden = !state.config.folder;
+  }
+  button(t('备份'), async () => {
+    await helpers.beforeSnapshotExport();
+    dataNote.textContent = t('正在备份…');
+    const state = await window.reading.backupNow();
+    render(state);
+    dataNote.textContent = state.result.cancelled ? t('已取消') : t('已备份到：{0}', state.result.path);
+  });
+  button(t('选择备份文件夹'), async () => render(await window.reading.backupChooseFolder()));
+  const open = button(t('打开备份文件夹'), async () => {
+    const { config } = await window.reading.backupStatus();
+    if (config.folder) await window.reading.request('openPath', { path: config.folder });
+  });
+  open.hidden = true;
+  async function restore(legacy: boolean) {
+    const result = await window.reading.librariesImportNew(undefined, legacy);
+    if (!result.ok || !result.created) {
+      dataNote.textContent = t('已取消');
       return;
     }
-    void apply({ keepDays: days.valueAsNumber });
+    dataNote.textContent = t('已恢复为独立资料库「{0}」。', result.created.name);
+  }
+  button(t('导入备份包…'), () => restore(false));
+  button(t('导入旧快照文件夹…'), () => restore(true));
+  hint(t('迁移或恢复整库请使用备份包。请勿直接复制或覆盖资料库目录。'));
+  hint(t('备份包含资料库、附件和保留的历史版本。备份后本库同步保持暂停。导入时新建独立资料库，原库不变。'));
+  void window.reading
+    .backupStatus()
+    .then(render)
+    .catch(error => {
+      status.textContent = errorText(error);
+    });
+  if (helpers.transferPanels) {
+    renderArchives(helpers.section?.(t('存档')) ?? host, helpers.beforeSnapshotExport, preferenceHint);
+    renderTransfers(helpers.transferPanels.review, 'anki', helpers.beforeSnapshotExport);
+    renderTransfers(helpers.transferPanels.markdown, 'markdown', helpers.beforeSnapshotExport);
+  }
+}
+
+function renderTransfers(host: HTMLElement, format: 'anki' | 'markdown', save: () => Promise<void>) {
+  const anki = format === 'anki';
+  const header = (name: string) => {
+    const title = document.createElement('h4');
+    title.className = 'preference-group-title';
+    title.textContent = name;
+    host.append(title);
   };
-  row(t('启用自动备份'), enable);
-  row(t('间隔（小时）'), interval);
-  row(t('整库备份保留天数（0 = 不清理）'), days);
-  const actions = document.createElement('div');
-  actions.className = 'preference-optimize';
-  const choose = document.createElement('button');
-  choose.type = 'button';
-  choose.textContent = t('选择文件夹…');
-  choose.onclick = () =>
-    void (async () => {
-      try {
-        render(await window.reading.backupChooseFolder());
-      } catch (reason) {
-        status.textContent = String(reason);
-      }
-    })();
-  const now = document.createElement('button');
-  now.type = 'button';
-  now.textContent = t('立即备份');
-  now.onclick = () =>
-    void (async () => {
-      now.disabled = true;
-      try {
-        const state = await window.reading.backupNow();
-        status.textContent = state.result?.ok
-          ? t('已备份到：{0}', state.result.path)
-          : t('备份失败：{0}', state.result?.error || state.status?.error || t('未知错误'));
-      } catch (reason) {
-        status.textContent = errorText(reason);
-      } finally {
-        now.disabled = false;
-      }
-    })();
-  const openFolder = document.createElement('button');
-  openFolder.type = 'button';
-  openFolder.textContent = t('打开备份文件夹');
-  openFolder.onclick = () =>
-    void (async () => {
-      try {
-        const state = await window.reading.backupStatus();
-        if (state.config.folder) await window.reading.request('openPath', { path: state.config.folder });
-      } catch {}
-    })();
-  actions.append(choose, now, openFolder);
-  backupCard.append(actions);
-  void (async () => {
-    try {
-      const state = await window.reading.backupStatus();
-      enable.checked = !!state.config.enabled;
-      interval.value = String(state.config.intervalHours || 24);
-
-      render(state);
-    } catch (reason) {
-      status.textContent = errorText(reason);
-    }
-  })();
-  hint(
-    t('备份文件是普通文件夹（Kasaneri-快照-<时间>），可以直接拷贝到另一台机器用「导入快照」恢复。') +
-      t(
-        '整库备份默认保留 7 天，每天按 24 小时计算。成功备份后只清理本库到期的受管备份。填 0 保留全部。已有按份数保留的设置在填写天数后切换。',
-      ),
-  );
-
-  // ===== 导入区块 =====
-  const importCard = helpers.section ? helpers.section(t('导入')) : host;
-  hint(
-    t(
-      'Anki 导入直接进入复习区（原默认牌组归入「默认牌组」）；Markdown 文件夹按原目录层级直接导入体系区。两者在待办区均归入「默认」且不开启待办推送，再次导入自动去重跳过。',
+  header(anki ? t('导入 Anki') : t('导入 Markdown'));
+  host.append(
+    preferenceHint(
+      anki
+        ? t('导入到复习区，保留牌组层级，重复的卡片自动跳过。')
+        : t('文件夹对应体系文件夹，Markdown 文件作为提取卡导入体系树，重复的文件自动跳过。'),
     ),
   );
   const importStatus = preferenceHint('');
@@ -244,7 +143,10 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
   mdDirBtn.type = 'button';
   mdDirBtn.textContent = t('导入 Markdown 文件夹到体系区…');
 
-  const allImportButtons = [ankiPkgBtn, ankiDirBtn, mdDirBtn];
+  const supplement = document.createElement('button');
+  supplement.type = 'button';
+  supplement.textContent = t('导入或补导 Anki…');
+  const allImportButtons = anki ? [ankiPkgBtn, ankiDirBtn, supplement] : [mdDirBtn];
   const runImport = async (busyText: string, task: () => Promise<void>) => {
     for (const btn of allImportButtons) btn.disabled = true;
     importStatus.textContent = busyText;
@@ -274,6 +176,13 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
     );
   };
 
+  supplement.onclick = () =>
+    void runImport(t('正在导入 Anki 数据到复习区…'), async () => {
+      const result = await window.reading.request<{ cards: number; missingMedia: string[] } | null>('importAnkiBundle');
+      importStatus.textContent = result
+        ? t('已核对 {0} 张 Anki 卡，仍缺 {1} 个附件。', result.cards, result.missingMedia.length)
+        : '';
+    });
   ankiPkgBtn.onclick = () =>
     void runImport(t('正在导入 Anki 数据到复习区…'), async () => {
       formatAnki(await window.reading.request<AnkiImportResult | null>('importAnkiPackage'));
@@ -300,6 +209,56 @@ export function renderBackup(host: HTMLElement, helpers: BackupHelpers): void {
       );
     });
 
-  importActions.append(ankiPkgBtn, ankiDirBtn, mdDirBtn);
-  importCard.append(importActions, importStatus);
+  importActions.append(...allImportButtons);
+  host.append(importActions, importStatus);
+  header(anki ? t('导出 Anki 集合包（.colpkg）') : t('导出 Markdown 文件夹'));
+  host.append(
+    preferenceHint(
+      anki
+        ? t(
+            '导出复习牌组中的检测卡。在 Anki 中恢复会替换目标集合。仅保留兼容的复习数据，取消勾选后按新卡导出。待办算法和记录请用整库备份保存。',
+          )
+        : t('按体系树导出文件夹、正文和附件，不包含学习记录。'),
+    ),
+  );
+  function option(text: string) {
+    const label = document.createElement('label');
+    label.className = 'setting-row';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = true;
+    label.append(text, input);
+    if (anki) host.append(label);
+    return input;
+  }
+  const memory = option(t('保留记忆数据'));
+  const media = option(t('包含媒体'));
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'data-export';
+  button.textContent = anki ? t('导出 Anki 集合包…') : t('导出 Markdown 文件夹…');
+  const status = preferenceHint('');
+  status.setAttribute('role', 'status');
+  host.append(button, status);
+  allImportButtons.push(button);
+  button.onclick = async () => {
+    const options = { format, memory: memory.checked, media: media.checked };
+    for (const control of [...allImportButtons, memory, media]) control.disabled = true;
+    status.textContent = t('正在导出…');
+    try {
+      await save();
+      if (!host.isConnected) return;
+      const result = await window.reading.request<{ path: string; cards: number; media: number } | null>(
+        'exportStudyFiles',
+        options,
+      );
+      status.textContent = result
+        ? t('已导出 {0} 张卡片、{1} 个附件至 {2}', result.cards, result.media, result.path)
+        : t('已取消');
+    } catch (error) {
+      status.textContent = errorText(error);
+    } finally {
+      for (const control of [...allImportButtons, memory, media]) control.disabled = false;
+    }
+  };
 }

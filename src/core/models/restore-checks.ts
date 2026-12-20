@@ -6,7 +6,7 @@ export interface RestoreChecks {
 }
 
 export type RestoreLine = { generation: string; parents: (string | null)[]; source: string; uses: number };
-export type RestoreOffer = RestoreLine & { sharedId: string; size: number; digest: string };
+export type RestoreOffer = RestoreLine & { sharedId: string; size: number; digest: string; force?: true };
 export type RestoreBlock = { offer: RestoreOffer; bytes: string };
 export type RestoreChannel = {
   read: (sharedId: string, generation: string, from: string | null, offset: number) => Promise<RestoreBlock | null>;

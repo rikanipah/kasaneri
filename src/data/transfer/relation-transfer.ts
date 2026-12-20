@@ -18,7 +18,7 @@ type Row = Record<string, SQLOutputValue>;
 export type TransferLookup = Pick<ReadonlyMap<string, string>, 'get'>;
 export type TransferNodes =
   | { selectedIds: string; selected: ReadonlySet<string> }
-  | { nodes: TransferLookup; containerId: string };
+  | { nodes: TransferLookup; containerId: string; batchTitle?: string };
 
 export function mappedNode(scope: TransferNodes, value: SQLOutputValue): string | undefined {
   if (typeof value !== 'string') return;
@@ -139,6 +139,7 @@ function* systemFolders(
   scope: TransferNodes,
 ): Generator<AddedEdge, Map<string, string>> {
   const selected = 'selectedIds' in scope;
+  const batch = !selected && scope.batchTitle;
   const folders = new Map<string, Row>();
   const rows = selected
     ? source.prepare(selectedSystemFolders).iterate(scope.selectedIds)
@@ -154,15 +155,28 @@ function* systemFolders(
       damaged();
     if (row.id === DEFAULT_SYSTEM_FOLDER_ID) {
       if (row.parent_id !== null) damaged();
-      continue;
+      if (!batch) continue;
     }
     folders.set(row.id, row);
   }
   const keys = new Map<string, string>([[DEFAULT_SYSTEM_FOLDER_ID, DEFAULT_SYSTEM_FOLDER_ID]]);
   const write = target.addFolder();
+  let root: string | null = null;
+  if (batch) {
+    root = 'system-folder:' + randomUUID();
+    const now = new Date().toISOString();
+    write.run(root, DEFAULT_SYSTEM_FOLDER_ID, batch, Date.now(), now, now);
+    yield {
+      scope: 'system_folder',
+      a: root,
+      b: '__container__',
+      state: 'on',
+      payload: { title: batch, parentId: DEFAULT_SYSTEM_FOLDER_ID, position: Date.parse(now) },
+    };
+  }
   for (const old of parentFirstFolders(folders, r => (r.parent_id === null ? null : String(r.parent_id)))) {
     const r = folders.get(old)!;
-    const parentId = r.parent_id === null ? null : (keys.get(String(r.parent_id)) ?? damaged());
+    const parentId = r.parent_id === null ? root : (keys.get(String(r.parent_id)) ?? damaged());
     const id = selected ? old : 'system-folder:' + randomUUID();
     keys.set(old, id);
     write.run(id, parentId, r.title, r.position, r.created_at, r.updated_at);

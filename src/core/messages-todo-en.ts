@@ -1,5 +1,26 @@
-/** 待办优先度和连续评价排程的英文词条。 */
+/** 待办优先度、连续评价排程与树排序的英文词条。 */
 export const todoEnglish = {
+  '待办设置 · {0}': 'To-do settings · {0}',
+  '稍后累计提醒': 'Repeated Later actions',
+  '稍后累计阈值': 'Later threshold',
+  '达到稍后阈值时': 'At the Later threshold',
+  '文件夹待办设置': 'Folder To-do settings',
+  '标注并进入留存判断': 'Tag and move to retention review',
+  '只标注': 'Tag only',
+  '继承上级': 'Inherit from parent',
+  '阈值留空或选择继承上级时，依次使用上级文件夹和全局默认设置。0 表示关闭。':
+    'Leave the threshold blank or choose Inherit to use the closest parent setting, then the global default. Set 0 to disable.',
+  '默认第 8 次标注 later(8)，之后每增加半个阈值再次触发，向上取整。0 表示关闭。':
+    'By default, later(8) appears after 8 Later actions. Repeat every half threshold, rounded up. Set 0 to disable.',
+  '名称 (A–Z)': 'Name (A–Z)',
+  '名称 (Z–A)': 'Name (Z–A)',
+  '创建时间（从新到旧）': 'Created (newest first)',
+  '创建时间（从旧到新）': 'Created (oldest first)',
+  '到期时间（从早到晚）': 'Due (earliest first)',
+  '到期时间（从晚到早）': 'Due (latest first)',
+  '手动排序': 'Manual order',
+  '关系建立时间（从新到旧）': 'Linked (newest first)',
+  '关系建立时间（从旧到新）': 'Linked (oldest first)',
   '日记': 'Diary',
   '点击功能栏的「日记」，在所选文件夹打开或新建以本地日期命名的主题卡。更换文件夹不会移动已有日记。':
     'Click Diary on the toolbar to open or create today’s topic card in the selected folder. Changing folders leaves existing entries in place.',

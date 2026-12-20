@@ -132,6 +132,8 @@ export const ACTION_NAMES = [
   'undoImageOcclusion',
   'undoCreation',
   'cardTags',
+  'leechCount',
+  'laterCount',
   'addCardTag',
   'removeCardTag',
   'search',
@@ -211,6 +213,7 @@ export const ACTION_NAMES = [
   'importAnkiPackage',
   'importAnkiDirectory',
   'importMarkdownSystem',
+  'exportStudyFiles',
   'syncOpIndex',
   'syncOpsStream',
   'syncOpsStreamMax',
@@ -292,6 +295,8 @@ export interface NodeActionContracts {
     output: { parentId: string | null; anchor: Anchor | null };
   };
   cardTags: { input: { id: string }; output: string[] };
+  leechCount: { input: { id: string }; output: number };
+  laterCount: { input: { id: string }; output: number };
   addCardTag: { input: { id: string; tag: string }; output: number };
   removeCardTag: { input: { id: string; tag: string }; output: boolean };
   search: { input: { query: string; kind?: 'cloze' | 'material' }; output: TreeNode[] };
@@ -456,16 +461,10 @@ export interface HostActionContracts {
       missingMedia: string[];
     } | null;
   };
-  importAnkiDirectory: {
-    input: undefined;
-    output: {
-      cards: number;
-      skippedCards: number;
-      decks: number;
-      history: number;
-      media: number;
-      missingMedia: string[];
-    } | null;
+  importAnkiDirectory: HostActionContracts['importAnkiPackage'];
+  exportStudyFiles: {
+    input: { format: 'anki' | 'markdown'; memory: boolean; media: boolean };
+    output: { path: string; cards: number; media: number } | null;
   };
   importMarkdownSystem: {
     input: undefined;

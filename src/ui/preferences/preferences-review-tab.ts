@@ -1,4 +1,5 @@
 /** 设置窗口的字段工厂与外观、复习、待办（含牌组覆盖）页签构建。 */
+import { renderFolderLater } from './later-settings';
 import { t } from '../../core/i18n';
 import type { DeckConfiguration, TreeNode } from '../../core/model';
 import type { DailyLimitKey, ReviewSettings, StudySettings } from '../../core/settings';
@@ -242,17 +243,39 @@ export function renderGlobalReadingTab(
   field: ReturnType<typeof createPreferenceField>,
   limitField: (label: string, key: DailyLimitKey) => void,
 ): void {
+  renderFolderLater(host, section, hint);
+  section(t('默认待办'));
   limitField(t('每天最多待办'), 'readingPerDay');
   hint(t('读完、稍后和完成各占一张额度，置于末尾不占额度。每日额度在设置的日切时间重置。'));
-  field(host.ascendingTodoPriority?t('读完初始间隔（天）'):t('首次阅读间隔（天）'), 'readingInitialDays', 'number', undefined, [host.ascendingTodoPriority?1:0, 3650, 0.1]);
-  field(host.ascendingTodoPriority?t('稍后初始间隔（天）'):t('「稍后」固定延期（天）'), 'readingLaterDays', 'number', undefined, [1, 36500, 1]);
+  field(
+    host.ascendingTodoPriority ? t('读完初始间隔（天）') : t('首次阅读间隔（天）'),
+    'readingInitialDays',
+    'number',
+    undefined,
+    [host.ascendingTodoPriority ? 1 : 0, 3650, 0.1],
+  );
+  field(
+    host.ascendingTodoPriority ? t('稍后初始间隔（天）') : t('「稍后」固定延期（天）'),
+    'readingLaterDays',
+    'number',
+    undefined,
+    [1, 36500, 1],
+  );
   if (host.ascendingTodoPriority)
     field(t('处理后待评价初始间隔（天）'), 'readingPendingDays', 'number', undefined, [1, 3650, 1]);
-  if(!host.ascendingTodoPriority)hint(t('填 0 时沿用间隔增长。填正数时按固定天数延期，保留原阅读间隔和次数。'));
+  if (!host.ascendingTodoPriority) hint(t('填 0 时沿用间隔增长。填正数时按固定天数延期，保留原阅读间隔和次数。'));
   field(t('新卡片首次推送等待时间（天）'), 'newCardWaitDays', 'number', undefined, [0, 3650, 1]);
   field(t('新卡片排序基准间隔（天）'), 'newCardSortBaseDays', 'number', undefined, [1, 36500, 1]);
-  hint(t('待办暂停与 leech 自动暂停从触发当天按新卡片进入待办排程，等待时间决定首次到期日，排序基准间隔用于相对逾期率。'));
-  field(host.ascendingTodoPriority ? t('归零后的默认优先度（1 低，10 高）') : t('默认优先级（1 高，9 低）'), 'defaultPriority', 'number', undefined, [1, host.ascendingTodoPriority ? 10 : 9, 1]);
+  hint(
+    t('待办暂停与 leech 自动暂停从触发当天按新卡片进入待办排程，等待时间决定首次到期日，排序基准间隔用于相对逾期率。'),
+  );
+  field(
+    host.ascendingTodoPriority ? t('归零后的默认优先度（1 低，10 高）') : t('默认优先级（1 高，9 低）'),
+    'defaultPriority',
+    'number',
+    undefined,
+    [1, host.ascendingTodoPriority ? 10 : 9, 1],
+  );
   if (host.ascendingTodoPriority) {
     section(t('待办轻松日'));
     field(t('待办间隔抖动'), 'readingFuzz', 'checkbox');
@@ -261,6 +284,13 @@ export function renderGlobalReadingTab(
     if (host.draftSettings.shareEasyDays) hint(t('共用默认复习的轻松日设置。取消勾选可单独设置待办。'));
     else renderEasyDays(host, 'readingEasyDays');
   }
+  section(t('稍后累计提醒'));
+  field(t('稍后累计阈值'), 'laterThreshold', 'number', undefined, [0, 1000000, 1]);
+  field(t('达到稍后阈值时'), 'laterAction', 'select', [
+    ['hold', t('标注并进入留存判断')],
+    ['tag', t('只标注')],
+  ]);
+  hint(t('默认第 8 次标注 later(8)，之后每增加半个阈值再次触发，向上取整。0 表示关闭。'));
   if (host.node && host.node.kind !== 'folder' && (host.ascendingTodoPriority || host.node.kind !== 'cloze')) {
     const projectGroup = section(t('当前项目 · {0}', host.node.title));
     const row = document.createElement('label');
@@ -270,19 +300,19 @@ export function renderGlobalReadingTab(
     const select = document.createElement('select');
     select.id = 'node-priority';
     select.setAttribute('aria-label', t('当前项目优先级'));
-    for (const [value, name] of host.ascendingTodoPriority?[
-      ...Array.from({length:10},(_,i)=>[String(10-i),String(10-i)]),['0',t('0 · 未设置')]
-    ]:[
-      ['', t('继承父级／默认')],
-      ['0', t('0 · 优先处理')],
-      ...Array.from({ length: 9 }, (_, i) => [String(i + 1), String(i + 1)]),
-    ]) {
+    for (const [value, name] of host.ascendingTodoPriority
+      ? [...Array.from({ length: 10 }, (_, i) => [String(10 - i), String(10 - i)]), ['0', t('0 · 未设置')]]
+      : [
+          ['', t('继承父级／默认')],
+          ['0', t('0 · 优先处理')],
+          ...Array.from({ length: 9 }, (_, i) => [String(i + 1), String(i + 1)]),
+        ]) {
       const option = document.createElement('option');
       option.value = value;
       option.textContent = name;
       select.append(option);
     }
-    select.value = host.priority || (host.ascendingTodoPriority ? "5" : "");
+    select.value = host.priority || (host.ascendingTodoPriority ? '5' : '');
     select.onchange = () => void host.commit();
     row.append(label, select);
     projectGroup.append(row);

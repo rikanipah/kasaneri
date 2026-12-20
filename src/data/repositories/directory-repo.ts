@@ -36,7 +36,7 @@ const branchTimesSql = `WITH RECURSIVE subtree(id) AS (
   UNION
   SELECT n.id FROM nodes n JOIN subtree s ON n.parent_id=s.id
     WHERE n.deleted_at IS NULL AND n.kind<>'folder'
-) SELECT n.id,n.parent_id AS parent,n.updated_at AS stamp
+) SELECT n.id,n.parent_id AS parent,n.created_at AS stamp
   FROM subtree s JOIN nodes n ON n.id=s.id
   WHERE n.deleted_at IS NULL AND n.kind<>'folder'`;
 const treeNodesSql = `SELECT ${treeColumns} FROM nodes n

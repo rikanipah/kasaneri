@@ -85,7 +85,12 @@ export function createWorkerPool(
   deps: SyncDependencies,
   identity: ReturnType<typeof runtimeIdentity>,
   host: BackgroundHost,
-  callbacks: { wake: () => void; request: (job: Job) => void; live: (job: Job) => boolean },
+  callbacks: {
+    connection?: () => RuntimeState | undefined;
+    wake: () => void;
+    request: (job: Job) => void;
+    live: (job: Job) => boolean;
+  },
 ) {
   const slots = new Map<string, Slot>();
   const idleMs = host.idleMs ?? 15_000;
@@ -177,6 +182,13 @@ export function createWorkerPool(
     };
     await readSyncSettings(state);
     check();
+    // 只给已获双端授权、未存独立口令的库借用本机连接，不向库中拷贝口令或旧地址。
+    const connection = callbacks.connection?.();
+    if (!state.passphrase && connection?.config.enabled && connection.passphrase) {
+      state.passphrase = connection.passphrase;
+      state.config.enabled = true;
+      state.config.port = connection.config.port;
+    }
     if (state.config.enabled && state.passphrase) {
       await Promise.all([conflicts.listScheduleConflicts(), refreshSettingsConflicts(state)]);
       check();

@@ -3,15 +3,20 @@ import { syncTraffic } from './traffic';
 import { networkInterfaces } from 'node:os';
 import { signedSyncHeaders, SYNC_PROTOCOL_HEADER, syncToken } from './request-auth';
 
-export type SyncPeer = { name: string; address: string };
+export type SyncPeer = { name: string; address: string; paused?: boolean };
 export function normalizePeers(input: unknown): SyncPeer[] {
   if (!Array.isArray(input)) return [];
   return input
     .slice(0, 50)
     .map((item: unknown) => {
       if (typeof item === 'string') return { name: item, address: item };
-      const peer = item && typeof item === 'object' ? (item as { name?: unknown; address?: unknown }) : null;
-      return { name: String(peer?.name || peer?.address || ''), address: String(peer?.address || '') };
+      const peer =
+        item && typeof item === 'object' ? (item as { name?: unknown; address?: unknown; paused?: unknown }) : null;
+      return {
+        name: String(peer?.name || peer?.address || ''),
+        address: String(peer?.address || ''),
+        ...(peer?.paused === true ? { paused: true } : {}),
+      };
     })
     .filter(peer => peer.address);
 }

@@ -49,6 +49,7 @@ export type ReviewSettingsHelpers = {
   ) => void;
   limitField: (label: string, key: DailyLimitKey) => void;
   collect: () => void;
+  commit?: () => Promise<void>;
   rerender: () => void;
   breakInherit: () => void;
 };
@@ -69,6 +70,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
     text.textContent = label;
     const input = document.createElement('input');
     input.dataset.memory = key;
+    input.onchange = () => void helpers.commit?.();
     input.setAttribute('aria-label', label);
     input.disabled = (!!deck && inherit) || !profile.enableShortTerm;
     input.value = (profile[key] || []).join(' ');
@@ -202,6 +204,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   weightsText.textContent = t('FSRS 参数');
   const weightsInput = document.createElement('textarea');
   weightsInput.dataset.memory = 'fsrsWeights';
+  weightsInput.onchange = () => void helpers.commit?.();
   weightsInput.setAttribute('aria-label', t('FSRS 参数'));
   weightsInput.disabled = !!deck && inherit;
   weightsInput.value = state.restoredWeights ?? (profile.fsrsWeights || []).join(', ');
@@ -226,12 +229,13 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
     state.note = '';
     collect();
     rerender();
+    void helpers.commit?.();
   };
   weightsRow.append(weightsText, weightsInput);
   container().append(weightsRow);
   hint(t('参数沿用导入值，也可手动粘贴。切换模型时，可清空参数以使用该模型默认值；修改设置不重置已学进度。'));
   if (state.modelDrafts)
-    hint(t('已切换模型。当前窗口保留各模型草稿，只保存所选模型的参数。保存后建议在默认复习中执行「一键层级优化全部」。'));
+    hint(t('已切换模型。当前窗口保留各模型草稿，只保存所选模型的参数。建议在默认复习中执行「一键层级优化全部」。'));
 
   const optimizeRow = document.createElement('div');
   optimizeRow.className = 'preference-optimize';
@@ -281,7 +285,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
           });
           state.comparisonRequestedForResult = compareTrainingSamples;
           state.note = t(
-            '输入 {0} 张卡、{1} 条评价，生成 {2} 个训练样本。耗时 {3} 秒。点「填入优化参数」应用结果。',
+            '输入 {0} 张卡、{1} 条评价，生成 {2} 个训练样本。耗时 {3} 秒。点「应用优化参数」应用结果。',
             state.result.cardCount,
             state.result.reviewCount,
             state.result.trainingItemCount,
@@ -368,9 +372,11 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
     state.note ||
       (deck
         ? t(
-            '根据本牌组（含子牌组）的复习历史训练参数（完整历史，本地计算）；结果只作预览，保存后才生效。其他牌组不受影响。',
+            '根据本牌组（含子牌组）的复习历史训练参数（完整历史，本地计算）；结果只作预览，点击「应用优化参数」后生效。其他牌组不受影响。',
           )
-        : t('根据全部牌组的复习历史训练全局默认参数（完整历史，本地计算）；保存后生效。留存度为即时统计。')),
+        : t(
+            '根据全部牌组的复习历史训练全局默认参数（完整历史，本地计算）；点击「应用优化参数」后生效。留存度为即时统计。',
+          )),
   );
 
   optimizeRow.append(optimizeButton, comparisonOption, evaluateButton, progress, optimizeStatus);
@@ -387,7 +393,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   if (state.result) {
     const fillButton = document.createElement('button');
     fillButton.type = 'button';
-    fillButton.textContent = t('填入优化参数');
+    fillButton.textContent = t('应用优化参数');
     fillButton.onclick = () => {
       if (!state.result) return;
       try {
@@ -411,19 +417,18 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
       if (
         assessment.eligibility === 'confirm-required' &&
         !window.confirm(
-          t(
-            '时间切分健康检查未通过：候选参数在留出样本上的对数损失不优于当前基准。确定仍要手动填入优化参数？',
-          ),
+          t('时间切分健康检查未通过：候选参数在留出样本上的对数损失不优于当前基准。确定仍要手动应用优化参数？'),
         )
       ) {
-        state.note = t('已取消填入：健康检查未通过，参数草稿未改动。');
+        state.note = t('已取消应用：健康检查未通过，参数草稿未改动。');
         rerender();
         return;
       }
       if (deck && inherit) breakInherit();
       state.pendingWeights = state.result.weights;
-      state.note = t('已填入优化参数，检查后点“保存设置”生效（保存前不影响现有复习排程）。');
+      state.note = '';
       rerender();
+      void helpers.commit?.();
     };
     optimizeRow.append(fillButton);
   }

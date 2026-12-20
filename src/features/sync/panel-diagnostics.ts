@@ -1,4 +1,4 @@
-/** 同步面板的诊断详情、Hero 状态总览、设备连接状态与日志复制渲染。 */
+/** 同步面板的诊断详情、设备连接状态与日志复制渲染。 */
 import { hasPeerBuildMismatch } from '../../core/build-identity';
 import { getLocale, t } from '../../core/i18n';
 import type { SyncPanelState, SyncStatus } from './panel-state';
@@ -32,56 +32,20 @@ function failureLabel(kind: string): string {
 
 export interface SyncStatusViewCtx {
   readonly state: SyncPanelState;
-  readonly heroDot: HTMLSpanElement;
-  readonly heroTitle: HTMLElement;
-  readonly heroMeta: HTMLDivElement;
-  readonly syncNowButton: HTMLButtonElement;
-  readonly fullSyncButton: HTMLButtonElement;
   readonly status: HTMLDivElement;
   getEnableInput(): HTMLInputElement | null;
-  renderPending(items: NonNullable<SyncStatus['status']['pendingItems']>): void;
   ago(time: number): string;
 }
 
 export function renderSyncStatus(ctx: SyncStatusViewCtx, next: SyncStatus): void {
-  const { state, heroDot, heroTitle, heroMeta, syncNowButton, fullSyncButton, status, ago } = ctx;
+  const { state, status, ago } = ctx;
   state.status = next;
-  ctx.renderPending(next.status.pendingItems ?? []);
   const enableInput = ctx.getEnableInput();
   if (enableInput) enableInput.checked = !!next.config.enabled;
 
   const libEnabled = next.librarySyncEnabled !== false;
   const enabled = !!next.config.enabled;
   const peers = next.config.peers || [];
-  const connected = enabled && libEnabled && !!next.status.connected;
-  const running = !!next.status.running;
-
-  heroDot.className = 'sync-hero-dot';
-  if (!libEnabled) {
-    heroDot.classList.add('is-paused');
-    heroTitle.textContent = t('当前资料库未启用同步');
-  } else if (!enabled) {
-    heroDot.classList.add('is-paused');
-    heroTitle.textContent = t('已停止同步');
-  } else if (running) {
-    heroDot.classList.add('is-running');
-    heroTitle.textContent = t('正在同步…');
-  } else if (connected) {
-    heroDot.classList.add('is-ok');
-    heroTitle.textContent = t('已连接');
-  } else {
-    heroDot.classList.add('is-warn');
-    heroTitle.textContent = peers.length ? t('未连接') : t('等待添加对端设备');
-  }
-
-  const lastOkText = next.status.lastOk ? t('上次成功：{0}', ago(next.status.lastOk)) : t('还没有成功同步过');
-  const countsText = t('拉取 {0} 条 · 推送 {1} 条', next.status.pulled, next.status.pushed);
-  heroMeta.textContent = [lastOkText, countsText].join('  ·  ');
-
-  const canSyncNow = enabled && libEnabled && !running;
-  syncNowButton.disabled = !canSyncNow;
-  fullSyncButton.disabled = !libEnabled || running;
-
   const lines = document.createDocumentFragment();
   const row = (label: string, value: string, cls = '') => {
     const line = document.createElement('div');

@@ -46,7 +46,6 @@ export type SyncStatusSnapshot = {
 export type SyncIndicatorDeps = {
   read: () => Promise<SyncStatusSnapshot>;
   openManager: () => void;
-  notify: (text: string) => void;
 };
 
 const STALE_MS = 10 * 60 * 1000;
@@ -158,21 +157,12 @@ export function syncIndicatorState(snapshot: SyncStatusSnapshot, now = Date.now(
 export function mountSyncIndicator(deps: SyncIndicatorDeps): void {
   const button = document.getElementById('sync-indicator') as HTMLButtonElement | null;
   if (!button) return;
-  let warned = false;
 
   const paint = (snapshot: SyncStatusSnapshot) => {
     const { state, title } = syncIndicatorState(snapshot);
     button.dataset.state = state;
     button.title = t('同步管理') + ' · ' + title;
     button.setAttribute('aria-label', button.title);
-
-    if (!warned && state === 'error') {
-      warned = true;
-      window.setTimeout(() => {
-        if (button.dataset.state !== 'error') return;
-        deps.notify(button.title);
-      }, 30000);
-    }
   };
 
   const refresh = () => {

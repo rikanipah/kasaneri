@@ -362,6 +362,7 @@ export function mergeMovedCards(
   name: string,
   input: unknown,
   adoptParameters?: boolean,
+  batch?: boolean,
 ): MergeLibraryReport & { removed: number } {
   const proof = readProof(input);
   if (
@@ -371,7 +372,7 @@ export function mergeMovedCards(
     identity(target.dataDir) === proof.owner
   )
     conflict();
-  const label = selectedDefaultLabel(source, JSON.stringify(proof.cards));
+  const label = batch ? undefined : selectedDefaultLabel(source, JSON.stringify(proof.cards));
   const verifyCategory = () => {
     if (
       label &&

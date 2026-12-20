@@ -123,3 +123,19 @@ test('参数合入和选卡导出均排除设备偏好和今日额度，整份�
   copySelectedParameters(source, copy, new Set());
   assert.deepEqual(copy.getSetting('studySettings'), { desiredRetention: 0.93 });
 });
+
+test('合并全局稍后参数不覆盖本库文件夹，选卡也不携带无关文件夹设置', t => {
+  const source = fixture(t, false);
+  const target = fixture(t, false);
+  const local = { localFolder: { threshold: 0 } };
+  source.setSetting('studySettings', { laterThreshold: 6, laterAction: 'tag', laterFolders: { sourceFolder: { threshold: 3 } } });
+  target.setSetting('studySettings', { laterFolders: local });
+  target.recordSyncedSettingChanges = () => {};
+  adoptStudyParameters(source.db, bindStudyWriter(target));
+  const settings = target.getSetting('studySettings');
+  assert.equal(settings.laterThreshold, 6);
+  assert.equal(settings.laterAction, 'tag');
+  assert.deepEqual(settings.laterFolders, local);
+  copySelectedParameters(source, target, new Set());
+  assert.deepEqual(target.getSetting('studySettings'), { laterThreshold: 6, laterAction: 'tag', laterFolders: {} });
+});

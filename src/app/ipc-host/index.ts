@@ -286,38 +286,46 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
     });
 
     const allowed = new Set<string>(ACTION_NAMES);
-    registerMainRequests({
-      paths: { dataDir: () => getPaths().dataDir, libraryDir: () => getPaths().libraryDir },
-      actions: { allowed, studyViewActions, relationViewActions, zoneViewActions },
-      windows: {
-        isOurWindow: windows.isOurWindow,
-        windowOf: windows.windowOf,
-        isWorkspaceWindow: windows.isWorkspaceWindow,
-        allWindows: windows.allWindows,
-        openCardWindow: windows.openCardWindow,
-        prepareSnapshotRestore: windows.prepareSnapshotRestore,
-        openPickerWindow: key =>
-          windows.openChildWindow(
-            key,
-            { browser: '1', picker: '1' },
-            { width: 1280, height: 840, minWidth: 880, minHeight: 520 },
-          ),
+    registerMainRequests(
+      {
+        paths: { dataDir: () => getPaths().dataDir, libraryDir: () => getPaths().libraryDir },
+        actions: { allowed, studyViewActions, relationViewActions, zoneViewActions },
+        windows: {
+          isOurWindow: windows.isOurWindow,
+          windowOf: windows.windowOf,
+          isWorkspaceWindow: windows.isWorkspaceWindow,
+          allWindows: windows.allWindows,
+          openCardWindow: windows.openCardWindow,
+          prepareSnapshotRestore: windows.prepareSnapshotRestore,
+          openPickerWindow: key =>
+            windows.openChildWindow(
+              key,
+              { browser: '1', picker: '1' },
+              { width: 1280, height: 840, minWidth: 880, minHeight: 520 },
+            ),
+        },
+        worker: {
+          call,
+          waitForDatabase,
+          notifyLocalChange: action => notifyLocalChangeFn(action),
+          broadcastMain: windows.broadcastMain,
+          broadcastOthers: windows.broadcastOthers,
+        },
+        pickDirectory: windows.pickDirectory,
       },
-      worker: {
-        call,
-        waitForDatabase,
-        notifyLocalChange: action => notifyLocalChangeFn(action),
-        broadcastMain: windows.broadcastMain,
-        broadcastOthers: windows.broadcastOthers,
-      },
-      pickDirectory: windows.pickDirectory,
-    });
+      ipcMain,
+    );
 
-    closeTerminalsFn = registerTerminalHost(
+    const close = registerTerminalHost(
       ipcMain,
       () => windows.liveWindow(),
       () => getPaths().dataDir,
     );
+    const previous = closeTerminalsFn;
+    closeTerminalsFn = () => {
+      previous();
+      close();
+    };
   }
 
   return {

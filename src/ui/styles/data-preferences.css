@@ -1,0 +1,128 @@
+.settings-switch {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin: 0 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+#action-rail #sync-indicator:not(:has(+ #open-settings:last-child)) {
+  margin-top: 0;
+}
+.settings-switch label {
+  position: relative;
+  cursor: pointer;
+  padding: 8px 14px;
+  color: var(--text-muted);
+  border-bottom: 2px solid transparent;
+}
+.settings-switch label:has(:checked) {
+  color: var(--text-normal);
+  font-weight: 600;
+  border-color: var(--text-accent);
+}
+.settings-switch label:has(:focus-visible) {
+  outline: 1px solid var(--text-accent);
+  outline-offset: -2px;
+}
+.settings-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+.backup-section .settings-switch {
+  border: 0;
+  gap: 6px;
+}
+.backup-section .settings-switch label {
+  border: 0;
+  padding: 6px 10px;
+  border-radius: 5px;
+  font-size: 13px;
+}
+.backup-section .settings-switch label:has(:checked) {
+  background: var(--background-active);
+  color: var(--text-accent);
+}
+.backup-section .settings-switch ~ .backup-section > .preference-card:first-child > h4 {
+  display: none;
+}
+.backup-section .preference-hint {
+  overflow-wrap: anywhere;
+}
+.backup-section .preference-optimize {
+  flex-wrap: wrap;
+}
+.backup-section .data-export {
+  margin-top: 12px;
+}
+.snapshot-toolbar,
+.snapshot-version {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.snapshot-toolbar select {
+  padding: 6px 10px;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font: inherit;
+}
+.snapshot-toolbar button,
+.snapshot-version button {
+  flex: none;
+}
+.snapshot-list details {
+  border-bottom: 1px solid var(--border);
+}
+.snapshot-list summary {
+  padding: 12px 4px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.snapshot-list summary span {
+  margin-inline-start: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.snapshot-version {
+  padding: 10px 4px 10px 20px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.snapshot-version time {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sortable-action {
+  cursor: grab;
+  user-select: none;
+  border-radius: 4px;
+  padding-inline: 6px;
+}
+.sortable-action > * {
+  pointer-events: none;
+}
+.sortable-action::before {
+  content: "⠿";
+  color: var(--text-muted);
+}
+.sortable-action:hover,
+.settings-switch label:hover,
+.snapshot-list summary:hover {
+  background: var(--background-hover);
+}
+.sortable-action[data-insert="before"] {
+  box-shadow: inset 0 2px var(--text-accent);
+}
+.sortable-action[data-insert="after"] {
+  box-shadow: inset 0 -2px var(--text-accent);
+}

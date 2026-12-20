@@ -3,7 +3,7 @@ import type { TreeNode } from '../../core/model';
 import { createZoneTreeAdapter, mountZoneTriage } from '../../features/zone-tree';
 import { chooseMoveFolder, createLinkPicker, mountSwitcher } from '../browser';
 import { positionMenu } from '../primitives';
-import { DirectoryTree } from '../trees';
+import { DirectoryTree, mountTreeSort } from '../trees';
 import { bindDirectoryControls } from './app-panels';
 import type { CardEditorLayer } from './card-controller';
 import type { WorkspaceCore } from './kernel-state';
@@ -116,6 +116,10 @@ export function mountTreesController(k: WorkspaceCore, card: CardEditorLayer, ge
         }),
       context: (node, event) => {
         if (zoneTree) zoneTree.context(node, node ? tree.selectedForMove(node) : [], event);
+        else if (node?.kind === 'folder')
+          getShell().contextMenu(node, event, false, [
+            ['待办设置', () => void getShell().panels.openPreferences('reading', node)],
+          ]);
         else getShell().contextMenu(node, event);
       },
       rename: renameTreeNode,
@@ -144,10 +148,15 @@ export function mountTreesController(k: WorkspaceCore, card: CardEditorLayer, ge
     directoryToggle,
     zoneTree
       ? { request: zoneTree.request, pinnedRootId: zoneTree.pinnedRootId, allowCardNesting: zone !== 'review' }
-      : { recentCards: true },
+      : { branchCreated: true },
   );
   tree.setCountsMode(zoneTree?.countsMode ?? 'reading');
-  if (zoneTree) {
+  if (zoneTree && zone) {
+    mountTreeSort(directoryPane, zone, order => {
+      const wasByDueDate = tree.byDueDate;
+      tree.setOrder(order);
+      if (!wasByDueDate && tree.byDueDate && tree.nodes.size) void enqueue(() => tree.refreshOpenBranches());
+    });
     $('directory-tree-title').textContent = zoneTree.title;
     document.querySelector<HTMLElement>('[popovertarget="directory-filters"]')!.hidden = true;
   }

@@ -131,6 +131,13 @@ export class ReadingRepository {
       .iterate(now, now, ...scope.args) as Iterable<ReadingQueueCandidateRow>;
   }
 
+  laterCount(id: string): number {
+    const row = this.sql
+      .query("SELECT COUNT(*) AS total FROM reading_log WHERE node_id=? AND action='later' AND undone_at IS NULL")
+      .get(id);
+    return Number(row?.total ?? 0);
+  }
+
   holdEvidence(id: string, held: boolean) {
     return holdEvidence(this.sql, id, held);
   }
