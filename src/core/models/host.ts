@@ -1,4 +1,7 @@
+import type { ArchiveBridge } from './archives';
 /** 定义宿主窗口桥接、附件、多库注册、备份、终端与同步状态契约。 */
+import type { LibrarySyncRow } from './sync-controls';
+export type { LibraryShare, ShareRoute, ShareCommand, LibrarySyncRow } from './sync-controls';
 import type { BridgeRequest } from '../action-contracts';
 import type { CardDocuments } from '../attachment-document';
 import type { BuildIdentity } from '../build-identity';
@@ -128,25 +131,6 @@ export interface CardSavedBroadcast {
 
 export type ZoneActivation = { deckId?: string; folderId?: string; cardId?: string };
 
-export interface LibraryEntry {
-  id: string;
-  /** 跨设备共享标识，与本机注册编号和目录无关。 */
-  sharedId: string;
-  /** 命名库的 path 是整库根目录，旧库保留原有布局。 */
-  layout?: 'named';
-  managed?: boolean;
-  name: string;
-  path?: string;
-  syncEnabled?: boolean;
-  createdAt: string;
-}
-
-export interface LibraryRegistry {
-  schemaVersion: 2;
-  activeId: string;
-  libraries: LibraryEntry[];
-}
-
 export interface BackupConfig {
   enabled: boolean;
   folder: string;
@@ -233,7 +217,7 @@ export interface SyncStructureResolutionInput {
   nodeId: string;
   headId: string;
   childIds: string[];
-  choice: SyncConflictChoice | 'keep-deleted' | 'recreate';
+  choice: SyncConflictChoice | 'keep-deleted' | 'recreate' | 'delete-subtree';
 }
 
 export interface SyncConflictHistory {
@@ -256,39 +240,8 @@ export type DeviceCommand =
   | { action: 'add' | 'edit'; device: DeviceContact }
   | { action: 'pause' | 'resume' | 'remove' | 'verify'; deviceId: string };
 
-export interface LibraryShare {
-  sharedId: string;
-  deviceId: string;
-  inviteId: string;
-  name: string;
-  direction: 'in' | 'out';
-  status: 'pending' | 'accepted' | 'rejected' | 'revoked';
-  queued: boolean;
-}
-export type ShareRoute = Pick<LibraryShare, 'sharedId' | 'deviceId' | 'inviteId'> & { targetId: string };
-export type ShareCommand =
-  | { action: 'list' | 'retry' }
-  | { action: 'invite'; sharedId: string; deviceId: string }
-  | { action: 'accept'; inviteId: string; name: string; existingId?: string }
-  | { action: 'reject' | 'revoke'; inviteId: string };
-
-export interface LibrarySyncRow {
-  clearCountsUnknown?: boolean;
-  clearPending?: number;
-  clearDisputes?: number;
-  clearRatings?: number;
-  canRescan?: boolean;
-  paused?: boolean;
-  libraryId: string;
-  sharedId: string;
-  phase: 'disabled' | 'pending' | 'paused' | 'offline' | 'syncing' | 'complete' | 'failed';
-  lastOk?: number;
-  error?: string;
-  running?: boolean;
-  conflicts?: number;
-}
-
 export interface SyncState {
+  configuredPeers?: SyncState['config']['peers'];
   traffic?: SyncRates;
   uptime?: number;
   listening?: boolean;
@@ -298,7 +251,16 @@ export interface SyncState {
   port?: number;
   deviceName?: string;
   hasPassphrase?: boolean;
-  logs?: Array<{ at: number; peer: string; ok: boolean; pulled: number; pushed: number; ms: number; message: string }>;
+  logs?: Array<{
+    library?: string;
+    at: number;
+    peer: string;
+    ok: boolean;
+    pulled: number;
+    pushed: number;
+    ms: number;
+    message: string;
+  }>;
   status: {
     version?: string;
     build?: BuildIdentity | null;
@@ -311,6 +273,10 @@ export interface SyncState {
     error: string;
     running?: boolean;
     pendingPush?: boolean;
+    pendingCountsKnown?: boolean;
+    contentPending?: number;
+    dirtyContent?: number;
+    stagedOps?: number;
     connected?: boolean;
     lastOk?: number;
     lastCheck?: number;
@@ -322,7 +288,16 @@ export interface SyncState {
     okPeers?: number;
     failedPeers?: number;
     activePeer?: string;
-    peers?: Array<{ name: string; address: string; ok: boolean; at: number; message: string }>;
+    peers?: Array<{
+      name: string;
+      address: string;
+      ok: boolean;
+      at: number;
+      message: string;
+      received?: number;
+      awaiting?: number;
+      pulled?: number;
+    }>;
     lastCycle?: { pulled: number; pushed: number; ms: number; failed: number };
     failures?: {
       total: number;
@@ -330,6 +305,7 @@ export interface SyncState {
       recent: Array<{ at: number; kind: string; peer: string; address: string; message: string }>;
     };
     logs?: Array<{
+      library?: string;
       at: number;
       peer: string;
       ok: boolean;
@@ -339,7 +315,12 @@ export interface SyncState {
       message: string;
     }>;
   };
-  config: { enabled: boolean; startEnabled: boolean; port: number; peers: Array<{ name: string; address: string }> };
+  config: {
+    enabled: boolean;
+    startEnabled: boolean;
+    port: number;
+    peers: Array<{ name: string; address: string; paused?: boolean }>;
+  };
   deviceId: string;
   librarySyncEnabled?: boolean;
   settingsConflicts?: number;
@@ -366,7 +347,8 @@ export interface LaunchResult {
 export type ClearRatingGroup = { cardId: string; title: string; count: number; canKeep: boolean; token: string };
 export type ClearRatingChoice = { cardId: string; token: string; choice: 'keep' | 'discard' };
 
-export interface ReadingBridge {
+import type { LibraryManagement, LibraryEntry, LibraryRegistry } from './library-manager';
+export interface ReadingBridge extends LibraryManagement, ArchiveBridge {
   syncClearRatings(): Promise<ClearRatingGroup[]>;
   syncChooseRatings(input: ClearRatingChoice): Promise<boolean>;
   request: BridgeRequest;
@@ -464,13 +446,20 @@ export interface ReadingBridge {
   }>;
   librariesImportNew(
     source?: string,
+    legacy?: boolean,
   ): Promise<{ ok: boolean; cancelled?: boolean; registry?: LibraryRegistry; created?: LibraryEntry }>;
   librariesImportMerge(source?: string): Promise<{
     ok: boolean;
     cancelled?: boolean;
     report?: { folderId: string; folderTitle: string; cards: number; folders: number; assets: number; reviews: number };
   }>;
-  syncConfigure(config: Partial<SyncState['config']> & { passphrase?: string; name?: string }): Promise<SyncState>;
+  syncConfigure(
+    config: Partial<SyncState['config']> & {
+      expectedPeers?: SyncState['config']['peers'];
+      passphrase?: string;
+      name?: string;
+    },
+  ): Promise<SyncState>;
   syncNow(): Promise<SyncState>;
   syncFullContent(): Promise<SyncState & { prepared?: { queued: number; captured: number } }>;
   syncStatus(light?: boolean): Promise<SyncState>;
@@ -485,9 +474,10 @@ export interface ReadingBridge {
   syncSettingsConflicts(): Promise<SettingsConflict[]>;
   syncResolveSettingsConflict(key: string, choice: 'local' | 'remote'): Promise<SettingsSnapshot>;
   backupStatus(): Promise<BackupState>;
-  backupConfigure(config: Partial<BackupConfig>): Promise<BackupState>;
   backupChooseFolder(): Promise<BackupState>;
-  backupNow(): Promise<BackupState & { result: { ok: boolean; path?: string; error?: string; pruned?: number } }>;
+  backupNow(): Promise<
+    BackupState & { result: { ok: boolean; cancelled?: boolean; path?: string; error?: string; pruned?: number } }
+  >;
 }
 
 declare global {

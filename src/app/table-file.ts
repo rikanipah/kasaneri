@@ -4,11 +4,14 @@ import { writeFile } from 'node:fs/promises';
 import { basename, extname, isAbsolute } from 'node:path';
 import { t } from '../core/i18n';
 
-export function registerTableExport(deps: {
-  windowOf: (sender: WebContents) => BrowserWindow | null;
-  libraryDir: () => string;
-}) {
-  ipcMain.handle('reading:save-table', async (event, format: unknown, text: unknown) => {
+export function registerTableExport(
+  deps: {
+    windowOf: (sender: WebContents) => BrowserWindow | null;
+    libraryDir: () => string;
+  },
+  routes = ipcMain,
+) {
+  routes.handle('reading:save-table', async (event, format: unknown, text: unknown) => {
     const owner = deps.windowOf(event.sender);
     if (!owner || (format !== 'md' && format !== 'html') || typeof text !== 'string' || !text)
       throw Error(t('无效请求。'));

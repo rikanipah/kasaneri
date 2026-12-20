@@ -14,6 +14,7 @@ import {
   assertZoneMoveNotBlockedByHold,
   cardRows,
   containerRows,
+  displayNode,
   hasRawZoneChildren,
   titleText,
   treeNode,
@@ -62,7 +63,7 @@ export class ZoneContainersRepository {
       const last = items.at(-1);
       if (last && (items.length === pageSize || titleBytes > 4 * 1024 * 1024))
         return { items, cursor: { position: last.position, id: last.id } };
-      items.push(treeNode(row));
+      items.push(displayNode(row));
     }
     return { items, cursor: null };
   }
@@ -72,8 +73,8 @@ export class ZoneContainersRepository {
     const groups = new Map<string | null, TreeNode[]>();
     for (const row of rows) {
       const items = groups.get(row.parentId);
-      if (items) items.push(treeNode(row));
-      else groups.set(row.parentId, [treeNode(row)]);
+      if (items) items.push(displayNode(row));
+      else groups.set(row.parentId, [displayNode(row)]);
     }
     return [...groups].map(([parentId, items]) => ({ parentId, items }));
   }

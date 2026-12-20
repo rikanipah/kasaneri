@@ -40,6 +40,7 @@ export type WindowEventsDeps = {
     workspaceEditor: WorkspaceEditor;
     session: StudySession;
     tree: {
+      readonly byDueDate: boolean;
       nodes: Map<string, TreeNode>;
       selectedNode: () => TreeNode | null;
       update: (node: TreeNode) => void;
@@ -344,7 +345,7 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
           return;
         }
         if (deps.soloCard || deps.soloWindow) return;
-        if (deps.hasZoneTree && zonesChanged) {
+        if (deps.hasZoneTree && (zonesChanged || tree.byDueDate)) {
           await deps.refreshZoneTree();
           await deps.zoneTriage?.refreshQueue();
         }

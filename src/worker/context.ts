@@ -55,6 +55,7 @@ type PointStores = {
 type NestedServices = {
   deckSync: Services['repository']['deckSync'];
   nodes: Services['repository']['nodes'];
+  reading: Services['repository']['reading'];
   zones: Services['repository']['zones'];
   syncData: Services['repository']['sync'];
   catalogData: Services['repository']['catalog'];

@@ -34,6 +34,7 @@ for (const extra of [0, 5]) test('后台入站争议增减、空闲回收和迟�
   });
   const scanned = Promise.withResolvers();
   const { createBackgroundSync } = load('runtime/background', {
+    './session-data': session,
     './worker-pool': pool,
     './library-sharing': { validGrant: () => true },
     './library-listener': { createLibraryListener(_deps, _verify, options) {

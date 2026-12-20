@@ -226,3 +226,48 @@ test('importMarkdownToSystem imports nested Markdown folders into System zone, r
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Anki 媒体报告在重新打开资料库后仍与导入结果一致', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kn-import-report-'));
+  const library = join(dir, 'library');
+  const trash = join(dir, 'trash');
+  let repo = new Repository(library, trash);
+  try {
+    const file = join(dir, 'collection.anki2');
+    createSyntheticAnkiDb(file);
+    const source = new DatabaseSync(file);
+    try {
+      source.prepare('UPDATE notes SET flds = flds || ? WHERE id = 1001')
+        .run('<img src="fig.png"><img src="absent.png"><img src="absent.png">');
+    } finally {
+      source.close();
+    }
+    const pack = join(dir, 'report.apkg');
+    writeFileSync(pack, makeZip([
+      ['collection.anki2', readFileSync(file)],
+      ['media', JSON.stringify({ '0': 'fig.png' })],
+      ['0', Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])],
+    ]));
+    repo.db.exec("CREATE TEMP TRIGGER fail_report BEFORE UPDATE ON anki_sources BEGIN SELECT RAISE(ABORT, 'report fault'); END");
+    assert.throws(() => importAnkiSource(repo, pack), /report fault/);
+    assert.equal(repo.query('SELECT COUNT(*) AS n FROM anki_sources').get().n, 0);
+    assert.equal(repo.query("SELECT COUNT(*) AS n FROM nodes WHERE kind='cloze'").get().n, 0);
+    repo.db.exec('DROP TRIGGER fail_report');
+
+    const report = importAnkiSource(repo, pack);
+    assert.equal(report.media, 1);
+    assert.deepEqual(report.missingMedia, ['absent.png']);
+    repo.close();
+    repo = new Repository(library, trash);
+    const stored = () => JSON.parse(repo.query('SELECT details FROM anki_sources WHERE source_key=?')
+      .get(report.sourceKey).details).report;
+    assert.deepEqual(stored(), report);
+    const repeated = importAnkiSource(repo, pack);
+    assert.equal(repeated.cards, 0);
+    assert.equal(repeated.skippedCards, 2);
+    assert.deepEqual(stored(), repeated);
+  } finally {
+    repo.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

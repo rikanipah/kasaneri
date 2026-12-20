@@ -1,3 +1,7 @@
+import { archiveRoot, storeVersion } from './archive-store';
+import { prepareArchiveCopy } from '../data/backup-state';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 /** 候选启动入口。使用独立快照目录，避免被普通定期备份的轮换策略清除。 */
 import { existsSync } from 'node:fs';
 import { readSnapshotSchemaVersion } from './snapshot-schema';
@@ -35,6 +39,15 @@ function openOnce(dir: string, backupRoot: string, now: number, trashDir?: strin
         throw Error('升级快照必须存放在资料库目录之外。');
       const snapshot = await writeSnapshot(from, to);
       await validateSnapshot(snapshot);
+      if (readSnapshotSchemaVersion(resolve(from, 'library.sqlite')) > 0) {
+        const stage = await mkdtemp(resolve(tmpdir(), 'kn-upgrade-version-'));
+        try {
+          const clean = await writeSnapshot(resolve(snapshot, 'library'), stage, prepareArchiveCopy);
+          await storeVersion(archiveRoot(dir), clean, 'upgrade', '', Date.now());
+        } finally {
+          await rm(stage, { recursive: true, force: true });
+        }
+      }
       return snapshot;
     },
     now,

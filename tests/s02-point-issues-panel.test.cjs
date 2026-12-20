@@ -108,8 +108,8 @@ test('关闭后的迟到结果不串页，空页仍可继续，刷新异常不�
 test('普通冲突为零时独立窗口仍有双语阅读点入口，原查看冲突不变',async()=>{
   const {bindPointIssueEntry,createConflictManager,setLocale}=await api;
   const html=fs.readFileSync(path.join(root,'src/ui/sync.html'),'utf8');
-  assert.match(html,/<button id="pointIssues" type="button" aria-describedby="pointIssuesHint">/);
-  assert.match(html,/<small id="pointIssuesHint">/);
+  assert.match(html,/<button type="button" role="tab" id="pointIssues"[^>]*aria-describedby="pointIssuesHint">/);
+  assert.match(html,/<small id="pointIssuesHint"/);
   for(const language of ['zh-CN','en']){
     setLocale(language);
     const nodes=Object.fromEntries(['pointIssues','pointIssuesHint','error','conflicts'].map(k=>[k,document.createElement('button')]));
@@ -118,7 +118,7 @@ test('普通冲突为零时独立窗口仍有双语阅读点入口，原查看�
     const original=()=>calls.push('ordinary');
     nodes.conflicts.onclick=original;
     window.syncOverview={settings:async()=>calls.push('settings')};
-    bindPointIssueEntry();
+    bindPointIssueEntry(window.syncOverview.settings);
     assert.equal(nodes.conflicts.onclick,original);
     assert.ok(!nodes.pointIssues.disabled&&!nodes.pointIssues.hidden);
     assert.equal(nodes.pointIssues.text,language==='en'?'Reading point conflicts':'阅读点冲突');

@@ -125,17 +125,36 @@ export function deviceStatus(
   now = Date.now(),
   byAddress = new Map(state.status.peers?.map(peer => [peer.address, peer])),
 ) {
-  if (device.paused || state.paused) return status('off', t('已暂停'));
-  if ((device.traffic?.down ?? 0) > 0 || (device.traffic?.up ?? 0) > 0) return status('running', t('正在同步…'));
+  if (device.paused || state.paused) return status('off', getLocale() === 'en' ? 'Paused' : t('已暂停'));
+  if ((device.traffic?.down ?? 0) > 0 || (device.traffic?.up ?? 0) > 0) return status('running', t('同步中'));
   if (state.status.running && state.status.activePeer && device.addresses.includes(state.status.activePeer))
-    return status('running', t('正在同步…'));
+    return status('running', t('同步中'));
   let result: NonNullable<SyncState['status']['peers']>[number] | undefined;
   for (const address of device.addresses) {
     const next = byAddress.get(address);
     if (next && next.at >= (device.verifiedAt || 0) && (!result || next.at >= result.at)) result = next;
   }
-  if (!result || stale(result.at, now)) return status('off', t('尚未确认连接'));
-  return result.ok ? status('ok', t('最近连接成功')) : status('warning', t('最近连接失败'));
+  if (!result || stale(result.at, now)) return status('off', t('未连接'));
+  return result.ok ? status('ok', t('已连接')) : status('warning', t('未连接'));
+}
+
+export function deviceSyncDetail(
+  state: SyncState,
+  device: PairedDevice,
+  now = Date.now(),
+  byAddress = new Map(state.status.peers?.map(peer => [peer.address, peer])),
+) {
+  if (device.paused || state.paused) return getLocale() === 'en' ? 'Paused' : t('已暂停');
+  if ((device.traffic?.down ?? 0) > 0 || (device.traffic?.up ?? 0) > 0) return t('同步中');
+  if (state.status.running && state.status.activePeer && device.addresses.includes(state.status.activePeer))
+    return t('同步中');
+  let result: NonNullable<SyncState['status']['peers']>[number] | undefined;
+  for (const address of device.addresses) {
+    const next = byAddress.get(address);
+    if (next && next.at >= (device.verifiedAt || 0) && (!result || next.at >= result.at)) result = next;
+  }
+  if (!result || stale(result.at, now)) return t('尚未检查');
+  return result.ok ? t('最近连接成功') : t('最近连接失败');
 }
 
 export function eventRows(snapshot: SyncState, changesOnly: boolean) {

@@ -82,6 +82,7 @@ export interface ReadingSessionPort {
     nextReadingDueAt(folderId: string | null): number | null;
     updateReadingPosition(id: string, position: number): void;
     updateNodePriority(id: string, priority: number | null): boolean;
+    applyLaterRule(id: string, now: number): { added: boolean; holdEvent?: string } | undefined;
     withOperationSnapshot(id: string, before: ReadingRow): object;
     insertStudyOperation(input: {
       nodeId: string;

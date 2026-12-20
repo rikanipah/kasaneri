@@ -1,6 +1,8 @@
 /** 呈现待办树，处理分支展开、选中、拖动及菜单。 */
 import type { ActionName, ChildrenPage, DirectoryBranch, TreeNode, FolderCounts } from '../../core/model';
-import { sortTreeRows, TreeSelection, updateTreeToggle, type TreeType } from './tree-controls';
+import { flattenBranches } from './tree-order';
+import { TreeSelection, updateTreeToggle, type TreeType } from './tree-controls';
+import type { TreeOrder } from './tree-sort';
 import { TreeDragController } from './tree-drag';
 import {
   renderTreeRows,
@@ -26,6 +28,7 @@ export class DirectoryTree {
   private counts: Record<string, FolderCounts & { total?: number }> = {};
   private maxRowWidth = 0;
   private types: TreeType[] = [];
+  private order: TreeOrder = 'name';
   private generation = 0;
   private static readonly doubleClickDelay = 600;
   private static readonly maxScrollPx = 16_000_000;
@@ -134,6 +137,22 @@ export class DirectoryTree {
     if (this.countsMode === mode) return;
     this.countsMode = mode;
     this.render();
+  }
+  get byDueDate(): boolean {
+    return this.order === 'due' || this.order === 'dueDesc';
+  }
+
+  setReviewDue(id: string, dueAt: number | null): void {
+    const node = this.nodes.get(id);
+    if (this.options.allowCardNesting !== false || !node || node.dueAt === dueAt) return;
+    node.dueAt = dueAt;
+    if (this.byDueDate) this.flatten();
+  }
+
+  setOrder(order: TreeOrder): void {
+    if (this.order === order) return;
+    this.order = order;
+    this.flatten();
   }
   async setTypes(types: TreeType[]): Promise<void> {
     this.types = [...new Set(types.filter(type => ['topic', 'material', 'cloze'].includes(type)))];
@@ -298,13 +317,6 @@ export class DirectoryTree {
     }
   }
 
-  async refreshSavedBranch(id: string) {
-    if (!this.options.recentCards) return;
-    const node = this.nodes.get(id);
-    if (node) await this.refresh([node.parentId]);
-    else await this.refreshOpenBranches();
-  }
-
   async refreshOpenBranches(): Promise<void> {
     await this.refresh([
       null,
@@ -320,7 +332,7 @@ export class DirectoryTree {
 
     for (const id of branches) {
       const node = id ? this.nodes.get(id) : undefined;
-      if (node && (requested.has(id) || (this.options.recentCards && node.kind !== 'folder')))
+      if (node && (requested.has(id) || (this.options.branchCreated && node.kind !== 'folder')))
         branches.add(node.parentId);
     }
     for (const parentId of branches) {
@@ -350,7 +362,12 @@ export class DirectoryTree {
       const position = branch.items.findIndex(item => item.id === node.id);
       if (position === -1) branch.items.push(node);
       else {
-        if (this.options.recentCards) node.branchTime = branch.items[position].branchTime;
+        const loaded = branch.items[position];
+        if (this.options.branchCreated) node.branchTime = loaded.branchTime;
+        if (loaded.createdTime !== undefined) {
+          node.createdTime = loaded.createdTime;
+          node.dueAt = loaded.dueAt;
+        }
         branch.items[position] = node;
       }
       if (!this.options.preserveBranchOrder)
@@ -377,9 +394,9 @@ export class DirectoryTree {
   }
 
   update(node: TreeNode): void {
-    if (this.options.recentCards && node.branchTime === undefined)
+    if (this.options.branchCreated && node.branchTime === undefined)
       node = { ...node, branchTime: this.nodes.get(node.id)?.branchTime };
-    if (this.options.allowCardNesting === false) {
+    if (this.options.allowCardNesting !== undefined) {
       const projected = this.nodes.get(node.id);
       if (!projected || projected.kind !== node.kind) return;
       node = { ...projected, title: node.title };
@@ -393,39 +410,13 @@ export class DirectoryTree {
   }
 
   private flatten(): void {
-    const result: Row[] = [];
-
     const pinned = this.options.pinnedRootId === undefined ? 'folder:unfiled' : this.options.pinnedRootId;
-    const branchRows = (id: string | null) =>
-      sortTreeRows(
-        this.cache.get(this.key(id))?.items ?? [],
-        id === null ? pinned : null,
-        this.options.preserveBranchOrder ? 'browser' : this.options.recentCards ? 'recent' : 'name',
-      );
-    const stack = [
-      { parentId: null as string | null, depth: 0, ancestors: [] as boolean[], index: 0, items: branchRows(null) },
-    ];
-    while (stack.length) {
-      const frame = stack[stack.length - 1],
-        branch = this.cache.get(this.key(frame.parentId)),
-        items = frame.items;
-      if (frame.index >= items.length) {
-        stack.pop();
-        continue;
-      }
-      const node = items[frame.index++],
-        last = frame.index === items.length && !branch?.cursor;
-      result.push({ node, parentId: frame.parentId, depth: frame.depth, last, ancestors: frame.ancestors });
-      if (node.kind !== 'folder' && !node.hasChildren) this.expanded.delete(node.id);
-      if (this.expanded.has(node.id))
-        stack.push({
-          parentId: node.id,
-          depth: frame.depth + 1,
-          ancestors: [...frame.ancestors, last],
-          index: 0,
-          items: branchRows(node.id),
-        });
-    }
+    const result = flattenBranches(
+      id => this.cache.get(this.key(id)),
+      this.expanded,
+      pinned,
+      this.options.preserveBranchOrder ? 'browser' : this.options.branchCreated ? 'branchCreated' : this.order,
+    );
     this.flattened = result;
     updateTreeToggle(this.expandButton, (this.host.closest('details')?.open ?? true) && this.hasExpandedBranches());
     this.maxRowWidth = 0;

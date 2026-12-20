@@ -81,10 +81,15 @@ export function createUndoBridge(groupedDeps: UndoBridgeDeps) {
         currentEditors.question.setUndoPending(true);
         currentEditors.answer?.setUndoPending(true);
       } else workspace.inert = true;
+      let applied = false;
       try {
-        await entry.run(inverse => deps.undoStack.transfer(entry, redo, inverse));
+        await entry.run(inverse => {
+          deps.undoStack.transfer(entry, redo, inverse);
+          applied = true;
+        });
       } catch (error) {
-        deps.undoStack.transfer(entry, redo);
+        // 提交后的界面刷新也可能失败，不能再次移栈并清掉重做记录。
+        if (!applied) deps.undoStack.transfer(entry, redo);
         throw error;
       } finally {
         finishTextUndo?.();

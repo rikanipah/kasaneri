@@ -17,7 +17,12 @@ import { migrateV7ToV39 } from './migrate-v7-v39';
 import { migratePerformanceLayer } from './migrate-v40-perf';
 import { migrateWorkflow } from './migrate-workflow';
 
+import { installHistoryPair } from '../history-pair';
 export function migrateLibrary(repository: Repository): void {
+  migrateSchema(repository);
+  installHistoryPair(repository.db);
+}
+function migrateSchema(repository: Repository) {
   const initialVersion = Number(repository.query('PRAGMA user_version').get()!.user_version);
   if (initialVersion > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
   if (initialVersion === 48) assertLayoutV48(repository.db);
@@ -114,10 +119,11 @@ export function migrateLibrary(repository: Repository): void {
     if (version < 6) repository.transaction(() => migrateWorkflow(repository));
 
     if (version < 44) restoreHistoryToMain(repository);
-    if (version < 44) restoreHistoryToMain(repository);
     migrateV7ToV39(repository, version);
     migratePerformanceLayer(repository, version);
     migrateHistorySplit(repository, version);
+    if (version < 45)
+      repository.db.exec('DROP TABLE IF EXISTS main.library_generation; DROP TABLE IF EXISTS hist.history_generation');
     migrateFtsSplit(repository, version);
     migrateDueTotals(repository, version);
   });

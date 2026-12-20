@@ -49,7 +49,7 @@ export interface DirectoryTreeOptions {
   parentFor?: (node: TreeNode) => string | null;
   rowStatus?: (node: TreeNode) => string;
   preserveBranchOrder?: boolean;
-  recentCards?: boolean;
+  branchCreated?: boolean;
   pinnedRootId?: string | null;
   allowCardNesting?: boolean;
 }

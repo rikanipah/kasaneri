@@ -7,8 +7,10 @@ import {
   assertOutsideLibraries,
   assertSeparateDirectories,
   physicalPath,
+  libraryLabel,
   readDirectoryIdentity,
   requireLibraryName,
+  numberedLibraryName,
   validLibraryName,
 } from './library-identity';
 import {
@@ -24,11 +26,14 @@ import {
 } from './libraries';
 import { migrateLibraryFolder, migrateStateFiles } from './paths';
 import { readSnapshotSchemaVersion } from './snapshot-schema';
+import { recoverReplacement } from './restore-journal';
+import { backupLocations } from './backup-extras';
 
 export type StartupConfiguration = {
   dataDir: string;
   initialOptions?: { backup: boolean; sync: boolean };
   initialSharedId?: string;
+  displayName?: string;
   legacyEmpty?: boolean;
 };
 
@@ -37,8 +42,7 @@ export function onboardingDefaults(root: string) {
   const base = validLibraryName(basename(root)) ? basename(root) : 'Study-01';
   let name = base;
   for (let i = 2; existsSync(join(path, name)); i++) {
-    const suffix = '-' + i;
-    name = base.slice(0, 64 - suffix.length) + suffix;
+    name = numberedLibraryName(base, i);
   }
   return { path, name };
 }
@@ -49,7 +53,14 @@ export function existingLibrary(directory: string): string | undefined {
 
 /** 新建选父目录；打开选已有库。旧引导没有 mode，仍允许输入空目录或完整的新库根路径。 */
 export function validateLibraryChoice(input: unknown, stateDir: string): StartupConfiguration {
-  const values = input as { mode?: unknown; name?: unknown; path?: unknown; backup?: unknown; sync?: unknown } | null;
+  const values = input as {
+    displayName?: unknown;
+    mode?: unknown;
+    name?: unknown;
+    path?: unknown;
+    backup?: unknown;
+    sync?: unknown;
+  } | null;
   if (!values || typeof values.path !== 'string' || !isAbsolute(values.path.trim()))
     throw Error(t('请输入完整的资料库文件夹路径。'));
   const { mode } = values;
@@ -58,7 +69,7 @@ export function validateLibraryChoice(input: unknown, stateDir: string): Startup
   if (existsSync(selected) && !statSync(selected).isDirectory()) throw Error(t('所选位置是文件，请选择文件夹。'));
   let dataDir = selected;
   if (mode === 'create') {
-    const name = requireLibraryName(typeof values.name === 'string' ? values.name.trim() : '');
+    const name = requireLibraryName(typeof values.name === 'string' ? values.name : '');
     dataDir = join(selected, name);
     if (existsSync(dataDir)) throw Error(t('资料库名称或目录已存在。'));
   } else if (basename(selected) === 'library' && readDirectoryIdentity(dirname(selected))) {
@@ -78,6 +89,7 @@ export function validateLibraryChoice(input: unknown, stateDir: string): Startup
   assertOutsideLibraries(dataDir);
   return {
     dataDir,
+    ...(values.displayName ? { displayName: libraryLabel(values.displayName) } : {}),
     initialOptions: { backup: values.backup === true, sync: values.sync === true },
     ...(mode === undefined && existsSync(dataDir) ? { legacyEmpty: true } : {}),
   };
@@ -94,6 +106,10 @@ export async function prepareLibraryStartup(
   const preview = readLibraryRegistry(stateDir, false);
   if (preview.legacyRoot && choose && !saved) dataDir = preview.legacyRoot;
   const active = preview.libraries.find(entry => entry.id === preview.activeId)!;
+  for (const entry of preview.libraries) {
+    const paths = resolveLibraryPaths(dataDir, entry);
+    recoverReplacement(paths.libraryDir, backupLocations(entry, stateDir, dataDir, paths.trashDir));
+  }
   const activeDir = resolveLibraryPaths(dataDir, active).libraryDir;
   const legacyDefault = active.id === DEFAULT_LIBRARY_ID && !active.path;
   const found = existsSync(join(activeDir, 'library.sqlite')) || (legacyDefault && !!existingLibrary(dataDir));
@@ -151,7 +167,11 @@ export async function prepareLibraryStartup(
       chosen.initialOptions || readDirectoryIdentity(dataDir)
         ? initializeNamedDefault(stateDir, dataDir)
         : registerLibraryAtPath(stateDir, dataDir, dataDir, undefined, true);
-    setActiveLibrary(stateDir, entry.id);
+    const activated = setActiveLibrary(stateDir, entry.id);
+    if (chosen.initialOptions && chosen.displayName) {
+      activated.libraries.find(item => item.id === entry.id)!.displayName = chosen.displayName;
+      saveLibraryRegistry(stateDir, activated);
+    }
     if (chosen.initialOptions)
       chosen = { dataDir, initialOptions: chosen.initialOptions, initialSharedId: entry.sharedId };
   }

@@ -99,6 +99,7 @@ export interface Repository {
     listContainers(zone: ZoneKind): Array<{ id: string; title: string; parentId: string | null }>;
   };
   readonly reading: {
+    laterCount(id: string): number;
     holdEvidence(id: string, held: boolean): HoldEvidence;
     lastTodoEvent(id: string, at: number): { event_id: string; after_state: string } | undefined;
     readingLoads(id: string, start: number, end: number): Iterable<{ due: number; count: number }>;

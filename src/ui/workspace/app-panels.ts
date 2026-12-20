@@ -352,7 +352,6 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
       await session.refreshAfterSettings();
       return result;
     },
-    nodeId => void window.reading.openBrowserWindow('conflict', nodeId).catch(() => {}),
     deps.save,
     (summary, details) => askReschedule(deps.studyRequest, summary, details),
     async () => {
@@ -361,12 +360,12 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
     },
   );
 
-  async function openPreferences(tab: PreferenceTab | 'settings') {
+  async function openPreferences(tab: PreferenceTab | 'settings', folder?: TreeNode) {
     await deps.enqueue(deps.save);
     preferences.open(
       tab === 'settings' ? 'general' : tab,
       deps.getConfiguration(),
-      tree.selectedNode() || workspaceEditor.current?.note || null,
+      folder ?? (deps.zone ? null : tree.selectedNode()) ?? workspaceEditor.current?.note ?? null,
     );
   }
 

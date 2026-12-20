@@ -445,7 +445,7 @@ test('folder-local projection matches full-tree filtering across folders, paging
  }finally{db.close();}
 });
 
-test('待办树按未展开后代的最后改动汇总，分页和展开全部一致，文件夹与原记录不改写', t => {
+test('待办树按未展开后代的最新创建时间汇总，分页和展开全部一致，文件夹与原记录不改写', t => {
   const db = repository();
   t.after(() => db.close());
   const folder = create(db, 'folder', null, '学科');
@@ -453,8 +453,11 @@ test('待办树按未展开后代的最后改动汇总，分页和展开全部�
   const b = create(db, 'topic', folder.id, '乙');
   const inner = create(db, 'material', a.id, '下级');
   const leaf = create(db, 'cloze', inner.id, '子卡');
-  const stamp = db.query('UPDATE nodes SET updated_at=? WHERE id=?');
-  for (const [i, node] of [a, inner, b, leaf].entries()) stamp.run(new Date(1000 + i).toISOString(), node.id);
+  const stamp = db.query('UPDATE nodes SET created_at=?,updated_at=? WHERE id=?');
+  for (const [i, node] of [a, inner, b, leaf].entries()) {
+    const created = new Date(1000 + i).toISOString();
+    stamp.run(created,created,node.id);
+  }
   const tree = new DirectoryProjection(db);
   const first = tree.children({parentId: folder.id, limit: 1});
   const second = tree.children({parentId: folder.id, cursor: first.cursor, limit: 1});
@@ -467,7 +470,9 @@ test('待办树按未展开后代的最后改动汇总，分页和展开全部�
   assert.equal(all.find(n => n.id === folder.id).branchTime, undefined);
   assert.equal(Date.parse(db.query('SELECT updated_at FROM nodes WHERE id=?').get(a.id).updated_at), 1000);
   db.save({id:b.id, revision:0, content:'新正文', answer:''});
-  assert.ok(tree.children({parentId:folder.id}).items.find(n => n.id === b.id).branchTime > 1003);
+  assert.equal(tree.children({parentId:folder.id}).items.find(n => n.id === b.id).branchTime,1002);
+  assert.equal(Date.parse(db.query('SELECT created_at FROM nodes WHERE id=?').get(a.id).created_at),1000);
+  assert.ok(Date.parse(db.query('SELECT updated_at FROM nodes WHERE id=?').get(b.id).updated_at)>1003);
   db.query('UPDATE nodes SET deleted_at=? WHERE id=?').run(new Date().toISOString(), leaf.id);
   assert.equal(tree.children({parentId:folder.id}).items.find(n => n.id === a.id).branchTime, 1001);
 });

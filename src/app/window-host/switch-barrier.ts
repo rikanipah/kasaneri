@@ -18,8 +18,9 @@ export function createSwitchBarrier(
     ipc.on('reading:switch-ready', (event, ticket, phase, ok) => receive?.(event.sender, ticket, phase, ok));
   }
 
-  async function acquire(restoreOwner?: BrowserWindow) {
+  async function acquire(restoreOwner?: BrowserWindow, purpose?: 'backup') {
     const rejected = () => {
+      if (purpose === 'backup') return Error(t('有窗口未完成保存，已停止备份。请检查草稿后重试。'));
       const reason = t('有窗口未完成保存，未切换资料库。请检查草稿后重试。');
       return Error(restoreOwner ? t('导入失败：{0}', reason) : reason);
     };
@@ -154,8 +155,8 @@ export function createSwitchBarrier(
     };
   }
 
-  async function prepareRestore(owner: BrowserWindow) {
-    const lease = await acquire(owner);
+  async function prepareRestore(owner: BrowserWindow, purpose?: 'backup') {
+    const lease = await acquire(owner, purpose);
     let cancelled = false;
     return {
       assertValid: () => {

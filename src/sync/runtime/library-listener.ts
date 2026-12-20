@@ -23,24 +23,20 @@ export function createLibraryListener(
   let queue = Promise.resolve();
   let shuttingDown = false;
 
+  // 设备握手和邀请可独立于首库，库数据仍逐请求经过 canTransfer 的授权检查。
+  function listening(owner: RuntimeState) {
+    return owner.config.enabled && (librarySyncAllowed(owner) || !!owner.passphrase);
+  }
   function select(route?: ShareRoute): SyncTarget | undefined {
     if (shuttingDown) return;
     const owner = front;
     if (route && route.sharedId !== owner?.sharedId) return background.target(route);
-    if (
-      !owner ||
-      !owner.config.enabled ||
-      !librarySyncAllowed(owner) ||
-      (!owner.passphrase && remote) ||
-      (route && !canTransfer(owner, route))
-    )
-      return;
+    if (!owner || !listening(owner) || (!owner.passphrase && remote) || (route && !canTransfer(owner, route))) return;
     const secret = owner.passphrase;
     return {
       secret,
       open: async () => {
-        if (owner !== front || owner.passphrase !== secret || !owner.config.enabled || !librarySyncAllowed(owner))
-          return;
+        if (owner !== front || owner.passphrase !== secret || !listening(owner)) return;
         return { deps: serverOptions(owner) };
       },
     };
@@ -49,7 +45,7 @@ export function createLibraryListener(
   async function apply() {
     const owner = front;
     if (!owner && !shuttingDown) return;
-    const enabled = owner?.config.enabled && librarySyncAllowed(owner);
+    const enabled = owner && listening(owner);
     const fallback = background.port();
     const extra = !shuttingDown && !!fallback;
     const shouldListen = !shuttingDown && (enabled || extra);

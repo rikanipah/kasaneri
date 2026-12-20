@@ -16,6 +16,7 @@ type Schedule = {
   hold: boolean;
   buried?: boolean;
   leech: boolean;
+  later?: boolean;
 };
 function valid(s: Schedule) {
   const r = s?.reading,
@@ -110,6 +111,9 @@ export function holdEvidence(db: Store, id: string, held: boolean): HoldEvidence
       const expected = {
         ...before,
         hold: after.hold,
+        ...(after.later === true && !before.later && log?.action === 'later' && log.reviewed_at === row.reviewed_at
+          ? { later: true }
+          : {}),
         reading: { ...before.reading, enabled: 0 },
         review: before.review ? { ...before.review, enabled: 0 } : null,
       };

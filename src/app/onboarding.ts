@@ -20,12 +20,17 @@ export function saveStartupConfiguration(path: string, configuration: StartupCon
   renameSync(temporary, path);
 }
 
-export async function showOnboarding(defaultDataDir: string, stateDir: string): Promise<StartupConfiguration | null> {
+export async function showOnboarding(
+  defaultDataDir: string,
+  stateDir: string,
+  parent?: BrowserWindow,
+): Promise<StartupConfiguration | null> {
   const window = new BrowserWindow({
     title: t('设置资料库'),
     useContentSize: true,
     width: 650,
-    height: 600,
+    height: 680,
+    ...(parent ? { parent, modal: true } : {}),
     minWidth: 560,
     minHeight: 550,
     show: false,

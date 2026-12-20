@@ -64,7 +64,7 @@ export class DeckProfiles {
       if (seen.has(cursor)) throw Error(t('牌组目录包含循环。'));
       seen.add(cursor);
       chain.push(cursor);
-      cursor = this.folders.get(cursor)!.parentId;
+      cursor = cursor.startsWith('review-deck:import-') ? null : this.folders.get(cursor)!.parentId;
     }
     let base = cursor ? this.effective.get(cursor) || this.global : this.global;
     for (const current of chain.reverse()) {

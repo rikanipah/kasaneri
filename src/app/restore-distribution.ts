@@ -7,7 +7,9 @@ import { t } from '../core/i18n';
 import type { RestoreChannel, RestoreOffer, RestoreLine } from '../core/model';
 import { ContentJournal } from '../sync/content-sync';
 import { Repository } from '../data/database';
+import { resetForceConflicts, stripLocalHistory } from '../data/force-copy';
 import { prepareDistributedCopy } from '../data/snapshot-io';
+import { knownForks, rememberFork } from './restore-forks';
 import { writeSnapshot, validateSnapshot } from './snapshot';
 import { packDirectoryToZipStream, unpackZipToDirectoryStream } from './zip-stream';
 
@@ -19,6 +21,7 @@ const hashId = (id: unknown) => typeof id === 'string' && /^[a-f0-9]{64}$/.test(
 function valid(o: RestoreOffer, sharedId: string) {
   return (
     o?.sharedId === sharedId &&
+    (o.force === undefined || o.force === true) &&
     hashId(o.generation) &&
     hashId(o.source) &&
     hashId(o.digest) &&
@@ -44,7 +47,7 @@ async function previous(dir: string, sharedId: string) {
   }
 }
 export type ReceivedRestore = { offer: RestoreOffer; zip: string; folder: string; check: (commit?: boolean) => void };
-export function distributeRestore(sharedId: string, received?: ReceivedRestore) {
+export function distributeRestore(sharedId: string, received?: ReceivedRestore, force = false) {
   return {
     incoming: received?.offer,
     beforeReplace: () => received?.check(true),
@@ -59,18 +62,32 @@ export function distributeRestore(sharedId: string, received?: ReceivedRestore) 
         const prior = await previous(live, sharedId);
         if (prior && prior.generation === line.parents[0])
           line.parents = [...line.parents, ...prior.parents].slice(0, 256);
+        if (force && prior?.force && prior.generation === line.parents[0]) {
+          const others = knownForks(live, sharedId, prior.generation);
+          line.parents = [...new Set([prior.generation, ...others, ...line.parents])].slice(0, 256);
+        }
         // 未发送的内容也要有共同父版本，否则恢复后的首次编辑会被两端当作独立新建。
+        if (force) resetForceConflicts(join(prepared, 'library.sqlite'));
         const db = new Repository(prepared);
         try {
           new ContentJournal(db).prepareFullSync();
         } finally {
           db.close();
         }
-        const snap = await writeSnapshot(prepared, dirname(prepared), prepareDistributedCopy);
+        const snap = await writeSnapshot(prepared, dirname(prepared), file => {
+          prepareDistributedCopy(file);
+          if (force) stripLocalHistory(file);
+        });
         await packDirectoryToZipStream(snap, zip);
         const hash = createHash('sha256');
         for await (const chunk of createReadStream(zip)) hash.update(chunk);
-        offer = { ...line, sharedId, size: (await lstat(zip)).size, digest: hash.digest('hex') };
+        offer = {
+          ...line,
+          sharedId,
+          size: (await lstat(zip)).size,
+          digest: hash.digest('hex'),
+          ...(force ? { force: true as const } : {}),
+        };
       }
       if (!valid(offer, sharedId)) throw bad();
       await writeFile(join(prepared, metadata), JSON.stringify(offer), { flag: 'wx' });
@@ -81,13 +98,18 @@ export function createRestoreChannel(
   resolve: (sharedId: string) => string,
   apply: (sharedId: string, received: ReceivedRestore) => Promise<void>,
   report: (error: unknown) => void,
+  pauseFork?: (sharedId: string) => Promise<void>,
 ): RestoreChannel {
   const busy = new Set<string>();
   return {
     async read(sharedId, generation, from, offset) {
       const dir = resolve(sharedId);
       const offer = await previous(dir, sharedId);
-      if (!offer || offer.generation !== generation || !offer.parents.includes(from)) return null;
+      if (!offer || offer.generation !== generation) return null;
+      if (!offer.parents.includes(from)) {
+        if (offer.force && from && from !== generation && offset === 0) return { offer, bytes: '' };
+        return null;
+      }
       if (!Number.isSafeInteger(offset) || offset < 0 || offset >= offer.size || offset % blockSize) throw bad();
       const path = join(dir, archive);
       const info = await lstat(path);
@@ -110,6 +132,24 @@ export function createRestoreChannel(
         const first = await read(0);
         if (!first) return false;
         const { offer } = first;
+        if (first.bytes === '' && from && valid(offer, sharedId) && offer.force && !offer.parents.includes(from)) {
+          check();
+          const dir = resolve(sharedId);
+          const local = await previous(dir, sharedId);
+          if (
+            local?.force &&
+            local.generation === from &&
+            from !== offer.generation &&
+            !local.parents.includes(offer.generation)
+          ) {
+            check();
+            if (resolve(sharedId) !== dir) throw bad();
+            if (pauseFork) setImmediate(() => void pauseFork(sharedId).catch(report));
+            rememberFork(dir, sharedId, from, offer.generation);
+            throw Error(t('两端都发起过强制同步，已阻止覆盖。请在要保留的设备上重新确认强制同步。'));
+          }
+          return false;
+        }
         if (!valid(offer, sharedId) || !offer.parents.includes(from)) throw bad();
         check();
         stage = await mkdtemp(join(dirname(resolve(sharedId)), '.ir-receive-'));

@@ -67,53 +67,33 @@ for (const locale of ['zh-CN', 'en']) {
   });
 }
 
-test('排程来源错配时页脚和右键均不能删除，未标记的普通卡仍可删除', async () => {
+test('冲突弹窗默认全屏、配统一窗口控制且不显示删除卡片入口', async () => {
   const document = { body: element('body'), createElement: element };
   const mod = { exports: {} };
   new Function('module', 'exports', 'require', 'document', 'window', 'setTimeout', outputFiles[0].text)(
     mod, mod.exports, require, document, { reading: {} }, () => {},
   );
+  mod.exports.setLocale('zh-CN');
   const regular = { nodeId: 'a', title: '普通卡', items: [{ kind: 'schedule', file: 'a1', selectable: false }] };
   const mismatch = {
     nodeId: 'b', title: '错配卡',
     items: [{ kind: 'schedule', file: 'b1', selectable: false, sourceMismatch: true }],
   };
-  const deleted = [];
   const handlers = {
-    async discard(id) { deleted.push(id); return { status: 'applied' }; },
+    async discard() { throw Error('不应调用删除卡片'); },
     async refresh() {},
     async reload() { return [mismatch]; },
   };
-  const controls = dialog => {
-    const footer = dialog.children.find(el => el.className === 'sync-topbar');
-    const menu = dialog.children.find(el => el.className === 'browser-conflict-menu');
-    dialog.oncontextmenu({ preventDefault() {}, clientX: 10, clientY: 20 });
-    return [footer, menu].map(el => {
-      const button = el.querySelectorAll('button')[0];
-      return { button, blocked: Boolean(el.hidden || button.disabled) };
-    });
-  };
-  for (const start of [1, 0]) {
-    mod.exports.showSyncConflicts([regular, mismatch], start, handlers);
-    const dialog = document.body.children.at(-1);
-    if (start === 0) {
-      const available = controls(dialog);
-      assert.deepEqual(available.map(c => c.blocked), [false, false]);
-      available[1].button.onclick();
-      await new Promise(setImmediate);
-      assert.deepEqual(deleted, ['a']);
-    }
-    const unavailable = controls(dialog);
-    assert.deepEqual(unavailable.map(c => c.blocked), [true, true]);
-    for (const { button } of unavailable) {
-      button.onclick();
-      await new Promise(setImmediate);
-      assert.deepEqual(deleted, start === 0 ? ['a'] : []);
-    }
-  }
+  mod.exports.showSyncConflicts([regular, mismatch], 0, handlers);
+  const dialog = document.body.children.at(-1);
+  assert.ok(String(dialog.className).includes('expanded'), '冲突弹窗应默认全屏');
+  assert.equal(dialog.querySelectorAll('button').some(b => b.textContent === '删除卡片'), false);
+  assert.equal(dialog.children.some(el => el.className === 'browser-conflict-menu'), false);
+  const winBtns = dialog.querySelectorAll('div').find(d => d.className === 'conflict-window-buttons');
+  assert.ok(winBtns && winBtns.querySelectorAll('button').length === 3, '标题栏应有最小化/最大化/关闭按钮');
 });
 
-test('来源错配须保留本机父子结构和保留按钮，并隐藏删除后的子卡去向预览', async () => {
+test('来源错配须保留本机父子结构和保留按钮，并隐藏删除后的子卡去向预览；正常冲突支持保留子卡和连同删除', async () => {
   const document={body:element('body'),createElement:element};
   const mod={exports:{}},calls=[];
   new Function('module','exports','require','document','window','setTimeout',outputFiles[0].text)(
@@ -125,10 +105,22 @@ test('来源错配须保留本机父子结构和保留按钮，并隐藏删除�
    preview:{local:{node,ancestors:[],children},incoming:{action:'delete'},
     promotePreview:{destinations:[{target:{id:'d',title:'上级',kind:'topic'},children}]}}};
   const items=[structure,schedule];
-  mod.exports.showSyncConflicts([{nodeId:'p',title:'父卡',items:[structure]}],0,{});
+  const normalCalls=[];
+  mod.exports.showSyncConflicts([{nodeId:'p',title:'父卡',items:[structure]}],0,{
+    async resolveStructure(input){normalCalls.push(input);return {status:'applied'}},
+    async reload(){return []},async refresh(){}
+  });
   const normal=document.body.children.pop();
   assert.equal(normal.querySelectorAll('div').filter(d=>d.dataset.role==='promote-preview').length,1);
   assert.ok(normal.querySelectorAll('button').some(b=>b.textContent==='仅删除父卡并保留子卡'));
+  const delAllBtn = normal.querySelectorAll('button').find(b=>b.textContent==='连同子卡一起删除');
+  assert.ok(delAllBtn, '应提供连同子卡一起删除按钮');
+  delAllBtn.onclick();
+  const confirmAllBtn = normal.querySelectorAll('button').find(b=>b.textContent==='确认连同删除');
+  assert.ok(confirmAllBtn);
+  confirmAllBtn.onclick();
+  await new Promise(setImmediate);
+  assert.deepEqual(normalCalls, [{ nodeId:'p', headId:'h', childIds:['c'], choice:'delete-subtree' }]);
   mod.exports.showSyncConflicts([{nodeId:'p',title:'父卡',items}],0,{
     async resolveStructure(input){calls.push(input);return {status:'applied'}},
     async reload(){return []},async refresh(){}

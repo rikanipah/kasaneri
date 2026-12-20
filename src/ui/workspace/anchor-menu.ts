@@ -92,9 +92,9 @@ export function renderAnchorContextMenu(
     if (!directed && !systemOnly)
       ctx.menuItem(t('同步至子卡片'), () => void ctx.enqueue(() => ctx.syncAnchorToChild(draft, id)));
     for (const [label, kind, tone] of [
-      ['加入关联树关联', 'related', 'related'],
-      ['加入关联树先修', 'prerequisite', 'prerequisite'],
-      ['加入关联树直属', 'memory', 'neutral'],
+      ['加入记忆树关联', 'related', 'related'],
+      ['加入记忆树先修', 'prerequisite', 'prerequisite'],
+      ['加入记忆树直属', 'memory', 'neutral'],
     ] as const) {
       if (systemOnly && kind !== 'related') continue;
       ctx.menuStep(
@@ -138,7 +138,7 @@ export function renderAnchorContextMenu(
       );
     }
 
-    ctx.menuItem(t('在关联树聚焦'), () => ctx.focusInMemoryTree(id));
+    ctx.menuItem(t('在记忆树聚焦'), () => ctx.focusInMemoryTree(id));
 
     ctx.menuItem(
       t('删除高亮'),

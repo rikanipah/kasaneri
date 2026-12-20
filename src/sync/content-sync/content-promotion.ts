@@ -1,6 +1,6 @@
 /** 仅本机明确选择提升子卡并删除父卡后，可确认相应的第二个删除头。 */
 import type { Repository } from '../../core/model';
-import { isDirtyNode, readLocalVersionIds } from '../store';
+import { isDirtyNode, readActiveDescendantIds, readLocalVersionIds } from '../store';
 import type { ContentJournal } from './content-journal';
 import { isVersionId, makeContentVersion, type ContentVersion } from './content-versions';
 
@@ -107,4 +107,29 @@ export function confirmedChildren(
     moved.push({ nodeId: id, before, after });
   }
   return moved;
+}
+
+/** 连同所有未删除后代一并移入垃圾桶，并为各后代补写删除内容版本。 */
+export function removeBranchWithChildren(
+  db: Parameters<typeof readActiveDescendantIds>[0] & Pick<Repository, 'remove'>,
+  nodeId: string,
+  capture: (id: string) => void,
+) {
+  const descendants = readActiveDescendantIds(db, nodeId);
+  const removal = db.remove(nodeId, 'branch');
+  for (const id of descendants) capture(id);
+  return removal;
+}
+
+/** 按结构冲突裁决执行父卡删除（提升子卡或连同子卡删除）。 */
+export function removeStructureTarget(
+  db: Parameters<typeof removeWithChildren>[0] & Parameters<typeof readActiveDescendantIds>[0],
+  deletion: ContentVersion,
+  ids: string[],
+  choice: 'incoming' | 'delete-subtree',
+  capture: (id: string) => ContentVersion | null,
+) {
+  return choice === 'delete-subtree'
+    ? removeBranchWithChildren(db, deletion.nodeId, id => void capture(id))
+    : removeWithChildren(db, deletion, ids, capture);
 }

@@ -102,7 +102,7 @@ await Promise.all([
   bundle('src/app/preload.ts', 'dist/preload.cjs', 'node'),
   bundle('src/app/onboarding-preload.ts', 'dist/onboarding-preload.cjs', 'node'),
   bundle('src/app/sync-preload.ts', 'dist/sync-preload.cjs', 'node'),
-  bundle('src/ui/preferences/sync-window.ts', 'dist/sync.js', 'browser'),
+  bundle('src/app/sync-renderer.ts', 'dist/sync.js', 'browser'),
   bundle('src/ui/app.ts', 'dist/renderer.js', 'browser'),
   ...(statSync('tests/storage-api.ts', { throwIfNoEntry: false })?.isFile()
     ? [bundle('tests/storage-api.ts', 'dist/storage-test.cjs', 'node')]

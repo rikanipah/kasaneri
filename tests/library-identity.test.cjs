@@ -99,9 +99,9 @@ test('无法解析、新版本、重复共享 ID 均不得覆盖注册表', t =>
   }
 });
 
-test('库名对应整库文件夹，拒绝中文、系统名、路径片段与覆盖，改名保留两个 ID', t => {
+test('库名对应整库文件夹，支持多语言，拒绝系统名、路径片段与覆盖，改名保留两个 ID', t => {
   const {root,data,state} = setup(t);
-  for (const name of ['中文','NUL','com1','LPT9','a/b','A:B','../Bad','A.','A ','','x'.repeat(65)])
+  for (const name of ['中文?', 'CON.txt', 'LPT².log', 'NUL .txt', ' 资料', 'a\\b', 'a*', 'a"', 'a<', 'a>', 'a|', 'a\nb', 'NUL','com1','LPT9','a/b','A:B','../Bad','A.','A ','','x'.repeat(65)])
     assert.throws(() => createLibraryEntry(state,data,name,root));
   const first = createLibraryEntry(state,data,'Study-01',root).created;
   assert.equal(first.path,join(root,'Study-01'));
@@ -112,19 +112,19 @@ test('库名对应整库文件夹，拒绝中文、系统名、路径片段与�
   writeFileSync(join(paths.libraryDir,'library.sqlite'),'sentinel');
   mkdirSync(join(root,'Existing'));
   assert.throws(() => renameLibraryEntry(state,first.id,'Existing',data));
-  const renamed = renameLibraryEntry(state,first.id,'Study-02',data).entry;
+  const renamed = renameLibraryEntry(state,first.id,'日本語 ノート',data).entry;
   assert.equal(renamed.sharedId,first.sharedId);
   assert.equal(renamed.id,first.id);
-  assert.equal(readFileSync(join(root,'Study-02','library','library.sqlite'),'utf8'),'sentinel');
+  assert.equal(readFileSync(join(root,'日本語 ノート','library','library.sqlite'),'utf8'),'sentinel');
   assert.equal(registerLibraryAtPath(state,data,renamed.path,undefined,true).entry.id,first.id);
 });
 
-test('首次引导以所选英文目录为整库，其他托管库不嵌入其中', t => {
+test('首次引导以所选中文目录为整库，其他托管库不嵌入其中', t => {
   const {root,state}=setup(t);
-  const data=join(root,'MyLibrary');
-  assert.throws(()=>initializeNamedDefault(state,join(root,'中文')));
+  const data=join(root,'学习笔记');
+  assert.throws(() => initializeNamedDefault(state, join(root, '中文:')));
   const initial=initializeNamedDefault(state,data).entry;
-  assert.equal(initial.name,'MyLibrary');
+  assert.equal(initial.name,'学习笔记');
   assert.equal(initial.path,data);
   assert.equal(initializeNamedDefault(state,data).entry.sharedId,initial.sharedId);
   const other=createLibraryEntry(state,data,'Work').created;

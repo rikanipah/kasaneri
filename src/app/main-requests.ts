@@ -1,5 +1,6 @@
 /** 主进程 IPC 业务请求转发、附件导入、外部启动与选卡器桥接。 */
 import { ClipboardItem, clipboard, dialog, ipcMain, shell, type BrowserWindow, type WebContents } from 'electron';
+import { exportStudyFiles } from './study-file-export';
 import { restoreCardSnapshot } from './file-snapshot-restore';
 import { registerTableExport } from './table-file';
 import { randomUUID } from 'node:crypto';
@@ -50,7 +51,7 @@ export interface MainRequestDeps {
 
 type CardSelection = string | string[] | null;
 
-export function registerMainRequests(groupedDeps: MainRequestDeps): void {
+export function registerMainRequests(groupedDeps: MainRequestDeps, routes = ipcMain): void {
   const deps = {
     ...groupedDeps.paths,
     ...groupedDeps.actions,
@@ -58,8 +59,13 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
     ...groupedDeps.worker,
     pickDirectory: groupedDeps.pickDirectory,
   };
-  registerTableExport(deps);
-  ipcMain.handle('reading:request', async (event, action, payload) => {
+  registerTableExport(deps, routes);
+  routes.handle('reading:request', async (event, action, payload) => {
+    if (action === 'exportStudyFiles') {
+      const owner = deps.windowOf(event.sender);
+      if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
+      return exportStudyFiles(owner, payload, deps.libraryDir, () => deps.windowOf(event.sender) === owner);
+    }
     if (action === 'importAnkiBundle' || action === 'importAnkiPackage' || action === 'importAnkiDirectory') {
       const owner = deps.windowOf(event.sender);
       if (!owner) throw Error(t('无效请求。'));
@@ -274,12 +280,12 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
     return result;
   });
 
-  ipcMain.handle('reading:import-files', async (event, files: IncomingAttachment[]) => {
+  routes.handle('reading:import-files', async (event, files: IncomingAttachment[]) => {
     if (!deps.isOurWindow(event.sender) || !Array.isArray(files) || files.length > 100) throw Error(t('无效附件。'));
     await deps.waitForDatabase();
     return importAttachments(deps.dataDir(), files, deps.call);
   });
-  ipcMain.handle('reading:import-web-image', async (event, source: unknown) => {
+  routes.handle('reading:import-web-image', async (event, source: unknown) => {
     if (!deps.isOurWindow(event.sender)) throw Error(t('无效附件。'));
     await deps.waitForDatabase();
     const dataDir = deps.dataDir();
@@ -294,7 +300,7 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
   });
 
   const cardPickRequests = new Map<number, { options: CardPickOptions; finish: (selection: CardSelection) => void }>();
-  ipcMain.handle('reading:pick-card', async (event, payload: CardPickOptions) => {
+  routes.handle('reading:pick-card', async (event, payload: CardPickOptions) => {
     if (
       !deps.isOurWindow(event.sender) ||
       !payload ||
@@ -331,8 +337,8 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
       child.once('closed', () => finish(null));
     });
   });
-  ipcMain.handle('reading:picker-options', event => cardPickRequests.get(event.sender.id)?.options ?? null);
-  ipcMain.handle('reading:picker-finish', async (event, payload) => {
+  routes.handle('reading:picker-options', event => cardPickRequests.get(event.sender.id)?.options ?? null);
+  routes.handle('reading:picker-finish', async (event, payload) => {
     const pending = cardPickRequests.get(event.sender.id);
     if (!pending) return false;
     const selection: unknown = payload?.selection;
@@ -358,7 +364,7 @@ export function registerMainRequests(groupedDeps: MainRequestDeps): void {
     return true;
   });
 
-  ipcMain.handle('reading:launch', async (event, payload: unknown) => {
+  routes.handle('reading:launch', async (event, payload: unknown) => {
     const owner = deps.windowOf(event.sender);
     if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
     const input = (payload || {}) as { command?: unknown; args?: unknown; cwd?: unknown };

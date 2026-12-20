@@ -50,7 +50,10 @@ export interface ZoneContainerRemoval {
 }
 
 export type TreeNode = {
+  /** 待办分支内最新的卡片创建时间。 */
   branchTime?: number;
+  createdTime?: number;
+  dueAt?: number | null;
   id: string;
   parentId: string | null;
   folderId: string | null;

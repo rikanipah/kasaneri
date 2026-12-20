@@ -43,6 +43,7 @@ app.setName('Kasaneri');
 
 const windows = createWindowHost(__dirname);
 const libraries = createLibraryHost({
+  createIpcHost,
   baseDir: __dirname,
   defaultDataDir,
   dataDirectoryOverride,

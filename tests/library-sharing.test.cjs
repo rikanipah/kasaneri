@@ -180,10 +180,33 @@ test('desktop sync:now transfers a real Worker card after acceptance and stops a
  const result=await b.invoke('now',undefined,'main');
  assert.equal(result.status.okPeers,1,JSON.stringify(result.status.peers));
  assert.equal((await right.request('get',{id:'20'})).title,'Shared');
+ // 第一轮已读完对方正文，此时对方再改名。第二次立即同步必须包含点击前的新版本。
+ const applied=Promise.withResolvers(),release=Promise.withResolvers();
+ const request=right.request.bind(right);
+ const hook=t.mock.method(right,'request',async(action,payload)=>{
+  const answer=await request(action,payload);
+  if(action==='syncContentApply'){
+   applied.resolve();
+   await release.promise;
+  }
+  return answer;
+ });
+ const first=b.invoke('now',undefined,'main');
+ try{
+  await Promise.race([applied.promise,first.then(()=>assert.fail('未完成正文拉取'))]);
+  await left.request('rename',{id:'20',title:'Latest'});
+  const second=b.invoke('now',undefined,'main');
+  release.resolve();
+  await Promise.all([first,second]);
+ }finally{
+  release.resolve();
+  hook.mock.restore();
+ }
+ assert.equal((await right.request('get',{id:'20'})).title,'Latest');
  await a.shares('revoke',{inviteId:inv.inviteId});
  await left.request('rename',{id:'20',title:'Private'});
  await b.invoke('now',undefined,'main');
- assert.equal((await right.request('get',{id:'20'})).title,'Shared');
+ assert.equal((await right.request('get',{id:'20'})).title,'Latest');
 });
 test('long invitation history compacts without dropping active authorization or reusing existing data',async t=>{
  const {a,b}=await setup(t);
@@ -377,4 +400,86 @@ test('整库分发拒绝分叉、其他共享库、传输中断、内容损坏�
  await channel.receive(sharedId,null,read,commit=>{if(commit&&revoked)throw Error('revoked')});
  assert.match((await fail.promise).message,/revoked/);
  assert.deepEqual(fs.readFileSync(join(right,'library.sqlite')),original);
+});
+
+test('两个编辑入口的勾选只形成草稿，保存前双方没有邀请、撤权或队列写入', async t => {
+  const { ShareDraft } = require('../dist/storage-test.cjs');
+  const { a, b } = await setup(t);
+  const library = a.current();
+  const device = (await a.invoke('devices', { action: 'list' })).paired[0];
+  global.document = {
+    createElement: () => ({
+      children: [],
+      append(...args) {
+        this.children.push(...args);
+      },
+    }),
+  };
+  t.after(() => delete global.document);
+  const bridge = {
+    read: async () => [a.registry()],
+    devices: cmd => a.invoke('devices', cmd),
+    shares: cmd => a.invoke('shares', cmd),
+  };
+  function stage(rows, byDevice) {
+    const draft = new ShareDraft(rows);
+    const [box] = draft.option(library, device, byDevice).children;
+    box.checked = !box.checked;
+    box.onchange();
+    return draft;
+  }
+  const pending = stage([], true);
+  stage([], false);
+  assert.deepEqual(await a.shares(), []);
+  assert.deepEqual(await b.shares(), []);
+  await pending.save(bridge);
+  await pending.save(bridge);
+  const offered = await a.shares();
+  assert.equal(offered.length, 1);
+  assert.equal((await b.shares())[0].status, 'pending');
+  const cancel = stage(offered, false);
+  stage(offered, true);
+  assert.deepEqual(await a.shares(), offered);
+  assert.equal((await b.shares())[0].status, 'pending');
+  await cancel.save(bridge);
+  assert.equal((await b.shares())[0].status, 'revoked');
+  const stale = stage(await a.shares(), true);
+  await a.invite(b);
+  await assert.rejects(stale.save(bridge), /共享状态/);
+  assert.equal((await b.shares()).at(-1).status, 'pending');
+});
+
+test('共享保存部分失败后只重试尚未成功的项目', async t => {
+  const { ShareDraft } = require('../dist/storage-test.cjs');
+  global.document = {
+    createElement: () => ({
+      children: [],
+      append(...args) {
+        this.children.push(...args);
+      },
+    }),
+  };
+  t.after(() => delete global.document);
+  const draft = new ShareDraft([]);
+  const libraries = ['one', 'two'].map(id => ({ id, sharedId: id }));
+  const device = { deviceId: 'other' };
+  for (const library of libraries) {
+    const [box] = draft.option(library, device, true).children;
+    box.checked = true;
+    box.onchange();
+  }
+  const sent = [];
+  const bridge = {
+    read: async () => [{ libraries }],
+    devices: async () => ({ paired: [device] }),
+    shares: async cmd => {
+      if (cmd.action === 'list') return [];
+      sent.push(cmd.sharedId);
+      if (sent.length === 2) throw Error('offline');
+      return [];
+    },
+  };
+  await assert.rejects(draft.save(bridge), /已保存 1 项/);
+  await draft.save(bridge);
+  assert.deepEqual(sent, ['one', 'two', 'two']);
 });

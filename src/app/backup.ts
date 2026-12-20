@@ -1,4 +1,4 @@
-/** 自动备份计时、保留策略和手动备份入口。 */
+/** 旧目录快照的归属与轮换兼容逻辑，不在桌面会话注册。 */
 
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -42,8 +42,6 @@ interface BackupSession extends BackupState {
 
 export function createBackupService(options: BackupOptions) {
   let active: BackupSession | undefined;
-  let initialTimer: ReturnType<typeof setTimeout> | undefined;
-  let intervalTimer: ReturnType<typeof setInterval> | undefined;
 
   // 同一资料库关闭再打开也是新会话，不能只凭路径或登记编号判断异步回调归属。
   function current(session = active) {
@@ -52,8 +50,6 @@ export function createBackupService(options: BackupOptions) {
   }
 
   function stop() {
-    clearTimeout(initialTimer);
-    clearInterval(intervalTimer);
     const running = active?.running;
     active = undefined;
     return running;
@@ -195,19 +191,6 @@ export function createBackupService(options: BackupOptions) {
   return {
     loadSettings,
     registerIpc,
-    start() {
-      const session = current();
-      const tick = () => {
-        const { config } = session;
-        if (active !== session || !config.enabled || !config.folder) return;
-        const interval = Math.max(1, Number(config.intervalHours) || 24) * 3600 * 1000;
-        if (Date.now() - Number(config.lastAt || 0) >= interval) void runBackup(session);
-      };
-      clearTimeout(initialTimer);
-      clearInterval(intervalTimer);
-      initialTimer = setTimeout(tick, session.config.lastAt ? 45000 : 5000);
-      intervalTimer = setInterval(tick, 15 * 60 * 1000);
-    },
     stop,
   };
 }

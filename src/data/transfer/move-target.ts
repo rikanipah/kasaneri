@@ -27,15 +27,17 @@ export function mergeMovedCards(
   name: string,
   input: unknown,
   adoptParameters?: boolean,
+  batch?: boolean,
 ) {
   return move(
     source,
     target,
     bindCleanup(source),
-    mergeIntoLibrary.bind(null, target),
+    (dir, label, adopt) => mergeIntoLibrary(target, dir, label, adopt, batch),
     stage,
     name,
     input,
     adoptParameters,
+    batch,
   );
 }

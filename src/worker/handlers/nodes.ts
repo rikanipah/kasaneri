@@ -59,6 +59,7 @@ export const NODE_HANDLERS: WorkerHandlers<{
   rename: { repository: 'getNode' | 'rename'; study: 'invalidate' | 'hierarchyChanged'; directory: 'invalidate' };
   search: { repository: 'search' };
   cardTags: { nodes: 'cardTags' };
+  laterCount: { reading: 'laterCount' };
   leechCount: { study: 'leechLapses' };
   addCardTag: { repository: 'transaction'; study: 'setCardTag'; directory: 'invalidate' };
   removeCardTag: { study: 'setCardTag'; directory: 'invalidate' };
@@ -187,6 +188,10 @@ export const NODE_HANDLERS: WorkerHandlers<{
   search: (ctx, _payload, body) =>
     ctx.repository.search(asStr(body.query), body.kind === 'cloze' || body.kind === 'material' ? body.kind : undefined),
   cardTags: (ctx, _payload, body) => ctx.repository.nodes.cardTags(String(body.id)),
+  laterCount: (ctx, _payload, body) => {
+    if (!validStudyId(body.id)) invalidStudyRequest();
+    return ctx.repository.reading.laterCount(body.id);
+  },
   leechCount: (ctx, _payload, body) => ctx.study.leechLapses(String(body.id)),
   addCardTag: (ctx, payload) => {
     if (!studyRecord(payload) || !validStudyId(payload.id) || typeof payload.tag !== 'string') invalidStudyRequest();

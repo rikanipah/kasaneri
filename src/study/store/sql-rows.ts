@@ -239,6 +239,7 @@ export type ScheduleTableRow = {
 };
 
 export type UndoOperationSnapshot = {
+  _later?: { added: boolean; holdEvent?: string };
   state?: string;
   due_at?: number;
   stage?: number;

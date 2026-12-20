@@ -9,7 +9,7 @@ import { t } from '../../core/i18n';
 import type { LibraryEntry } from '../../core/model';
 import { sameExportScope, type ExportSelectionScope } from '../../data/transfer';
 import { checkedLibraryPaths, readLibraryRegistry } from '../libraries';
-import { exportLibraryPackage, extractLibraryPackage, importLibraryAsNew } from '../library-package';
+import { exportLibraryPackage, extractLibraryPackage, importExtractedLibrary } from '../library-package';
 import { chooseExportParameters } from '../export-parameters';
 import { chooseImportParameters } from '../import-parameters';
 import { writeSnapshot } from '../snapshot';
@@ -28,7 +28,7 @@ type TransferWindows = Readonly<Pick<WindowHost, 'windowOf' | 'isWorkspaceWindow
 
 export interface TransferIpcContext {
   stateDir: string;
-  getPaths: () => { dataDir: string; libraryDir: string };
+  getPaths: () => { dataDir: string; libraryDir: string; activeId?: string };
   readonly windows: TransferWindows;
   locks: {
     snapshot: <T>(run: () => Promise<T>) => Promise<T>;
@@ -45,9 +45,14 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
   const { stateDir, getPaths, windows, locks, services, notifyLocalChange } = ctx;
   const { call, prepareCardMove } = services;
   const withSnapshot = locks.snapshot;
+  function currentRegistry() {
+    const registry = readLibraryRegistry(stateDir);
+    const { activeId } = getPaths();
+    return activeId ? { ...registry, activeId } : registry;
+  }
 
   function verifySource(source: LibraryEntry) {
-    const registry = readLibraryRegistry(stateDir);
+    const registry = currentRegistry();
     if (
       registry.activeId !== source.id ||
       !registry.libraries.some(item => item.id === source.id && item.sharedId === source.sharedId)
@@ -90,6 +95,7 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
       targetLibraryDir: targetPaths.libraryDir,
       libraryName,
       adoptParameters,
+      batch: true,
       move,
     });
   }
@@ -109,7 +115,7 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
   ipcMain.handle('reading:libraries-export', async (event, target: unknown) => {
     const owner = windows.windowOf(event.sender);
     if (!owner || !windows.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
-    const registry = readLibraryRegistry(stateDir);
+    const registry = currentRegistry();
     const active = registry.libraries.find(entry => entry.id === registry.activeId) ?? registry.libraries[0];
     const libraryName = active?.name || t('默认库');
     const safeBase = libraryName.replace(/[\\/:*?"<>|]/g, '_') + '.kasaneri';
@@ -140,7 +146,7 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
       throw Error(t('无效请求。'));
     }
     const { libraryDir } = getPaths();
-    const registry = readLibraryRegistry(stateDir);
+    const registry = currentRegistry();
     const active = registry.libraries.find(entry => entry.id === registry.activeId) ?? registry.libraries[0];
     const target = registry.libraries.find(entry => entry.id === targetLibraryId);
     if (!target) throw Error(t('找不到指定的资料库。'));
@@ -179,7 +185,7 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
     const target = opts.target === 'library' ? 'library' : opts.target === 'file' ? 'file' : null;
     if (!ids.length || !mode || !target) throw Error(t('无效请求。'));
 
-    const registry = readLibraryRegistry(stateDir);
+    const registry = currentRegistry();
     const active = registry.libraries.find(entry => entry.id === registry.activeId) ?? registry.libraries[0];
     const sourceName = active?.name || t('默认库');
     let destinationFile = '';
@@ -372,24 +378,40 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
     }
   });
 
-  ipcMain.handle('reading:libraries-import-new', async (event, source: unknown) => {
+  ipcMain.handle('reading:libraries-import-new', async (event, source: unknown, legacy?: unknown) => {
     const owner = windows.windowOf(event.sender);
     if (!owner || !windows.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
+    const dataDir = getPaths().dataDir;
     const filePath =
       typeof source === 'string' && source.trim()
         ? source.trim()
         : (
-            await dialog.showOpenDialog(owner, {
-              title: t('选择要导入的资料库文件（.kasaneri）'),
-              properties: ['openFile'],
-              filters: [{ name: 'Kasaneri Library', extensions: ['kasaneri'] }],
-            })
+            await dialog.showOpenDialog(
+              owner,
+              legacy === true
+                ? {
+                    title: t('选择快照文件夹（含 manifest.json）'),
+                    properties: ['openDirectory'],
+                  }
+                : {
+                    title: t('选择要导入的资料库文件（.kasaneri）'),
+                    properties: ['openFile'],
+                    filters: [{ name: 'Kasaneri Library', extensions: ['kasaneri'] }],
+                  },
+            )
           ).filePaths[0];
     if (!filePath) return { ok: false, cancelled: true };
-    const adoptParameters = await chooseImportParameters(owner);
-    if (adoptParameters === null) return { ok: false, cancelled: true };
-    const imported = await importLibraryAsNew(stateDir, getPaths().dataDir, filePath, undefined, adoptParameters);
-    return { ok: true, ...imported };
+    const extracted = await extractLibraryPackage(filePath);
+    try {
+      const adopt = extracted.backupTime === undefined ? await chooseImportParameters(owner) : undefined;
+      if (adopt === null) return { ok: false, cancelled: true };
+      if (windows.windowOf(event.sender) !== owner || getPaths().dataDir !== dataDir)
+        throw Error(t('资料库正在切换。'));
+      const imported = await importExtractedLibrary(stateDir, dataDir, extracted, undefined, adopt);
+      return { ok: true, ...imported };
+    } finally {
+      await extracted.cleanup();
+    }
   });
 
   ipcMain.handle('reading:libraries-import-merge', async (event, source: unknown) => {
@@ -424,6 +446,7 @@ export function registerLibraryTransferIpc(ipcMain: IpcMain, ctx: TransferIpcCon
         sourceLibraryDir: extracted.libraryDir,
         libraryName: extracted.libraryName,
         adoptParameters,
+        batch: true,
       });
       notifyLocalChange('mergeLibrary');
       setTimeout(() => {

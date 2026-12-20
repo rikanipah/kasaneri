@@ -49,7 +49,12 @@ async function fixture(t){
       }finally{db.query('PRAGMA query_only=OFF').run()}
       return rows;
     };
-    return {get db(){return db},sync,write,reopen,read};
+    function close(){
+      db.close();
+      open.delete(db);
+      db=undefined;
+    }
+    return {get db(){return db},sync,write,reopen,close,read};
   }
   const [a,b,c,d]=['a','b','c','d'].map(side);
   const initialEvents=a.write([mark('z','同名'),mark('a','同名')]);
@@ -61,6 +66,34 @@ async function fixture(t){
   b.sync(third);b.sync(left);
   return {list,id,a,b,c,d,history,left,right};
 }
+
+test('强制覆盖保留本机阅读点，旧分叉可从操作前存档找回，重连不再显示旧冲突',async t=>{
+  const {createArchive,unpackArchive,restoreSnapshot,distributeRestore}=require('../dist/storage-test.cjs');
+  const {a,b,id,list}=await fixture(t);
+  const key='cardReadingPoints:'+id;
+  for(const side of [a,b]){
+    const dir=side.db.dataDir;
+    const shared=require('node:crypto').randomUUID();
+    const rows=side.read();
+    assert.equal(rows.length,2);
+    const adopted=side.db.getSetting(key);
+    side.close();
+    const prior=await createArchive(dir,'force');
+    await unpackArchive(dir,prior.id,folder=>
+      restoreSnapshot(folder,dir,async()=>{},distributeRestore(shared,undefined,true),undefined,prior,true));
+    await unpackArchive(dir,prior.id,async folder=>{
+      const saved=new Repository(path.join(folder,'library'));
+      try{assert.deepEqual(list(saved).items,rows)}finally{saved.close()}
+    });
+    side.reopen();
+    assert.deepEqual(side.read(),[]);
+    const events=side.sync();
+    side.reopen();
+    side.sync(events);
+    assert.deepEqual(side.db.getSetting(key),adopted);
+    assert.deepEqual(side.read(),[]);
+  }
+});
 
 test('三头和双头按点 ID 分页，删除显示原名，重开及只读重查不改变任何状态',async t=>{
   const {a,b,id}=await fixture(t);

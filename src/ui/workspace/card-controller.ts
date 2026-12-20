@@ -39,12 +39,10 @@ export function mountCardController(k: WorkspaceCore, downstream: CardDownstream
     },
   });
 
-  let savedCard: string | undefined;
   const workspaceEditor = new WorkspaceEditor($('workspace'), {
     drafts: {
       request,
       onSaved: () => {
-        savedCard = workspaceEditor.current?.note.id;
         void refreshAnchors();
       },
       onAutosave: () =>
@@ -109,6 +107,15 @@ export function mountCardController(k: WorkspaceCore, downstream: CardDownstream
       save,
       open: (id, source, force, treeScroll) => editorMount.open(id, source, force, treeScroll),
       refreshCounts: () => downstream.shellLayer().panels.refreshCounts(),
+      refreshLater: async holdChanged => {
+        const shell = downstream.shellLayer();
+        if (holdChanged) {
+          await downstream.treeLayer().tree.refreshOpenBranches();
+          await shell.refreshRelations();
+        }
+        cardTags.refreshIfOpen();
+        if (shell.browser.visible) void shell.browser.refresh();
+      },
       message,
       recordUndo: entry => undo.recordUndo(entry),
       canUndo: () => k.undoStack.size() > 0,
@@ -161,12 +168,6 @@ export function mountCardController(k: WorkspaceCore, downstream: CardDownstream
       navHistory: k.navHistory,
     },
     views: {
-      async refreshSavedBranch(next) {
-        const id = savedCard;
-        if (!id || id === next) return;
-        await downstream.treeLayer().tree.refreshSavedBranch(id);
-        if (savedCard === id) savedCard = undefined;
-      },
       tree: () => downstream.treeLayer().tree,
       browser: () => downstream.shellLayer().browser,
       relationsPanel: () => relationsPanel,
@@ -248,6 +249,10 @@ export function mountCardController(k: WorkspaceCore, downstream: CardDownstream
     enqueue,
     currentCardId: () => workspaceEditor.current?.note.id ?? null,
     flags: id => k.cardFlags.get(id),
+    refreshHold: async () => {
+      await downstream.treeLayer().tree.refreshOpenBranches();
+      await downstream.shellLayer().panels.refreshStudyView(false);
+    },
     recordUndo: entry => undo.recordUndo(entry),
   });
 

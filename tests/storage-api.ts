@@ -1,3 +1,10 @@
+export { createArchive, unpackArchive, watchArchives, due } from '../src/app/archives';
+export { archiveRoot, prune, versions, retained } from '../src/app/archive-store';
+export { compareArchive } from '../src/data/archive-compare';
+export { replaceArchiveExtras } from '../src/app/archive-restore';
+export { startReplacement, recoverReplacement } from '../src/app/restore-journal';
+export { inconsistentHistory } from '../src/data/history-pair';
+export { writeRecoveryReport } from '../src/data/recovery-report';
 export { Repository } from '../src/data/database';
 export { migrateRelationsV48, migrateNodePriorityV48, migrateTodoAlgorithmV48 } from '../src/data/migrations';
 export { queryGraphData } from '../src/data/graph';
@@ -8,7 +15,8 @@ export {
   pushRecentTarget,
   mountZoneTriage,
 } from '../src/features/zone-tree';
-export { importAsset, importVault } from '../src/data/transfer';
+export { packDirectoryToZipStream } from '../src/app/zip-stream';
+export { importAsset, importVault, writeStudyFiles } from '../src/data/transfer';
 export { cardParts } from '../src/core/card';
 export {
   makeAnchor,
@@ -23,7 +31,6 @@ export {
 export { tagLabel, tagFromLabel, splitTags } from '../src/core/tags';
 export { assetEmbeds, formatAssetEmbed, parseAssetEmbed } from '../src/core/image-occlusion';
 export { saveImageOcclusion, undoImageOcclusion } from '../src/data/image-occlusion';
-export { seedDefaultLibrary } from '../src/data/seed-library';
 export { StudyService } from '../src/study/study';
 export { CardDependencies } from '../src/study/prerequisites';
 export { CardCatalog } from '../src/catalog';
@@ -79,9 +86,16 @@ export {
   COMMANDS,
 } from '../src/core/settings';
 export { createBackupService } from '../src/app/backup';
+export { writeBackupPackage } from '../src/app/backup-package';
+export { registerBackupIpc } from '../src/app/library-host/backup-ipc';
 export { snapshotsToPrune, SNAPSHOT_PREFIX } from '../src/core/snapshot-retention';
 export { readSnapshotSchemaVersion } from '../src/app/snapshot-schema';
 export { writeSnapshot, validateSnapshot, restoreSnapshot } from '../src/app/snapshot';
+export { moveAcrossVolumes, moveLibrary, recoverLibraryMove } from '../src/app/library-move';
+export { recordStudyChange } from '../src/sync/op-reducers';
+export { exchangeHistory } from '../src/sync/runtime/history-exchange';
+export { pushEvents } from '../src/sync/runtime/event-transfer';
+export { ShareDraft } from '../src/ui/preferences/sync-overview/sharing';
 export { createSharingHost } from '../src/app/library-host/sharing';
 export { DatabaseClient } from '../src/app/database-client';
 export { LocalUiState } from '../src/app/local-state';
@@ -143,7 +157,7 @@ export {
 } from '../src/sync/auth-transport';
 export { parseSearch } from '../src/catalog/search-syntax';
 export { parseCardSearch, prefixClauses } from '../src/core/search-filter';
-export { syncIndicatorState } from '../src/ui/preferences';
+export { mountSyncIndicator, syncIndicatorState } from '../src/ui/preferences';
 export { createUndoStack } from '../src/ui/primitives/undo-stack';
 export {
   renderer as markdownRenderer,

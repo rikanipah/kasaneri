@@ -13,7 +13,7 @@ export interface BackgroundClient {
 }
 
 export interface BackgroundHost {
-  open: (entry: LibraryEntry) => BackgroundClient;
+  open: (entry: LibraryEntry, purpose?: 'conflicts') => BackgroundClient;
   idleMs?: number;
   intervalMs?: number;
 }
@@ -29,6 +29,7 @@ export interface SharingHost {
     settings: { passphrase: string; port: number; deviceName: string },
   ) => Promise<void>;
   check: (id: string, sharedId: string) => void;
+  activate?: (entry: LibraryEntry, invite: () => void) => void;
 }
 export type ShareMessage = ShareRoute & Pick<LibraryShare, 'name' | 'status'>;
 export const uuid = (v: unknown): v is string =>

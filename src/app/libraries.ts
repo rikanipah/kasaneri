@@ -10,6 +10,7 @@ import {
   assertSeparateDirectories,
   bindDirectory,
   physicalPath,
+  libraryLabel,
   readDirectoryIdentity,
   requireLibraryName,
   validLibraryName,
@@ -54,6 +55,7 @@ export function readLibraryRegistry(stateDir: string, persistLegacy = true): Loc
     if (!item || typeof item.id !== 'string' || !VALID_ID.test(item.id) || ids.has(item.id)) invalidRegistry();
     if (item.path !== undefined && (typeof item.path !== 'string' || !isAbsolute(item.path))) invalidRegistry();
     if (item.syncEnabled !== undefined && typeof item.syncEnabled !== 'boolean') invalidRegistry();
+    if (item.displayName !== undefined) item.displayName = libraryLabel(item.displayName);
     const sharedId = item.sharedId ?? (legacy ? randomUUID() : undefined);
     if (!validSharedId(sharedId) || shared.has(sharedId)) invalidRegistry();
     const name = typeof item.name === 'string' && item.name.trim() ? item.name : item.id;
@@ -123,7 +125,7 @@ export function saveLibraryRegistry(stateDir: string, registry: LibraryRegistry)
   renameSync(tmp, file);
 }
 
-function saveEntry(stateDir: string, registry: LocalRegistry, entry: LibraryEntry) {
+export function saveEntry(stateDir: string, registry: LocalRegistry, entry: LibraryEntry) {
   const next = { ...registry, libraries: registry.libraries.slice() };
   if (registry.detachedSyncOff?.includes(entry.sharedId)) {
     entry = { ...entry, syncEnabled: entry.syncEnabled ?? false };
@@ -158,11 +160,11 @@ export function resolveLibraryPaths(dataDir: string, target: string | LibraryEnt
   return { libraryDir: base, trashDir: join(base, 'trash') };
 }
 
-function rootOf(dataDir: string, entry: LibraryEntry) {
+export function rootOf(dataDir: string, entry: LibraryEntry) {
   return entry.path ?? resolveLibraryPaths(dataDir, entry).libraryDir;
 }
 
-function assertAvailable(dataDir: string, registry: LibraryRegistry, root: string, except?: string) {
+export function assertAvailable(dataDir: string, registry: LibraryRegistry, root: string, except?: string) {
   for (const item of registry.libraries) {
     if (item.id === except) continue;
     assertSeparateDirectories(root, rootOf(dataDir, item));
@@ -242,6 +244,17 @@ export function createLibraryEntry(
   customParent?: string,
   invitedId?: string,
 ) {
+  const { registry, created } = prepareLibraryDirectory(stateDir, dataDir, rawName, customParent, invitedId);
+  return { registry: saveEntry(stateDir, registry, created).registry, created };
+}
+
+export function prepareLibraryDirectory(
+  stateDir: string,
+  dataDir: string,
+  rawName: string,
+  customParent?: string,
+  invitedId?: string,
+) {
   const name = requireLibraryName(rawName);
   if (customParent !== undefined && !isAbsolute(customParent)) throw Error(t('请输入完整的资料库文件夹路径。'));
   const registry = readLibraryRegistry(stateDir);
@@ -265,7 +278,7 @@ export function createLibraryEntry(
   mkdirSync(root);
   mkdirSync(join(root, 'library'));
   bindDirectory(root, created.sharedId);
-  return { registry: saveEntry(stateDir, registry, created).registry, created };
+  return { registry, created };
 }
 
 export function registerLibraryAtPath(

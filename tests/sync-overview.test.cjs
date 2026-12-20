@@ -277,3 +277,32 @@ test('前 200 项只有待写回时，汇总仍含后续四种结构冲突，普
   assert.match(current.badge.title,/5 项冲突.*200 张卡片待写回/);
   assert.equal(syncRow(library,state).conflicts,5);
 });
+
+test('本机计数只在三项均可核实时有效，读取失败和未打开库不显示为零', async () => {
+  const { refreshPendingCounts } = bundle(
+    'local-progress',
+    "export {refreshPendingCounts} from './sync/runtime/state-store';",
+  );
+  const state = {
+    status: {},
+    deps: { call: async () => ({ dirty: 0, staged: 3, pending: 1 }), isDatabaseRunning: () => true, writeLog() {} },
+  };
+  await refreshPendingCounts(state);
+  assert.equal(state.status.pendingCountsKnown, true);
+  assert.equal(state.status.dirtyContent, 0);
+  assert.equal(state.status.stagedOps, 3);
+  assert.equal(state.status.contentPending, 1);
+  for (const bad of [undefined, -1, 0.5, '1', NaN]) {
+    state.deps.call = async () => ({ dirty: 1, staged: bad, pending: 1 });
+    await refreshPendingCounts(state);
+    assert.equal(state.status.pendingCountsKnown, false);
+  }
+  state.deps.call = async () => {
+    throw Error('offline');
+  };
+  await refreshPendingCounts(state);
+  assert.equal(state.status.pendingCountsKnown, false);
+  state.deps.isDatabaseRunning = () => false;
+  await refreshPendingCounts(state);
+  assert.equal(state.status.pendingCountsKnown, false);
+});

@@ -14,6 +14,7 @@ const {
   createSharingHost,
   createSyncService,
   DatabaseClient,
+  prepareLibraryV48,
   Repository,
   readLibraryRegistry,
   resolveLibraryPaths,
@@ -82,7 +83,7 @@ function synthetic(id, kind, title) {
   };
 }
 
-async function machine(root, name, password, count) {
+async function machine(root, name, password, count, desktopVersion) {
   const home = join(root, name),
     stateDir = join(home, 'state'),
     dataDir = join(home, 'data');
@@ -133,8 +134,11 @@ async function machine(root, name, password, count) {
     );
   }
   async function prepare(entry, n) {
-    const local = paths(entry),
-      db = new Repository(local.libraryDir, local.trashDir);
+    const local = paths(entry);
+    if (desktopVersion && entry.id === current().id) {
+      await prepareLibraryV48(local.libraryDir, join(stateDir, 'upgrade-snapshots'), local.trashDir);
+    }
+    const db = new Repository(local.libraryDir, local.trashDir);
     try {
       db.setSetting('backupSettings', { enabled: false });
       db.setSetting('seedLibraryV2', true);
@@ -181,7 +185,8 @@ async function machine(root, name, password, count) {
     isSyncWindow: value => value === 'manager',
     isEditingElsewhere: () => false,
     isDatabaseRunning: () => !!worker?.available,
-    getVersion: () => 'test',
+    getVersion: () => desktopVersion || 'test',
+    requirePriorityScale: Boolean(desktopVersion),
     writeLog: (key, msg) => logs.push(key + ' ' + String(msg)),
     waitForDatabase: async () => worker.ready,
     call: async (action, payload) => {
@@ -210,6 +215,10 @@ async function machine(root, name, password, count) {
   async function start(entry) {
     assert.ok(!worker);
     if (entry) setActiveLibrary(stateDir, entry.id);
+    if (desktopVersion) {
+      const local = paths(current());
+      await prepareLibraryV48(local.libraryDir, join(stateDir, 'upgrade-snapshots'), local.trashDir);
+    }
     worker = connect(current());
     try {
       await worker.ready;
@@ -254,7 +263,7 @@ async function machine(root, name, password, count) {
   };
 }
 
-async function pair(count = 0) {
+async function pair(count = 0, desktopVersion) {
   const root = isolatedRoot(),
     password = randomUUID(),
     peers = [];
@@ -267,9 +276,9 @@ async function pair(count = 0) {
     for (const peer of peers) assert.ok(peer.peak() <= 2);
   }
   try {
-    const a = await machine(root.dir, 'alpha', password, count);
+    const a = await machine(root.dir, 'alpha', password, count, desktopVersion);
     peers.push(a);
-    const b = await machine(root.dir, 'beta', password);
+    const b = await machine(root.dir, 'beta', password, undefined, desktopVersion);
     peers.push(b);
     await a.manager('devices', { action: 'add', device: await b.device() });
     await b.manager('devices', { action: 'add', device: await a.device() });

@@ -1,7 +1,7 @@
 /** 记录内容版本、接收进度和回执，应用版本并回收孤儿历史。 */
 import { applyDeletion, deletionRequest } from './content-deletion';
 import { rememberEditChoice } from './content-edit-choice';
-import { removeWithChildren } from './content-promotion';
+import { removeStructureTarget } from './content-promotion';
 import { fromRow, versionIdBatch } from './content-rows';
 import { captureAdjustment } from './content-adjustment';
 import { captureTodoStart, captureTransition, localClearId } from '../op-reducers';
@@ -163,7 +163,6 @@ export class ContentJournal {
     }
     const version = makeContentVersion(nodeId, before ? [before.id] : [], value, Date.now());
     this.insert(version);
-
     this.setLocalVersion(version, published || !before);
     return version;
   }
@@ -389,7 +388,8 @@ export class ContentJournal {
         deletePendingNode(this.repository, nodeId);
         return { status: 'applied' as const, versionId: version.id, title: conflict.title };
       }
-      if (!conflict.canKeepLocal || (choice !== 'local' && choice !== 'incoming')) throw Error(t('无效的冲突选择。'));
+      if (!conflict.canKeepLocal || (choice !== 'local' && choice !== 'incoming' && choice !== 'delete-subtree'))
+        throw Error(t('无效的冲突选择。'));
       let value: CardContent | null = null;
       let removal: ReturnType<Repository['remove']> | undefined;
       if (choice === 'local') {
@@ -403,10 +403,11 @@ export class ContentJournal {
           conflict.ids.some(id => !expected.has(id))
         )
           throw Error(t('结构冲突已变化，请刷新后再试。'));
-        removal = removeWithChildren(
+        removal = removeStructureTarget(
           this.repository,
           heads[0],
           conflict.ids,
+          choice,
           id => this.capture(id, false) ?? this.localVersion(id),
         );
       }
@@ -441,7 +442,6 @@ export class ContentJournal {
       if (missing.length) return { status: 'pending', reason: 'history', ids: missing };
       if (!heads.length) return { status: 'empty' };
       const current = this.repository.getNode(nodeId);
-
       if (nodeId === 'folder:unfiled' || current?.hasChildren)
         return { status: 'pending', reason: 'children', ids: [] };
       this.insert(

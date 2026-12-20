@@ -116,8 +116,8 @@ export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
     return result;
   },
   mergeLibrary: async (ctx, payload) => {
-    const { sourceLibraryDir, libraryName, adoptParameters } = readMergeLibrary(payload);
-    const result = ctx.ops.mergeLibraryIntoRepository(sourceLibraryDir, libraryName ?? '', adoptParameters);
+    const { sourceLibraryDir, libraryName, adoptParameters, batch } = readMergeLibrary(payload);
+    const result = ctx.ops.mergeLibraryIntoRepository(sourceLibraryDir, libraryName ?? '', adoptParameters, batch);
     ctx.directory.invalidate();
     if (adoptParameters) await ctx.study.reloadSettings(false);
     await ctx.study.hierarchyChanged();
@@ -130,6 +130,7 @@ export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
       targetLibraryDir?: unknown;
       libraryName?: unknown;
       move?: unknown;
+      batch?: unknown;
       adoptParameters?: unknown;
     } | null;
     if (
@@ -154,6 +155,7 @@ export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
         await ctx.study.hierarchyChanged();
         ctx.ops.scheduleFtsFlush(200);
       },
+      flag(input.batch),
     );
   },
   exportCardsStage: (ctx, payload) => {

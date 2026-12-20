@@ -352,12 +352,18 @@ export class StudySession {
           ...(position === undefined ? {} : { position }),
         });
         if (input.action === 'soon' && this.study?.item?.token === item.token) return;
+        let held = false;
         if (input.action !== 'soon') {
           this.deps.services.recordUndo({
             run: async applied => {
               await this.deps.services.save();
               this.study = await this.studyRequest('reviewUndo', { eventId: item.token });
               applied();
+              if (input.action === 'later') await this.deps.services.refreshLater(held);
+              if (item.kind === 'fsrs') {
+                const restored = await this.studyRequest('nodeStudy', { id: item.id });
+                this.deps.views.tree().setReviewDue(item.id, restored?.reviewEnabled ? (restored.dueAt ?? null) : null);
+              }
               if (this.study) await this.present();
               else await this.deps.services.refreshCounts();
             },
@@ -375,8 +381,13 @@ export class StudySession {
         }
         await this.present();
 
+        if (input.action === 'later') {
+          held = Boolean((await this.studyRequest('nodeStudy', { id: item.id }))?.hold);
+          await this.deps.services.refreshLater(held);
+        }
         if (item.kind === 'fsrs' && input.rating) {
           const state = await this.studyRequest('nodeStudy', { id: item.id });
+          this.deps.views.tree().setReviewDue(item.id, state?.reviewEnabled ? (state.dueAt ?? null) : null);
           if (state && state.reviewEnabled === false && state.pushEnabled === true)
             this.deps.ui.flashCardNotice(t('上张卡片已进入待办暂停'));
         }

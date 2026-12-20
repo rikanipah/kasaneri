@@ -79,6 +79,10 @@ export function writeReadingAction(
   if (position !== undefined) env.store.updateReadingPosition(node.id, position);
   const snapshot = env.store.withOperationSnapshot(node.id, before);
   applyReadingAction(readingActionContext(env), input);
+  if (input.action === 'later') {
+    const effect = env.store.applyLaterRule(node.id, now);
+    if (effect) Object.assign(snapshot, { _later: effect });
+  }
   const after = env.store.getRawReadingStateRow(node.id)!;
   if (input.action !== 'soon')
     env.store.insertStudyOperation({

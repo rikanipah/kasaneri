@@ -137,3 +137,39 @@ test('正文连续撤销与重做恢复阅读点，新编辑截断重做分支',
   assert.equal(a.stack.nextRedo(),undefined);
   assert.equal(a.note().content,'另CD');
 });
+
+test('正文撤销已提交后刷新失败，重做仍可用；未提交的失效项照常退出栈', async () => {
+  const { createUndoBridge, createUndoStack } = await api;
+  const stack = createUndoStack();
+  const problem = new Error('refresh failed');
+  const workspace = { inert: false };
+  let pending;
+  const bridge = createUndoBridge({
+    services: { enqueue: run => (pending = run()) },
+    undoStack: stack,
+    editor: {
+      workspaceEditor: { flushEditorChanges() {}, current: { note: { id: 'card' } }, beginTextUndo() {} },
+      editorStack: () => workspace,
+      focusedEditor: () => null,
+    },
+    views: { session: { renderControls() {} } },
+    refresh: {},
+  });
+  const text = { id: 'card' };
+  const inverse = { text, async run(applied) { applied(entry); } };
+  const entry = { text, async run(applied) { applied(inverse); throw problem; } };
+  stack.push(entry);
+  bridge.undoLatest();
+  await assert.rejects(pending, error => error === problem);
+  assert.equal(workspace.inert, false);
+  assert.equal(stack.size(), 0);
+  assert.equal(stack.nextRedo(), inverse);
+  bridge.redoLatest();
+  await pending;
+  assert.equal(stack.latest(), entry);
+  stack.push({ text, async run() { throw problem; } });
+  bridge.undoLatest();
+  await assert.rejects(pending, error => error === problem);
+  assert.equal(stack.latest(), entry);
+  assert.equal(stack.nextRedo(), undefined);
+});

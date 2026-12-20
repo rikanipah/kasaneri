@@ -18,13 +18,18 @@ export type SessionDeps = {
       treeScroll?: 'center' | 'preserve' | 'selected',
     ) => Promise<void>;
     refreshCounts: () => Promise<void>;
+    refreshLater: (holdChanged: boolean) => Promise<void>;
     message: (text: string) => void;
     recordUndo: (entry: UndoEntry) => void;
     canUndo: () => boolean;
   };
   views: {
     browser: () => { visible: boolean; flushEdit: () => Promise<void>; hide: () => void };
-    tree: () => { update(node: TreeNode): void; reveal(id: string): void };
+    tree: () => {
+      update(node: TreeNode): void;
+      reveal(id: string): void;
+      setReviewDue(id: string, dueAt: number | null): void;
+    };
     editors: () => { question: ReadingEditor; answer?: ReadingEditor } | null;
     current: () => Draft | null;
     emptyWorkspace: (text: string) => void;

@@ -27,6 +27,7 @@ export type Schedule = {
   reading: Reading;
   review: Review | null;
   leech: boolean;
+  later?: boolean;
   hold?: boolean;
   buried?: boolean;
   buriedUntil?: number;
@@ -47,6 +48,7 @@ export function readSchedule(
     reading,
     review: review ?? null,
     leech: hasNodeTag(db, id, 'leech'),
+    ...(hasNodeTag(db, id, 'later') ? { later: true } : {}),
     hold: hasNodeTag(db, id, 'hold'),
     buried,
     ...(until ? { buriedUntil: until } : {}),
@@ -69,6 +71,7 @@ export function validateSchedule(input: unknown): Schedule {
     ![reading.due_at, reading.interval_ms, reading.reps].every(finite) ||
     !(reading.last_read_at === null || finite(reading.last_read_at)) ||
     typeof value.leech !== 'boolean' ||
+    (value.later !== undefined && typeof value.later !== 'boolean') ||
     (value.hold !== undefined && typeof value.hold !== 'boolean') ||
     (value.buried !== undefined && typeof value.buried !== 'boolean') ||
     (value.buriedUntil !== undefined &&
@@ -165,6 +168,7 @@ export function writeSchedule(
     );
   }
   setNodeTag(db, id, 'leech', value.leech);
+  setNodeTag(db, id, 'later', !!value.later);
   setNodeTag(db, id, 'hold', value.hold);
   writeBurial(db, id, value);
 }
@@ -200,6 +204,7 @@ export function sameTag(a: boolean | undefined, b: boolean | undefined): boolean
 export function sameSchedule(a: Schedule, b: Schedule): boolean {
   return (
     a.leech === b.leech &&
+    !!a.later === !!b.later &&
     sameTag(a.hold, b.hold) &&
     sameTag(a.buried, b.buried) &&
     a.review?.enabled === b.review?.enabled &&
@@ -235,6 +240,7 @@ function sameReviewStrict(a: Review | null, b: Review | null): boolean {
 export function sameScheduleStrict(a: Schedule, b: Schedule): boolean {
   return (
     a.leech === b.leech &&
+    !!a.later === !!b.later &&
     !!a.hold === !!b.hold &&
     !!a.buried === !!b.buried &&
     a.buriedUntil === b.buriedUntil &&

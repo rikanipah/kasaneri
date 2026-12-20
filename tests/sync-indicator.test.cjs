@@ -123,3 +123,23 @@ test('同步服务端：处理 /sync/content/ids、/sync/content/ack 与 /sync/p
     try{rmSync(dir,{recursive:true,force:true});}catch{}
   }
 });
+
+test('持续同步失败只更新圆点、悬停说明和无障碍名称，点击仍进入同步管理',async t=>{
+ const {mountSyncIndicator}=require('../dist/storage-test.cjs');
+ const events={},timeouts=[],notices=[];
+ const button={dataset:{},setAttribute(k,v){this[k]=v},addEventListener(k,fn){events[k]=fn}};
+ let opened=0;
+ global.document={getElementById:()=>button};
+ global.window={setTimeout:fn=>timeouts.push(fn),setInterval(){},addEventListener(){}};
+ t.after(()=>{delete global.document;delete global.window});
+ mountSyncIndicator({read:async()=>snapshot({okPeers:0,failedPeers:1,error:'offline'}),
+  notify:msg=>notices.push(msg),openManager:()=>opened++});
+ await new Promise(resolve=>setImmediate(resolve));
+ for(const callback of timeouts)callback();
+ assert.deepEqual(notices,[]);
+ assert.equal(button.dataset.state,'error');
+ assert.match(button.title,/offline/);
+ assert.equal(button['aria-label'],button.title);
+ events.click();
+ assert.equal(opened,1);
+});

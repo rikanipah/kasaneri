@@ -1,0 +1,46 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const {join}=require('node:path');
+const {tmpdir}=require('node:os');
+const {Repository,StudyService,writeRecoveryReport,inconsistentHistory}=require('../dist/storage-test.cjs');
+
+test('完整复制可读写，评分前后错配阻止写入，恢复报告不改原件',async t=>{
+ const root=fs.mkdtempSync(join(tmpdir(),'kn-pair-'));
+ const dir=join(root,'source','library');
+ let db=new Repository(dir);
+ t.after(()=>{
+ if(db.db.isOpen)db.close();
+ fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
+ });
+ const card=db.create({kind:'cloze',parentId:db.ensureDefaultFolder(),title:'示例',content:'<script>alert(1)</script>',answer:'答案'}).node;
+ const service=await StudyService.create(db);
+ service.register(card.id);
+ service.setEnabled(card.id,true);
+ db.close();
+ const hist=join(dir,'history.sqlite');
+ fs.copyFileSync(hist,join(root,'before'));
+ db=new Repository(dir);
+ const active=await StudyService.create(db);
+ const s=active.start(card.parentId,'cards');
+ active.grade({sessionId:s.sessionId,token:s.item.token,revision:s.item.revision,rating:3});
+ db.close();
+ const copy=join(root,'copy');
+ fs.cpSync(dir,copy,{recursive:true});
+ assert.equal(inconsistentHistory(copy),false);
+ db=new Repository(copy);
+ db.setSetting('writable',true);
+ assert.equal(db.query('SELECT count(*) n FROM review_log').get().n,1);
+ db.close();
+ fs.copyFileSync(join(root,'before'),hist);
+ const bytes=()=>['library.sqlite','history.sqlite'].map(f=>fs.readFileSync(join(dir,f)));
+ const originals=bytes();
+ assert.equal(inconsistentHistory(dir),true);
+ assert.throws(()=>new Repository(dir),/不匹配/);
+ const report=await writeRecoveryReport(dir,root);
+ const content=fs.readFileSync(report,'utf8');
+ assert.match(content,/示例/);
+ assert.match(content,/&lt;script&gt;/);
+ assert.doesNotMatch(content,/<script>/);
+ assert.deepEqual(bytes(),originals);
+});

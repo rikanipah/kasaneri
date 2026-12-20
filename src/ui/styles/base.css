@@ -105,6 +105,40 @@ details[open] > .tree-heading::after {transform:rotate(45deg);}
 .tree-search-empty {margin:0;padding:4px 6px;font-size:12px;color:var(--text-muted);}
 .tree-sort button {text-align:start;padding:4px 9px;}
 .tree-sort button[aria-pressed="true"] {background:var(--background-active);color:var(--text-accent);}
+.tree-sort-options:popover-open {
+  display: grid;
+  min-width: 158px;
+  padding-block: 5px;
+}
+.tree-sort-options button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 5px 10px;
+  color: var(--text-normal);
+  font-size: 13px;
+  font-weight: 400;
+  text-align: left;
+  white-space: nowrap;
+}
+.tree-sort-options hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 4px -4px;
+}
+.tree-sort-options .lucide {
+  width: 15px;
+  height: 15px;
+  color: var(--text-muted);
+}
+.tree-sort-options button[aria-pressed="false"] span {
+  visibility: hidden;
+}
+.tree-sort-options button:hover,
+.tree-sort-options button:focus-visible {
+  background: var(--background-hover);
+}
 .tree-filters:popover-open {display:flex;gap:6px;}
 .tree-filters button {display:grid;place-items:center;width:21px;height:21px;padding:4px;border:0;border-radius:4px;background:transparent;opacity:.35;}
 .tree-filters button::before {content:"";display:block;width:13px;height:13px;border-radius:3px;background:var(--filter-color);}

@@ -1,10 +1,12 @@
+import { createArchive } from '../archives';
 // 前台库经过窗口保存屏障，后台库先独占并关闭 Worker。两种入口都要求先备份。
 import { app } from 'electron';
 import { t } from '../../core/i18n';
 import { checkedLibraryPaths, readLibraryRegistry } from '../libraries';
 import { registerSnapshotIpc, type SnapshotIpcDeps } from '../snapshot-ipc';
 import { createRestoreChannel, distributeRestore } from '../restore-distribution';
-import { restoreSnapshot, saveBeforeRestore } from '../snapshot';
+import { restoreSnapshot } from '../snapshot';
+import { backupLocations } from '../backup-extras';
 import type { WindowHost } from '../window-host';
 
 type Options = SnapshotIpcDeps['snapshot'] &
@@ -12,11 +14,18 @@ type Options = SnapshotIpcDeps['snapshot'] &
     stateDir: string;
     dataDir: () => string;
     libraryDir: () => string;
+    pauseLibrary: (id: string) => Promise<void>;
     windows: WindowHost;
     withTarget: <T>(id: string, run: () => Promise<T>) => Promise<T>;
   };
 export function registerRecovery(o: Options) {
   const registry = () => readLibraryRegistry(o.stateDir);
+  const locations = (id: string) => {
+    const r = registry();
+    const entry = r.libraries.find(item => item.id === id);
+    if (!entry) throw Error(t('资料库不存在。'));
+    return backupLocations(entry, o.stateDir, o.dataDir(), checkedLibraryPaths(o.dataDir(), r, id).trashDir);
+  };
   const current = () => {
     const r = registry();
     return r.libraries.find(e => e.id === r.activeId)!.sharedId;
@@ -29,6 +38,7 @@ export function registerRecovery(o: Options) {
   };
   const restore = registerSnapshotIpc({
     sharedId: current,
+    locations: () => locations(registry().activeId),
     libraryDir: o.libraryDir,
     windows: {
       windowOf: o.windows.windowOf,
@@ -36,6 +46,7 @@ export function registerRecovery(o: Options) {
       prepareSnapshotRestore: o.windows.prepareSnapshotRestore,
     },
     snapshot: {
+      forceTargets: o.forceTargets,
       withSnapshot: o.withSnapshot,
       exportSnapshot: o.exportSnapshot,
       pauseSync: o.pauseSync,
@@ -65,6 +76,7 @@ export function registerRecovery(o: Options) {
         if (!owner || owner.isDestroyed() || path !== o.libraryDir()) throw Error(t('资料库正在切换。'));
         await restore(owner, received);
       } else {
+        await o.pauseLibrary(id);
         await o.withTarget(id, async () => {
           const verify = () => {
             if (sharedId === current() || find(sharedId).path !== path) throw Error(t('资料库正在切换。'));
@@ -75,14 +87,16 @@ export function registerRecovery(o: Options) {
             path,
             async () => {
               verify();
-              await saveBeforeRestore(path);
+              await createArchive(path, received.offer.force ? 'force' : 'restore', locations(id));
               verify();
             },
             distributeRestore(sharedId, received),
+            received.offer.force ? locations(id) : undefined,
           );
         });
       }
     },
     error => o.writeLog('sync:restore', error),
+    async sharedId => o.pauseLibrary(find(sharedId).id),
   );
 }

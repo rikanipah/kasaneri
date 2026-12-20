@@ -67,7 +67,8 @@ export function readSyncSettingsSave(input: unknown): SyncSettingsSave {
     const peer = record(item),
       address = id(peer.address);
     if (peer.name !== undefined && typeof peer.name !== 'string') invalid();
-    return { address, name: (peer.name as string | undefined) ?? address };
+    if (peer.paused !== undefined && typeof peer.paused !== 'boolean') invalid();
+    return { address, name: (peer.name as string | undefined) ?? address, ...(peer.paused ? { paused: true } : {}) };
   });
   if (typeof secret.pass !== 'string') invalid();
   const name = id(value.name);
@@ -202,7 +203,11 @@ export function readSyncResolveStructure(input: unknown): SyncStructureResolutio
     { headId, choice } = value;
   if (
     !isVersionId(headId) ||
-    (choice !== 'local' && choice !== 'incoming' && choice !== 'keep-deleted' && choice !== 'recreate') ||
+    (choice !== 'local' &&
+      choice !== 'incoming' &&
+      choice !== 'keep-deleted' &&
+      choice !== 'recreate' &&
+      choice !== 'delete-subtree') ||
     !Array.isArray(value.childIds)
   )
     invalid();

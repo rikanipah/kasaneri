@@ -55,7 +55,7 @@ test('资料库导出为 .kasaneri、导入为独立新库、以及直接合并�
 
     // 3. 导入为独立新库（含二次导入重名顺延）
     const imp1 = await importLibraryAsNew(stateDir, dataDir, pkgFile);
-    assert.equal(imp1.created.name, 'Imported');
+    assert.equal(imp1.created.name, '英语库');
     const newLibDir = resolveLibraryPaths(dataDir, imp1.created).libraryDir;
     newRepo = new Repository(newLibDir);
     const importedTitles = newRepo
@@ -68,7 +68,7 @@ test('资料库导出为 .kasaneri、导入为独立新库、以及直接合并�
 
     const imp2 = await importLibraryAsNew(stateDir, dataDir, pkgFile);
     assert.notEqual(imp1.created.sharedId, imp2.created.sharedId);
-    assert.equal(imp2.created.name, 'Imported-2');
+    assert.equal(imp2.created.name, '英语库-2');
 
     // 4. 直接导入合并到已有目标库（目标库已有同名卡片「重名卡」）
     targetRepo = new Repository(targetDir);

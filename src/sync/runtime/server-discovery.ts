@@ -150,7 +150,7 @@ export function handlePeerSeen(
 export function syncDiscoveryLifecycle(state: RuntimeState): void {
   const shouldRun =
     state.config.enabled &&
-    librarySyncAllowed(state) &&
+    (librarySyncAllowed(state) || state.discoveryRequested) &&
     Boolean(state.passphrase) &&
     (state.config.peers.length > 0 || state.discoveryRequested);
   if (!shouldRun) {

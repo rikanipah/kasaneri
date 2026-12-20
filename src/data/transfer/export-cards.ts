@@ -283,7 +283,10 @@ export function exportSelectedCardsToDirectory(
         }
         collectAssetHashesFromNode(n, assetHashes);
         const id = String(n.id);
-        if (id === 'folder:unfiled') continue;
+        if (id === 'folder:unfiled') {
+          if (fresh) targetRepo.renameDefaultFolder(String(n.title));
+          continue;
+        }
         const isFolder = n.kind === 'folder';
         const rawParent = n.parent_id ? String(n.parent_id) : null;
         const rawFolder = n.folder_id ? String(n.folder_id) : null;
@@ -401,6 +404,11 @@ export function exportSelectedCardsToDirectory(
           [...deckMap.values()].some(d => d.parent_id === DEFAULT_REVIEW_DECK_ID)
         )
           parameterDecks.add(DEFAULT_REVIEW_DECK_ID);
+        if (fresh && parameterDecks.has(DEFAULT_REVIEW_DECK_ID)) {
+          const row = getDeckStmt.get(DEFAULT_REVIEW_DECK_ID);
+          if (row)
+            targetRepo.query('UPDATE review_decks SET title=? WHERE id=?').run(row.title, DEFAULT_REVIEW_DECK_ID);
+        }
         const deckDepth = (id: string, seen = new Set<string>()): number => {
           if (seen.has(id)) return 0;
           seen.add(id);
@@ -467,7 +475,7 @@ export function exportSelectedCardsToDirectory(
         }
       }
 
-      if (fresh) copySelectedParameters(repository, targetRepo, parameterDecks);
+      if (fresh) copySelectedParameters(repository, targetRepo, parameterDecks, folderParents);
       transferReadingState(targetRepo, repository.db, selection);
       transferExternal(targetRepo, repository.db, repository.db, selection, new Map());
       copiedReviews = transferHistory(targetRepo, repository.db, selection);

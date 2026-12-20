@@ -2,18 +2,19 @@
 import { ipcRenderer } from 'electron';
 
 const ONBOARDING_EN: Record<string, string> = {
+  '显示名称（可选，支持中文）': 'Display name (optional)',
+  '目录名称': 'Folder name',
   '设置资料库': 'Set Up Your Library',
   '资料库位置': 'Library location',
   '选择文件夹': 'Choose folder',
   '新建资料库': 'New library',
   '打开已有资料库': 'Open an existing library',
   '资料库名称': 'Library name',
-  '用英文字母或数字开头，可含短横线和下划线，最多 64 个字符。':
-    'Start with a letter (A–Z) or digit. Hyphens and underscores are allowed. Maximum 64 characters.',
+  '支持中文、日文等多种语言，最多 64 个字符。请使用有效的 Windows 文件夹名。':
+    'Use a valid Windows folder name in any language, up to 64 characters.',
   '选择存放新库的父文件夹': 'Choose the parent folder for the new library',
   '创建资料库': 'Create library',
   '新资料库设置': 'New library settings',
-  '自动备份新资料库': 'Automatically back up the new library',
   '启用新资料库的桌面同步': 'Enable desktop sync for the new library',
   '打开已有库会沿用其设置。': 'An existing library keeps its settings.',
   '新库的对端可稍后在同步设置中添加。': 'You can add peers later in Sync settings.',
@@ -40,7 +41,12 @@ function localizeOnboarding() {
 }
 
 window.addEventListener('DOMContentLoaded', () => {
+  if (new URLSearchParams(location.search).has('manager')) {
+    void import('./library-chooser.js').then(mod => mod.mountChooser());
+    return;
+  }
   const tr = localizeOnboarding();
+  const label = document.querySelector<HTMLInputElement>('#library-label')!;
   const form = document.querySelector<HTMLFormElement>('form')!;
   const create = document.querySelector<HTMLInputElement>('#create')!;
   const open = document.querySelector<HTMLInputElement>('#open')!;
@@ -51,7 +57,6 @@ window.addEventListener('DOMContentLoaded', () => {
   const cancel = document.querySelector<HTMLButtonElement>('#cancel')!;
   const options = document.querySelector<HTMLFieldSetElement>('#options')!;
   const preview = document.querySelector<HTMLOutputElement>('#preview')!;
-  const backup = document.querySelector<HTMLInputElement>('#backup')!;
   const sync = document.querySelector<HTMLInputElement>('#sync')!;
   const error = document.querySelector<HTMLElement>('#error')!;
   const showError = (reason: unknown) => {
@@ -76,7 +81,7 @@ window.addEventListener('DOMContentLoaded', () => {
     preview.textContent =
       creating && dir && title ? dir.replace(/[\\/]+$/u, '') + (dir.startsWith('/') ? '/' : '\\') + title : '';
     options.hidden = !creating;
-    name.disabled = options.disabled = busy || !creating;
+    label.disabled = name.disabled = options.disabled = busy || !creating;
     create.disabled = open.disabled = path.disabled = choose.disabled = cancel.disabled = busy;
     submit.disabled = busy || !dir || (creating && !title);
     submit.textContent = tr(creating ? '创建资料库' : '打开资料库');
@@ -137,7 +142,15 @@ window.addEventListener('DOMContentLoaded', () => {
         const input = { mode: mode(), path: path.value.trim() };
         await ipcRenderer.invoke(
           'onboarding:submit',
-          create.checked ? { ...input, name: name.value.trim(), backup: backup.checked, sync: sync.checked } : input,
+          create.checked
+            ? {
+                ...input,
+                ...(label.value.trim() ? { displayName: label.value.trim() } : {}),
+                name: name.value,
+                backup: false,
+                sync: sync.checked,
+              }
+            : input,
         );
       }
     } catch (reason) {

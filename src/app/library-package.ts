@@ -1,20 +1,28 @@
+import { archiveRoot, transferVersions } from './archive-store';
 /** 资料库单文件包（.kasaneri）打包、解包、导出与导入为独立新库。 */
-import { type BigIntStats, existsSync, mkdirSync, statSync } from 'node:fs';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { type BigIntStats, existsSync, statSync } from 'node:fs';
+import { cp, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import { t } from '../core/i18n';
+import { importRetainedSnapshots } from './retained-snapshots';
+import { packageLocations, transferBackupExtras } from './backup-extras';
 import type { LibraryEntry, LibraryRegistry } from '../core/model';
 import { omitPackageParameters, setNewLibraryParameters } from '../data/transfer';
-import { omitPackageEditChoices, rotatePackageSyncOpIndex } from '../data/snapshot-io';
-import { createLibraryEntry, managedLibraryParent, readLibraryRegistry, resolveLibraryPaths } from './libraries';
-import { validLibraryName } from './library-identity';
+import { prepareIndependentLibrary } from '../data/backup-state';
+import { omitPackageEditChoices } from '../data/snapshot-io';
+import { managedLibraryParent, prepareLibraryDirectory, readLibraryRegistry, saveEntry } from './libraries';
+import { numberedLibraryName, readDirectoryIdentity, validLibraryName } from './library-identity';
 import { validateSnapshot, writeSnapshot } from './snapshot';
 import { packDirectoryToZipStream, unpackZipToDirectoryStream } from './zip-stream';
 
 interface PackageManifest {
   format?: string;
   libraryName?: string;
+  exportedAt?: string;
+  extraFiles?: number;
+  archiveHash?: string;
+  retainedCount?: number;
 }
 
 /** 将目录流式打包为标准 ZIP/ZIP64 文件（小文件/SQLite 使用 Deflate，已压缩媒体使用 Store）。 */
@@ -60,7 +68,24 @@ export interface ExtractedLibraryPackage {
   rootDir: string;
   libraryDir: string;
   libraryName: string;
+  backupTime?: number;
+  extraFiles?: number;
+  archiveHash?: string;
+  retainedCount?: number;
   cleanup: () => Promise<void>;
+}
+
+function snapshotTime(manifest: PackageManifest) {
+  if (manifest.format === 'library-package') return undefined;
+  if (
+    manifest.format === 'library-backup' &&
+    (!Number.isSafeInteger(manifest.retainedCount) || !Number.isSafeInteger(manifest.extraFiles))
+  )
+    throw Error(t('资料库完整性校验失败。'));
+  const time = Date.parse(manifest.exportedAt ?? '');
+  if (Number.isSafeInteger(time) && time > 0) return time;
+  if (manifest.format === 'library-backup') throw Error(t('资料库完整性校验失败。'));
+  return undefined;
 }
 
 export async function extractLibraryPackage(sourcePath: string): Promise<ExtractedLibraryPackage> {
@@ -76,6 +101,10 @@ export async function extractLibraryPackage(sourcePath: string): Promise<Extract
         : basename(full);
     return {
       rootDir: full,
+      extraFiles: manifest.extraFiles,
+      archiveHash: manifest.archiveHash,
+      retainedCount: manifest.retainedCount,
+      backupTime: snapshotTime(manifest),
       libraryDir: libDir,
       libraryName,
       cleanup: async () => {},
@@ -93,6 +122,10 @@ export async function extractLibraryPackage(sourcePath: string): Promise<Extract
         : fallbackName;
     return {
       rootDir: stage,
+      extraFiles: manifest.extraFiles,
+      archiveHash: manifest.archiveHash,
+      retainedCount: manifest.retainedCount,
+      backupTime: snapshotTime(manifest),
       libraryDir: libDir,
       libraryName,
       cleanup: async () => {
@@ -113,46 +146,79 @@ export async function importLibraryAsNew(
   adoptParameters?: boolean,
 ): Promise<{ registry: LibraryRegistry; created: LibraryEntry }> {
   const extracted = await extractLibraryPackage(sourcePath);
-  let stage: string | undefined;
   try {
-    let database = join(extracted.libraryDir, 'library.sqlite');
-    if (adoptParameters !== undefined || extracted.rootDir === resolve(sourcePath)) {
-      // 目录快照属于用户；所有清理和参数验证只在独立副本或临时解包目录中执行。
-      stage = await mkdtemp(join(tmpdir(), 'kn-lib-settings-'));
-      const copy = join(stage, 'library.sqlite');
-      await cp(database, copy);
-      if (adoptParameters !== undefined) setNewLibraryParameters(copy, adoptParameters);
-      database = copy;
-    }
-    omitPackageEditChoices(database);
-    const base = validLibraryName(extracted.libraryName) ? extracted.libraryName : 'Imported';
-    const existing = readLibraryRegistry(stateDir);
-    const parent = managedLibraryParent(dataDir, existing);
-    const names = new Set(existing.libraries.map(entry => entry.name.toLowerCase()));
-    let targetName = customName ?? base;
-    if (!customName) {
-      for (let i = 2; names.has(targetName.toLowerCase()) || existsSync(join(parent, targetName)); i++) {
-        const suffix = '-' + i;
-        targetName = base.slice(0, 64 - suffix.length) + suffix;
-      }
-    }
-    const { registry, created } = createLibraryEntry(stateDir, dataDir, targetName);
-    const { libraryDir } = resolveLibraryPaths(dataDir, created);
-    mkdirSync(libraryDir, { recursive: true });
-    await cp(database, join(libraryDir, 'library.sqlite'));
-    const histSrc = join(extracted.libraryDir, 'history.sqlite');
-    if (existsSync(histSrc)) {
-      await cp(histSrc, join(libraryDir, 'history.sqlite'));
-    }
-    const assetsSrc = join(extracted.libraryDir, 'assets');
-    if (existsSync(assetsSrc)) {
-      await cp(assetsSrc, join(libraryDir, 'assets'), { recursive: true });
-    }
-    // 为导入的新库轮换同步操作流标识，避免与来源库共享同一序号空间
-    rotatePackageSyncOpIndex(join(libraryDir, 'library.sqlite'));
-    return { registry, created };
+    return await importExtractedLibrary(stateDir, dataDir, extracted, customName, adoptParameters);
   } finally {
-    if (stage) await rm(stage, { recursive: true, force: true }).catch(() => {});
     await extracted.cleanup();
+  }
+}
+
+async function safeCopy(from: string, to: string) {
+  if (!existsSync(from)) return;
+  await cp(from, to, {
+    recursive: true,
+    filter: async path => {
+      const stat = await lstat(path);
+      if (!stat.isFile() && !stat.isDirectory()) throw Error(t('附件路径无效。'));
+      return true;
+    },
+  });
+}
+
+/** 只有完整复制并隔离身份后才登记新库。来源目录和已登记库不参与清理。 */
+export async function importExtractedLibrary(
+  stateDir: string,
+  dataDir: string,
+  extracted: ExtractedLibraryPackage,
+  customName?: string,
+  adoptParameters?: boolean,
+) {
+  const base = validLibraryName(extracted.libraryName) ? extracted.libraryName : 'Imported';
+  const existing = readLibraryRegistry(stateDir);
+  const parent = managedLibraryParent(dataDir, existing);
+  const names = new Set(existing.libraries.map(entry => entry.name.toLowerCase()));
+  let targetName = customName ?? base;
+  if (!customName) {
+    for (let i = 2; names.has(targetName.toLowerCase()) || existsSync(join(parent, targetName)); i++) {
+      targetName = numberedLibraryName(base, i);
+    }
+  }
+  const { created } = prepareLibraryDirectory(stateDir, dataDir, targetName);
+  const root = created.path!;
+  const library = join(root, 'library');
+  try {
+    for (const name of ['library.sqlite', 'history.sqlite', 'assets', 'cache']) {
+      await safeCopy(join(extracted.libraryDir, name), join(library, name));
+    }
+    const database = join(library, 'library.sqlite');
+    if (extracted.backupTime === undefined && adoptParameters !== undefined) {
+      setNewLibraryParameters(database, adoptParameters);
+    }
+    await importRetainedSnapshots(extracted, root);
+    if (extracted.archiveHash !== undefined) {
+      if (!extracted.backupTime) throw Error(t('资料库完整性校验失败。'));
+      await transferVersions(
+        join(extracted.rootDir, 'archives'),
+        archiveRoot(library),
+        Math.max(0, Date.now() - extracted.backupTime),
+        extracted.archiveHash,
+      );
+    }
+    if (extracted.extraFiles !== undefined) {
+      const restored = await transferBackupExtras(packageLocations(extracted.rootDir), packageLocations(root));
+      if (restored !== extracted.extraFiles) throw Error(t('资料库完整性校验失败。'));
+    }
+    prepareIndependentLibrary(database, extracted.backupTime);
+    created.syncEnabled = false;
+    const { registry } = saveEntry(stateDir, readLibraryRegistry(stateDir), created);
+    return { registry, created };
+  } catch (error) {
+    if (
+      readDirectoryIdentity(root) === created.sharedId &&
+      !readLibraryRegistry(stateDir).libraries.some(e => e.id === created.id)
+    ) {
+      await rm(root, { recursive: true, force: true }).catch(() => {});
+    }
+    throw error;
   }
 }

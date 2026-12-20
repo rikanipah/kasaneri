@@ -36,7 +36,10 @@ import { parseSchedule, studyChangeSession, type Schedule } from '../../sync/op-
 
 export interface StatsContext {
   readonly store: Pick<StudyStore, 'getReviewDeckId' | 'countActiveLapses'> & {
-    readonly repository: StatisticsReader & Pick<StudyStore['repository'], 'getNode' | 'path'>;
+    readonly repository: StatisticsReader &
+      Pick<StudyStore['repository'], 'getNode' | 'path'> & {
+        readonly reading: Pick<StudyStore['repository']['reading'], 'laterCount'>;
+      };
   };
   readonly pool: Pick<DeckSchedulerPool, 'getProfiles' | 'getSettings' | 'schedulerForDeck' | 'resolveDeck'>;
   readonly cacheHub: Pick<StudyCacheHub<unknown>, 'prerequisites' | 'blockedJson'>;
@@ -434,6 +437,7 @@ export function cardInfo(context: StatsContext, input: CardInfoInput) {
     reviewDeckPath,
     prerequisites: context.cacheHub.prerequisites(node.id),
     tags,
+    laterCount: tags.includes('later') ? context.store.repository.reading.laterCount(node.id) : 0,
     leechCount: context.store.countActiveLapses(node.id),
     settings: profile,
     reviewEnabled: node.kind === 'cloze' && !!r?.enabled,

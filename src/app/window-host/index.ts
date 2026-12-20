@@ -6,9 +6,16 @@ import { getLocale, t } from '../../core/i18n';
 import type { ZoneActivation } from '../../core/model';
 import type { UnknownObject } from '../../data/contracts';
 import { createSwitchBarrier } from './switch-barrier';
-import { createSyncManagerWindow } from './sync-window';
+import { syncWindowHost } from './sync-window';
 
+interface WorkspaceOptions {
+  partition: string;
+  bind: (win: BrowserWindow) => void;
+  openSync: (owner: BrowserWindow) => Promise<void>;
+}
 export interface WindowHost {
+  openBrowserWindow: (status?: 'conflict', cardId?: string) => void;
+  openSync: (owner: BrowserWindow) => Promise<void>;
   windowOf: (sender: WebContents) => BrowserWindow | null;
   mainWindows: () => BrowserWindow[];
   liveWindow: () => BrowserWindow | undefined;
@@ -30,7 +37,10 @@ export interface WindowHost {
   loadWorkspace: (win: BrowserWindow, query?: { [key: string]: string }) => Promise<void>;
   setMainWindow: (win: BrowserWindow) => void;
   prepareLibrarySwitch: () => Promise<(committed: boolean) => void>;
-  prepareSnapshotRestore: (owner: BrowserWindow) => Promise<{ assertValid: () => void; cancel: () => void }>;
+  prepareSnapshotRestore: (
+    owner: BrowserWindow,
+    purpose?: 'backup',
+  ) => Promise<{ assertValid: () => void; cancel: () => void }>;
   registerIpc: (ipcMain: IpcMain) => void;
 }
 
@@ -44,7 +54,7 @@ function optionalZoneTarget(value: unknown): string | undefined {
   return value;
 }
 
-export function createWindowHost(baseDir: string): WindowHost {
+export function createWindowHost(baseDir: string, options?: WorkspaceOptions): WindowHost {
   const cardWindows = new Set<BrowserWindow>();
   const workspaceWindows = new Set<BrowserWindow>();
   const workspaceLoads = new WeakMap<BrowserWindow, Promise<void>>();
@@ -55,10 +65,9 @@ export function createWindowHost(baseDir: string): WindowHost {
   let mainWin: BrowserWindow | undefined;
   let reviewWindow: BrowserWindow | null = null;
   let systemWindow: BrowserWindow | null = null;
-  let syncWindow: BrowserWindow | undefined;
-  let syncOpening: Promise<BrowserWindow> | undefined;
-  let syncOwner: BrowserWindow | undefined;
-  const isSyncWindow = (sender: WebContents) => syncWindow?.webContents === sender;
+  const sync = syncWindowHost(baseDir, activateWorkspace);
+  const { openSync } = sync;
+  const isSyncWindow = (sender: WebContents) => sync.window()?.webContents === sender;
   const switching = createSwitchBarrier(allWindows, () => mainWin, closeExtraWindowsForSwitch);
 
   function windowOf(sender: WebContents): BrowserWindow | null {
@@ -136,6 +145,7 @@ export function createWindowHost(baseDir: string): WindowHost {
       backgroundColor: '#1e1e1e',
       show: false,
       webPreferences: {
+        partition: options?.partition,
         preload: join(baseDir, 'preload.cjs'),
         contextIsolation: true,
         nodeIntegration: false,
@@ -163,6 +173,7 @@ export function createWindowHost(baseDir: string): WindowHost {
       childWindowQueries.delete(key);
     });
     cardWindows.add(child);
+    options?.bind(child);
     childWindowQueries.set(key, signature);
     void child.loadFile(join(baseDir, 'index.html'), { query: { ...query, locale: getLocale() } });
     return child;
@@ -209,6 +220,7 @@ export function createWindowHost(baseDir: string): WindowHost {
       backgroundColor: '#1e1e1e',
       show: false,
       webPreferences: {
+        partition: options?.partition,
         preload: join(baseDir, 'preload.cjs'),
         contextIsolation: true,
         nodeIntegration: false,
@@ -236,7 +248,7 @@ export function createWindowHost(baseDir: string): WindowHost {
     });
     win.on('closed', () => {
       workspaceWindows.delete(win);
-      if (!mainWindows().length) syncWindow?.close();
+      if (!mainWindows().length) sync.window()?.close();
       if (win === mainWin) {
         const survivor = mainWindows()[0];
         if (survivor) mainWin = survivor;
@@ -255,6 +267,7 @@ export function createWindowHost(baseDir: string): WindowHost {
       }
     });
     workspaceWindows.add(win);
+    options?.bind(win);
     win.once('ready-to-show', () => {
       if (!win.isDestroyed()) {
         win.maximize();
@@ -295,7 +308,7 @@ export function createWindowHost(baseDir: string): WindowHost {
   }
 
   function closeExtraWindowsForSwitch(): void {
-    syncWindow?.close();
+    sync.window()?.close();
     for (const win of allWindows()) {
       if (win !== mainWin && !win.isDestroyed()) {
         approvedWindowClosures.add(win);
@@ -322,39 +335,19 @@ export function createWindowHost(baseDir: string): WindowHost {
       if (switching.busy()) throw Error(t('资料库正在切换。'));
       const owner = windowOf(event.sender);
       if (!owner || !isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
-      syncOwner = owner;
-      if (syncWindow && !syncWindow.isDestroyed()) {
-        activateWorkspace(syncWindow);
-        return;
-      }
-      if (syncOpening) {
-        await syncOpening.catch(() => {});
-        if (syncWindow && !syncWindow.isDestroyed()) activateWorkspace(syncWindow);
-        return;
-      }
-      syncOpening = createSyncManagerWindow(owner, baseDir, activateWorkspace, closed => {
-        if (syncWindow === closed) {
-          syncWindow = undefined;
-          syncOwner = undefined;
-        }
-      });
-      try {
-        syncWindow = await syncOpening;
-      } finally {
-        syncOpening = undefined;
-      }
+      return (options?.openSync ?? openSync)(owner);
     });
-    ipcMain.handle('reading:sync-action', (event, action: unknown) => {
+    ipcMain.handle('reading:sync-action', (event, action: unknown, card?: unknown) => {
       if (switching.busy()) throw Error(t('资料库正在切换。'));
       if (!isSyncWindow(event.sender)) throw Error(t('无效请求。'));
       if (action === 'conflicts') {
-        openBrowserWindow('conflict');
+        openBrowserWindow('conflict', typeof card === 'string' ? card : undefined);
         return;
       }
-      const owner = syncOwner && !syncOwner.isDestroyed() ? syncOwner : mainWindows()[0];
-      if (!owner || (action !== 'settings' && action !== 'libraries')) throw Error(t('无效请求。'));
+      const owner = sync.owner() ?? mainWindows()[0];
+      if (!owner || action !== 'libraries') throw Error(t('无效请求。'));
       activateWorkspace(owner);
-      owner.webContents.send('reading:sync-settings', action === 'libraries' ? action : undefined);
+      owner.webContents.send('reading:sync-settings', action);
     });
     ipcMain.handle('reading:review-window', (event, target: unknown) => {
       if (!isOurWindow(event.sender)) throw Error(t('无效请求。'));
@@ -466,6 +459,8 @@ export function createWindowHost(baseDir: string): WindowHost {
   }
 
   return {
+    openSync,
+    openBrowserWindow,
     windowOf,
     mainWindows,
     liveWindow,

@@ -23,14 +23,15 @@ async function snapshot(send: Send, kind: string) {
 
 async function transfer(send: Send, kind: string, from: Map<string, unknown>, to: Map<string, unknown>) {
   const batch = [];
+  let bytes = 2;
   for (const [key, item] of from) {
     if (to.has(key)) continue;
-    if (
-      batch.length === 64 ||
-      (batch.length && Buffer.byteLength(JSON.stringify(batch)) + Buffer.byteLength(key) > 28000)
-    ) {
+    const size = Buffer.byteLength(key);
+    if (batch.length === 64 || (batch.length && bytes + 1 + size > 28000)) {
       await send({ kind, items: batch.splice(0) });
+      bytes = 2;
     }
+    bytes += size + (batch.length ? 1 : 0);
     batch.push(item);
   }
   if (batch.length || kind === 'decisions') await send({ kind, items: batch });

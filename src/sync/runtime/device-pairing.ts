@@ -9,7 +9,6 @@ import { deviceProof, LAN_ANNOUNCE_TTL_MS, syncPeerPost, syncTraffic } from '../
 import type { RuntimeState } from './state-store';
 
 class DeviceMismatch extends Error {}
-const librarySyncAllowed = (state: RuntimeState) => state.deps.isLibrarySyncEnabled?.() ?? true;
 
 function invalid(): never {
   throw Error(t('请输入设备名和 1 至 8 个主机名或 IP 地址，端口可选。'));
@@ -195,8 +194,7 @@ export function registerDeviceIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSt
       return snapshot();
     }
     const secret = state.passphrase;
-    if (!state.config.enabled || !secret || !librarySyncAllowed(state))
-      throw Error(t('请先启用当前库同步并设置两端相同的同步口令。'));
+    if (!state.config.enabled || !secret) throw Error(t('请先启用当前库同步并设置两端相同的同步口令。'));
     if (action === 'discover') {
       state.discoveryRequested = true;
       clearTimeout(timer);
@@ -219,12 +217,7 @@ export function registerDeviceIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSt
       device.addresses.map(address => verifyDevice(address, device.deviceId, secret, signal)),
     );
     signal.throwIfAborted();
-    if (
-      before !== state.devices.list() ||
-      state.passphrase !== secret ||
-      !state.config.enabled ||
-      !librarySyncAllowed(state)
-    )
+    if (before !== state.devices.list() || state.passphrase !== secret || !state.config.enabled)
       throw Error(t('设备状态已经改变，请刷新。'));
     const success = results.findIndex(result => result.status === 'fulfilled');
     for (const result of results) {

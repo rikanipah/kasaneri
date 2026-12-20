@@ -56,7 +56,7 @@ function allowedFields(stored: Partial<Pick<StudySettings, ImportedKey>>): Impor
   return Object.fromEntries(keys.filter(key => Object.hasOwn(stored, key)).map(key => [key, stored[key]]));
 }
 
-function sourceFields(source: StudySource): ImportedFields {
+export function sourceFields(source: StudySource): ImportedFields {
   const row = source.prepare(readStudy).get();
   if (!row) return {};
   const stored = JSON.parse(String(row.value));
@@ -74,6 +74,8 @@ function checked(settings: Partial<StudySettings>): StudySettings {
 export function bindStudyWriter(target: StudyTarget) {
   return (input: ImportedFields) => {
     const fields = allowedFields(input);
+    // 合并全局参数时保留目标库自己的待办文件夹覆盖。
+    delete fields.laterFolders;
     if (!Object.keys(fields).length) return;
     const previous = normalizeSettings(target.getSetting('studySettings'));
     const next = checked({ ...previous, ...fields });
@@ -182,8 +184,15 @@ export function omitPackageParameters(file: string): void {
 }
 
 // 选卡只携带全局学习参数和实际引用的牌组继承链，不能带走无关牌组或设备设置。
-export function copySelectedParameters(source: PresetSource, target: PresetTarget, decks: ReadonlySet<string>): void {
+export function copySelectedParameters(
+  source: PresetSource,
+  target: PresetTarget,
+  decks: ReadonlySet<string>,
+  folders: ReadonlyMap<string, unknown> = new Map(),
+): void {
   const fields = sourceFields(source.db);
+  if (fields.laterFolders)
+    fields.laterFolders = Object.fromEntries(Object.entries(fields.laterFolders).filter(([id]) => folders.has(id)));
   if (Object.keys(fields).length) target.setSetting('studySettings', fields);
   if (source.getSetting('dailyLimitValuesV1')) target.setSetting('dailyLimitValuesV1', true);
   const read = source.query(readPreset);

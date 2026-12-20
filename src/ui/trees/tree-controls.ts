@@ -1,8 +1,9 @@
 /** 提供待办树和记忆树共享的筛选、排序及选择控件。 */
 import { t } from '../../core/i18n';
-import type { NodeKind, TreeNode } from '../../core/model';
+import type { TreeNode } from '../../core/model';
 import { renderFormula } from '../editor';
 import { setIcon } from '../primitives';
+export { sortTreeRows } from './tree-order';
 
 export type InlineTitleSegment = { type: 'text'; value: string } | { type: 'math'; formula: string };
 
@@ -51,33 +52,6 @@ export function renderTitleWithMath(element: HTMLElement, text: string): void {
 
 export type TreeType = 'topic' | 'material' | 'cloze';
 export type TreeFilterType = TreeType | 'all';
-const naturalName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
-const typeOrder: Record<NodeKind, number> = { folder: 0, topic: 1, material: 2, cloze: 3 };
-
-export function sortTreeRows<
-  T extends { id?: string; title: string; kind: NodeKind; branchTime?: number; hasChildren?: boolean },
->(rows: readonly T[], pinnedId?: string | null, order: 'name' | 'recent' | 'browser' = 'name'): T[] {
-  return [...rows].sort((a, b) => {
-    if (pinnedId) {
-      const pinned = Number(b.id === pinnedId) - Number(a.id === pinnedId);
-      if (pinned) return pinned;
-    }
-    const folders = Number(b.kind === 'folder') - Number(a.kind === 'folder');
-    if (folders) return folders;
-    if (order === 'browser') {
-      const branches = Number(!!b.hasChildren) - Number(!!a.hasChildren);
-      if (branches) return branches;
-      const typeDiff = typeOrder[a.kind] - typeOrder[b.kind];
-      if (typeDiff) return typeDiff;
-    }
-    if (order === 'recent' && a.kind !== 'folder') {
-      const diff = (b.branchTime ?? 0) - (a.branchTime ?? 0);
-      if (diff) return diff;
-    }
-    return naturalName.compare(a.title, b.title);
-  });
-}
-
 export class TreeSelection {
   anchor: string | null = null;
   private selected = new Set<string>();

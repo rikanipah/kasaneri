@@ -7,3 +7,4 @@ export * from './shortcuts';
 export * from './sync-conflicts';
 export * from './sync-indicator';
 export * from './trash';
+export { mountSyncWindow } from './sync-window';

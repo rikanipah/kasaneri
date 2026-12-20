@@ -1,4 +1,5 @@
-/** 将外部资料库（解压后的 library 目录）直接合并到当前资料库，并以 `(库名)` 文件夹承载。 */
+/** 将外部库合入当前库，普通导入按批次隔离三区目录和参数。 */
+import { bindBatchParameters, nextBatchTitle } from './import-batch';
 import { hasTable, makeFreshId, mergeTitles, mergeIds, mergeNodes } from './merge-source';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -70,7 +71,10 @@ function bindMergeTarget(repository: Repository) {
       return repository.ascendingTodoPriority;
     },
     nodes: {
-      createContainer: (title: string) => repository.create({ kind: 'folder', parentId: null, title }).node,
+      batchTitle: () => nextBatchTitle(repository),
+      batchParameters: bindBatchParameters(repository),
+      createContainer: (title: string, batch: boolean) =>
+        repository.create({ kind: 'folder', parentId: batch ? repository.ensureDefaultFolder() : null, title }).node,
       blankTitle: () => nextBlankTitle(repository),
       index: (nodeId: string) => ftsIndexSync(repository, nodeId, { deferBody: true }),
       rootTitles: (): Pick<StatementSync, 'iterate'> =>
@@ -131,8 +135,9 @@ export function mergeIntoLibrary(
   sourceLibraryDir: string,
   libraryName: string,
   adoptParameters?: boolean,
+  batch = false,
 ): MergeLibraryReport {
-  return mergeLibraryIntoRepository(bindMergeTarget(repository), sourceLibraryDir, libraryName, adoptParameters);
+  return mergeLibraryIntoRepository(bindMergeTarget(repository), sourceLibraryDir, libraryName, adoptParameters, batch);
 }
 
 /**
@@ -146,6 +151,7 @@ export function mergeLibraryIntoRepository(
   sourceLibraryDir: string,
   libraryName: string,
   adoptParameters?: boolean,
+  batch = false,
 ): MergeLibraryReport {
   const sourceDbPath = join(sourceLibraryDir, 'library.sqlite');
   if (!existsSync(sourceDbPath)) throw Error(t('快照缺少资料库文件。'));
@@ -159,7 +165,7 @@ export function mergeLibraryIntoRepository(
     src.exec('PRAGMA temp_store=FILE; BEGIN');
     srcHist?.exec('BEGIN');
     const history = historySource(src, srcHist);
-    return mergeSnapshot(repository, src, history, sourceLibraryDir, libraryName, adoptParameters);
+    return mergeSnapshot(repository, src, history, sourceLibraryDir, libraryName, adoptParameters, batch);
   } finally {
     src.close();
     srcHist?.close();
@@ -203,6 +209,7 @@ export function mergeSnapshot(
   sourceLibraryDir: string,
   libraryName: string,
   adoptParameters?: boolean,
+  batch = false,
 ): MergeLibraryReport {
   const cleanName = libraryName.trim() || t('导入资料库');
   const baseFolderTitle = `(${cleanName})`;
@@ -219,10 +226,13 @@ export function mergeSnapshot(
   };
 
   repository.transaction(() => {
-    if (adoptParameters === true) repository.decks.adoptStudy(src);
+    if (!batch && adoptParameters === true) repository.decks.adoptStudy(src);
     const rootTitles = repository.nodes.rootTitles();
-    const containerTitle = mergeTitles(src, rootTitles.iterate(), 'merge_roots')(baseFolderTitle);
-    const containerFolder = repository.nodes.createContainer(containerTitle);
+    const containerTitle = batch
+      ? repository.nodes.batchTitle()
+      : mergeTitles(src, rootTitles.iterate(), 'merge_roots')(baseFolderTitle);
+    const containerFolder = repository.nodes.createContainer(containerTitle, batch);
+    const parameters = batch ? repository.nodes.batchParameters(src, !!adoptParameters, containerFolder.id) : undefined;
     report.folderId = containerFolder.id;
     report.folderTitle = containerFolder.title;
 
@@ -253,14 +263,14 @@ export function mergeSnapshot(
     const aliases = repository.transfer.aliases(src);
     const addEmbedded = repository.transfer.embedded();
     const idMap = mergeIds(src, 'merge_nodes');
-    idMap.set('folder:unfiled', containerFolder.id);
+    idMap.set('folder:unfiled', batch ? makeFreshId('mf_') : containerFolder.id);
 
     let basePos = Number(repository.nodes.lastPosition().get()!.p) + 1;
     const insNode = repository.nodes.addNode();
 
     for (const n of mergeNodes(src, idMap)) {
       const oldId = String(n.id);
-      if (oldId === 'folder:unfiled') continue;
+      if (!batch && oldId === 'folder:unfiled') continue;
       const newId = idMap.get(oldId)!;
       const isFolder = n.kind === 'folder';
       const rawParent = n.parent_id ? String(n.parent_id) : null;
@@ -300,6 +310,7 @@ export function mergeSnapshot(
       );
       addEmbedded(newId, n);
       if (isFolder) {
+        parameters?.folder(oldId, newId, newParentId === containerFolder.id);
         report.folders += 1;
       } else {
         report.cards += 1;
@@ -325,23 +336,27 @@ export function mergeSnapshot(
       }
     }
 
-    const selection = { nodes: idMap, containerId: containerFolder.id };
+    const selection = { nodes: idMap, containerId: containerFolder.id, batchTitle: batch ? containerTitle : undefined };
     repository.transfer.relations(src, selection);
 
     // 6. 合并复习牌组与复习状态
     const deckIdMap = mergeIds(src, 'merge_decks');
+    const roots: string[] = [];
     const importOverrides = adoptParameters === true && hasTable(src, 'deck_settings');
     if (hasTable(src, 'review_decks')) {
       const srcDecks = src.prepare(decksSql);
       if (srcDecks.get()) {
         const prefix = adoptParameters === undefined ? 'rd_' : 'review-deck:';
-        const rootDeckId = makeFreshId(prefix);
+        const rootDeckId = makeFreshId(batch ? 'review-deck:import-' : prefix);
         const deckTitles = repository.decks.deckTitles();
         const rootDeckTitle = mergeTitles(src, deckTitles.iterate(), 'merge_deck_titles')(baseFolderTitle);
         let deckPos = Number(repository.decks.lastDeckPosition().get()!.p) + 1;
-        repository.decks.addRootDeck().run(rootDeckId, rootDeckTitle, deckPos++, nowIso, nowIso);
+        if (batch)
+          repository.decks.addDeck().run(rootDeckId, DEFAULT_REVIEW_DECK_ID, containerTitle, deckPos++, nowIso, nowIso);
+        else repository.decks.addRootDeck().run(rootDeckId, rootDeckTitle, deckPos++, nowIso, nowIso);
         // 默认牌组的局部覆盖不能扩散到与它平级的其他牌组。
-        const separateDefault = importOverrides && !!src.prepare(defaultPresetSql).get(DEFAULT_REVIEW_DECK_ID);
+        const separateDefault =
+          batch || (importOverrides && !!src.prepare(defaultPresetSql).get(DEFAULT_REVIEW_DECK_ID));
         if (!separateDefault) deckIdMap.set(DEFAULT_REVIEW_DECK_ID, rootDeckId);
         for (const d of srcDecks.iterate()) {
           const oldDeckId = String(d.id);
@@ -354,6 +369,7 @@ export function mergeSnapshot(
           if (!separateDefault && oldDeckId === DEFAULT_REVIEW_DECK_ID) continue;
           const newDeckId = deckIdMap.get(oldDeckId)!;
           const parentDeck = d.parent_id ? (deckIdMap.get(String(d.parent_id)) ?? rootDeckId) : rootDeckId;
+          if (batch && parentDeck === rootDeckId) roots.push(newDeckId);
           insDeck.run(
             newDeckId,
             parentDeck,
@@ -367,6 +383,8 @@ export function mergeSnapshot(
     }
 
     if (importOverrides) repository.decks.adoptOverrides(src, nowMs);
+    for (const id of roots) parameters?.deck(id);
+    parameters?.finish();
     if (adoptParameters) repository.decks.validate();
 
     if (hasTable(src, 'review_cards')) {

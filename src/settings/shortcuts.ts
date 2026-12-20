@@ -74,7 +74,7 @@ export const COMMANDS: Array<{
   { id: 'blank', name: '新建直属子主题', key: 'Alt+A', scope: 'global' },
   { id: 'toggleReading', name: '进入／退出待办队列', key: 'Alt+L', scope: 'global' },
   { id: 'toggleDirectory', name: '收起／展开待办树', key: 'Ctrl+Shift+L', scope: 'global' },
-  { id: 'clearDirectorySelection', name: '取消待办树和关联树选中', key: 'Alt+0', scope: 'global' },
+  { id: 'clearDirectorySelection', name: '取消待办树和记忆树选中', key: 'Alt+0', scope: 'global' },
   { id: 'browse', name: '浏览卡片', key: 'Ctrl+Shift+B', scope: 'global' },
   { id: 'showAnswer', name: '显示答案', key: 'Space', scope: 'card' },
 

@@ -112,6 +112,6 @@ export function optimizationStatusMessages(result: OptimizeResult): string[] {
       lines.push(t('同一批有效训练样本上拟合未改善，不能写入候选参数。'));
   }
   if (assessment.eligibility === 'confirm-required')
-    lines.push(t('健康检查未通过：点「填入优化参数」后必须再次确认，才会把候选值填入草稿。'));
+    lines.push(t('健康检查未通过：点「应用优化参数」后必须再次确认，才会应用候选参数。'));
   return lines;
 }

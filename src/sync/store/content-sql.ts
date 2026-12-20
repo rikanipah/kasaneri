@@ -384,3 +384,14 @@ export function hasDeletionScheduleConflict(
 ): boolean {
   return Boolean(db.query(deletionScheduleConflictSql).get(nodeId, nodeId, nodeId));
 }
+
+const activeDescendantIdsSql = `WITH RECURSIVE tree(id) AS (
+  SELECT id FROM nodes WHERE parent_id=? AND deleted_at IS NULL
+  UNION ALL SELECT n.id FROM nodes n JOIN tree t ON n.parent_id=t.id WHERE n.deleted_at IS NULL
+) SELECT id FROM tree`;
+export function readActiveDescendantIds(
+  db: ContentStatement<typeof activeDescendantIdsSql, 'all'>,
+  nodeId: string,
+): string[] {
+  return (db.query(activeDescendantIdsSql).all(nodeId) as Array<{ id: string }>).map(row => String(row.id));
+}

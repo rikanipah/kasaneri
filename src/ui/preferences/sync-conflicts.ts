@@ -1,6 +1,7 @@
-/** 显示内容及排程冲突，提交单项或批量选择。 */
+/** 显示内容、结构及排程冲突，默认全屏并提供左右对比与统一窗口控制。 */
 import { t } from '../../core/i18n';
 import type { SyncConflictItem, SyncStructureResolutionInput } from '../../core/model';
+import { setIcon } from '../primitives';
 
 export type { ConflictGroup } from './sync-conflicts-helpers';
 import {
@@ -10,65 +11,57 @@ import {
   type ConflictHandlers,
   type Result,
 } from './sync-conflicts-helpers';
+import { renderContentCompare, renderScheduleCompare, scheduleCategory } from './sync-conflicts-compare';
+
 export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, handlers: ConflictHandlers): void {
   const queue = groups.slice();
   let index = Math.max(0, Math.min(startIndex, queue.length - 1));
   let busy = false;
+
   const dialog = document.createElement('dialog');
-  dialog.className = 'browser-conflict-dialog';
+  dialog.className = 'browser-conflict-dialog has-structure-compare expanded';
   dialog.setAttribute('aria-label', t('冲突文件'));
+
   const header = document.createElement('header');
   const heading = document.createElement('h2');
   const counter = document.createElement('span');
   counter.className = 'browser-conflict-count';
-  const close = document.createElement('button');
-  close.type = 'button';
-  close.textContent = t('关闭');
-  close.onclick = () => dialog.close();
-  header.append(heading, counter, close);
+
+  const winButtons = document.createElement('div');
+  winButtons.className = 'conflict-window-buttons';
+  const makeWinBtn = (
+    iconName: 'minus' | 'maximize-2' | 'x',
+    label: string,
+    cls: string,
+    onClick: () => void,
+  ): HTMLButtonElement => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = cls;
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    setIcon(btn, iconName);
+    btn.onclick = onClick;
+    return btn;
+  };
+  const winAction = (window.reading as { windowAction?: (act: 'minimize' | 'maximize' | 'close') => void } | undefined)
+    ?.windowAction;
+  winButtons.append(
+    makeWinBtn('minus', t('最小化'), 'dialog-minimize', () => winAction?.('minimize')),
+    makeWinBtn('maximize-2', t('最大化或还原'), 'dialog-maximize', () => dialog.classList.toggle('expanded')),
+    makeWinBtn('x', t('关闭'), 'dialog-close', () => dialog.close()),
+  );
+  header.append(heading, counter, winButtons);
+
   const body = document.createElement('div');
   body.className = 'browser-conflict-body';
-  const footer = document.createElement('div');
-  footer.className = 'sync-topbar';
-  const discard = document.createElement('button');
-  discard.type = 'button';
-  discard.textContent = t('删除卡片');
-  discard.className = 'danger';
-  const hint = document.createElement('span');
-  hint.className = 'browser-conflict-hint';
-  hint.textContent = t('右键也能删除；处理完一张会自动跳到下一张');
-  footer.append(discard, hint);
   const status = document.createElement('p');
   status.className = 'browser-conflict-status';
   status.setAttribute('role', 'status');
-
-  const menu = document.createElement('div');
-  menu.className = 'browser-conflict-menu';
-  menu.hidden = true;
-  const menuItem = document.createElement('button');
-  menuItem.type = 'button';
-  menuItem.textContent = t('删除卡片');
-  menu.append(menuItem);
-  dialog.append(header, body, footer, status, menu);
-
-  dialog.addEventListener('contextmenu', event => {
-    event.preventDefault();
-    if (busy || mismatched() || !queue.length || current().items.some(item => item.kind === 'structure')) return;
-    const bounds = dialog.getBoundingClientRect();
-    menu.style.left = Math.max(4, event.clientX - bounds.left) + 'px';
-    menu.style.top = Math.max(4, event.clientY - bounds.top) + 'px';
-    menu.hidden = false;
-  });
-  dialog.addEventListener('click', event => {
-    if (!menu.contains(event.target as Node)) menu.hidden = true;
-  });
+  dialog.append(header, body, status);
 
   const current = () => queue[index];
   const mismatched = () => current()?.items.some(item => item.kind === 'schedule' && item.sourceMismatch);
-  const updateDiscard = () => {
-    discard.disabled = menuItem.disabled = busy || !current() || !!mismatched();
-    hint.hidden = !!mismatched();
-  };
 
   const advance = async () => {
     const nodeId = current()?.nodeId;
@@ -95,10 +88,8 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
   const run = async (work: () => Promise<Result>, done: (result: Result) => string, contentChoice = false) => {
     if (busy || !current()) return;
     busy = true;
-    menu.hidden = true;
     const buttons = [...body.querySelectorAll('button')];
     buttons.forEach(button => (button.disabled = true));
-    updateDiscard();
     status.textContent = t('正在处理…');
     try {
       const result = await work();
@@ -129,33 +120,10 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
       buttons.forEach(button => (button.disabled = false));
     } finally {
       busy = false;
-      updateDiscard();
     }
   };
 
-  const doDiscard = () => {
-    if (mismatched()) return;
-    return run(
-      () => {
-        const group = current();
-        const content = group.items.find(item => item.kind === 'content');
-        return handlers.discard(
-          group.nodeId,
-          content?.versions.map(v => v.id),
-        );
-      },
-      result => (result.status === 'applied' ? t('已删除卡片') : t('已处理。')),
-    );
-  };
-  discard.onclick = () => void doDiscard();
-  menuItem.onclick = () => {
-    menu.hidden = true;
-    void doDiscard();
-  };
-
   function render() {
-    updateDiscard();
-    menu.hidden = true;
     if (!queue.length) {
       heading.textContent = t('冲突文件');
       counter.textContent = '';
@@ -163,7 +131,6 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
       const done = document.createElement('p');
       done.textContent = t('所有冲突都处理完了。');
       body.append(done);
-      footer.hidden = true;
       status.textContent = t('窗口会自动关闭。');
       setTimeout(() => {
         if (dialog.open) dialog.close();
@@ -171,69 +138,59 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
       return;
     }
     const group = current();
-    const hasStructure = group.items.some(item => item.kind === 'structure');
-    dialog.classList.toggle('has-structure-compare', hasStructure);
-    footer.hidden = hasStructure;
     heading.textContent = t('冲突文件 · {0}', group.title);
     counter.textContent = t('第 {0} / {1} 张', index + 1, queue.length);
     body.replaceChildren();
+
     for (const item of group.items) {
       const section = document.createElement('section');
       const summary = document.createElement('h3');
-      const controls = document.createElement('div');
-      controls.className = 'sync-topbar';
       const note = document.createElement('p');
       note.setAttribute('role', 'status');
-      const addChoice = (label: string, choose: () => Promise<Result>) => {
+
+      const makeActionButton = (label: string, choose: () => Promise<Result>, cls = '') => {
         const button = document.createElement('button');
         button.type = 'button';
+        if (cls) button.className = cls;
         button.textContent = label;
         button.onclick = () => void run(choose, () => t('已应用所选版本。'), item.kind === 'content');
-        controls.append(button);
+        return button;
       };
+
       if (item.kind === 'schedule') {
-        summary.textContent = t('排程冲突{0}', item.peer ? ' · ' + item.peer : '');
+        const cat = scheduleCategory(item);
+        const catLabel = cat === 'todo' ? t('待办排程冲突') : t('复习排程冲突');
+        summary.textContent = item.peer ? `${catLabel} · ${item.peer}` : catLabel;
         section.append(summary);
-        const detail = document.createElement('details');
-        const label = document.createElement('summary');
-        label.textContent = t('双方排程记录');
-        const record = document.createElement('pre');
-        record.className = 'sync-conflict-detail';
-        record.textContent = JSON.stringify(
-          { 文件: item.file, 记录: item.detail ?? null, 选择分歧: item.dispute ?? undefined },
-          (key, value) => {
-            if (
-              typeof value === 'string' &&
-              ['beforeState', 'afterState', 'incomingState', 'localState', 'details'].includes(key)
-            ) {
-              try {
-                return JSON.parse(value);
-              } catch {
-                return value;
+        const makeButton = (choice: 'local' | 'incoming', text: string) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = (item.dispute ? t('再次选用') : t('用')) + text;
+          button.onclick = () =>
+            void run(
+              async () => {
+                await window.reading.syncResolveConflict(item.file, choice);
+                return { status: 'applied' };
+              },
+              () => t('已应用所选版本。'),
+              false,
+            );
+          return button;
+        };
+        const buttons =
+          !item.sourceMismatch && item.selectable
+            ? {
+                local: makeButton('local', t('本机排程')),
+                incoming: makeButton('incoming', t('对端排程')),
               }
-            }
-            return value;
-          },
-          2,
-        );
-        detail.append(label, record);
-        section.append(detail);
+            : {};
+        section.append(renderScheduleCompare(item, buttons));
         if (item.sourceMismatch) note.textContent = t('排程文件与数据库记录不一致，已停用此处的选择和删除。');
-        else if (item.selectable) {
-          for (const [choice, label] of [
-            ['local', t('本机排程')],
-            ['incoming', t('对端排程')],
-          ] as const) {
-            addChoice((item.dispute ? t('再次选用') : t('用')) + label, async () => {
-              await window.reading.syncResolveConflict(item.file, choice);
-              return { status: 'applied' };
-            });
-          }
-        } else note.textContent = t('记录缺少可应用的双方操作。');
+        else if (!item.selectable) note.textContent = t('记录缺少可应用的双方操作。');
       } else if (item.kind === 'structure') {
         summary.textContent = t('结构冲突');
-        section.append(summary);
         const explanation = document.createElement('p');
+        explanation.className = 'sync-structure-summary';
         explanation.textContent =
           item.reason === 'restore'
             ? t('本机已彻底删除这张卡片。可以保留删除，或用对端版本重建卡片。')
@@ -242,7 +199,7 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
               : item.reason === 'cycle'
                 ? t('会形成层级环，已跳过')
                 : t('两端结构不一致（类型或位置对不上）');
-        section.append(explanation, renderStructureCompare(item, !mismatched()));
+
         const resolve = (choice: SyncStructureResolutionInput['choice']) =>
           handlers.resolveStructure({
             nodeId: item.nodeId,
@@ -250,78 +207,116 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
             childIds: item.reason === 'children' ? item.ids : [],
             choice,
           });
+
+        const localActions: HTMLElement[] = [];
+        const incomingActions: HTMLElement[] = [];
         if (item.reason === 'restore') {
-          addChoice(t('保留删除'), () => resolve('keep-deleted'));
-          addChoice(t('重建卡片'), () => resolve('recreate'));
+          localActions.push(makeActionButton(t('保留删除'), () => resolve('keep-deleted')));
+          incomingActions.push(makeActionButton(t('重建卡片'), () => resolve('recreate')));
         } else if (item.canKeepLocal) {
-          addChoice(t('保留本机结构'), () => resolve('local'));
+          localActions.push(makeActionButton(t('保留本机结构'), () => resolve('local')));
           if (item.reason === 'children' && !mismatched()) {
-            const remove = document.createElement('button');
-            remove.type = 'button';
-            remove.className = 'danger';
-            remove.textContent = t('仅删除父卡并保留子卡');
-            const confirmation = document.createElement('div');
-            confirmation.className = 'sync-topbar';
-            confirmation.hidden = true;
-            const description = document.createElement('span');
-            description.textContent = t('子卡将移到上一级，父卡会进入垃圾桶。');
-            const cancel = document.createElement('button');
-            cancel.type = 'button';
-            cancel.textContent = t('取消');
-            const confirm = document.createElement('button');
-            confirm.type = 'button';
-            confirm.className = 'danger';
-            confirm.textContent = t('确认删除父卡');
-            remove.onclick = () => {
-              confirmation.hidden = false;
-              confirm.focus();
+            const makeConfirmPair = (
+              triggerLabel: string,
+              descText: string,
+              confirmLabel: string,
+              choice: 'incoming' | 'delete-subtree',
+              doneText: string,
+            ) => {
+              const trigger = document.createElement('button');
+              trigger.type = 'button';
+              trigger.className = 'danger';
+              trigger.textContent = triggerLabel;
+              const box = document.createElement('div');
+              box.className = 'sync-inline-confirm';
+              box.hidden = true;
+              const desc = document.createElement('span');
+              desc.textContent = descText;
+              const cancel = document.createElement('button');
+              cancel.type = 'button';
+              cancel.textContent = t('取消');
+              const confirm = document.createElement('button');
+              confirm.type = 'button';
+              confirm.className = 'danger';
+              confirm.textContent = confirmLabel;
+              confirm.onclick = () =>
+                void run(
+                  () => resolve(choice),
+                  () => doneText,
+                );
+              box.append(desc, cancel, confirm);
+              return { trigger, box, cancel, confirm };
             };
-            cancel.onclick = () => {
-              confirmation.hidden = true;
-              remove.focus();
+
+            const promotePair = makeConfirmPair(
+              t('仅删除父卡并保留子卡'),
+              t('子卡将移到上一级，父卡会进入垃圾桶。'),
+              t('确认删除父卡'),
+              'incoming',
+              t('已删除父卡并保留子卡。'),
+            );
+            const subtreePair = makeConfirmPair(
+              t('连同子卡一起删除'),
+              t('父卡与所有子卡将一并移入垃圾桶。'),
+              t('确认连同删除'),
+              'delete-subtree',
+              t('已连同子卡一并删除。'),
+            );
+            const resetPairs = () => {
+              promotePair.box.hidden = true;
+              subtreePair.box.hidden = true;
+              promotePair.trigger.hidden = false;
+              subtreePair.trigger.hidden = false;
             };
-            confirm.onclick = () =>
-              void run(
-                () => resolve('incoming'),
-                () => t('已删除父卡并保留子卡。'),
-              );
-            confirmation.append(description, cancel, confirm);
-            controls.append(remove, confirmation);
+            promotePair.trigger.onclick = () => {
+              resetPairs();
+              promotePair.trigger.hidden = true;
+              subtreePair.trigger.hidden = true;
+              promotePair.box.hidden = false;
+              promotePair.confirm.focus();
+            };
+            subtreePair.trigger.onclick = () => {
+              resetPairs();
+              promotePair.trigger.hidden = true;
+              subtreePair.trigger.hidden = true;
+              subtreePair.box.hidden = false;
+              subtreePair.confirm.focus();
+            };
+            promotePair.cancel.onclick = () => {
+              resetPairs();
+              promotePair.trigger.focus();
+            };
+            subtreePair.cancel.onclick = () => {
+              resetPairs();
+              subtreePair.trigger.focus();
+            };
+            incomingActions.push(promotePair.trigger, subtreePair.trigger, promotePair.box, subtreePair.box);
           }
         }
+        section.append(
+          summary,
+          explanation,
+          renderStructureCompare(item, !mismatched(), { local: localActions, incoming: incomingActions }),
+        );
       } else {
         summary.textContent = t('卡片内容冲突');
-        section.append(summary);
-        item.versions.forEach((version, versionIndex) => {
-          const labelText = version.id === item.localVersionId ? t('本机版本') : t('版本 {0}', versionIndex + 1);
-          const detail = document.createElement('details');
-          detail.open = true;
-          const label = document.createElement('summary');
-          label.textContent = labelText;
-          const record = document.createElement('pre');
-          record.className = 'sync-conflict-detail';
-          const value = version.value;
-          record.textContent = value
-            ? [
-                value.title,
-                t('上级 {0}', value.parentId || t('顶层')),
-                t('待办树位置 {0}', value.position),
-                value.priority === null ? '' : t('优先度 {0}', value.priority),
-                value.content,
-                value.answer ? t('答案\n{0}', value.answer) : '',
-              ]
-                .filter(Boolean)
-                .join('\n\n')
-            : t('该版本删除卡片');
-          detail.append(label, record);
-          section.append(detail);
-          if (!value && mismatched()) return;
-          addChoice(t('用{0}', labelText), () =>
-            handlers.chooseContent(item as Extract<SyncConflictItem, { kind: 'content' }>, version.id),
-          );
-        });
+        section.append(
+          summary,
+          renderContentCompare(item, Boolean(mismatched()), (labelText, versionId) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = t('用{0}', labelText);
+            button.onclick = () =>
+              void run(
+                () => handlers.chooseContent(item as Extract<SyncConflictItem, { kind: 'content' }>, versionId),
+                () => t('已应用所选版本。'),
+                true,
+              );
+            return button;
+          }),
+        );
       }
-      section.append(controls, note);
+      if (note.textContent) section.append(note);
       body.append(section);
     }
   }

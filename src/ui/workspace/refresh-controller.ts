@@ -343,22 +343,25 @@ export function mountRefreshController(k: WorkspaceCore, card: CardEditorLayer, 
   });
 
   window.reading.onSyncSettings(target => {
-    if (target === 'libraries') $<HTMLButtonElement>('library-switcher').click();
-    else void panels.openPreferences('sync');
+    if (target === 'libraries') void openManager?.();
+    else void window.reading.openSyncWindow();
   });
   mountSyncIndicator({
     read: () => window.reading.syncStatus(true),
     openManager: () => void window.reading.openSyncWindow().catch(error => message(String(error))),
-    notify: message,
   });
-  mountLibrarySwitcher({
-    button: $<HTMLButtonElement>('library-switcher'),
-    menu: $('context-menu'),
-    ask: k.ask,
-    save,
-    message,
-    enabled: k.windowFlags.mode === 'main',
-  });
+  const libraryButton = $<HTMLButtonElement>('library-switcher');
+  libraryButton.hidden = k.windowFlags.mode !== 'main';
+  const openManager = libraryButton.hidden
+    ? undefined
+    : mountLibrarySwitcher({
+        openBackup: () => panels.openPreferences('backup'),
+        button: libraryButton,
+        menu: $('context-menu'),
+        ask: k.ask,
+        save,
+        message,
+      });
 
   k.bus.on('card:saved', () => panels.refreshCounts());
   k.bus.on('counts:invalidated', () => panels.refreshCounts());
