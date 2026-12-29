@@ -98,7 +98,7 @@ test('单文件灾备保留评分、旧附件、回溯前版本及单文件快�
   fs.writeFileSync(join(conflicts, 'private.json'), 'do not include');
   const path = await make();
   assert.equal(study(db).reps, 1);
-  assert.ok(path.endsWith('.kasaneri'));
+  assert.ok(path.endsWith('.kn'));
   const digest = sha(fs.readFileSync(path));
   edit('备份之后');
   assert.equal(db.getSetting('syncSecret').pass, '不可继承');
@@ -169,7 +169,7 @@ test('单文件灾备保留评分、旧附件、回溯前版本及单文件快�
 test('只在选择或路径丢失时询问，保留旧目录、取消与跨库保护，失败后解锁', async t => {
   const { out, root, library, db } = await fixture(t);
   const slots = new Map();
-  const owner = { isDestroyed: () => false };
+  const owner = { isDestroyed: () => false, send() {} };
   let chosen = out,
     asked = 0,
     paused = 0,
@@ -247,6 +247,156 @@ test('只在选择或路径丢失时询问，保留旧目录、取消与跨库�
   assert.equal(db.getSetting('backupSettings').folder, chosen);
 });
 
+
+async function backupIpcHarness(t, onPhase = () => {}) {
+  const { out, root, library, db } = await fixture(t);
+  const slots = new Map();
+  const events = [];
+  const settingWrites = [];
+  const cancellations = [];
+  const owner = {
+    isDestroyed: () => false,
+    send(channel, id, phase) {
+      events.push({ channel, id, phase });
+      onPhase(phase, id);
+    },
+  };
+  const other = { isDestroyed: () => false, send() {} };
+  const ctx = {
+    windows: {
+      windowOf: sender => (sender === other ? other : owner),
+      isWorkspaceWindow: () => true,
+      pickDirectory: async () => out,
+      prepareSnapshotRestore: async () => ({ assertValid() {}, cancel() {} }),
+    },
+    current: () => ({
+      id: 'one',
+      sharedId: 'one',
+      name: '测试',
+      library,
+      locations: {
+        trash: join(root, 'source', 'trash'),
+        conflicts: join(root, 'source', 'sync', 'conflicts'),
+        journal: join(root, 'state', 'pending-backups'),
+      },
+    }),
+    call: async (kind, { key, value }) => {
+      if (kind === 'settingGet') return db.getSetting(key);
+      settingWrites.push({ key, value });
+      return db.setSetting(key, value);
+    },
+    snapshot: fn => fn(),
+    paused: async (id, fn) => fn(),
+  };
+  registerBackupIpc({ handle: (name, fn) => slots.set(name, fn) }, ctx);
+  const cancel = (sender, taskId) => {
+    const value = slots.get('backup:cancel')({ sender }, taskId);
+    cancellations.push(Promise.resolve(value));
+    return value;
+  };
+  return {
+    out,
+    root,
+    library,
+    db,
+    owner,
+    other,
+    events,
+    settingWrites,
+    cancellations,
+    cancel,
+    now: taskId => slots.get('backup:now')({ sender: owner }, taskId),
+  };
+}
+
+test('备份按任务号回报 copy/pack/publish，pack 与 publish 拒绝取消', async t => {
+  let hook = () => {};
+  const h = await backupIpcHarness(t, (phase, id) => hook(phase, id));
+  const initial = { enabled: false, folder: h.out, lastAt: 1000, path: '/old.kn' };
+  h.db.setSetting('backupSettings', initial);
+  const taskId = 'task-phases';
+  hook = (phase, id) => {
+    assert.equal(id, taskId);
+    if (phase === 'copy') {
+      h.cancel(h.other, taskId);
+      h.cancel(h.owner, 'expired-task');
+    } else if (phase === 'pack' || phase === 'publish') {
+      h.cancel(h.owner, taskId);
+      h.cancel(h.other, taskId);
+    }
+  };
+  const response = await h.now(taskId);
+  assert.equal(response.result.ok, true);
+  assert.equal(response.result.cancelled, undefined);
+  assert.deepEqual(await Promise.all(h.cancellations), [false, false, false, false, false, false]);
+  assert.deepEqual(
+    h.events.map(event => [event.channel, event.id, event.phase]),
+    [
+      ['backup:phase', taskId, 'copy'],
+      ['backup:phase', taskId, 'pack'],
+      ['backup:phase', taskId, 'publish'],
+    ],
+  );
+  assert.equal(await h.cancel(h.owner, taskId), false);
+  assert.equal(fs.readdirSync(h.out).length, 1);
+  assert.ok(fs.existsSync(response.result.path));
+});
+
+test('copy 阶段取消无输出且不写状态，重试成功并拒绝 pack/publish 取消', async t => {
+  let hook = () => {};
+  const h = await backupIpcHarness(t, (phase, id) => hook(phase, id));
+  const initial = { enabled: false, folder: h.out, lastAt: 1000, path: '/old.kn' };
+  h.db.setSetting('backupSettings', initial);
+  const taskId = 'task-copy';
+  let requested = false;
+  hook = (phase, id) => {
+    if (phase !== 'copy' || id !== taskId || requested) return;
+    requested = true;
+    h.cancel(h.owner, taskId);
+    h.cancel(h.owner, taskId);
+  };
+  const response = await h.now(taskId);
+  assert.equal(response.result.ok, false);
+  assert.equal(response.result.cancelled, true);
+  assert.ok(!response.result.path);
+  assert.deepEqual(await Promise.all(h.cancellations), [true, false]);
+  assert.deepEqual(fs.readdirSync(h.out), []);
+  const journal = join(h.root, 'state', 'pending-backups');
+  if (fs.existsSync(journal)) assert.deepEqual(fs.readdirSync(journal), []);
+  assert.deepEqual(h.db.getSetting('backupSettings'), initial);
+  assert.deepEqual(h.settingWrites, []);
+  assert.deepEqual(h.events.map(event => event.phase), ['copy']);
+  assert.equal(await h.cancel(h.owner, taskId), false);
+
+  h.events.length = 0;
+  h.cancellations.length = 0;
+  const retryId = 'task-retry';
+  const phaseCancels = [];
+  hook = phase => {
+    if (phase === 'pack' || phase === 'publish') {
+      phaseCancels.push(h.cancel(h.owner, retryId));
+      phaseCancels.push(h.cancel(h.other, retryId));
+    }
+  };
+  const retry = await h.now(retryId);
+  assert.equal(retry.result.ok, true);
+  assert.equal(retry.result.cancelled, undefined);
+  assert.deepEqual(await Promise.all(phaseCancels), [false, false, false, false]);
+  assert.deepEqual(
+    h.events.map(event => [event.channel, event.id, event.phase]),
+    [
+      ['backup:phase', retryId, 'copy'],
+      ['backup:phase', retryId, 'pack'],
+      ['backup:phase', retryId, 'publish'],
+    ],
+  );
+  assert.equal(fs.readdirSync(h.out).length, 1);
+  assert.ok(fs.existsSync(retry.result.path));
+  assert.equal(h.db.getSetting('backupSettings').path, retry.result.path);
+  assert.ok(h.db.getSetting('backupSettings').lastAt > initial.lastAt);
+  assert.equal(h.settingWrites.length, 1);
+});
+
 test('生成时锁住主库和历史库，失败不发布、不覆盖已完成包，校验失败不登记', async t => {
   const { out, db, library, make, load, state } = await fixture(t);
   const path = await make();
@@ -271,7 +421,7 @@ test('生成时锁住主库和历史库，失败不发布、不覆盖已完成�
   }
   assert.deepEqual(fs.readdirSync(out), [basename(path)]);
   assert.deepEqual(fs.readFileSync(path), original);
-  const broken = join(out, 'broken.kasaneri');
+  const broken = join(out, 'broken.kn');
   fs.writeFileSync(broken, original.subarray(0, original.length - 12));
   const before = readLibraryRegistry(state).libraries.length;
   await assert.rejects(load(broken));
@@ -424,4 +574,137 @@ test('异常退出只回收本机记录匹配的暂存目录，磁盘写满不�
   assert.equal(sha(fs.readFileSync(prior)), digest);
   assert.deepEqual(fs.readdirSync(locations.journal), []);
   assert.ok(fs.existsSync(await make()));
+});
+
+for(const force of [false,true])test((force?'含冲突的强制同步前存档':'普通旧快照')+'独立取回一张卡和附件，主库其余数据不变',async t=>{
+ const {ContentJournal,writeSnapshot,createArchive,unpackArchive,restoreSnapshot,exportSelectedCardsToDirectory,exportLibraryPackage,mergeLibraryIntoRepository}=require('../dist/storage-test.cjs');
+ const {root,library,db,make,load,data,peers,card}=await fixture(t);
+ const deck={id:'10',parentId:null,sourceId:null,kind:'folder',title:'目录',content:'',answer:'',anchor:null,position:1};
+ db.importData([deck,{...deck,id:'11',parentId:'10',kind:'cloze',title:'目标',content:'原稿',answer:'旧答案'}],'selective');
+ const bytes=Buffer.from('待取回的文件'),id=sha(bytes),text='取回内容 ![[asset:'+id+']]';
+ function asset(repo){
+  fs.mkdirSync(join(repo.dataDir,'assets'),{recursive:true});
+  fs.writeFileSync(join(repo.dataDir,'assets',id),bytes);
+  repo.registerAsset({id,relativePath:id,mime:'application/octet-stream',size:bytes.length,filename:'找回.bin'});
+ }
+ function edit(repo,content){repo.save({id:'11',revision:repo.getNode('11').revision,content,answer:'答案'})}
+ const open=dir=>{const repo=new Repository(dir);peers.push(repo);return repo};
+ const independent=async source=>resolveLibraryPaths(data,(await load(source)).created).libraryDir;
+ const journal=new ContentJournal(db);
+ let source,version;
+ if(force){
+  const other=open(await independent(await writeSnapshot(library,join(root,'peer'))));
+  asset(db);asset(other);
+  const remote=new ContentJournal(other);
+  journal.captureDirty();remote.captureDirty();
+  edit(db,'主库现稿');edit(other,text);
+  journal.captureDirty();journal.receive(remote.captureDirty());
+  assert.notEqual(journal.apply('11').status,'applied');
+  version=await createArchive(library,'force');
+  const heads=journal.inspect('11').heads;
+  journal.choose('11',heads.map(x=>x.id),heads.find(x=>x.value.content==='主库现稿').id);
+  journal.apply('11');
+  assert.equal(journal.listConflicts().length,0);
+  source=await make();
+ }else{
+  asset(db);edit(db,text);
+  source=await writeSnapshot(library,join(root,'legacy'));
+  edit(db,'主库现稿');
+ }
+ fs.renameSync(join(library,'assets',id),join(root,'held-original.bin'));
+ const before=db.getNode('11'),unrelated=db.getNode(card.id);
+ const originalIds=()=>db.query('SELECT id FROM nodes ORDER BY id').all().map(x=>x.id);
+ const ids=originalIds();
+ const path=await independent(source);
+ if(force)await unpackArchive(path,version.id,async(folder,extras,v)=>restoreSnapshot(folder,path,async()=>{},undefined,undefined,v));
+ const copy=open(path);
+ if(force){
+  const local=new ContentJournal(copy),heads=local.inspect('11').heads;
+  assert.equal(heads.length,2);
+  local.choose('11',heads.map(x=>x.id),heads.find(x=>x.value.content===text).id);
+  local.apply('11');
+  assert.equal(local.listConflicts().length,0);
+ }
+ assert.equal(copy.getNode('11').content,text);
+ const stage=join(root,'picked');
+ assert.equal(exportSelectedCardsToDirectory(copy,['11'],stage).cards,1);
+ const file=await exportLibraryPackage(stage,'取回',join(root,'picked.kn'));
+ const pack=await extractLibraryPackage(file);
+ try{
+  assert.deepEqual(originalIds(),ids);
+  assert.deepEqual(db.getNode('11'),before);
+  assert.deepEqual(db.getNode(card.id),unrelated);
+  assert.equal(journal.listConflicts().length,0);
+  assert.equal(fs.existsSync(join(library,'assets',id)),false);
+  assert.equal(mergeLibraryIntoRepository(db,pack.libraryDir,'取回').cards,1);
+ }finally{await pack.cleanup()}
+ assert.deepEqual(db.getNode('11'),before);
+ assert.deepEqual(db.getNode(card.id),unrelated);
+ const found=originalIds().filter(key=>!ids.includes(key)).map(key=>db.getNode(key)).filter(x=>x.content===text);
+ assert.equal(found.length,1);
+ assert.notEqual(found[0].id,'11');
+ const ref=db.query('SELECT asset_id FROM node_assets WHERE node_id=?').get(found[0].id);
+ assert.equal(ref.asset_id,id);
+ assert.deepEqual(fs.readFileSync(join(library,'assets',ref.asset_id)),bytes);
+});
+test('脱离源库只用整库包重开，24 小时后仍能从日常存档取回更早的正文、关系、附件和评分',async t=>{
+ const {watchArchives,versions,archiveRoot,unpackArchive,restoreSnapshot,CardRelations}=require('../dist/storage-test.cjs');
+ const {root,library,db,make,load,data,card,edit,peers,out}=await fixture(t);
+ const asset=name=>{
+  const bytes=Buffer.from(name),id=sha(bytes);
+  fs.mkdirSync(join(library,'assets'),{recursive:true});
+  fs.writeFileSync(join(library,'assets',id),bytes);
+  db.registerAsset({id,relativePath:id,mime:'application/octet-stream',size:bytes.length,filename:name+'.bin'});
+  return {id,bytes,ref:name+' ![[asset:'+id+']]'};
+ };
+ const older=asset('存档稿');
+ edit(older.ref);
+ let clock=Date.now()+10000;
+ const study=await StudyService.create(db,()=>clock);
+ study.register(card.id);study.setEnabled(card.id,true);
+ const session=study.start(null,'cards');
+ study.grade({sessionId:session.sessionId,token:session.item.token,revision:session.item.revision,rating:3});
+ const state=repo=>({
+  content:repo.getNode(card.id).content,
+  schedule:repo.query('SELECT due_at,reps,stage,stability,difficulty FROM review_cards WHERE node_id=?').get(card.id),
+  ratings:repo.query('SELECT event_id,reviewed_at,rating,undone_at FROM review_log WHERE node_id=?').all(card.id),
+  relations:repo.query('SELECT parent_id,child_id,kind FROM card_relations ORDER BY parent_id,child_id').all(),
+  references:repo.query('SELECT asset_id FROM node_assets WHERE node_id=?').all(card.id)
+ });
+ const prior=state(db),errors=[];
+ await watchArchives(library,(_,e)=>errors.push(e))();
+ assert.deepEqual(errors,[]);
+ const [version]=await versions(archiveRoot(library));
+ assert.equal(version.reason,'daily');
+ assert.deepEqual(fs.readdirSync(out),[]);
+ clock+=60000;
+ study.undo();
+ const linked=db.create({parentId:card.parentId,kind:'topic',title:'存档后关联'}).node;
+ new CardRelations(db).addRelated(card.id,linked.id);
+ const newer=asset('导出稿');
+ edit(newer.ref);
+ const latest=state(db);
+ assert.ok(latest.ratings[0].undone_at);
+ assert.equal(latest.relations.length,prior.relations.length+1);
+ const file=await make();
+ db.close();
+ fs.renameSync(join(root,'source'),join(root,'disconnected'));
+ const restored=resolveLibraryPaths(data,(await load(file)).created).libraryDir;
+ const open=()=>{const repo=new Repository(restored);peers.push(repo);return repo};
+ let repo=open();
+ assert.deepEqual(state(repo),latest);
+ assert.deepEqual(fs.readFileSync(join(restored,'assets',newer.id)),newer.bytes);
+ assert.ok(repo.fileSnapshotList().length);
+ repo.close();
+ const later=Date.now()+26*hour;
+ t.mock.method(Date,'now',()=>later);
+ repo=open();
+ assert.deepEqual(repo.fileSnapshotList(),[]);
+ assert.deepEqual(state(repo),latest);
+ repo.close();
+ await unpackArchive(restored,version.id,async (folder,extras,v)=>restoreSnapshot(folder,restored,async()=>{},undefined,undefined,v));
+ repo=open();
+ assert.deepEqual(state(repo),prior);
+ assert.deepEqual(fs.readFileSync(join(restored,'assets',older.id)),older.bytes);
+ assert.deepEqual(repo.fileSnapshotList(),[]);
 });

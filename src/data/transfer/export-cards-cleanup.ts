@@ -61,7 +61,7 @@ type Cleanup = Pick<Repository, 'transaction' | 'ensureDefaultFolder'> &
   };
 
 /**
- * 仅在「移除导出」已成功写入目标文件或合并到目标资料库后调用：
+ * 仅在「剪切导出」已成功写入目标文件或合并到目标资料库后调用：
  * 将已导出的卡片及显式选中的文件夹从源资料库彻底移除，并清理孤立附件。
  */
 export function removeExportedNodes(

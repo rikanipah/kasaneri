@@ -9,19 +9,22 @@ type Row = Record<string, SQLOutputValue>;
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
-export function maybeDecompressZstd(buf: Buffer): Buffer {
+export function maybeDecompressZstd(buf: Buffer, check?: () => void): Buffer {
   if (buf.length >= 4 && buf.subarray(0, 4).equals(ZSTD_MAGIC)) {
+    check?.();
     return Buffer.from(zstdDecompressSync(buf));
   }
   return buf;
 }
 
 /** 极简零依赖 ZIP 读取器（支持 STORE 与 DEFLATE，拒绝路径穿越）。 */
-export function readZipEntries(archivePath: string): Map<string, Buffer> {
+export function readZipEntries(archivePath: string, check?: () => void): Map<string, Buffer> {
+  check?.();
   const buf = readFileSync(archivePath);
   let eocd = -1;
   const minOffset = Math.max(0, buf.length - 65557);
   for (let i = buf.length - 22; i >= minOffset; i -= 1) {
+    check?.();
     if (buf.readUInt32LE(i) === 0x06054b50) {
       eocd = i;
       break;
@@ -33,6 +36,7 @@ export function readZipEntries(archivePath: string): Map<string, Buffer> {
   const entries = new Map<string, Buffer>();
   let pos = cdOffset;
   for (let i = 0; i < entryCount; i += 1) {
+    check?.();
     if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) break;
     const method = buf.readUInt16LE(pos + 10);
     const compSize = buf.readUInt32LE(pos + 20);
@@ -49,13 +53,16 @@ export function readZipEntries(archivePath: string): Map<string, Buffer> {
     const dataStart = localOffset + 30 + lNameLen + lExtraLen;
     const raw = buf.subarray(dataStart, dataStart + compSize);
     if (method === 0) entries.set(name, Buffer.from(raw));
-    else if (method === 8) entries.set(name, inflateRawSync(raw));
+    else if (method === 8) {
+      check?.();
+      entries.set(name, inflateRawSync(raw));
+    }
   }
   return entries;
 }
 
 /** 解析新版 Anki 23.10+ protobuf MediaEntries（repeated field 1: message { field 1: string name }）。 */
-function parseMediaProtobuf(data: Buffer): Map<string, string> {
+function parseMediaProtobuf(data: Buffer, check?: () => void): Map<string, string> {
   const result = new Map<string, string>();
   const readVarint = (b: Buffer, off: number): [number, number] => {
     let val = 0,
@@ -72,6 +79,7 @@ function parseMediaProtobuf(data: Buffer): Map<string, string> {
   let pos = 0,
     index = 0;
   while (pos < data.length) {
+    check?.();
     const [tag, next] = readVarint(data, pos);
     pos = next;
     const field = tag >>> 3,
@@ -84,6 +92,7 @@ function parseMediaProtobuf(data: Buffer): Map<string, string> {
         let ep = 0,
           name = '';
         while (ep < slice.length) {
+          check?.();
           const [etag, enext] = readVarint(slice, ep);
           ep = enext;
           const efield = etag >>> 3,
@@ -110,18 +119,19 @@ function parseMediaProtobuf(data: Buffer): Map<string, string> {
   return result;
 }
 
-export function parseMediaIndex(raw: Buffer): Map<string, string> {
-  const data = maybeDecompressZstd(raw);
+export function parseMediaIndex(raw: Buffer, check?: () => void): Map<string, string> {
+  const data = maybeDecompressZstd(raw, check);
   const text = data.toString('utf8').trim();
   if (text.startsWith('{')) {
     const obj = JSON.parse(text) as Record<string, string>;
     const map = new Map<string, string>();
     for (const [key, name] of Object.entries(obj)) {
+      check?.();
       if (typeof name === 'string' && name) map.set(name, key);
     }
     return map;
   }
-  return parseMediaProtobuf(data);
+  return parseMediaProtobuf(data, check);
 }
 
 function decodeHtmlEntities(text: string): string {
@@ -227,6 +237,8 @@ interface ParsedModel {
   templates: Array<{ qfmt: string; afmt: string }>;
 }
 
+const hasConfig = "SELECT 1 FROM pragma_table_info('col') WHERE name='conf'";
+const readConfig = 'SELECT conf FROM col LIMIT 1';
 const colMeta = 'SELECT crt, decks, dconf, models FROM col LIMIT 1';
 const hasDecks = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decks'";
 const allDecks = 'SELECT id, name FROM decks';
@@ -235,22 +247,40 @@ const allFields = 'SELECT ntid, ord, name FROM fields ORDER BY ntid, ord';
 const allTemplates = 'SELECT ntid, ord, name FROM templates ORDER BY ntid, ord';
 const allModels = 'SELECT id, name FROM notetypes';
 type AnkiMetadataReader = {
-  prepare(sql: typeof colMeta | typeof hasDecks | typeof hasModels): Pick<StatementSync, 'get'>;
+  prepare(
+    sql: typeof colMeta | typeof hasConfig | typeof readConfig | typeof hasDecks | typeof hasModels,
+  ): Pick<StatementSync, 'get'>;
   prepare(sql: typeof allDecks | typeof allFields | typeof allTemplates | typeof allModels): Pick<StatementSync, 'all'>;
 };
 
-export function readAnkiCollectionMeta(ankiDb: AnkiMetadataReader): {
+export function readAnkiCollectionMeta(
+  ankiDb: AnkiMetadataReader,
+  check?: () => void,
+): {
   crt: number;
+  creationOffset?: number;
   decks: ParsedDeck[];
   deckConfigs: Map<string, Row>;
   models: Map<string, ParsedModel>;
 } {
+  check?.();
   const col = ankiDb.prepare(colMeta).get() as Row | undefined;
   if (!col) throw Error(t('Anki 数据库缺少 col 表。'));
   const crt = Number(col.crt || 0);
+  let creationOffset: number | undefined;
+  if (ankiDb.prepare(hasConfig).get()) {
+    const conf = ankiDb.prepare(readConfig).get()?.conf;
+    try {
+      const offset = JSON.parse(String(conf ?? '{}'))?.creationOffset;
+      if (Number.isInteger(offset) && Math.abs(offset) <= 14 * 60) creationOffset = offset;
+    } catch {
+      // 早期集合可能没有有效的创建时区，按本地日期回读。
+    }
+  }
   const deckMap = new Map<string, ParsedDeck>();
   const rawDecks = JSON.parse(String(col.decks || '{}')) as Record<string, Row>;
   for (const [key, d] of Object.entries(rawDecks)) {
+    check?.();
     const id = String(d.id ?? key);
     deckMap.set(id, {
       id,
@@ -262,6 +292,7 @@ export function readAnkiCollectionMeta(ankiDb: AnkiMetadataReader): {
   const hasDecksTable = ankiDb.prepare(hasDecks).get();
   if (hasDecksTable) {
     for (const row of ankiDb.prepare(allDecks).all() as Row[]) {
+      check?.();
       const id = String(row.id);
       const name = String(row.name || 'Default').replace(/\x1f/g, '::');
       if (!deckMap.has(id)) deckMap.set(id, { id, name, conf: '1' });
@@ -270,11 +301,15 @@ export function readAnkiCollectionMeta(ankiDb: AnkiMetadataReader): {
   }
   const deckConfigs = new Map<string, Row>();
   const rawDconf = JSON.parse(String(col.dconf || '{}')) as Record<string, Row>;
-  for (const [key, cfg] of Object.entries(rawDconf)) deckConfigs.set(String(cfg.id ?? key), cfg);
+  for (const [key, cfg] of Object.entries(rawDconf)) {
+    check?.();
+    deckConfigs.set(String(cfg.id ?? key), cfg);
+  }
 
   const models = new Map<string, ParsedModel>();
   const rawModels = JSON.parse(String(col.models || '{}')) as Record<string, Row>;
   for (const [key, m] of Object.entries(rawModels)) {
+    check?.();
     const id = String(m.id ?? key);
     models.set(id, {
       id,
@@ -291,12 +326,14 @@ export function readAnkiCollectionMeta(ankiDb: AnkiMetadataReader): {
     const tmplRows = ankiDb.prepare(allTemplates).all() as Row[];
     const fieldsByModel = new Map<string, string[]>();
     for (const f of fieldRows) {
+      check?.();
       const k = String(f.ntid);
       const arr = fieldsByModel.get(k) || [];
       arr.push(String(f.name || ''));
       fieldsByModel.set(k, arr);
     }
     for (const nt of ankiDb.prepare(allModels).all() as Row[]) {
+      check?.();
       const id = String(nt.id);
       const tmpls = tmplRows.filter(r => String(r.ntid) === id).map(() => ({ qfmt: '', afmt: '' }));
       models.set(id, {
@@ -307,7 +344,7 @@ export function readAnkiCollectionMeta(ankiDb: AnkiMetadataReader): {
       });
     }
   }
-  return { crt, decks: [...deckMap.values()], deckConfigs, models };
+  return { crt, creationOffset, decks: [...deckMap.values()], deckConfigs, models };
 }
 
 /** 从 .apkg/.colpkg 或本机 Anki 配置目录直接导入到复习区（待办区归入「默认」且不开启待办推送）。 */

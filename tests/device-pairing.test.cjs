@@ -7,7 +7,7 @@ const { createServer } = require('node:net');
 const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { createSyncService, createSyncHttpServer, createSyncRequestVerifier } = require('../dist/storage-test.cjs');
+const { createSyncService, createSyncHttpServer, createSyncRequestVerifier, deviceProof } = require('../dist/storage-test.cjs');
 
 async function listen(server) {
   server.listen(0, '127.0.0.1');
@@ -40,14 +40,28 @@ async function fixture(t) {
   const port = await listen(probe);
   await new Promise(resolve => probe.close(resolve));
   const verify = createSyncRequestVerifier(':memory:');
-  const remote = async (deviceId = randomUUID()) => {
+  const remote = async (deviceId = randomUUID(), opts = {}) => {
+    const mode = opts.mode ?? 'auto-accept';
+    const received = [];
     const server = createSyncHttpServer({
       contentSync: false, passphrase: () => pass, verify, waitForDatabase: async () => {},
       call, getVersion: () => 'test', deviceId, promoteLegacyDecisions: async () => {},
       writeConflicts: async () => {}, peerSeen: info => calls.push(info), onError: noop,
+      pairRequest: payload => {
+        received.push(payload);
+        if (mode === 'auto-accept' && payload.requestId) {
+          return {
+            ok: true,
+            accepted: true,
+            requestId: payload.requestId,
+            proof: deviceProof(pass, payload.requestId, deviceId),
+          };
+        }
+        return { ok: true };
+      },
     });
     servers.push(server);
-    return { name: 'Peer', deviceId, addresses: ['127.0.0.1:' + await listen(server)] };
+    return { name: 'Peer', deviceId, addresses: ['127.0.0.1:' + await listen(server)], received };
   };
   const start = async () => {
     const service = createSyncService({
@@ -113,11 +127,12 @@ test('legacy peers still sync; a registered peer pauses, resumes, moves and rema
   assert.equal((await sync()).okPeers, 0);
   assert.equal(calls.length, count);
   await assert.rejects(command('verify', { deviceId }));
-  const edit = await command('edit', { device: { ...other, name: 'Moved' } });
+  const edit = await command('edit', { device: { ...other, name: 'Moved', addresses: [other.addresses[0], first.addresses[0]] } });
   assert.equal(edit.paired[0].paused, true);
   assert.equal(edit.paired[0].name, 'Moved');
   assert.equal((await command('resume', { deviceId })).paired[0].paused, false);
   await command('verify', { deviceId });
+  peers.splice(0, peers.length, { name: 'Moved', address: other.addresses[0] });
   const moved = await sync();
   assert.equal(moved.okPeers, 1);
   assert.ok(moved.peers.some(peer => peer.ok && peer.address === other.addresses[0]));
@@ -126,11 +141,44 @@ test('legacy peers still sync; a registered peer pauses, resumes, moves and rema
   assert.equal((await command('list')).paired[0].name, 'Moved');
   await command('remove', { deviceId });
   await reopened.suspend();
+  // 移除设备时同步释放旧地址 pin；清空旧地址配置并重启后不再触发同步。
+  peers.length = 0;
   await start();
   assert.deepEqual((await command('list')).paired, []);
   const removedCount = calls.length;
   const removed = await sync();
   assert.equal(removed.okPeers, 0);
-  assert.equal(removed.failedPeers, 1);
+  assert.equal(removed.failedPeers, 0);
   assert.equal(calls.length, removedCount);
+});
+
+test('bidirectional pairing distinguishes delivery from consent and rejects forged receipts', async t => {
+  const { start, remote, command, root } = await fixture(t);
+  await start();
+  const pendingPeer = await remote(randomUUID(), { mode: 'pending' });
+  const afterAdd = await command('add', {
+    device: { name: 'Tablet', deviceId: pendingPeer.deviceId, addresses: pendingPeer.addresses },
+  });
+  assert.equal(afterAdd.paired.length, 0);
+  assert.equal(afterAdd.outgoing.length, 1);
+  assert.equal(afterAdd.outgoing[0].deviceId, pendingPeer.deviceId);
+  assert.equal(pendingPeer.received.length, 1);
+  assert.equal(pendingPeer.received[0].decision, 'request');
+  assert.ok(pendingPeer.received[0].requestId);
+  await assert.rejects(
+    command('add', { device: { name: 'Tablet', deviceId: pendingPeer.deviceId, addresses: pendingPeer.addresses } }),
+  );
+  const cancelled = await command('cancel-request', { deviceId: pendingPeer.deviceId });
+  assert.equal(cancelled.paired.length, 0);
+  assert.equal(cancelled.outgoing.length, 0);
+  assert.equal(pendingPeer.received.at(-1).decision, 'cancelled');
+  assert.equal(pendingPeer.received.at(-1).requestId, pendingPeer.received[0].requestId);
+  const diskExists = (() => {
+    try {
+      return JSON.parse(readFileSync(join(root, 'sync-devices.json'), 'utf8')).devices.length;
+    } catch {
+      return 0;
+    }
+  })();
+  assert.equal(diskExists, 0);
 });

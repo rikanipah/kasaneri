@@ -120,7 +120,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
     if (!live) throw Error(t('卡片已删除。'));
     const previous = live.parentId;
     if (previous === parentId) return;
-    const { converted } = await deps.directoryMove('move', { id: node.id, parentId });
+    const { converted, nameUndo } = await deps.directoryMove('move', { id: node.id, parentId });
     deps.recordUndo({
       run: async applied => {
         await deps.save();
@@ -129,6 +129,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
           parentId: previous,
           expectedParentId: parentId,
           ...(converted ? { converted } : {}),
+          ...(nameUndo ? { nameUndo } : {}),
         });
         applied();
         await refreshMovedNode(node.id, parentId, previous, [], !!converted?.length);
@@ -145,6 +146,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
     includeFolders = false,
     allowCardParent = false,
     afterPeer = false,
+    report?: (moved: boolean) => void,
   ): Promise<void> {
     await deps.save();
     const {
@@ -159,7 +161,10 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
       allowCardParent,
       afterPeer,
     });
-    if (!previous.length) return;
+    if (!previous.length) {
+      report?.(false);
+      return;
+    }
     const [first, ...others] = previous;
     const refresh = async () => {
       await refreshMovedNode(
@@ -186,6 +191,7 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
       },
     });
     await refresh();
+    report?.(true);
   }
 
   function moveAsParent(nodes: TreeNode[], target: TreeNode): void {
@@ -316,6 +322,40 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
     });
   }
 
+  async function clear(node: TreeNode): Promise<void> {
+    if (deps.confirmDelete()) {
+      const confirmed = await deps.ask(
+        t('清空文件夹'),
+        '',
+        t('清空「{0}」？其中的内容会移入回收站，可整体撤销或到垃圾桶恢复。', node.title),
+      );
+      if (!confirmed) return;
+    }
+    await deps.enqueue(async () => {
+      await deps.save();
+      const result = await deps.trashRequest('clearFolder', { id: node.id });
+      if (!result.cleared) {
+        deps.message(t('「{0}」已是空的。', node.title));
+        return;
+      }
+      deps.recordUndo({
+        run: async applied => {
+          await deps.save();
+          const restored = await deps.trashRequest('trashRestore', {
+            id: node.id,
+            ...(result.deletedAt === null ? {} : { batchStamp: result.deletedAt }),
+          });
+          applied();
+          await deps.emit({ type: 'nodes:changed', ids: [null, node.id, restored.parentId], refreshAnchors: true });
+          await refreshAfterDirectoryRemoval([null, node.id]);
+          deps.message(t('已撤销清空：「{0}」', restored.title || node.title));
+        },
+      });
+      await refreshAfterDirectoryRemoval([null, node.id]);
+      deps.message(t('已清空「{0}」：{1} 项移入回收站。', node.title, result.cleared));
+    });
+  }
+
   return {
     loadLaunch,
     launchCurrent,
@@ -326,5 +366,6 @@ export function createNodeOperations(groupedDeps: NodeOperationsDeps) {
     moveAsParent,
     refreshAfterDirectoryRemoval,
     remove,
+    clear,
   };
 }

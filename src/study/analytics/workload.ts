@@ -56,7 +56,7 @@ function unavailable(
     !Array.isArray(fsrsWeights) ||
     !fsrsWeights.every(Number.isFinite) ||
     !isCompatibleFsrsPair(fsrsVersion, fsrsWeights) ||
-    !['FSRS-6', 'FSRS-7'].includes(fsrsVersion)
+    fsrsVersion !== 'FSRS-6'
   )
     return 'modelError';
   try {
@@ -112,6 +112,7 @@ export async function simulateWorkload(context: StatsContext, folderId: string |
   for (const row of history) {
     const deck = row.review_deck_id;
     const version = profiles.resolve(deck).fsrsVersion;
+    if (version !== 'FSRS-6') continue;
     const local = byDeck.get(deck) ?? [0, 0, 0, 0];
     const group = byVersion.get(version) ?? [0, 0, 0, 0];
     local[row.rating - 1] += row.count;
@@ -130,7 +131,7 @@ export async function simulateWorkload(context: StatsContext, folderId: string |
   };
   const all = targets.map(blank);
   const skipped = skips();
-  const models = (['FSRS-6', 'FSRS-7'] as const).map(version => ({
+  const models = (['FSRS-6'] as const).map(version => ({
     version,
     cards: 0,
     simulated: 0,
@@ -139,7 +140,6 @@ export async function simulateWorkload(context: StatsContext, folderId: string |
     sampling: { deck: 0, model: 0, good: 0 },
     daily: targets.map(blank),
   }));
-  const groupFor = (version: Version) => models[version === 'FSRS-6' ? 0 : 1];
   rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   for (let i = 0; i < rows.length; i += 256) {
     const page = rows.slice(i, i + 256);
@@ -149,7 +149,11 @@ export async function simulateWorkload(context: StatsContext, folderId: string |
     );
     for (const row of page) {
       const profile = profiles.resolve(row.review_deck_id);
-      const group = groupFor(profile.fsrsVersion);
+      if (profile.fsrsVersion !== 'FSRS-6') {
+        skipped.modelError++;
+        continue;
+      }
+      const group = models[0];
       group.cards++;
       const reason = unavailable(row, profile, verified);
       if (reason) {
@@ -245,7 +249,7 @@ export async function simulateWorkload(context: StatsContext, folderId: string |
         try {
           if (!schedulers.has(key)) {
             schedulers.set(key, null);
-            const instance = await DeckSchedulerPool.createScheduler(effective);
+            const instance = await DeckSchedulerPool.createScheduler(effective, settings.dayStartHour);
             const weights = Array.from(instance.model.config.weights);
             if (weights.length && isCompatibleFsrsPair(profile.fsrsVersion, weights) && weights.every(Number.isFinite))
               schedulers.set(key, instance);
@@ -309,8 +313,8 @@ export async function simulateWorkload(context: StatsContext, folderId: string |
       events.length = 0;
     }
   }
-  for (const { row, profile, source, visits } of cards) {
-    const group = groupFor(profile.fsrsVersion);
+  for (const { row, source, visits } of cards) {
+    const group = models[0];
     if (failed.has(row.id)) {
       group.skipped.modelError++;
       skipped.modelError++;
@@ -332,7 +336,7 @@ export async function simulateWorkload(context: StatsContext, folderId: string |
     cards: rows.length,
     simulated,
     skipped,
-    historyCount: sum(history.map(row => row.count)),
+    historyCount: models[0].historyCount,
     results: summarize(all, simulated),
     models: models
       .filter(group => group.cards)

@@ -93,3 +93,16 @@ test('清除凭据恰好 28000 字节时合批，多一字节时拆批', async (
     assert.deepEqual(sent.flat(), items);
   }
 });
+
+test('收据嵌套字段换序去重，差集双向发送，重复项只发一次', async () => {
+  const own = [{ id: 'a', link: { proof: 'p', value: 1 } }, { id: 'b' }, { id: 'b' }];
+  const remote = [{ link: { value: 1, proof: 'p' }, id: 'a' }, { id: 'c' }];
+  const writes = [];
+  const endpoint = (side, items) => async input => {
+    if (input.items) writes.push([side, input.items]);
+    return { items, more: false, applied: 0 };
+  };
+  await exchangeHistory((_, input) => endpoint('pc', own)(input),
+    (_, { exchange }) => endpoint('kn', remote)(exchange), new AbortController().signal, 'markers');
+  assert.deepEqual(writes, [['pc', [{ id: 'c' }]], ['kn', [{ id: 'b' }]]]);
+});

@@ -1,4 +1,5 @@
 /** 复习与体系目录的投影、搜索和容器操作。 */
+import type { ZoneNameUndo } from '../../core/zone-name-undo';
 import { t } from '../../core/i18n';
 import {
   DEFAULT_REVIEW_DECK_ID,
@@ -53,7 +54,7 @@ type Options = {
   renameCard?: (node: TreeNode) => Promise<void>;
   removeCard?: (node: TreeNode) => Promise<void>;
   focusTodoCard?: (id: string) => Promise<void>;
-  focusSystemCard?: (id: string) => Promise<void>;
+  createCard?: (containerId: string) => Promise<void>;
   startTriage?: (node: TreeNode) => Promise<void>;
   confirmDelete?: () => boolean;
   disableConfirmDelete?: () => Promise<void>;
@@ -94,10 +95,17 @@ export function createZoneTreeAdapter(zone: ZoneKind, options: Options) {
     });
     if (folders) {
       if (after) nodes = [...nodes].reverse();
-      for (const node of nodes) await write('zoneMoveContainer', { id: node.id, parentId, peerId, after });
+      const names = new Map<string, ZoneNameUndo>();
+      for (const { id } of nodes) {
+        const result = await write<ZoneNameUndo | undefined>('zoneMoveContainer', { id, parentId, peerId, after });
+        if (result?.beforeTitle && result.afterTitle) names.set(id, result);
+      }
       options.recordUndo?.({
         run: async applied => {
-          for (const item of [...previous].reverse()) await write('zoneMoveContainer', item);
+          for (const item of [...previous].reverse()) {
+            const nameUndo = names.get(item.id);
+            await write('zoneMoveContainer', nameUndo ? { ...item, nameUndo } : item);
+          }
           applied();
           await options.changed(previous[0]?.id);
         },
@@ -137,7 +145,7 @@ export function createZoneTreeAdapter(zone: ZoneKind, options: Options) {
     });
   const rename = (node: TreeNode) =>
     run(async () => {
-      if (node.kind !== 'folder') return;
+      if (node.kind !== 'folder' || node.id === pinnedRootId) return;
       const previousTitle = node.title;
       const title = await options.ask(t('重命名'), previousTitle);
       if (!title || title === previousTitle) return;
@@ -151,19 +159,21 @@ export function createZoneTreeAdapter(zone: ZoneKind, options: Options) {
       });
       await options.changed(node.id);
     });
-  const remove = (node: TreeNode) =>
+  const remove = (node: TreeNode, single: boolean) =>
     run(async () => {
       if (options.confirmDelete?.() ?? true) {
-        const label = review ? '删除牌组' : '删除体系文件夹';
+        const label = single ? '取消分类' : '取消所有分类';
         const confirmed = await options.ask(
           t(label),
           '',
-          t('删除「{0}」及其子级容器，将其中的卡片移至默认容器？', node.title),
+          single
+            ? t('取消「{0}」分类，将直属子分类上提一级，本级卡片移至默认容器？', node.title)
+            : t('取消「{0}」及其所有子分类，将所有卡片移至默认容器？', node.title),
           options.disableConfirmDelete ? { onDontAsk: options.disableConfirmDelete } : undefined,
         );
         if (!confirmed) return;
       }
-      const snapshot = await write<ZoneContainerRemoval>('zoneRemoveContainer', { id: node.id });
+      const snapshot = await write<ZoneContainerRemoval>('zoneRemoveContainer', { id: node.id, single });
       options.recordUndo?.({
         run: async applied => {
           await write('zoneRestoreContainer', { snapshot });
@@ -220,8 +230,11 @@ export function createZoneTreeAdapter(zone: ZoneKind, options: Options) {
     move,
     moveAsParent: (nodes: TreeNode[], target: TreeNode) => move(nodes, target.id),
     context: (node: TreeNode | null, nodes: TreeNode[], event: MouseEvent) => {
+      const createCardItems = (id: string): ZoneMenuItem[] =>
+        options.createCard ? [[review ? '新建检测卡' : '新建提取卡片', () => void options.createCard!(id)]] : [];
       if (!node) {
         showZoneMenu(event, options.positionMenu, [
+          ...createCardItems(pinnedRootId),
           [review ? '新建牌组' : '新建体系文件夹', () => create(review ? '新建牌组' : '新建体系文件夹', null)],
         ]);
         return;
@@ -229,7 +242,8 @@ export function createZoneTreeAdapter(zone: ZoneKind, options: Options) {
       const items: ZoneMenuItem[] = [];
       if (node.kind === 'folder') {
         const label = review ? '新建子牌组' : '新建子文件夹';
-        items.push([label, () => create(label, node.id)], ['重命名', () => rename(node)]);
+        items.push(...createCardItems(node.id), [label, () => create(label, node.id)]);
+        if (node.id !== pinnedRootId) items.push(['重命名', () => rename(node)]);
         if (options.startTriage) items.push(['遍历整理', () => run(() => options.startTriage!(node))]);
         if (review && options.openDeckStatistics)
           items.push(['牌组统计', () => void options.openDeckStatistics!(node)]);
@@ -240,14 +254,12 @@ export function createZoneTreeAdapter(zone: ZoneKind, options: Options) {
 
         const focusItems: Array<[string, () => void, boolean?]> = [];
         if (options.focusTodoCard) focusItems.push(['在待办区聚焦', () => void options.focusTodoCard!(node.id)]);
-        if (review && options.focusSystemCard)
-          focusItems.push(['在体系区聚焦', () => void options.focusSystemCard!(node.id)]);
         if (focusItems.length) items.push(['聚焦…', focusItems]);
       }
       if (nodes.length && nodes.every(item => item.kind === node.kind && item.id !== pinnedRootId))
         items.push(['移至…', () => choose(nodes)]);
       if (node.kind === 'folder' && node.id !== pinnedRootId)
-        items.push([review ? '删除牌组' : '删除体系文件夹', () => remove(node), true]);
+        items.push(['取消分类', () => remove(node, true), true], ['取消所有分类', () => remove(node, false), true]);
       else if (node.kind !== 'folder' && nodes.length === 1 && options.removeCard)
         items.push(['删除卡片', () => void options.removeCard!(node), true]);
       showZoneMenu(event, options.positionMenu, items);

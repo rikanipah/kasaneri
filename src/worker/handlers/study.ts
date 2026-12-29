@@ -1,19 +1,18 @@
 /** Worker 复习会话、分区容器、参数配置与 FSRS 优化动作处理器。 */
-import type { OptimizationBatchInput, OptimizationDraftInput } from '../../core/optimization-batch';
 import { optimizationScope } from '../../study/optimization-batch';
 import { buildWhere } from '../../catalog/where';
+import { cancellableWrite } from './cancellable-write';
 import { t } from '../../core/i18n';
+import { isZoneNameUndo } from '../../core/zone-name-undo';
 import { withReadingPointSave, withReadingPointUndo } from '../../sync/content-sync';
-import type { KindChangeUndoSnapshot } from '../../core/model';
 import type { ReviewSettings } from '../../core/settings';
-import { dayStartMs } from '../../core/study-day';
 import {
   invalidStudyRequest,
   readKindChange,
+  readKindChangeUndo,
   studyRecord,
   validateStudyChange,
   validateStudySubmission,
-  type UnknownObject,
   validSessionMode,
   validStudyId,
   validStudyRevision,
@@ -27,6 +26,7 @@ import type { StudyActions } from '../../study/contracts';
 import type { StudyService } from '../../study/study';
 import type { WorkerAccess } from '../context';
 import type { StudyHandlers } from './study-access';
+import { batchInput, batchTask } from './training-input';
 
 function trainingComparisonProfile(
   study: Pick<StudyService, 'config' | 'deckConfig'>,
@@ -41,19 +41,6 @@ function trainingComparisonProfile(
   return null;
 }
 
-function readKindChangeUndo(payload: unknown): KindChangeUndoSnapshot {
-  if (!studyRecord(payload)) invalidStudyRequest();
-  const { id, previousKind, afterKind, afterRevision } = payload;
-  if (
-    !validStudyId(id) ||
-    (previousKind !== 'topic' && previousKind !== 'material' && previousKind !== 'cloze') ||
-    (afterKind !== 'topic' && afterKind !== 'material' && afterKind !== 'cloze') ||
-    !Number.isInteger(afterRevision)
-  )
-    invalidStudyRequest();
-  return payload as KindChangeUndoSnapshot & UnknownObject;
-}
-
 function previewToken(payload: unknown): string {
   if (!studyRecord(payload) || Object.keys(payload).length !== 1 || !validStudyId(payload.token)) invalidStudyRequest();
   return payload.token;
@@ -61,38 +48,17 @@ function previewToken(payload: unknown): string {
 
 type SaveGlobal = () => ReturnType<StudyService['saveConfig']>;
 async function saveGlobal(ctx: WorkerAccess<{ study: 'config'; directory: 'invalidate' }>, save: SaveGlobal) {
-  const before = ctx.study.config().settings.defaultFolderName;
+  const prev = ctx.study.config().settings;
   const result = await save();
-  const after = ctx.study.config().settings.defaultFolderName;
-  if (after && after !== before) {
+  const next = ctx.study.config().settings;
+  if (
+    next.defaultTodoEnabled !== prev.defaultTodoEnabled ||
+    next.defaultReviewEnabled !== prev.defaultReviewEnabled ||
+    next.defaultSystemEnabled !== prev.defaultSystemEnabled
+  ) {
     ctx.directory.invalidate();
   }
   return result;
-}
-
-function batchInput(payload: unknown, body: UnknownObject): OptimizationBatchInput;
-function batchInput(payload: unknown, body: UnknownObject, draft: true): OptimizationDraftInput;
-function batchInput(payload: unknown, body: UnknownObject, draft = false): OptimizationDraftInput {
-  if (!studyRecord(payload)) invalidStudyRequest();
-  const { action, token } = body;
-  if (action === 'status' && Object.keys(body).length === 1) return { action };
-  if (
-    draft &&
-    (action === 'preview' || action === 'confirm' || action === 'restart') &&
-    Object.keys(body).length === 2 &&
-    typeof token === 'string' &&
-    token.length > 0 &&
-    token.length <= 64
-  )
-    return { action, token };
-  if (
-    (action !== 'start' && action !== 'resume' && action !== 'step' && action !== 'discard') ||
-    typeof token !== 'string' ||
-    token.length > 64 ||
-    Object.keys(body).length !== 2
-  )
-    invalidStudyRequest();
-  return { action, token };
 }
 
 export const STUDY_HANDLERS: StudyHandlers = {
@@ -126,18 +92,22 @@ export const STUDY_HANDLERS: StudyHandlers = {
   },
   zoneMoveContainer: async (ctx, _payload, body) => {
     const zone = zoneKind(body.zone);
-    const res = ctx.repository.zones.moveContainer(
-      zone,
-      zoneId(body.id),
-      body.parentId == null ? null : zoneId(body.parentId),
-      ...zonePlacement(body.peerId, body.after),
-    );
+    const { nameUndo } = body;
+    if (nameUndo !== undefined && !isZoneNameUndo(nameUndo)) invalidStudyRequest();
+    const parentId = body.parentId == null ? null : zoneId(body.parentId);
+    const placement = zonePlacement(body.peerId, body.after);
+    const res = ctx.repository.zones.moveContainer(zone, zoneId(body.id), parentId, ...placement, nameUndo);
     if (zone === 'review') await ctx.study.hierarchyChanged();
     return res;
   },
   zoneRemoveContainer: async (ctx, _payload, body) => {
     const zone = zoneKind(body.zone);
-    const res = ctx.repository.zones.removeContainer(zone, zoneId(body.id), body.onlyIfEmpty === true);
+    const res = ctx.repository.zones.removeContainer(
+      zone,
+      zoneId(body.id),
+      body.onlyIfEmpty === true,
+      body.single === true,
+    );
     if (zone === 'review') await ctx.study.hierarchyChanged();
     return res;
   },
@@ -240,9 +210,7 @@ export const STUDY_HANDLERS: StudyHandlers = {
       (memoryMode !== undefined && memoryMode !== 'preserve' && memoryMode !== 'new')
     )
       invalidStudyRequest();
-    if (enabled && memoryMode === undefined && ctx.study.previewEnrollment([id]).needChoice)
-      throw Error(t('卡片状态已变化，请重新确认。'));
-    return ctx.study.setEnabled(id, enabled, memoryMode);
+    return ctx.study.setEnabled(id, enabled, memoryMode ?? 'preserve');
   },
   previewStudyEnrollment: (ctx, _payload, body) => {
     const { ids } = body;
@@ -262,7 +230,10 @@ export const STUDY_HANDLERS: StudyHandlers = {
     if (!Array.isArray(ids) || !ids.length || !ids.every(validStudyId) || typeof hold !== 'boolean')
       invalidStudyRequest();
     if (body.undoGroup !== undefined && !validStudyId(body.undoGroup)) invalidStudyRequest();
-    const result = ctx.study.setHoldBatch(ids, hold, body.undoGroup as string | undefined);
+    const result = cancellableWrite(body.cancelBuffer, check =>
+      ctx.study.setHoldBatch(ids, hold, body.undoGroup as string | undefined, check),
+    );
+    if (!result) return '';
     ctx.directory.invalidate();
     return result;
   },
@@ -282,7 +253,11 @@ export const STUDY_HANDLERS: StudyHandlers = {
       for (const [id, mode] of Object.entries(decisions as Record<string, string>))
         if (!validStudyId(id) || (mode !== 'preserve' && mode !== 'new')) invalidStudyRequest();
     }
-    return ctx.study.setEnabledBatch(ids, enabled, decisions as Record<string, 'preserve' | 'new'> | undefined);
+    return (
+      cancellableWrite(body.cancelBuffer, check =>
+        ctx.study.setEnabledBatch(ids, enabled, decisions as Record<string, 'preserve' | 'new'> | undefined, check),
+      ) ?? []
+    );
   },
   restoreStudyEnabledBatch: (ctx, _payload, body) => {
     const { changes, preserveBurial } = body;
@@ -310,7 +285,8 @@ export const STUDY_HANDLERS: StudyHandlers = {
           {
             blockedJson: ctx.repository.catalog.blockedJson,
             now: () => Date.now(),
-            dayStartNow: () => dayStartMs(Date.now(), ctx.study.config().settings.dayStartHour),
+            dayStartHour: actual =>
+              actual ? ctx.study.config().settings.actualDayStartHour : ctx.study.config().settings.dayStartHour,
           },
           { query, kinds: [], statuses: [], conflictIds: [] },
         )
@@ -320,18 +296,28 @@ export const STUDY_HANDLERS: StudyHandlers = {
   optimizeDeck: async (ctx, _payload, body) => {
     const compareRequested = body.compareTrainingSamples === true;
     const profile = trainingComparisonProfile(ctx.study, body.folderId);
-    const result = await optimizeParameters(ctx.repository, {
-      ...body,
-      comparisonProfile: profile,
-      ignoreRevlogsBefore: profile?.ignoreRevlogsBefore,
-      nextDayStartsAt: ctx.study.config().settings.dayStartHour,
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    } as Parameters<typeof optimizeParameters>[1]);
+    const result = await optimizeParameters(
+      ctx.repository,
+      {
+        ...body,
+        comparisonProfile: profile,
+        ignoreRevlogsBefore: profile?.ignoreRevlogsBefore,
+        nextDayStartsAt: ctx.study.config().settings.dayStartHour,
+        timezone: 'UTC',
+      } as Parameters<typeof optimizeParameters>[1],
+      typeof body.trainingTask === 'string' ? body.trainingTask : undefined,
+    );
     if (!compareRequested) delete result.comparison;
     return result;
   },
-  optimizeBatch: (ctx, payload, body) => ctx.ops.runOptimizationBatch(batchInput(payload, body), false),
-  optimizeBatchDraft: (ctx, payload, body) => ctx.ops.runOptimizationBatch(batchInput(payload, body, true), true),
+  optimizeBatch: (ctx, payload, body) => {
+    const { input, control } = batchTask(body);
+    return ctx.ops.runOptimizationBatch(batchInput(payload, input), false, control);
+  },
+  optimizeBatchDraft: (ctx, payload, body) => {
+    const { input, control } = batchTask(body);
+    return ctx.ops.runOptimizationBatch(batchInput(payload, input, true), true, control);
+  },
   optimizeDeckApply: async (ctx, payload, body) => {
     if (!studyRecord(payload) || (body.folderId !== null && !validStudyId(body.folderId))) invalidStudyRequest();
     if (ctx.study.config().settings.rescheduleOnChange) throw Error(t('训练期间牌组的 FSRS 设置已更新，请重新优化。'));
@@ -344,7 +330,7 @@ export const STUDY_HANDLERS: StudyHandlers = {
       modelVersion: profile.fsrsVersion,
       ignoreRevlogsBefore: profile.ignoreRevlogsBefore,
       nextDayStartsAt: hour,
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      timezone: 'UTC',
       enableShortTerm: profile.enableShortTerm,
       currentWeights: profile.fsrsWeights,
       comparisonProfile: profile,
@@ -387,7 +373,7 @@ export const STUDY_HANDLERS: StudyHandlers = {
   },
   optimizeDeckList: ctx => optimizationScope(ctx.study),
   retentionReport: (ctx, _payload, body) =>
-    retentionReport(ctx.repository, body as Parameters<typeof retentionReport>[1]),
+    retentionReport(ctx.repository, body, ctx.study.config().settings.dayStartHour),
   simulateWorkload: (ctx, _payload, body) =>
     ctx.study.simulateWorkload(typeof body.folderId === 'string' ? body.folderId : null),
   minimumRetention: (ctx, payload, body) => {
@@ -400,10 +386,15 @@ export const STUDY_HANDLERS: StudyHandlers = {
 
   reviewStart: (ctx, payload, body) => {
     if (payload != null && (typeof payload !== 'object' || Array.isArray(payload))) invalidStudyRequest();
-    const { folderId, mode } = body;
+    const { folderId, mode, cardIds } = body;
     if ((folderId != null && !validStudyId(folderId)) || (mode !== undefined && mode !== 'cards' && mode !== 'reading'))
       invalidStudyRequest();
-    return folderId == null ? ctx.study.start(null, mode) : ctx.study.startDeck(folderId, mode);
+    if (cardIds !== undefined && (!Array.isArray(cardIds) || !cardIds.every(validStudyId))) invalidStudyRequest();
+    return cardIds?.length
+      ? ctx.study.start(null, 'reading', cardIds as string[])
+      : folderId == null
+        ? ctx.study.start(null, mode)
+        : ctx.study.startDeck(folderId, mode);
   },
   reviewStop: (ctx, payload, body) => {
     if (payload !== undefined && !validSessionMode(body.mode)) invalidStudyRequest();
@@ -470,7 +461,8 @@ export const STUDY_HANDLERS: StudyHandlers = {
     if (body.ids !== undefined) {
       if (body.id !== undefined || !Array.isArray(body.ids) || !body.ids.length || !body.ids.every(validStudyId))
         invalidStudyRequest();
-      return ctx.study.resetTodoBatch(body.ids);
+      const ids = body.ids;
+      return cancellableWrite(body.cancelBuffer, check => ctx.study.resetTodoBatch(ids, check)) ?? [];
     }
     if (!validStudyId(body.id)) invalidStudyRequest();
     return ctx.study.resetTodo(body.id);

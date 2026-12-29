@@ -4,6 +4,7 @@ import { t } from '../../core/i18n';
 import type { CardPickOptions, CatalogRow, CatalogTreeNode, TreeNode } from '../../core/model';
 
 import type { TreeActions } from '../trees';
+import type { BrowserZone } from './browser-containers';
 
 export interface BrowserActions {
   run: (task: () => Promise<void>) => Promise<void>;
@@ -14,7 +15,6 @@ export interface BrowserActions {
   setEnabled: (ids: string[], enabled: boolean) => Promise<boolean | void>;
   resetTodo: (ids: string[]) => Promise<boolean>;
   move: (ids: string[]) => Promise<void>;
-  exportCards?: (ids: string[], anchor: HTMLElement) => Promise<void>;
   moveTree: TreeActions['move'];
   moveAsParent: TreeActions['moveAsParent'];
   remove: (ids: string[]) => Promise<void>;
@@ -30,11 +30,10 @@ type BrowserCard = CatalogTreeNode | CatalogRow;
 
 export interface BrowserFooterHost {
   readonly pickOptions: CardPickOptions | null;
-  readonly zone: 'main' | 'review' | 'system';
+  readonly zone: BrowserZone;
   readonly folderId: string | null;
   readonly selectedIds: Set<string>;
   readonly nodes: Map<string, BrowserCard>;
-  readonly hasExportCards: boolean;
   element(id: string): HTMLElement;
   selectedCards(): BrowserCard[];
   enabled(node: BrowserCard): BrowserCard['reviewEnabled'];
@@ -44,7 +43,6 @@ export interface BrowserFooterHost {
   setEnabled(ids: string[], enabled: boolean): Promise<boolean | void>;
   resetTodo(ids: string[]): Promise<boolean>;
   move(ids: string[]): Promise<void>;
-  exportCards(ids: string[], anchor: HTMLElement): Promise<void>;
   remove(ids: string[]): Promise<void>;
   runAction(task: () => Promise<void>): void;
 }
@@ -106,8 +104,8 @@ export function bindBrowserFooter(host: BrowserFooterHost): void {
   host.element('browser-retention').onclick = () => {
     const nodes = host.selectedCards();
     const kind = selectionKind(nodes);
-    if (kind === 'mixed' || !nodes.length || nodes.some(n => n.kind === 'folder' || n.deletedAt)) return;
-    const ids = nodes.map(n => n.id);
+    if (!nodes.length || nodes.some(n => n.kind === 'folder' || n.deletedAt)) return;
+    const ids = (kind === 'mixed' ? nodes.filter(held) : nodes).map(n => n.id);
     host.runAction(async () => {
       await host.setRetention(ids, kind === 'normal');
       await host.reload();
@@ -119,15 +117,8 @@ export function bindBrowserFooter(host: BrowserFooterHost): void {
     const ids = nodes.map(n => n.id);
     host.runAction(() => host.move(ids));
   };
-  const exportBtn = host.element('browser-export');
-  exportBtn.onclick = () => {
-    if (host.selectedCards().some(held)) return;
-    const ids = [...host.selectedIds].filter(id => !host.nodes.get(id)?.deletedAt);
-    if (ids.length && host.hasExportCards) host.runAction(() => host.exportCards(ids, exportBtn));
-  };
   host.element('browser-delete').onclick = () => {
     const nodes = host.selectedCards();
-    if (selectionKind(nodes) === 'mixed') return;
     const ids = nodes.filter(node => !host.nodes.get(node.id)?.deletedAt).map(node => node.id);
     if (ids.length) host.runAction(() => host.remove(ids));
   };
@@ -138,12 +129,11 @@ export interface BrowserLayoutHost {
   readonly rule: HTMLElement;
   readonly title: HTMLElement;
   ratio: number;
-  readonly zone: 'main' | 'review' | 'system';
+  readonly zone: BrowserZone;
   readonly pickOptions: CardPickOptions | null;
   readonly total: number;
   readonly selectedIds: Set<string>;
   readonly nodes: Map<string, BrowserCard>;
-  readonly hasExportCards: boolean;
   element(id: string): HTMLElement;
   selectedCards(): BrowserCard[];
   enabled(node: BrowserCard): BrowserCard['reviewEnabled'];
@@ -209,8 +199,8 @@ export function highlightBrowserSelection(host: BrowserLayoutHost): void {
   const retention = host.element('browser-retention') as HTMLButtonElement;
   if (retention) {
     retention.hidden = !!host.pickOptions;
-    retention.disabled = mixed || !nodes.length || nodes.some(n => n.kind === 'folder' || !!n.deletedAt);
-    retention.textContent = allHold ? t('取消留存判断') : t('留存判断');
+    retention.disabled = !nodes.length || nodes.some(n => n.kind === 'folder' || !!n.deletedAt);
+    retention.textContent = allHold || mixed ? t('取消留存判断') : t('留存判断');
   }
   const enabled = host.element('browser-enabled') as HTMLButtonElement;
   const blocked = blockedEnrollment(nodes);
@@ -236,13 +226,15 @@ export function highlightBrowserSelection(host: BrowserLayoutHost): void {
   const move = host.element('browser-move') as HTMLButtonElement;
   move.hidden = allHold;
   move.disabled = !nodes.length || allHold || mixed;
-  const exportBtn = host.element('browser-export') as HTMLButtonElement;
-  const allowExport = host.zone === 'main' && !host.pickOptions && host.hasExportCards;
-  exportBtn.hidden = !allowExport || allHold;
-  exportBtn.disabled =
-    allHold || mixed || !allowExport || ![...host.selectedIds].some(id => !host.nodes.get(id)?.deletedAt);
-  (host.element('browser-delete') as HTMLButtonElement).disabled = !nodes.length || mixed;
-  const heading = host.zone === 'review' ? t('复习浏览') : host.zone === 'system' ? t('体系浏览') : t('待办浏览');
+  (host.element('browser-delete') as HTMLButtonElement).disabled = !nodes.length;
+  const heading =
+    host.zone === 'all'
+      ? t('全部浏览')
+      : host.zone === 'review'
+        ? t('复习浏览')
+        : host.zone === 'system'
+          ? t('体系浏览')
+          : t('待办浏览');
   const text = host.selectedIds.size
     ? t('{0}（共 {1} 张 · 已选 {2} 张）', heading, host.total, host.selectedIds.size)
     : t('{0}（共 {1} 张）', heading, host.total);
@@ -285,7 +277,7 @@ export async function finishBrowserSelection(
 
 export function mountBrowserShell(host: HTMLElement): void {
   host.innerHTML = `
-      <div class="browser-toolbar"><input id="browser-query" type="search" autocomplete="off" aria-label="${t('搜索卡片')}" placeholder="${t('搜索标题、正文或答案…（回车搜索；@Z 主题 / @J 检测 / @T 提取 / @B 标签）')}"><button id="browser-expand" type="button"></button></div>
+      <div class="browser-toolbar"><div class="browser-search-wrap"><input id="browser-query" type="search" autocomplete="off" aria-label="${t('搜索卡片')}" placeholder="${t('搜索标题、正文、答案或语法…（@Z/@J/@T/@B · is:leech · tag:标签）')}"><button id="browser-query-save" type="button" class="browser-search-btn" hidden></button><button id="browser-query-clear" type="button" class="browser-search-btn" hidden></button><button id="browser-query-history" type="button" class="browser-search-btn"></button><div id="browser-search-dropdown" class="browser-search-dropdown" hidden></div></div><button id="browser-select-all" type="button">${t('全选当前')}</button><button id="browser-expand" type="button"></button></div>
       <div class="browser-body"><div id="browser-table-pane" hidden></div><div class="browser-tree-pane">
         <div id="browser-hscroll" class="tree-hscroll" hidden><div class="tree-hscroll-thumb"></div></div>
         <div id="browser-card-tree" role="tree" aria-label="${t('卡片列表')}"></div>
@@ -296,6 +288,8 @@ export function mountBrowserShell(host: HTMLElement): void {
         <button id="browser-enabled" disabled>${t('暂停')}</button><button id="browser-resume" hidden>${t('加入 / 恢复')}</button>
         <button type="button" id="browser-reset-todo" disabled hidden>${t('重置卡片待办数据…')}</button>
         <button type="button" id="browser-retention" disabled>${t('留存判断')}</button>
-        <button id="browser-move" disabled>${t('移至…')}</button><button id="browser-export" disabled hidden>${t('导出…')}</button><button id="browser-delete" class="danger" disabled>${t('删除')}</button>
+        <button id="browser-move" disabled>${t('移至…')}</button><button id="browser-delete" class="danger" disabled>${t('删除')}</button>
+        <button type="button" hidden id="browser-cancel-batch">${t('取消批量操作')}</button>
+        <span id="browser-batch-status" role="status" hidden></span>
         <span id="browser-selection" class="browser-hint" aria-live="polite"></span></div>`;
 }

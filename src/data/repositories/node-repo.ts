@@ -1,8 +1,9 @@
 /** 读写目录树节点与卡片内容、指纹投影及父子结构变更。 */
 import { creationTitle, importTitles } from '../blank-title';
 import { t } from '../../core/i18n';
+import { newCardId } from '../card-ids';
 import { randomBytes } from 'node:crypto';
-import { nextUniqueTitle } from '../../core/card';
+import { containerName, moveContainerName, type NameUndo } from './container-name';
 import { studyReady } from '../../core/image-occlusion';
 import { highlightOfKind, makeAnchor } from '../../content/anchors';
 import type { AttachmentDocument, CardDocuments } from '../../core/attachment-document';
@@ -26,13 +27,11 @@ import {
   metadataColumns,
   nodeColumns,
   pathOp,
-  renameDefaultFolderOp,
   searchNodesOp,
   treeColumns,
   treeMetadataColumns,
   undoCreationOp,
 } from './node-queries';
-import { latestSystemCardParent, latestZoneMembership } from '../../sync/op-reducers';
 import type {
   Anchor,
   ChildrenPage,
@@ -47,16 +46,17 @@ import type {
   SaveInput,
   TreeNode,
 } from '../../core/model';
-import { DEFAULT_SYSTEM_FOLDER_ID } from '../../core/model';
+import * as defOps from './default-container-ops';
 import { DEFAULT_PRIORITY } from '../../core/priority-queue';
 import type { SqlCore } from '../connection';
+import { attachedDefaultFolder } from './trash-clear';
 
-// 节点 ID 是「毫秒时间戳 + 13 位随机段」，复习队列按 (due_at, node_id) 排序，
-// 所以同一毫秒内建的卡若随机段重摇，出场顺序就跟创建顺序无关。
-// 同毫秒内改为随机段递增，ID 顺序始终等于创建顺序。
+const protectedTodoFolder = (sql: SqlCore, id: string) => id === 'folder:unfiled' || !!attachedDefaultFolder(sql, id);
+
+// 文件夹保持原编码，只有卡片使用共享核心的用途码。
 let lastIdStamp = 0;
 let lastIdSuffix = 0;
-function nextNodeId(): string {
+function nextFolderId(): string {
   const stamp = Math.max(Date.now(), lastIdStamp);
   lastIdSuffix =
     stamp === lastIdStamp && lastIdSuffix < 9_999_999_999_999 ? lastIdSuffix + 1 : randomBytes(5).readUIntBE(0, 5);
@@ -108,7 +108,7 @@ export class NodeRepository {
     return this.anchorRepo.undoHighlightPaste(undo);
   }
 
-  insert(node: NodeInput, documents?: CardDocuments): void {
+  insert(node: NodeInput, documents?: CardDocuments, systemFolderId?: string): void {
     const now = new Date().toISOString();
     const body = storeDocuments(node.content, node.answer, documents);
     this.sql
@@ -136,15 +136,11 @@ export class NodeRepository {
       );
     ftsIndexSync(this.sql, node.id);
     syncNodeAssets(this.sql, node.id, body);
-    if (node.kind === 'material') this.ensureSystemCard(node.id);
+    if (node.kind === 'material') this.ensureSystemCard(node.id, systemFolderId);
   }
 
   ensureDefaultFolder(exclude?: string): string {
     return ensureDefaultFolderOp(this.sql, exclude);
-  }
-
-  renameDefaultFolder(name: string): void {
-    renameDefaultFolderOp(this.sql, name);
   }
 
   importData(nodes: NodeInput[], origin: string): number {
@@ -152,7 +148,6 @@ export class NodeRepository {
     const write = this.hasAscendingPriority() ? importTitles(this.sql, nodes, insert) : insert;
     return importDataOp(this.sql, write, nodes, origin);
   }
-
   children(input: {
     parentId?: string | null;
     cursor?: { position: number; id: string } | null;
@@ -160,15 +155,12 @@ export class NodeRepository {
   }): ChildrenPage {
     return childrenOp(this.sql, input);
   }
-
   getNode(id: string, includeDeleted = false): Material | null {
     return getNodeOp(this.sql, id, includeDeleted);
   }
-
   getNodeForEditor(id: string): Material | null {
     return getNodeForEditorOp(this.sql, id);
   }
-
   path(id: string): TreeNode[] {
     return pathOp(this.sql, id);
   }
@@ -257,20 +249,8 @@ export class NodeRepository {
       this.sql.query('UPDATE trash SET restored_at=? WHERE node_id=? AND purged_at IS NULL').run(Date.now(), node.id);
   }
 
-  private ensureSystemCard(id: string): void {
-    if (this.sql.query('SELECT 1 FROM system_cards WHERE node_id=?').get(id)) return;
-    const membership = latestZoneMembership(this.sql, 'system_card', id);
-    const parent = latestSystemCardParent(this.sql, id);
-    this.sql
-      .query(`INSERT OR IGNORE INTO system_cards(node_id,folder_id,position,updated_at,parent_card_id)
-      SELECT id,?,COALESCE(?,position),?,? FROM nodes WHERE id=? AND kind='material' AND deleted_at IS NULL`)
-      .run(
-        parent?.folderId ?? membership?.containerId ?? DEFAULT_SYSTEM_FOLDER_ID,
-        membership?.position ?? null,
-        Date.now(),
-        parent?.id ?? null,
-        id,
-      );
+  private ensureSystemCard(id: string, explicitFolderId?: string): void {
+    defOps.ensureSystemCardOp(this.sql, id, explicitFolderId);
   }
 
   resetStudyForKindChange(id: string): void {
@@ -294,7 +274,11 @@ export class NodeRepository {
     return this.getNode(id);
   }
 
-  create(input: CreateInput, onCreated?: (node: Material) => void): { node: Material; undoable: boolean } {
+  create(
+    input: CreateInput,
+    onCreated?: (node: Material) => void,
+    diary = false,
+  ): { node: Material; undoable: boolean } {
     if (!['folder', 'topic', 'material', 'cloze'].includes(input.kind)) throw Error(t('类型无效。'));
     return this.sql.transaction(() => {
       const parent = input.parentId ? this.getNode(input.parentId) : null;
@@ -332,12 +316,13 @@ export class NodeRepository {
       if (input.answer !== undefined) answer = input.answer;
 
       const title = creationTitle(this.sql, input, content, this.hasAscendingPriority());
+      const resolvedTitle = input.kind === 'folder' ? this.uniqueFolderTitle(parent?.id || null, title) : title;
       const node = this.insertNew(
         {
           parentId: parent?.id || null,
           sourceId,
           kind: input.kind,
-          title,
+          title: resolvedTitle,
           content,
           answer,
           anchor,
@@ -345,6 +330,8 @@ export class NodeRepository {
         },
         input.documents,
         input.wrapId,
+        input.systemFolderId,
+        diary,
       );
       onCreated?.(node);
       return { node, undoable: true };
@@ -364,12 +351,18 @@ export class NodeRepository {
     });
   }
 
-  private insertNew(input: Omit<NodeInput, 'id' | 'position'>, documents?: CardDocuments, wrapId?: string): Material {
-    const id = nextNodeId();
+  private insertNew(
+    input: Omit<NodeInput, 'id' | 'position'>,
+    documents?: CardDocuments,
+    wrapId?: string,
+    systemFolderId?: string,
+    diary = false,
+  ): Material {
+    const id = input.kind === 'folder' ? nextFolderId() : newCardId(diary);
     const position = Number(this.sql.query('SELECT COALESCE(MAX(position),0)+1 AS next FROM nodes').get()!.next);
     const priority =
       this.hasAscendingPriority() && input.kind !== 'folder' ? (input.priority ?? DEFAULT_PRIORITY) : input.priority;
-    this.insert({ ...input, id, position, priority }, documents);
+    this.insert({ ...input, id, position, priority }, documents, systemFolderId);
     if (input.kind !== 'folder') this.sql.setSetting('studySeededV3', false);
     this.sql
       .query('INSERT INTO creation_undo VALUES(?,?,?,?,NULL)')
@@ -382,45 +375,42 @@ export class NodeRepository {
     return this.getNode(id)!;
   }
 
-  diaryChild(parentId: string | null, title: string): Material | null {
-    const id = diaryChildId(this.sql, parentId, title);
+  diaryChild(parentId: string | null, title: string, kind?: 'folder' | 'topic'): Material | null {
+    const id = diaryChildId(this.sql, parentId, title, kind);
     return id ? this.getNode(id) : null;
   }
-  uniqueCardTitle(base: string, excludeId?: string): string {
-    const exists = excludeId
-      ? this.sql.query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND id<>? AND title=? LIMIT 1")
-      : this.sql.query("SELECT 1 FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND title=? LIMIT 1");
-    return nextUniqueTitle(base, candidate =>
-      Boolean(excludeId ? exists.get(excludeId, candidate) : exists.get(candidate)),
-    );
+  /** 同一父级下的文件夹按统一重名规则顺延；卡片允许同名，不走此函数。 */
+  uniqueFolderTitle(parentId: string | null, base: string, excludeId?: string): string {
+    return containerName(this.sql, 'nodes', parentId, base, excludeId);
   }
 
   rename(id: string, title: string): void {
     const next = title?.trim();
     if (!next) throw Error(t('名称不能为空。'));
-    const row = this.sql.query('SELECT kind FROM nodes WHERE id=? AND deleted_at IS NULL').get(id) as
-      | { kind: string }
+    if (protectedTodoFolder(this.sql, id)) throw Error(t('默认文件夹不能重命名。'));
+    const row = this.sql.query('SELECT kind, parent_id FROM nodes WHERE id=? AND deleted_at IS NULL').get(id) as
+      | { kind: string; parent_id: string | null }
       | undefined;
     if (!row) throw Error(t('项目已删除。'));
-    const resolved = row.kind === 'folder' ? next : this.uniqueCardTitle(next, id);
+    const resolved = row.kind === 'folder' ? this.uniqueFolderTitle(row.parent_id, next, id) : next;
     this.sql
       .query('UPDATE nodes SET title=?,updated_at=? WHERE id=? AND deleted_at IS NULL')
       .run(resolved, new Date().toISOString(), id);
     ftsIndexSync(this.sql, id);
   }
-
   move(
     id: string,
     parentId: string | null,
-    restore?: { expectedParentId: string | null },
+    restore?: { expectedParentId: string | null; nameUndo?: NameUndo; removingParent?: boolean },
     peerId?: string,
     allowCardParent = false,
-  ): void {
-    this.sql.transaction(() => {
+  ): NameUndo | undefined {
+    return this.sql.transaction(() => {
       const node = this.getNode(id),
         target = parentId ? this.getNode(parentId) : null;
 
       if (!node || (!target && parentId)) throw Error(t('目标位置不存在。'));
+      if (!restore && protectedTodoFolder(this.sql, id)) throw Error(t('默认文件夹不能移动。'));
       if (restore && node.parentId !== restore.expectedParentId) throw Error(t('卡片位置已变化，无法撤销这次移动。'));
       const peer = peerId ? this.getNode(peerId) : null;
       if (peerId && (!peer || peer.parentId !== parentId || peer.id === id)) throw Error(t('目标位置不存在。'));
@@ -428,20 +418,25 @@ export class NodeRepository {
         throw Error(t('只能移动到文件夹里。'));
       if (id === parentId || (parentId && this.path(parentId).some(ancestor => ancestor.id === id)))
         throw Error(t('无法移动到自身或自己的下级。'));
+      const renamed =
+        node.kind === 'folder'
+          ? moveContainerName(this.sql, 'nodes', node, parentId, restore?.nameUndo, restore?.removingParent)
+          : undefined;
       this.sql
         .query('UPDATE nodes SET parent_id=?,updated_at=? WHERE id=?')
         .run(parentId, new Date().toISOString(), id);
       if (node.kind !== 'folder')
         this.updateBranchFolder(id, target?.kind === 'folder' ? target.id : (target?.folderId ?? null));
+      return renamed;
     });
   }
-
   placeSiblings(
     parentId: string | null,
     ids: string[],
     peerId: string,
     after: boolean,
   ): Array<{ id: string; before: number; after: number }> {
+    if (ids.some(id => protectedTodoFolder(this.sql, id))) throw Error(t('默认文件夹不能移动。'));
     const siblings = this.sql
       .query(`SELECT id,position FROM nodes
       WHERE parent_id IS ? AND deleted_at IS NULL ORDER BY position,id`)
@@ -461,34 +456,27 @@ export class NodeRepository {
       return [{ id: node.id, before: node.position, after: position }];
     });
   }
-
   private updateBranchFolder(id: string, folderId: string | null): void {
     this.sql
       .query(`WITH RECURSIVE branch(id) AS(SELECT ? UNION ALL SELECT n.id FROM nodes n JOIN branch b ON n.parent_id=b.id)
       UPDATE nodes SET folder_id=? WHERE id IN(SELECT id FROM branch)`)
       .run(id, folderId);
   }
-
   undoCreation(id: string) {
     return undoCreationOp(this.sql, id, (child, parent) => this.move(child, parent, { expectedParentId: id }));
   }
-
   search(query: string, kind?: 'cloze' | 'material'): TreeNode[] {
     return searchNodesOp(this.sql, query, kind, () => flushFtsDirty(this.sql));
   }
-
   folders(): Array<{ id: string; title: string; parentId: string | null }> {
     return listFoldersOp(this.sql);
   }
-
   info(): { count: number; import: unknown; schemaVersion: number } {
     return infoOp(this.sql);
   }
-
   hasUnindexedFts(): boolean {
     return hasUnindexedFtsOp(this.sql);
   }
-
   cardTags(nodeId: string): string[] {
     return cardTagsOp(this.sql, nodeId);
   }

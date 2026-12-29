@@ -85,8 +85,9 @@ test('both zone trees page containers before flat cards and delete branches with
       assert.throws(()=>zones.moveContainer(zone,defaultId,parent),/默认容器/);
       assert.throws(()=>zones.removeContainer(zone,defaultId),/默认容器/);
       assert.throws(()=>zones.createContainer(zone,'跨区',zone==='review'?SYSTEM_DEFAULT:REVIEW_DEFAULT),/目标位置不存在/);
-      zones.renameContainer(zone,defaultId,'重命名默认');
-      assert.equal(zones.path(zone,defaultId)[0].title,'重命名默认');
+      const defaultTitle=zones.path(zone,defaultId)[0].title;
+      assert.throws(()=>zones.renameContainer(zone,defaultId,'重命名默认'),/默认容器不能重命名/);
+      assert.equal(zones.path(zone,defaultId)[0].title,defaultTitle);
 
       assert.throws(()=>zones.moveCards(zone,[first.id,topic.id],parent),/卡片不存在/);
       assert.equal(zones.path(zone,first.id).at(-1).parentId,defaultId);
@@ -120,6 +121,15 @@ test('both zone trees page containers before flat cards and delete branches with
 
       const directory=()=>db.query('SELECT id,parent_id,folder_id,position FROM nodes ORDER BY id').all();
       const before=directory();
+      const single=zones.removeContainer(zone,parent,false,true);
+      assert.deepEqual(single.promoted,[child]);
+      assert.deepEqual(directory(),before);
+      assert.equal(zones.path(zone,first.id).at(-1).parentId,defaultId);
+      assert.deepEqual(zones.path(zone,second.id).map(x=>x.id),[child,second.id]);
+      if(zone==='review')assert.ok(db.query('SELECT folder_id FROM deck_settings WHERE folder_id=?').get(child));
+      zones.restoreContainer(zone,single);
+      assert.deepEqual(zones.path(zone,second.id).map(x=>x.id),[parent,child,second.id]);
+      assert.equal(zones.path(zone,first.id).at(-1).parentId,parent);
       zones.removeContainer(zone,parent);
       assert.deepEqual(directory(),before);
       assert.deepEqual(zones.listContainers(zone).map(row=>row.id),[defaultId,sibling]);
@@ -150,6 +160,14 @@ test('zone actions route through the worker, restore removed containers and reje
     assert.equal((await request('zonePath',{id:card.id})).at(-1).parentId,SYSTEM_DEFAULT);
     const first=await request('zoneCreateContainer',{title:'第一层'});
     const second=await request('zoneCreateContainer',{parentId:first,title:'第二层'});
+    const extract=(await request('create',{kind:'material',parentId:folder.id,systemFolderId:first})).node;
+    assert.equal((await request('zonePath',{id:extract.id})).at(-1).parentId,first);
+    assert.equal(extract.parentId,folder.id);
+    await assert.rejects(request('create',{kind:'cloze',parentId:folder.id,systemFolderId:first}));
+    const count=async()=> (await request('zoneChildren',{parentId:SYSTEM_DEFAULT})).items.length;
+    const before=await count();
+    await assert.rejects(request('create',{kind:'material',parentId:folder.id,systemFolderId:'missing'}));
+    assert.equal(await count(),before);
     await request('zoneRenameContainer',{id:second,title:'改名'});
     await request('zoneMoveContainer',{id:second,parentId:null});
     assert.equal(await request('zoneMoveCards',{cardIds:[card.id],containerId:second,peerId:null,after:false}),undefined);

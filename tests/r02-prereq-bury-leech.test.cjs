@@ -23,14 +23,14 @@ function ready(db, node) {
 }
 function dayStart(now, hour) {
   const d = new Date(now);
-  d.setHours(hour, 0, 0, 0);
-  if (d.getTime() > now) d.setDate(d.getDate() - 1);
+  d.setUTCHours(hour, 0, 0, 0);
+  if (d.getTime() > now) d.setUTCDate(d.getUTCDate() - 1);
   return d.getTime();
 }
 function nextDayStart(now, hour) {
   const d = new Date(dayStart(now, hour));
-  d.setDate(d.getDate() + 1);
-  d.setHours(hour, 0, 0, 0);
+  d.setUTCDate(d.getUTCDate() + 1);
+  d.setUTCHours(hour, 0, 0, 0);
   return d.getTime();
 }
 function seedReview(db, id, opts = {}) {

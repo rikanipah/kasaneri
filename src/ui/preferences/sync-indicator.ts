@@ -1,6 +1,7 @@
 import { hasPeerBuildMismatch, type LooseBuildIdentity } from '../../core/build-identity';
 import { t } from '../../core/i18n';
 import type { SyncPendingItem } from '../../core/model';
+import { structureConflictCount, summarizePending } from '../../core/sync-conflict-counts';
 
 /**
  * 侧栏「设置」按钮上方的小圆点：
@@ -16,6 +17,8 @@ export type SyncStatusSnapshot = {
     lastOk?: number;
     lastCheck?: number;
     running?: boolean;
+    transfers?: number;
+    incomingChecks?: number;
     pendingPush?: boolean;
     connected?: boolean;
     okPeers?: number;
@@ -23,8 +26,12 @@ export type SyncStatusSnapshot = {
     conflicts?: number;
     contentConflicts?: number;
     structureConflicts?: number;
+    structurePendingEntries?: number;
     settingsConflicts?: number;
     pendingItems?: SyncPendingItem[];
+    pendingCounts?: ReturnType<typeof summarizePending>;
+    pendingCountsKnown?: boolean;
+    pendingCount?: number;
 
     dirtyContent?: number;
     stagedOps?: number;
@@ -52,22 +59,11 @@ const STALE_MS = 10 * 60 * 1000;
 
 const POLL_MS = 5000;
 
-function clock(time: number): string {
-  const date = new Date(time);
-  return [date.getHours(), date.getMinutes()].map(value => String(value).padStart(2, '0')).join(':');
-}
-
-function isStructurePending(item: SyncPendingItem): boolean {
-  return (
-    item.reason === 'children' || item.reason === 'structure' || item.reason === 'cycle' || item.reason === 'restore'
-  );
-}
-
 export function syncConflictCount(
   snapshot: SyncStatusSnapshot,
   structureCount = snapshot.status.structureConflicts ??
-    snapshot.status.pendingItems?.filter(isStructurePending).length ??
-    0,
+    snapshot.status.pendingCounts?.listedStructure ??
+    structureConflictCount(undefined, snapshot.status.pendingItems),
 ): number {
   const { status } = snapshot;
   return (
@@ -102,17 +98,29 @@ export function syncIndicatorState(snapshot: SyncStatusSnapshot, now = Date.now(
 
   if (snapshot.librarySyncEnabled === false) return { state: 'off', title: t('当前资料库未启用同步') };
   if (!config?.enabled || !peers) return { state: 'off', title: t('同步已停用') };
-  if (status?.running) return { state: 'running', title: t('正在同步…') };
+  if (status?.transfers) return { state: 'running', title: t('同步中') };
+  const counts = status?.pendingCounts;
+  const localComplete = status?.pendingCountsKnown === true && !!counts &&
+    [counts.structure, counts.entries, counts.waiting, counts.listedStructure].every(n => typeof n === 'number' && Number.isFinite(n) && n >= 0) &&
+    counts.structure === 0 && counts.entries === 0 && counts.waiting === 0 && counts.listedStructure === 0 &&
+    !Number(status?.conflicts || 0) && !Number(status?.contentConflicts || 0) && !Number(status?.structureConflicts || 0) &&
+    !Number(status?.settingsConflicts || 0) && !Number(status?.dirtyContent || 0) && !Number(status?.stagedOps || 0) &&
+    !Number(status?.contentPending || 0) && !Number(status?.clearPending || 0) && !Number(status?.clearDisputes || 0) &&
+    !Number(status?.clearRatings || 0) && !status?.error && !status?.pendingPush;
+  if ((status?.running || status?.incomingChecks) && !localComplete) return { state: 'running', title: t('检查中') };
+  if (localComplete) return { state: 'ok', title: t('已同步') };
   if (status?.pendingPush) return { state: 'running', title: t('有本地改动待同步…') };
 
   if (okPeers > 0 && recentCheck) {
     const pendingItems = Array.isArray(status?.pendingItems) ? status.pendingItems : [];
-    const structureCount = status.structureConflicts ?? pendingItems.filter(isStructurePending).length;
+    // 结构冲突按分区计；待写回卡片数扣除的是结构等待条目数，两者不能混用。
+    const pending = status.pendingCounts ?? summarizePending(status.structurePendingEntries, pendingItems);
+    const structureCount = status.structureConflicts ?? pending.listedStructure;
 
     const contentPending = Number(status?.contentPending);
     const waitingCount = Number.isFinite(contentPending)
-      ? Math.max(0, contentPending - structureCount)
-      : pendingItems.filter(item => !isStructurePending(item)).length;
+      ? Math.max(0, contentPending - pending.entries)
+      : pending.waiting;
     const dirtyContent = Number(status?.dirtyContent) || 0;
     const stagedOps = Number(status?.stagedOps) || 0;
     const conflictTotal = syncConflictCount(snapshot, structureCount);
@@ -141,7 +149,7 @@ export function syncIndicatorState(snapshot: SyncStatusSnapshot, now = Date.now(
     }
     return {
       state: 'ok',
-      title: lastOk ? t('同步已完成（最后同步 {0}）', clock(lastOk)) : t('同步已完成'),
+      title: t('已同步'),
     };
   }
 

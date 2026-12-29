@@ -225,3 +225,24 @@ test('catalog cursor paging matches offset paging for every index-friendly sort'
   assert.deepEqual(bad.items.map(row=>row.id),catalog.list({sort:'created',direction:'desc',limit:5}).items.map(row=>row.id));
  }finally{db.close();}
 });
+
+test('历史检索跨夏令时按完整 UTC 学习日回溯，起点前一毫秒不计入',t=>{
+ const old=process.env.TZ;
+ process.env.TZ='America/New_York';
+ t.after(()=>{if(old===undefined)delete process.env.TZ;else process.env.TZ=old});
+ const db=repo();
+ try{
+  db.setSetting('studySettings',{dayStartHour:4,actualDayStartHour:6});
+  const parentId=db.ensureDefaultFolder();
+  const ids=['前','后'].map(title=>db.create({kind:'topic',parentId,title}).node.id);
+  for(const [month,date] of [[2,8],[10,1]]){
+   const now=Date.UTC(2026,month,date,8), cutoff=Date.UTC(2026,month,date-1,6);
+   const catalog=new CardCatalog(db,()=>now);
+   for(const [i,id] of ids.entries()){
+    const stamp=new Date(cutoff+i-1).toISOString();
+    db.query('UPDATE nodes SET created_at=?,updated_at=? WHERE id=?').run(stamp,stamp,id);
+   }
+   for(const query of ['added:2','edited:2'])assert.deepEqual(catalog.list({query}).items.map(row=>row.id),[ids[1]]);
+  }
+ }finally{db.close()}
+});

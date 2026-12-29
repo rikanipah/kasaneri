@@ -64,7 +64,7 @@ test('指定时区、固定偏移、零点、自定义日切及无效日期', as
   for (const value of ['2027-02-29', '2027-04-31', 'bad', '']) assert.equal(await count('Asia/Shanghai', 4, value), 66);
 });
 test('Worker 单组、批量、父子继承、全局及列表按保存的日切过滤', { timeout: 60000 }, async t => {
-  const at = new Date(2026, 11, 15, 4).getTime();
+  const at = Date.UTC(2026, 11, 15, 4);
   const { db, dir, parent, child, input } = await fixture(t, at);
   const client = new DatabaseClient(
     new Worker(resolve('dist/worker.cjs'), { workerData: { libraryDir: dir, locale: 'en' } }),

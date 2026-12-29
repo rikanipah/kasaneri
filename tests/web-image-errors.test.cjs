@@ -114,6 +114,12 @@ test('网页图片 IPC 仅传分类、状态和友好提示，预加载保留拒
   const modules = {
     electron: { ipcMain: { handle: (name, fn) => handlers.set(name, fn) } },
     './table-file': { registerTableExport() {} },
+    './training-tasks': { trainingTasks: () => ({ cancel() {} }) },
+    './study-file-export': { exportStudyFiles() {} },
+    './file-snapshot-restore': { restoreCardSnapshot() {} },
+    '../core/action-contracts': { workerErrorCounts: () => ({}) },
+    '../core/setting-access': { isWindowSetting: () => false },
+    './import-parameters': { selectAnkiImport() {} },
     '../core/i18n': { t: key => key },
     './assets': {
       ...api,
@@ -145,7 +151,7 @@ test('网页图片 IPC 仅传分类、状态和友好提示，预加载保留拒
     },
   };
   const preload = { exports: {} };
-  load('app/preload')(preload, preload.exports, key => key === 'electron' ? electron : {}, { platform: process.platform });
+  load('app/preload')(preload, preload.exports, key => key === 'electron' ? electron : { installGradeStyle() {} }, { platform: process.platform });
   const message = '无法读取网页图片，请下载后拖入或复制图片后粘贴。';
   for (const [source, code, status] of [['https://localhost', 'WEB_IMAGE_SOURCE', undefined], [url, 'WEB_IMAGE_HTTP', 429]]) {
     await assert.rejects(bridge.importWebImage(source), error => {

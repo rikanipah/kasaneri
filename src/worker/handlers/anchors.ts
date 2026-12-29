@@ -16,6 +16,7 @@ import {
 } from '../../data/contracts';
 import { asStr, type WorkerHandlers } from '../context';
 import { withReadingPointSave } from '../../sync/content-sync';
+import { resolveReadingPointPatchNames } from '../../data/repositories';
 
 export const ANCHOR_HANDLERS: WorkerHandlers<{
   anchors: { repository: 'anchors' };
@@ -86,19 +87,31 @@ export const ANCHOR_HANDLERS: WorkerHandlers<{
   },
   save: (ctx, payload, body) => {
     const input = readSaveInput(payload);
+    const patch = body.readingPointChange;
+    const change =
+      patch && typeof patch === 'object' && !Array.isArray(patch)
+        ? (patch as { value?: unknown; before?: unknown; restoreNames?: boolean })
+        : undefined;
+    // 正文撤销恢复历史快照的原名，仍由同一事务核对修订和完整点位前态。
+    const value =
+      change &&
+      (change.restoreNames === true ? change.value : resolveReadingPointPatchNames(change.value, change.before));
+    const readingPointChange = change ? { ...change, value } : patch;
     const result =
-      body.readingPointChange === undefined
+      readingPointChange === undefined
         ? ctx.repository.save(input)
         : withReadingPointSave(
             ctx.repository,
             input.id,
             () => ctx.repository.save(input),
-            body.readingPointChange,
+            readingPointChange,
             input.revision,
           );
     ctx.study.register(input.id);
     ctx.study.invalidate();
     ctx.ops.scheduleFtsFlush();
+    if (change && value !== change.value && Array.isArray(value))
+      return { ...result, pointNames: value.map(point => point.name) };
     return result;
   },
   saveImageOcclusion: (ctx, payload) => {

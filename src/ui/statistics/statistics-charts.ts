@@ -14,7 +14,7 @@ import {
   renderSummaryTable,
   type BarColumn,
 } from './statistics-svg';
-export { hideStatsTooltip } from './statistics-svg';
+export { hideStatsTooltip, makeCard, renderSummaryTable } from './statistics-svg';
 export {
   renderAnswerButtonsCard,
   renderCardCountsCard,
@@ -22,6 +22,7 @@ export {
   renderHourlyCard,
   renderIntervalDistributionCard,
   renderRetrievabilityCard,
+  renderTodoCountsCard,
   renderTrueRetentionCard,
 } from './statistics-distributions';
 
@@ -42,7 +43,14 @@ export function renderTodayCard(today: TodayDetail): HTMLElement {
     el(
       'p',
       today.missingTime
-        ? t('今日评价 {0} 次，耗时不可用', fmtInt(count))
+        ? (today.missingCount ?? count) < count
+          ? t(
+              '今日评价 {0} 次，其中 {1} 次记录了用时，共 {2}',
+              fmtInt(count),
+              fmtInt(count - (today.missingCount ?? 0)),
+              fmtMinutes(today.answerMillis),
+            )
+          : t('今日评价 {0} 次，耗时不可用', fmtInt(count))
         : t(
             '今日评价 {0} 次，用时 {1}（平均 {2} 秒/次）',
             fmtInt(count),
@@ -99,11 +107,10 @@ export function renderReadingTodayCard(today: {
     el(
       'p',
       t(
-        '今日处理了 {0} 次待办（读完 {1} · 稍后 {2} · 置于末尾 {3} · 完成 {4}）',
+        '今日处理了 {0} 次待办（读完 {1} · 稍后 {2} · 完成 {3}）',
         fmtInt(count),
         fmtInt(Number(today.readCount || 0)),
         fmtInt(Number(today.laterCount || 0)),
-        fmtInt(Number(today.soonCount || 0)),
         fmtInt(Number(today.doneCount || 0)),
       ),
     ),
@@ -149,43 +156,58 @@ export function renderFutureDueCard(futureDue: FutureDueData): HTMLElement {
     const allKeys = Object.keys(daysMap).map(Number).filter(Number.isFinite);
     const maxKey = allKeys.reduce((max, day) => Math.max(max, day), 31);
     const xMax = range === '1m' ? 31 : range === '3m' ? 90 : range === '1y' ? 365 : maxKey;
-    const bucketSize = Math.ceil(xMax / 70);
-    const backlog = allKeys.reduce((sum, d) => (d < 0 ? sum + daysMap[d] : sum), 0);
+    const backlog = allKeys.reduce((sum, day) => (day < 0 ? sum + daysMap[day] : sum), 0);
     const today = daysMap[0] || 0;
-    const xMin = showBacklog && backlog ? -bucketSize : 0;
+    const oldest = showBacklog ? allKeys.reduce((min, day) => (daysMap[day] ? Math.min(min, day) : min), 0) : 0;
+    // Group on each side of today independently. Empty dates retain their place.
+    const bucketSize = Math.ceil((xMax - oldest) / 90);
     const columns: BarColumn[] = [];
-    const add = (x0: number, x1: number, count: number, color: string, label: string) =>
+    const bins = new Map<number, number>();
+    const bin = (day: number) => Math.sign(day) * Math.ceil(Math.abs(day) / bucketSize);
+    for (const day of allKeys) {
+      if (day < oldest || day > xMax) continue;
+      const i = bin(day);
+      bins.set(i, (bins.get(i) || 0) + daysMap[day]);
+    }
+    let total = 0;
+    for (let i = bin(oldest); i <= bin(xMax); i++) {
+      const count = bins.get(i) || 0;
+      const near = (Math.abs(i) - 1) * bucketSize + 1;
+      const far = Math.min(Math.abs(i) * bucketSize, i < 0 ? -oldest : xMax);
+      if (i > 0) total += count;
+      const label =
+        i < 0
+          ? near === far
+            ? t('{0} 天前', near)
+            : t('{0}–{1} 天前', near, far)
+          : i > 0
+            ? near === far
+              ? t('{0} 天后', near)
+              : t('{0}–{1} 天后', near, far)
+            : t('今天');
+      const color =
+        i < 0 ? 'var(--stats-overdue)' : i === 0 ? 'var(--stats-today)' : interpolateGreens(0.7 - (near / xMax) * 0.4);
       columns.push({
-        x0,
-        x1,
+        x0: i - 0.5,
+        x1: i + 0.5,
         segments: [{ value: count, color }],
         tooltip: cum => [label, t('{0} 次复习', fmtInt(count)), t('累计：{0}', fmtInt(cum))],
       });
-    if (xMin < 0) add(xMin, 0, backlog, '#d48b52', t('历史积压'));
-    add(0, 1, today, '#5595ce', t('今天'));
-    const bins = new Array<number>(Math.ceil(xMax / bucketSize)).fill(0);
-    for (const day of allKeys) if (day > 0 && day <= xMax) bins[Math.floor((day - 1) / bucketSize)] += daysMap[day];
-    const total = bins.reduce((sum, value) => sum + value, 0);
-    bins.forEach((count, i) => {
-      const day = 1 + i * bucketSize;
-      const end = Math.min(day + bucketSize, xMax + 1);
-      add(
-        day,
-        end,
-        count,
-        interpolateGreens(0.7 - (day / xMax) * 0.4),
-        end === day + 1 ? t('{0} 天后', day) : t('{0}–{1} 天后', day, end - 1),
-      );
-    });
-
+    }
     const tomorrow = Number(daysMap['1'] || 0);
-    host.replaceChildren(renderHistogramSvg(t('预测'), columns, { domainX: [xMin, xMax + 1], cumulative: true }));
+    host.replaceChildren(
+      renderHistogramSvg(t('预测'), columns, {
+        domainX: [bin(oldest) - 0.5, bin(xMax) + 0.5],
+        cumulative: true,
+        xFormat: i => (i === 0 ? t('今天') : fmtInt(Math.max(oldest, Math.min(xMax, i * bucketSize)))),
+      }),
+    );
     footer.replaceChildren(
       renderSummaryTable([
         [t('历史积压'), t('{0} 次复习', fmtInt(backlog))],
         [t('今天到期'), t('{0} 次复习', fmtInt(today))],
         [t('未来到期'), t('{0} 次复习', fmtInt(total))],
-        [t('平均'), t('{0} 次复习/天', fmtInt(Math.round(total / xMax)))],
+        [t('平均'), t('{0} 次复习/天', fmtNum(total / xMax, 2))],
         [t('明天到期'), t('{0} 次复习', fmtInt(tomorrow))],
         [t('每日工作量'), t('{0} 次复习/天', fmtInt(dailyLoad))],
       ]),
@@ -224,9 +246,24 @@ export function renderReviewsCard(reviews: ReviewsData, span: 'year' | 'all'): H
 
   const host = el('div', '', 'stats-full');
   const footer = el('div', '', '');
-  body.append(controls, host, footer);
+  const legend = el('div', '', 'stats-review-legend');
+  for (const [key, label] of [
+    ['learn', t('学习中')],
+    ['relearn', t('重学中')],
+    ['young', t('欠熟练')],
+    ['mature', t('已熟练')],
+    ['filtered', t('筛选复习')],
+  ] as const) {
+    const item = el('span', label);
+    const dot = el('i', '', 'stats-swatch');
+    dot.style.background = 'var(--stats-' + key + ')';
+    item.prepend(dot);
+    legend.append(item);
+  }
+  body.append(controls, host, legend, footer);
 
   const draw = () => {
+    legend.hidden = false;
     const source: ReviewsData['count'] = byTime ? reviews?.time || {} : reviews?.count || {};
     const keys = Object.keys(source)
       .map(Number)
@@ -237,15 +274,23 @@ export function renderReviewsCard(reviews: ReviewsData, span: 'year' | 'all'): H
     const startDay = -(spanDays - 1);
     const bucketSize = Math.max(1, Math.ceil(spanDays / 70));
 
-    let studiedDays = 0;
+    let studiedDays = 0,
+      missing = 0,
+      answers = 0;
     for (let d = startDay; d <= 0; d++) {
-      if (byTime && source[String(d)]?.missingTime) {
-        host.replaceChildren(el('p', t('所选时段有评价缺少耗时记录，无法计算总用时。')));
-        footer.replaceChildren();
-        return;
-      }
       const row = reviews.count[String(d)];
-      if (row && row.learn + row.relearn + row.young + row.mature + row.filtered > 0) studiedDays++;
+      if (!row) continue;
+      const count = row.learn + row.relearn + row.young + row.mature + row.filtered;
+      if (count > 0) studiedDays++;
+      answers += count;
+      const times = source[String(d)];
+      if (byTime && times?.missingTime) missing += times.missingCount ?? count;
+    }
+    if (missing && missing >= answers) {
+      legend.hidden = true;
+      host.replaceChildren(el('p', t('所选时段没有耗时记录。')));
+      footer.replaceChildren();
+      return;
     }
 
     const columns: BarColumn[] = [];
@@ -275,16 +320,17 @@ export function renderReviewsCard(reviews: ReviewsData, span: 'year' | 'all'): H
       const sum = filtered + learn + relearn + young + mature;
       total += sum;
       const unit = byTime ? t('分钟') : t('次');
-      const dayDesc = bucketSize === 1 ? (d === 0 ? t('今天') : t('{0} 天前', Math.abs(d))) : `${d}..${end - 1}`;
+      const dayDesc =
+        bucketSize === 1 ? (d === 0 ? t('今天') : t('{0} 天前', Math.abs(d))) : t('{0}–{1} 天前', 1 - end, -d);
       columns.push({
         x0: d,
         x1: end,
         segments: [
-          { value: filtered, color: '#807dba' },
-          { value: mature, color: '#31a354' },
-          { value: young, color: '#74c476' },
-          { value: relearn, color: '#f46d43' },
-          { value: learn, color: '#fdae61' },
+          { value: filtered, color: 'var(--stats-filtered)' },
+          { value: mature, color: 'var(--stats-mature)' },
+          { value: young, color: 'var(--stats-young)' },
+          { value: relearn, color: 'var(--stats-relearn)' },
+          { value: learn, color: 'var(--stats-learn)' },
         ],
         tooltip: cum => [
           dayDesc,
@@ -301,12 +347,13 @@ export function renderReviewsCard(reviews: ReviewsData, span: 'year' | 'all'): H
     const avgAll = total / Math.max(1, spanDays);
     const avgStudied = studiedDays ? total / studiedDays : 0;
     footer.replaceChildren(
+      ...(missing ? [el('p', t('以下用时仅统计有记录的评价，另有 {0} 次缺少耗时。', fmtInt(missing)))] : []),
       renderSummaryTable([
         [t('学习天数'), `${fmtInt(studiedDays)}/${fmtInt(spanDays)} (${fmtNum(studyPct, 2)}%)`],
         [t('总计'), byTime ? fmtMinutes(total * 60000) : t('{0} 次复习', fmtInt(total))],
         [
           t('平均值（包含未学习天数）'),
-          byTime ? t('{0} 分钟/天', fmtNum(avgAll, 1)) : t('{0} 次复习/天', fmtInt(Math.round(avgAll))),
+          byTime ? t('{0} 分钟/天', fmtNum(avgAll, 1)) : t('{0} 次复习/天', fmtNum(avgAll, 2)),
         ],
         [
           t('平均值（只计实际学习天数）'),
@@ -314,7 +361,7 @@ export function renderReviewsCard(reviews: ReviewsData, span: 'year' | 'all'): H
             ? t('不可用')
             : byTime
               ? t('{0} 分钟/天', fmtNum(avgStudied, 1))
-              : t('{0} 次复习/天', fmtInt(Math.round(avgStudied))),
+              : t('{0} 次复习/天', fmtNum(avgStudied, 2)),
         ],
       ]),
     );
@@ -361,7 +408,8 @@ export function renderAddedCard(addedDays: AddedDaysData, span: 'year' | 'all'):
       let count = 0;
       for (let sub = d; sub < end; sub++) count += Number(daysMap[String(sub)] || 0);
       total += count;
-      const dayDesc = bucketSize === 1 ? (d === 0 ? t('今天') : t('{0} 天前', Math.abs(d))) : `${d}..${end - 1}`;
+      const dayDesc =
+        bucketSize === 1 ? (d === 0 ? t('今天') : t('{0} 天前', Math.abs(d))) : t('{0}–{1} 天前', 1 - end, -d);
       columns.push({
         x0: d,
         x1: end,
@@ -373,7 +421,7 @@ export function renderAddedCard(addedDays: AddedDaysData, span: 'year' | 'all'):
     footer.replaceChildren(
       renderSummaryTable([
         [t('总计'), t('{0} 张卡片', fmtInt(total))],
-        [t('平均'), t('{0} 张/天', fmtInt(Math.round(total / Math.max(1, spanDays))))],
+        [t('平均'), t('{0} 张/天', fmtNum(total / Math.max(1, spanDays), 2))],
       ]),
     );
   };

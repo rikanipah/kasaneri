@@ -22,14 +22,17 @@ function add(target: Series, tick: number, down: number | null, up: number | nul
 
 function rate(target: Series | undefined, tick: number): SyncRates {
   let down = 0,
-    up = 0;
-  // 仅使用完整时间片；窗口内长度未知的方向不能伪装为零流量。
+    up = 0,
+    sampled = false;
+  // 仅使用完整时间片；窗口内长度未知的方向不能伪装为零流量，无样本时不折零。
   if (target)
     for (const bucket of target.buckets) {
       if (!bucket || bucket.tick >= tick || bucket.tick < tick - INTERVALS) continue;
+      sampled = true;
       down += bucket.down;
       up += bucket.up;
     }
+  if (!sampled) return { down: null, up: null };
   return {
     down: Number.isSafeInteger(down) ? down / SECONDS : null,
     up: Number.isSafeInteger(up) ? up / SECONDS : null,
@@ -74,3 +77,22 @@ export function createTrafficMeter(clock: () => number = () => performance.now()
   };
 }
 export const syncTraffic = createTrafficMeter();
+
+const TRANSFER_PATHS = ['/sync/fetch', '/sync/push', '/sync/content/asset', '/sync/content/mobile-attachment'];
+/** 握手、索引、空轮询和回执不计入传输状态与速率；仅实际正文和附件传输路径计入。 */
+export function isTransferPath(path: string) {
+  return TRANSFER_PATHS.includes(path);
+}
+
+/** 握手、索引、空轮询和回执不计入传输状态。请求结束即释放，不依赖速率窗口。 */
+export function trackRequest(status: { transfers?: number; incomingChecks?: number }, path: string, incoming = false) {
+  const transfer = isTransferPath(path);
+  const key = transfer ? 'transfers' : 'incomingChecks';
+  if (!transfer && !incoming) return;
+  status[key] = (status[key] ?? 0) + 1;
+  return () => {
+    const remaining = (status[key] ?? 1) - 1;
+    if (remaining) status[key] = remaining;
+    else delete status[key];
+  };
+}

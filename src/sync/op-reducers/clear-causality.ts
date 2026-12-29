@@ -98,10 +98,7 @@ function isPositiveInteger(value: unknown): value is number {
 
 function sameRating(a: RatingFact, b: RatingFact): boolean {
   return (
-    a.cardId === b.cardId &&
-    a.source === b.source &&
-    a.rating === b.rating &&
-    (a.order ?? null) === (b.order ?? null)
+    a.cardId === b.cardId && a.source === b.source && a.rating === b.rating && (a.order ?? null) === (b.order ?? null)
   );
 }
 
@@ -212,9 +209,7 @@ export function decideClearOfflineConflicts(input: ClearCausalInput): ClearCausa
     if (
       typeof fact.clearSawRating !== 'boolean' ||
       typeof fact.ratingSawClear !== 'boolean' ||
-      bound.some(
-        entry => entry.clearSawRating !== fact.clearSawRating || entry.ratingSawClear !== fact.ratingSawClear,
-      )
+      bound.some(entry => entry.clearSawRating !== fact.clearSawRating || entry.ratingSawClear !== fact.ratingSawClear)
     ) {
       reports.push({
         reason: 'contradictory-observation',
@@ -283,10 +278,7 @@ export function decideClearOfflineConflicts(input: ClearCausalInput): ClearCausa
  * 把用户选择翻译成落地计划；任何选择都不恢复已清除的旧历史或旧快照。
  * 暂不选择时有效写入与重算序列都为空。
  */
-export function planClearConflictChoice(
-  decision: ClearCausalDecision,
-  choice: ClearConflictChoice,
-): ClearChoicePlan {
+export function planClearConflictChoice(decision: ClearCausalDecision, choice: ClearConflictChoice): ClearChoicePlan {
   const key = decision?.key ?? '';
   const empty: ClearChoicePlan = { key, choice, writes: [], replays: [], report: null };
   if (choice !== 'defer' && choice !== 'discard' && choice !== 'keep-new-facts') {
@@ -315,13 +307,19 @@ export function planClearConflictChoice(
   const ratings = (Array.isArray(decision.candidates) ? decision.candidates : []).filter(
     (candidate): candidate is Extract<ClearCandidate, { kind: 'rating' }> => candidate?.kind === 'rating',
   );
-  if (!ratings.some(r => r.ratingEventId === decision.ratingEventId) ||
-      ratings.some(r => r.cardId !== decision.cardId || !isText(r.ratingEventId) || ![1, 2, 3, 4].includes(r.rating)) ||
-      new Set(ratings.map(r => r.ratingEventId)).size !== ratings.length) {
+  if (
+    !ratings.some(r => r.ratingEventId === decision.ratingEventId) ||
+    ratings.some(r => r.cardId !== decision.cardId || !isText(r.ratingEventId) || ![1, 2, 3, 4].includes(r.rating)) ||
+    new Set(ratings.map(r => r.ratingEventId)).size !== ratings.length
+  ) {
     return {
       ...empty,
-      report: { reason: 'invalid-candidate', cardId: decision.cardId, ratingEventId: decision.ratingEventId,
-        detail: '候选评分无效或不属于当前卡片。' },
+      report: {
+        reason: 'invalid-candidate',
+        cardId: decision.cardId,
+        ratingEventId: decision.ratingEventId,
+        detail: '候选评分无效或不属于当前卡片。',
+      },
     };
   }
   const missing = ratings.filter(candidate => !isPositiveInteger(candidate.order));
@@ -352,7 +350,8 @@ export function planClearConflictChoice(
       },
     };
   }
-  const replays = ratings.map(({ kind, cardId, ratingEventId, rating, order }) =>
-    ({ kind, cardId, ratingEventId, rating, order })).sort((a, b) => (a.order as number) - (b.order as number));
+  const replays = ratings
+    .map(({ kind, cardId, ratingEventId, rating, order }) => ({ kind, cardId, ratingEventId, rating, order }))
+    .sort((a, b) => (a.order as number) - (b.order as number));
   return { key, choice, writes: replays, replays, report: null };
 }

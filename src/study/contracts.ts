@@ -51,6 +51,7 @@ export interface StudyActions {
     input: {
       folderId?: Parameters<StudyService['startDeck']>[0] | null;
       mode?: Parameters<StudyService['startDeck']>[1];
+      cardIds?: string[];
     };
     output: ReturnType<StudyService['startDeck']>;
   };

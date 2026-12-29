@@ -2,6 +2,8 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const { transformSync } = require('esbuild');
+const { getRustCore } = require('../dist/storage-test.cjs');
+const callRustDomain = (op, args) => JSON.parse(getRustCore().domainCallJson(op, JSON.stringify(args)));
 
 function load(file, imports, timer = setTimeout) {
   const source = fs.readFileSync(path.join(__dirname, '../src/sync', file + '.ts'), 'utf8');
@@ -16,19 +18,29 @@ function load(file, imports, timer = setTimeout) {
   return mod.exports;
 }
 
-const state = load('runtime/state-store', { '../auth-transport': {}, './device-pairing': {}, './share-book': {} });
-const resolve = load('conflicts/resolve-conflict', { '../op-reducers': {}, './conflict-store': {} });
-const files = load('conflicts/conflict-files', { './resolve-conflict': resolve, './conflict-store': {} });
+const counts = load('../core/sync-conflict-counts', { './rust-core': { callRustDomain } });
+const state = load('runtime/state-store', {
+  '../../core/sync-conflict-counts': counts, '../auth-transport': {}, './device-pairing': {}, './share-book': {},
+  './gap-protocol': { GapProtocolStore: class {} },
+});
+const resolve = load('conflicts/resolve-conflict', {
+  '../../core/rust-core': { callRustDomain }, '../op-reducers': {}, './conflict-store': {},
+});
+const files = load('conflicts/conflict-files', {
+  '../../core/sync-conflict-counts': counts, './resolve-conflict': resolve, './conflict-store': {},
+});
 const session = load('runtime/session-data', {
   './restore-checks': load('runtime/restore-checks', { '../auth-transport': {}, './share-book': {} }),
-  '../auth-transport': { normalizePeers: () => [] }, '../conflicts': files, './state-store': state,
+  '../auth-transport': { normalizePeers: () => [], defaultSyncPort: () => 38641 }, '../conflicts': files, './state-store': state,
 });
 
 for (const extra of [0, 5]) test('后台入站争议增减、空闲回收和迟到保护，其他冲突 ' + extra + ' 项', { timeout: 10000 }, async t => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-count-'));
   const entry = { id: 'back', sharedId: 'share', path: stateDir };
   let target, idle, closed, disputed = false, blocked, round = 0;
-  const pool = load('runtime/worker-pool', { './state-store': state, './session-data': session }, fn => {
+  const pool = load('runtime/worker-pool', {
+    '../../core/sync-conflict-counts': counts, './state-store': state, './session-data': session,
+  }, fn => {
     idle = fn;
     return { unref() { return this; } };
   });

@@ -3,7 +3,7 @@ import { t } from '../../core/i18n';
 import type { ActionName, Anchor, Material, NodeKind, StudyRequest, TrashRequest, TreeNode } from '../../core/model';
 import type { AskFn } from '../primitives';
 import { CardBrowser } from '../browser';
-import { positionMenu, resolveEnrollmentMemory, showContextMenu, type ContextMenuDeps } from '../primitives';
+import { resolveEnrollmentMemory, showContextMenu, type ContextMenuDeps } from '../primitives';
 import { chooseMoveFolder, type MovePickerDeps } from '../browser';
 import type { StudySession } from './session';
 import type { DirectoryTree } from '../trees';
@@ -47,6 +47,7 @@ export interface AppBrowserDeps {
       refresh?: boolean,
       allowCardParent?: boolean,
       afterPeer?: boolean,
+      report?: (moved: boolean) => void,
     ) => Promise<void>;
     moveAsParent: (nodes: TreeNode[], target: TreeNode) => void;
     open: (
@@ -79,6 +80,43 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
   };
   let browserOrigin: string | null = null;
 
+  let runningBatch = false;
+  async function runBatch<T>(
+    write: () => Promise<T>,
+    isCancelled: (result: T) => boolean = result => Array.isArray(result) && !result.length,
+  ): Promise<T> {
+    if (runningBatch) throw Error(t('批量操作正在进行。'));
+    const cancel = deps.el<HTMLButtonElement>('browser-cancel-batch');
+    const status = deps.el('browser-batch-status');
+    runningBatch = true;
+    let pending = true;
+    let cancelled = false;
+    cancel.hidden = status.hidden = cancel.disabled = false;
+    status.textContent = t('取消将撤回本批全部修改。');
+    cancel.onclick = async () => {
+      if (!pending || cancel.disabled) return;
+      cancel.disabled = true;
+      try {
+        const accepted = await window.reading.cancelBrowserBatch();
+        cancelled = accepted;
+        if (pending) status.textContent = accepted ? t('正在取消，等待整批回滚…') : t('正在提交，无法取消。');
+      } catch (error) {
+        if (!pending) return;
+        cancel.disabled = false;
+        status.textContent = error instanceof Error ? error.message : String(error);
+      }
+    };
+    try {
+      const result = await write();
+      if (isCancelled(result) && cancelled) deps.message(t('已取消'));
+      return result;
+    } finally {
+      pending = runningBatch = false;
+      cancel.onclick = null;
+      cancel.hidden = status.hidden = true;
+    }
+  }
+
   const recordBatchUndo = (ids: string[], changes: unknown[]) => {
     if (!changes.length) return;
     deps.recordUndo({
@@ -93,16 +131,39 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
     });
   };
 
+  const activeZone = () => browser.currentZone?.() ?? deps.browserZone;
+
+  const runMoveGroup = async (
+    ids: string[],
+    parentId: string | null,
+    peerId?: string,
+    includeFolders?: boolean,
+    allowCardParent?: boolean,
+    afterPeer?: boolean,
+  ): Promise<void> => {
+    await runBatch(
+      async () => {
+        let moved = false;
+        await deps.moveGroup(ids, parentId, peerId, includeFolders, allowCardParent, afterPeer, result => {
+          moved = result;
+        });
+        return moved;
+      },
+      result => !result,
+    );
+  };
+
   const moveBrowserCards = async (ids: string[]) => {
-    if (deps.browserZone === 'main')
-      return chooseMoveFolder(deps.movePickerDeps, parentId => deps.moveGroup(ids, parentId));
-    const folders = await deps.request<TreeNode[]>('zoneContainers', { zone: deps.browserZone });
+    const zone = activeZone();
+    if (zone === 'main' || zone === 'all')
+      return chooseMoveFolder(deps.movePickerDeps, parentId => runMoveGroup(ids, parentId));
+    const folders = await deps.request<TreeNode[]>('zoneContainers', { zone });
     await chooseMoveFolder(
       deps.movePickerDeps,
       async containerId => {
         const byOrigin = new Map<string, string[]>();
         for (const id of ids) {
-          const path = await deps.request<TreeNode[]>('zonePath', { zone: deps.browserZone, id });
+          const path = await deps.request<TreeNode[]>('zonePath', { zone, id });
           const origin = path.at(-1)?.parentId;
           if (!origin || origin === containerId) continue;
           const cards = byOrigin.get(origin) ?? [];
@@ -111,14 +172,14 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
         }
         if (!byOrigin.size) return;
         await deps.request('zoneMoveCards', {
-          zone: deps.browserZone,
+          zone,
           containerId,
           cardIds: [...byOrigin.values()].flat(),
         });
         deps.recordUndo({
           run: async applied => {
             for (const [origin, cardIds] of byOrigin)
-              await deps.request('zoneMoveCards', { zone: deps.browserZone, containerId: origin, cardIds });
+              await deps.request('zoneMoveCards', { zone, containerId: origin, cardIds });
             applied();
             void browser.refresh();
           },
@@ -155,7 +216,11 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
           await deps.session.present();
         }
       };
-      const group = await apply(hold);
+      const group = await runBatch(
+        () => apply(hold),
+        result => !result,
+      );
+      if (!group) return;
       deps.recordUndo({
         cardIds: ids,
         run: async applied => {
@@ -176,11 +241,14 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
         if (plan.cancel) return false;
         if (Object.keys(plan.decisions).length) decisions = plan.decisions;
       }
-      const changes = await deps.studyRequest('setStudyEnabledBatch', {
-        ids,
-        enabled,
-        ...(decisions ? { decisions } : {}),
-      });
+      const changes = await runBatch(() =>
+        deps.studyRequest('setStudyEnabledBatch', {
+          ids,
+          enabled,
+          ...(decisions ? { decisions } : {}),
+        }),
+      );
+      if (!changes.length) return false;
       recordBatchUndo(ids, changes);
       await deps.refreshCounts();
     },
@@ -192,7 +260,7 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
       );
       if (!remember) return false;
       await deps.save();
-      const changes = await deps.studyRequest('resetTodoMemory', { ids });
+      const changes = await runBatch(() => deps.studyRequest('resetTodoMemory', { ids }));
       if (!changes.length) return false;
       recordBatchUndo(ids, changes);
       await deps.refreshCounts();
@@ -201,9 +269,9 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
       return true;
     },
     moveTree: (nodes, parentId, peerId, allowCardParent, afterPeer) => {
-      if (deps.browserZone === 'main')
+      if (activeZone() === 'main')
         void deps.enqueue(() =>
-          deps.moveGroup(
+          runMoveGroup(
             nodes.map(node => node.id),
             parentId,
             peerId,
@@ -214,117 +282,9 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
         );
     },
     moveAsParent: (nodes, target) => {
-      if (deps.browserZone === 'main') deps.moveAsParent(nodes, target);
+      if (activeZone() === 'main') deps.moveAsParent(nodes, target);
     },
     move: moveBrowserCards,
-    exportCards: async (ids, anchor) => {
-      if (deps.browserZone !== 'main' || !ids.length) return;
-      const registry = await window.reading.librariesList();
-      const otherLibraries = registry.libraries.filter(entry => entry.id !== registry.activeId);
-      const menu = deps.el('context-menu');
-
-      const addMenuItem = (label: string, onClick: () => void, danger = false) => {
-        const item = document.createElement('button');
-        item.type = 'button';
-        item.setAttribute('role', 'menuitem');
-        item.textContent = label;
-        if (danger) item.classList.add('danger');
-        item.onmousedown = event => event.preventDefault();
-        item.onclick = () => {
-          menu.hidden = true;
-          onClick();
-        };
-        menu.append(item);
-      };
-
-      const runExport = async (
-        mode: 'keep' | 'move',
-        target: 'file' | 'library',
-        targetLib?: { id: string; name: string },
-      ) => {
-        if (mode === 'move') {
-          const prompt =
-            target === 'file'
-              ? t(
-                  '确定将选中的 {0} 项移除导出为文件？导出成功后将从当前资料库彻底移除，仅在目标文件中保留。',
-                  ids.length,
-                )
-              : t(
-                  '确定将选中的 {0} 项移除导出到资料库「{1}」？导出成功后将从当前资料库彻底移除。',
-                  ids.length,
-                  targetLib?.name || '',
-                );
-          const confirmed = await deps.ask(t('移除导出'), '', prompt);
-          if (confirmed === null) return;
-        }
-        try {
-          if (mode === 'keep') await deps.save();
-          const res = await window.reading.librariesExportCards({
-            ids,
-            mode,
-            target,
-            targetLibraryId: targetLib?.id,
-          });
-          if (!res.ok || res.cancelled) return;
-          if (mode === 'move') {
-            for (const id of ids) deps.workspaceEditor.forgetDraft(id);
-            await deps.refreshAnchors();
-            await deps.refreshCounts();
-            await deps.refreshRelations();
-            if (!deps.soloBrowser) await deps.tree.refresh([null]);
-            await browser.refresh();
-          }
-          if (mode === 'keep') {
-            deps.message(
-              target === 'file'
-                ? t('已保留导出 {0} 张卡片至：{1}', res.cards ?? 0, res.path ?? '')
-                : t('已保留导出 {0} 张卡片至资料库「{1}」。', res.cards ?? 0, res.targetName ?? ''),
-            );
-          } else {
-            deps.message(
-              target === 'file'
-                ? t('已移除导出 {0} 张卡片至：{1}（原库已移除）。', res.cards ?? 0, res.path ?? '')
-                : t('已移除导出 {0} 张卡片至资料库「{1}」（原库已移除）。', res.cards ?? 0, res.targetName ?? ''),
-            );
-          }
-        } catch (error) {
-          deps.message(error instanceof Error ? error.message : String(error));
-        }
-      };
-
-      const openLibraryPicker = (mode: 'keep' | 'move') => {
-        menu.replaceChildren();
-        const subTitle = document.createElement('div');
-        subTitle.className = 'context-menu-title';
-        subTitle.textContent = mode === 'move' ? t('选择移除导出的目标资料库') : t('选择保留导出的目标资料库');
-        menu.append(subTitle);
-        for (const entry of otherLibraries) {
-          addMenuItem(entry.name, () => void deps.enqueue(() => runExport(mode, 'library', entry)), mode === 'move');
-        }
-        const rect = anchor.getBoundingClientRect();
-        positionMenu(menu, new MouseEvent('click', { clientX: rect.left, clientY: rect.top - 4 }));
-      };
-
-      menu.replaceChildren();
-      menu.classList.remove('has-tones');
-      const heading = document.createElement('div');
-      heading.className = 'context-menu-title';
-      heading.textContent = t('导出已选 {0} 项', ids.length);
-      menu.append(heading);
-
-      addMenuItem(t('保留导出为文件（.kasaneri）…'), () => void deps.enqueue(() => runExport('keep', 'file')));
-      if (otherLibraries.length) {
-        addMenuItem(t('保留导出到其他资料库…'), () => openLibraryPicker('keep'));
-      }
-      menu.append(document.createElement('hr'));
-      addMenuItem(t('移除导出为文件（.kasaneri）…'), () => void deps.enqueue(() => runExport('move', 'file')), true);
-      if (otherLibraries.length) {
-        addMenuItem(t('移除导出到其他资料库…'), () => openLibraryPicker('move'), true);
-      }
-
-      const rect = anchor.getBoundingClientRect();
-      positionMenu(menu, new MouseEvent('click', { clientX: rect.left, clientY: rect.top - 4 }));
-    },
     remove: async ids => {
       if (!ids.length) return;
       await deps.save();
@@ -356,7 +316,9 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
       const removed = new Set<string>(),
         trashed: string[] = [];
       if (ids.length > 1 && !discards.size) {
-        const deleted = await deps.trashRequest('removeSelection', { ids, roots: roots.map(node => node.id) });
+        const deleted = await runBatch(() =>
+          deps.trashRequest('removeSelection', { ids, roots: roots.map(node => node.id) }),
+        );
         for (const id of deleted) {
           deps.workspaceEditor.forgetDraft(id);
           trashed.push(id);
@@ -421,20 +383,21 @@ export function createAppBrowser(groupedDeps: AppBrowserDeps): CardBrowser {
         }
         const note = await deps.request<Material>('get', { id: row.id });
         if (!note) return;
+        const zone = activeZone();
         const menuDeps = deps.soloBrowser
           ? {
               ...deps.contextMenuDeps,
               showMovePicker: (node: TreeNode) => void deps.enqueue(() => moveBrowserCards([node.id])),
               focusInTree: {
                 label:
-                  deps.browserZone === 'review'
+                  zone === 'review'
                     ? t('在复习树中聚焦')
-                    : deps.browserZone === 'system'
+                    : zone === 'system'
                       ? t('在体系树中聚焦')
                       : t('在待办树中聚焦'),
                 run: async (id: string) => {
-                  if (deps.browserZone === 'review') await window.reading.openReviewWindow(id);
-                  else if (deps.browserZone === 'system') await window.reading.openSystemWindow(id);
+                  if (zone === 'review') await window.reading.openReviewWindow(id);
+                  else if (zone === 'system') await window.reading.openSystemWindow(id);
                   else await window.reading.focusTodoCard(id);
                 },
               },

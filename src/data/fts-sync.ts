@@ -47,9 +47,17 @@ type IndexFlusher = Pick<SqlCore, 'transaction'> &
 
 export const FTS_DEFER_THRESHOLD = 1_000_000;
 
+type FtsBodyRow = {
+  rowid: number;
+  id: string;
+  title: string | null;
+  content: string | null;
+  answer: string | null;
+};
+
 /** 新增或更新节点后按 rowid 幂等刷新 FTS5：标题始终实时入索引，超长或批量导入的正文可延迟入队。 */
 export function ftsIndexSync(sql: IndexWriter, nodeId: string, options?: { deferBody?: boolean }): void {
-  const row = sql.query(readBody).get(nodeId) as Record<string, unknown> | undefined;
+  const row = sql.query(readBody).get(nodeId) as FtsBodyRow | undefined;
   if (!row) return;
   const rowid = Number(row.rowid);
   const id = String(row.id);

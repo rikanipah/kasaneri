@@ -1,5 +1,6 @@
 /** 跨窗口 IPC 事件监听与主工作区同步调度。 */
 
+import { hasCardDraft } from '../browser';
 import { t } from '../../core/i18n';
 import {
   type Anchor,
@@ -48,7 +49,7 @@ export type WindowEventsDeps = {
       refresh: (parentIds: Array<string | null>) => Promise<void>;
       reset: () => Promise<void>;
     };
-    browser: { readonly visible: boolean; refresh: () => Promise<void>; flushEdit: () => Promise<void> };
+    browser: { readonly visible: boolean; refresh: () => Promise<void> };
     zoneTriage: { stop: () => void; refreshQueue: () => Promise<void> } | null;
   };
   state: {
@@ -147,16 +148,24 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
     );
   }
 
-  const hasUnsubmittedForm = () => {
-    const form = document.getElementById('add-card-form');
-    return (
-      !!form &&
-      (!!form.querySelector('.add-tag-chips > *') ||
-        [...form.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('textarea, #add-tag-input')].some(
-          input => input.value.length > 0,
-        ))
-    );
-  };
+  const hasUnsubmittedForm = () => hasCardDraft(document.getElementById('add-card-form'));
+  window.reading.onExportParameters(async options => {
+    const dialog = document.querySelector<HTMLDialogElement>('#export-parameters')!;
+    if (dialog.open || dialog.onclose || document.body.inert) return null;
+    dialog.querySelector('h3')!.textContent = options.message;
+    dialog.querySelector('p')!.textContent = options.detail;
+    dialog.querySelector('label span')!.textContent = options.checkboxLabel;
+    const input = dialog.querySelector('input')!;
+    input.checked = options.checkboxChecked;
+    dialog.returnValue = '';
+    dialog.showModal();
+    return new Promise<boolean | null>(resolve => {
+      dialog.onclose = () => {
+        dialog.onclose = null;
+        resolve(dialog.returnValue === 'accept' ? input.checked : null);
+      };
+    });
+  });
   const hasBlockingDialog = (preference: HTMLDialogElement | null) =>
     [...document.querySelectorAll('dialog[open]')].some(dialog => dialog !== preference);
   window.reading.onSwitchSave(async (token, phase, allowPreferences) => {
@@ -198,7 +207,6 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
       if (switching?.token !== token || workspaceEditor.saveFailures !== switching.failures) return;
       if (phase === 'save') {
         await deps.save();
-        await browser.flushEdit();
       }
       saved = !workspaceEditor.hasPendingEdits && !hasUnsubmittedForm() && !hasBlockingDialog(switching.preference);
     });
@@ -233,7 +241,6 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
       document.body.inert = true;
       try {
         await deps.save();
-        await browser.flushEdit();
         if (generation !== closeGeneration) return;
         if (deps.mode === 'review' && session.study?.mode === 'cards') {
           await deps.studyRequest('reviewStop', { mode: 'cards' });
@@ -337,22 +344,33 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
     void deps.refreshAnchors();
   });
 
-  window.reading.onStudyChanged(
-    (settings, relationsChanged, zonesChanged) =>
+  // 合并同步期间高频到达的 study-changed / synced-content 通知，避免连续全量重刷树与计数。
+  let studyBurstTimer: ReturnType<typeof setTimeout> | undefined;
+  let studyBurst = { settings: false, relationsChanged: false, zonesChanged: false };
+  window.reading.onStudyChanged((settings, relationsChanged, zonesChanged) => {
+    studyBurst.settings = studyBurst.settings || Boolean(settings);
+    studyBurst.relationsChanged = studyBurst.relationsChanged || Boolean(relationsChanged);
+    studyBurst.zonesChanged = studyBurst.zonesChanged || Boolean(zonesChanged);
+    if (studyBurstTimer) return;
+    studyBurstTimer = setTimeout(() => {
+      studyBurstTimer = undefined;
+      const batch = studyBurst;
+      studyBurst = { settings: false, relationsChanged: false, zonesChanged: false };
       void enqueue(async () => {
         if (deps.soloBrowser) {
           void browser.refresh();
           return;
         }
         if (deps.soloCard || deps.soloWindow) return;
-        if (deps.hasZoneTree && (zonesChanged || tree.byDueDate)) {
+        if (deps.hasZoneTree && (batch.zonesChanged || tree.byDueDate)) {
           await deps.refreshZoneTree();
           await deps.zoneTriage?.refreshQueue();
         }
-        await deps.refreshStudyView(settings);
-        if (relationsChanged) await deps.refreshAnchors();
-      }),
-  );
+        await deps.refreshStudyView(batch.settings);
+        if (batch.relationsChanged) await deps.refreshAnchors();
+      });
+    }, 80);
+  });
 
   window.reading.onDirectoryMoved(
     parentIds =>
@@ -387,34 +405,66 @@ export function bindWindowEvents(groupedDeps: WindowEventsDeps): void {
       }),
   );
 
-  window.reading.onSyncedContent(
-    (applied, parentId, nodeId) =>
+  let syncedBurstTimer: ReturnType<typeof setTimeout> | undefined;
+  let syncedBurst: {
+    applied: boolean;
+    needsReset: boolean;
+    parentIds: Set<string>;
+    nodeIds: Set<string>;
+    sawConfigOnly: boolean;
+  } = { applied: false, needsReset: false, parentIds: new Set(), nodeIds: new Set(), sawConfigOnly: false };
+
+  window.reading.onSyncedContent((applied, parentId, nodeId) => {
+    if (applied) {
+      syncedBurst.applied = true;
+      if (parentId) syncedBurst.parentIds.add(parentId);
+      else syncedBurst.needsReset = true;
+      if (nodeId) syncedBurst.nodeIds.add(nodeId);
+    } else {
+      syncedBurst.sawConfigOnly = true;
+    }
+    if (syncedBurstTimer) return;
+    syncedBurstTimer = setTimeout(() => {
+      syncedBurstTimer = undefined;
+      const batch = syncedBurst;
+      syncedBurst = {
+        applied: false,
+        needsReset: false,
+        parentIds: new Set(),
+        nodeIds: new Set(),
+        sawConfigOnly: false,
+      };
       void enqueue(async () => {
         if (deps.soloBrowser) {
           void browser.refresh();
           return;
         }
         if (deps.soloCard) {
-          if (applied) await refreshStandaloneCard(true);
+          if (batch.applied) await refreshStandaloneCard(true);
           return;
         }
         if (deps.soloWindow) return;
-        if (applied) {
-          if (parentId) await tree.refresh([parentId]);
-          else await tree.reset();
-          if (nodeId && !deps.hasZoneTree) {
-            const created = await request<Material | null>('get', { id: nodeId });
-            if (created) deps.recordCreation(created);
+        if (batch.sawConfigOnly) {
+          deps.setConfiguration(await deps.studyRequest('configGet'));
+          deps.applyConfiguration();
+        }
+        if (batch.applied) {
+          if (batch.needsReset) await tree.reset();
+          else if (batch.parentIds.size) await tree.refresh([...batch.parentIds]);
+          if (!deps.hasZoneTree && batch.nodeIds.size <= 16) {
+            for (const id of batch.nodeIds) {
+              const created = await request<Material | null>('get', { id });
+              if (created) deps.recordCreation(created);
+            }
           }
           await deps.refreshCounts();
           await deps.refreshRelations();
           await deps.refreshAnchors();
         } else {
-          deps.setConfiguration(await deps.studyRequest('configGet'));
-          deps.applyConfiguration();
           await deps.refreshCounts();
         }
         if (browser.visible) void browser.refresh();
-      }),
-  );
+      });
+    }, 80);
+  });
 }

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createHash } = require('node:crypto');
-const { appendFileSync, mkdtempSync, readFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } = require('node:fs');
 const os = require('node:os');
 const { join } = require('node:path');
 const { ContentAssets, Repository, localContentAsset } = require('../dist/storage-test.cjs');
@@ -121,6 +121,90 @@ test('写满但内容对不上：清掉半截文件，不登记坏附件', () =>
     assert.equal(restarted.resume(id), null);
     assert.equal(localContentAsset(db, id), null, '校验不过的半截文件不能登记');
     assert.equal(restarted.resume(id), null, '半截文件与元信息都已清掉');
+  } finally {
+    db.close();
+  }
+});
+
+test('分片字段或编码非法：按原错误文案拒绝，不落半截文件', () => {
+  const dir = mkdtempSync(join(os.tmpdir(), 'asset-invalid-'));
+  const db = new Repository(dir);
+  try {
+    const bytes = Buffer.alloc(8, 1);
+    const id = createHash('sha256').update(bytes).digest('hex');
+    const assets = new ContentAssets(db);
+    const base = chunkOf(bytes, 0);
+    for (const chunk of [
+      { ...base, filename: 'a/b' },
+      { ...base, filename: '' },
+      { ...base, mime: 'image' },
+      { ...base, size: -1 },
+      { ...base, offset: 9 },
+    ]) {
+      assert.throws(() => assets.receive(id, chunk), /收到无效的附件分片/);
+    }
+    assert.throws(() => assets.receive(id, { ...base, data: 'AQ' }), /附件分片长度或编码不符/);
+    assert.throws(() => assets.receive(id, { ...base, size: 9 }), /附件分片长度或编码不符/);
+    assert.equal(existsSync(join(dir, 'assets', '.sync-' + id + '.partial')), false);
+  } finally {
+    db.close();
+  }
+});
+
+test('接收中途偏移或信息变化：拒绝但不丢当前进度', () => {
+  const dir = mkdtempSync(join(os.tmpdir(), 'asset-changed-'));
+  const db = new Repository(dir);
+  try {
+    const bytes = Buffer.alloc(300 * 1024, 2);
+    const id = createHash('sha256').update(bytes).digest('hex');
+    const assets = new ContentAssets(db);
+    assets.receive(id, chunkOf(bytes, 0));
+    assert.throws(() => assets.receive(id, chunkOf(bytes, 0)), /附件分片位置或信息发生变化/);
+    assert.throws(
+      () => assets.receive(id, { ...chunkOf(bytes, CHUNK), mime: 'image/png' }),
+      /附件分片位置或信息发生变化/,
+    );
+    assets.abort(id);
+    assert.equal(assets.resume(id).offset, CHUNK);
+  } finally {
+    db.close();
+  }
+});
+
+test('续传元信息过期：清理半截文件并从零重来', () => {
+  const dir = mkdtempSync(join(os.tmpdir(), 'asset-expired-'));
+  const db = new Repository(dir);
+  try {
+    const bytes = Buffer.alloc(300 * 1024, 4);
+    const id = createHash('sha256').update(bytes).digest('hex');
+    const assets = new ContentAssets(db);
+    assets.receive(id, chunkOf(bytes, 0));
+    assets.abort(id);
+    const partial = join(dir, 'assets', '.sync-' + id + '.partial');
+    writeFileSync(partial + '.json', JSON.stringify({
+      filename: '样本.bin', mime: 'application/octet-stream', size: bytes.length, offset: CHUNK, updatedAt: Date.now() - 8 * 24 * 60 * 60 * 1000,
+    }));
+    assert.equal(new ContentAssets(db).resume(id), null);
+    assert.equal(existsSync(partial), false, '过期半截文件已清理');
+  } finally {
+    db.close();
+  }
+});
+
+test('读取分块：校验偏移并返回块内容', () => {
+  const dir = mkdtempSync(join(os.tmpdir(), 'asset-read-'));
+  const db = new Repository(dir);
+  try {
+    const bytes = Buffer.alloc(10, 8);
+    const id = createHash('sha256').update(bytes).digest('hex');
+    const assets = new ContentAssets(db);
+    assert.deepEqual(assets.receive(id, chunkOf(bytes, 0)), { nextOffset: 10, done: true });
+    const chunk = assets.read(id, 0);
+    assert.equal(chunk.data, bytes.toString('base64'));
+    assert.equal(assets.read(id, 10).data, '');
+    assert.throws(() => assets.read(id, 11), /附件读取位置无效/);
+    assert.throws(() => assets.read(id, -1), /附件读取位置无效/);
+    assert.equal(assets.read(createHash('sha256').update('缺失').digest('hex'), 0), null);
   } finally {
     db.close();
   }

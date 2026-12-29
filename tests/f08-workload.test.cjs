@@ -7,7 +7,7 @@ const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
 
 async function setup(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'f08-workload-'));
-  const now = +new Date(2032, 2, 13, 3, 58);
+  const now = Date.UTC(2032, 2, 13, 3, 58);
   const { repository: db } = await openLibraryV48(join(dir, 'db'), join(dir, 'backup'), now);
   t.after(() => { db.close(); rmSync(dir, { recursive:true, force:true }); });
   const s = await StudyService.create(db, () => now);
@@ -19,7 +19,7 @@ async function setup(t, overrides = {}) {
   const b = db.zones.createContainer('review','乙',a);
   const c = db.zones.createContainer('review','丙',b);
   await s.hierarchyChanged();
-  await s.saveDeckConfig({folderId:b, overrides:{fsrsVersion:'FSRS-7',fsrsWeights:[]}});
+  await s.saveDeckConfig({folderId:b, overrides:{fsrsVersion:'FSRS-6',fsrsWeights:[]}});
   const make = (deck = a, due = now) => {
     const id = db.create({kind:'cloze',parentId,title:'卡',content:'问题',answer:'答案'}).node.id;
     s.register(id);
@@ -35,12 +35,12 @@ async function setup(t, overrides = {}) {
   return { now, s, db, a, b, c, make, read, snapshot };
 }
 
-test('F08 含今天的本地30学习日，日切前后、搁置及上界，模拟不改库', async t => {
+test('F08 含今天的UTC 30 学习日，日切前后、搁置及上界，模拟不改库', async t => {
   const old = process.env.TZ;
   process.env.TZ = 'America/New_York';
   t.after(()=> { if (old === undefined) delete process.env.TZ; else process.env.TZ = old; });
   const { s, db, a, now, make, snapshot } = await setup(t, {maximumInterval:1});
-  const cut = i => +new Date(2032,2,12+i,4);
+  const cut = i => Date.UTC(2032,2,12+i,4);
   assert.ok(cut(1)>now && cut(1)-now<180000);
   make(a,cut(1)-1);
   make(a,cut(1));
@@ -60,7 +60,7 @@ test('F08 含今天的本地30学习日，日切前后、搁置及上界，模�
   assert.equal(snapshot(),before);
 });
 
-test('F08 混合层级独立抽样，缺历史、缺快轨及坏状态不伪造数量', async t => {
+test('F08 层级共享抽样，缺历史、旧配置及坏状态不伪造数量', async t => {
   const { s, db, a, b, c, now, make, read, snapshot } = await setup(t);
   const log = (id, before, after) => db.query("INSERT INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details) VALUES(?,?,?,3,'ts-fsrs/6.0.0:FSRS-6',?,?,'{}')")
     .run('review-'+id,id,now-86400000,before,after);
@@ -73,11 +73,11 @@ test('F08 混合层级独立抽样，缺历史、缺快轨及坏状态不伪造�
     return {before,after};
   };
   mature(make(a),6);
-  mature(make(c),7);
+  mature(make(c),6);
   db.query("UPDATE review_cards SET state='{}' WHERE node_id=?").run(make(c));
   const unavailable = await s.simulateWorkload(a);
   assert.deepEqual(unavailable.results,[]);
-  assert.deepEqual(unavailable.skipped,{historyGap:1,missingFast:1,invalidState:1,modelError:0});
+  assert.deepEqual(unavailable.skipped,{historyGap:2,missingFast:0,invalidState:1,modelError:0});
   const id = make(a);
   const { before,after } = mature(id,6);
   log(id,before,after);
@@ -86,15 +86,19 @@ test('F08 混合层级独立抽样，缺历史、缺快轨及坏状态不伪造�
   const mixed = await s.simulateWorkload(a);
   assert.equal(mixed.simulated,2);
   assert.deepEqual(mixed.models.map(x=>[x.version,x.simulated,x.historyCount,x.sampling]),[
-    ['FSRS-6',1,1,{deck:0,model:1,good:0}],['FSRS-7',1,0,{deck:0,model:0,good:1}]]);
-  const onlySeven = await s.simulateWorkload(b);
-  assert.equal(onlySeven.models.length,1);
-  assert.equal(onlySeven.models[0].version,'FSRS-7');
-  assert.deepEqual(mixed.models[1].results,onlySeven.results);
+    ['FSRS-6',2,1,{deck:0,model:2,good:0}]]);
+  const profiles=s.pool.getProfiles(), resolve=profiles.resolve;
+  try {
+    profiles.resolve=id=>id===c ? {...resolve.call(profiles,id),fsrsVersion:'unsupported'} : resolve.call(profiles,id);
+    const skipped=await s.simulateWorkload(b);
+    assert.deepEqual(skipped.models,[]);
+    assert.equal(skipped.simulated,0);
+    assert.equal(skipped.skipped.modelError,3);
+  } finally {profiles.resolve=resolve}
   assert.equal(snapshot(),snapshotBefore);
 });
 
-for (const version of ['FSRS-6','FSRS-7']) {
+for (const version of ['FSRS-6']) {
   test('F08 '+version+' 自定义向量按独立模型核对首个实际间隔', async t => {
     const { DefaultScheduler } = await import('ts-fsrs');
     const { s, a, b, c, now, make, read, snapshot } = await setup(t, { enableShortTerm:false });
@@ -133,8 +137,8 @@ for (const loadBalance of [false,true]) {
     assert.equal(item.id,id);
     const due = new Date(item.preview.find(x=>x.rating===3).dueAt);
     const start = new Date(now);
-    start.setDate(start.getDate()-1);
-    const day = d=>Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())/86400000;
+    start.setUTCDate(start.getUTCDate()-1);
+    const day = d=>Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate())/86400000;
     const expected = day(due)-day(start);
     assert.ok(expected>0 && expected<30);
     const before = snapshot();
@@ -153,13 +157,13 @@ test('F08 失配参数只影响该牌组，不能借另一模型估算', async t
   const profiles = s.pool.getProfiles();
   const resolve = profiles.resolve.bind(profiles);
   try {
-    profiles.resolve = id => id === c ? { ...resolve(id), fsrsWeights: Array(21).fill(0.3) } : resolve(id);
+    profiles.resolve = id => id === c ? { ...resolve(id), fsrsWeights: Array(20).fill(0.3) } : resolve(id);
     const r = await s.simulateWorkload(a);
     assert.equal(r.cards,2);
     assert.equal(r.simulated,1);
     assert.equal(r.skipped.modelError,1);
-    assert.equal(r.models[1].skipped.modelError,1);
-    assert.deepEqual(r.models[1].results,[]);
+    assert.equal(r.models[0].skipped.modelError,1);
+    assert.equal(r.models.length,1);
     assert.deepEqual(r.models[0].results,r.results);
   } finally {
     profiles.resolve = resolve;
@@ -226,22 +230,22 @@ test('F08 只读实际候选窗口，观察期外不展开关联，读取负载�
   assert.ok(outside);
 });
 
-test('F08 模型返回同日学习步骤时不丢失整张卡，次日继续模拟', async t => {
+test('F08 短间隔新卡不丢失整张卡，次日继续模拟', async t => {
   const { DefaultScheduler } = await import('ts-fsrs');
-  const { s, b, c, make, read, snapshot } = await setup(t, {enableShortTerm:false});
-  const version = 'FSRS-7';
+  const { s, b, c, make, read, snapshot } = await setup(t, {enableShortTerm:false,maximumInterval:1});
+  const version = 'FSRS-6';
   const weights = Array.from((await DefaultScheduler({version})).model.config.weights);
-  weights[2] *= 1.2;
+  weights[2] = 0.1;
   await s.saveDeckConfig({folderId:b,overrides:{fsrsVersion:version,fsrsWeights:weights}});
   const id = make(c);
-  const at = new Date(2032,2,13,4);
+  const at = new Date(Date.UTC(2032,2,13,4));
   s.repository.query('UPDATE review_cards SET due_at=? WHERE node_id=?').run(+at,id);
-  const native = await DefaultScheduler({version,weights,desiredRetention:.95,enableShortTerm:false,
+  const native = await DefaultScheduler({version,weights,maximumInterval:1,desiredRetention:.95,enableShortTerm:false,
     enableFuzz:false,learningSteps:[],relearningSteps:[],allowModelOverride:false});
   const initial = JSON.parse(read(id).state);
   const next = native.review({card:{...initial,stabilityFast:0,dueAt:new Date(initial.dueAt),lastReviewAt:null},grade:3,now:at});
-  assert.equal(next.card.state,1);
-  assert.ok(+next.card.dueAt < +new Date(2032,2,14,4));
+  assert.equal(next.card.state,2);
+  assert.equal(next.card.scheduledDays,1);
   const before = snapshot();
   const report = await s.simulateWorkload(c);
   assert.equal(report.simulated,1);

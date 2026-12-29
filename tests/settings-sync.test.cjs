@@ -9,6 +9,11 @@ const {
   createSyncHttpServer,createSyncRequestVerifier,syncPeerPost,
 }=require('../dist/storage-test.cjs');
 
+test('挂载设置版本链使用桌面同步字段及默认值', () => {
+  const defaults = require('../core-rs/crates/kn-storage-v48/src/synced_defaults.json');
+  assert.deepEqual(defaults, Object.fromEntries(SYNC_SETTING_KEYS.map(key => [key, DEFAULT_SETTINGS[key]])));
+});
+
 const dirs=[];
 function repo(){
   const dir=mkdtempSync(join(tmpdir(),'kasaneri-settings-sync-'));
@@ -298,4 +303,50 @@ test('HMAC /sync/settings HTTP endpoint advertises capability and exchanges sett
     a.close();
     b.close();
   }
+});
+
+test('export device id, corrupt conflict rows, settingChoice tokens and error semantics stay intact',async()=>{
+  const a=repo(),b=repo();
+  let now=60000;
+  try{
+    const sa=await StudyService.create(a,()=>now);
+    const sb=await StudyService.create(b,()=>now);
+    // 仅存 studySettings 的旧库：首次导出生成并持久化设备号
+    const cfg=sa.config();
+    await sa.saveConfig({settings:{...cfg.settings,desiredRetention:0.88},shortcuts:cfg.shortcuts});
+    a.query('DELETE FROM settings_meta').run();
+    a.query("DELETE FROM settings WHERE key='settingsLocalDeviceId'").run();
+    const exported=a.exportSyncedSettings();
+    const item=exported.find(s=>s.key==='desiredRetention');
+    assert.ok(item&&/^[a-f0-9]{32}$/.test(item.deviceId));
+    const storedDevice=a.getSetting('settingsLocalDeviceId');
+    assert.equal(storedDevice,item.deviceId);
+    assert.equal(a.exportSyncedSettings()[0].deviceId,item.deviceId);
+    // 建立共同基线后离线分叉
+    exchange(a,b,'dev-a','dev-b');
+    await sb.reloadSettings(false);
+    now+=1000;
+    await sa.saveConfig({settings:{...sa.config().settings,desiredRetention:0.84},shortcuts:sa.config().shortcuts});
+    now+=500;
+    await sb.saveConfig({settings:{...sb.config().settings,desiredRetention:0.93},shortcuts:sb.config().shortcuts});
+    const first=exchange(a,b,'dev-a','dev-b');
+    const [conflict]=a.listSettingsConflicts().filter(c=>c.key==='desiredRetention');
+    assert.ok(conflict&&first.resA.conflicts.length===1);
+    // 损坏 JSON、非同步键与无效远端快照都跳过，有效冲突仍列出
+    a.query("INSERT INTO settings(key,value) VALUES('settingsSyncConflict:broken','{bad')").run();
+    a.setSetting('settingsSyncConflict:prerequisiteReadingDays',{key:'prerequisiteReadingDays',remote:{key:'prerequisiteReadingDays',value:5}});
+    a.setSetting('settingsSyncConflict:fontSize',{key:'fontSize',remote:{key:'fontSize',value:28,updatedAt:1,deviceId:'x',valueHash:'bad',ancestors:[]}});
+    assert.deepEqual(a.listSettingsConflicts().map(c=>c.key),['desiredRetention']);
+    assert.throws(()=>a.resolveSettingsConflict('settingChoice:'+'0'.repeat(64),'local',now,'dev-a'),/设置冲突已变化/);
+    assert.throws(()=>a.resolveSettingsConflict('fontSize','local',now,'dev-a'),/无效的设置冲突选择/);
+    assert.throws(()=>a.resolveSettingsConflict('desiredRetention','both',now,'dev-a'),/无效的设置冲突选择/);
+    now+=2000;
+    const resolved=a.resolveSettingsConflict(conflict.choiceKey,'remote',now,'dev-a');
+    assert.equal(resolved.value,0.93);
+    assert.equal(a.getSetting('settingsLocalDeviceId'),storedDevice);
+    assert.ok(!a.listSettingsConflicts().some(c=>c.key==='desiredRetention'));
+    assert.throws(()=>a.resolveSettingsConflict('desiredRetention','local',now,'dev-a'),/设置冲突不存在或已解决/);
+    await sa.reloadSettings(false);
+    assert.equal(sa.config().settings.desiredRetention,0.93);
+  }finally{a.close();b.close();}
 });

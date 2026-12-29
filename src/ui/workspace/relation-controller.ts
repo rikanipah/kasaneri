@@ -165,7 +165,24 @@ export function mountRelationController(k: WorkspaceCore, editor: EditorBaseLaye
   });
 
   const movePickerDeps = {
-    services: { request, enqueue, save, message, ask: k.ask },
+    services: {
+      request,
+      enqueue,
+      save,
+      message,
+      ask: k.ask,
+      evaluateTodo:
+        k.windowFlags.mode === 'main' && !k.soloWindow
+          ? (ids: string[]) =>
+              void enqueue(async () => {
+                try {
+                  await session.start('reading', undefined, ids);
+                } catch (error) {
+                  message(error instanceof Error ? error.message : String(error));
+                }
+              })
+          : undefined,
+    },
     tree: {
       selectedForMove: (node: TreeNode) => downstream.tree().selectedForMove(node),
       refresh: (ids: Array<string | null>) => downstream.tree().refresh(ids),
@@ -221,7 +238,6 @@ export function mountRelationController(k: WorkspaceCore, editor: EditorBaseLaye
     views: {
       browser: {
         visible: () => downstream.browser().visible,
-        hasUnsavedEdit: (id, content, answer) => downstream.browser().hasUnsavedEdit(id, content, answer),
         reloadEdit: id => downstream.browser().reloadEdit(id),
         refresh: () => downstream.browser().refresh(),
       },

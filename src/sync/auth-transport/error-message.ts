@@ -1,7 +1,7 @@
 /**
  * 同步错误的人话解释。
  *
- * 走 Tailscale 中继时，`fetch` 只抛一个 `TypeError: fetch failed`，真正的原因在
+ * 走虚拟网络/VPN 中继时，`fetch` 只抛一个 `TypeError: fetch failed`，真正的原因在
  * `error.cause` 里（undici 的 `UND_ERR_*` 或系统的 `ECONNRESET` / `EHOSTUNREACH` 等）。
  * 不把 cause 带出来，日志里永远只有一句「fetch failed」，看不出卡在哪一步。
  */
@@ -35,7 +35,14 @@ export function fetchCauseDetail(reason: unknown): string {
   return parts.length ? '(' + parts.join(' ') + ')' : '';
 }
 
-export function syncErrorMessage(reason: unknown): string {
+export function syncErrorMessage(reason: unknown, awaiting = 0): string {
+  const detail = describeFailure(reason);
+  const status = (reason as SyncFailure | null)?.status;
+  if (!(awaiting > 0) || (status !== undefined && status >= 400 && status < 500 && status !== 408)) return detail;
+  return t('结果待核实：{0} 条事件未收到有效回执。{1}', awaiting, detail);
+}
+
+function describeFailure(reason: unknown): string {
   if (!(reason instanceof Error)) return String(reason);
   const error = reason as SyncFailure;
   const where = error.path ? ' [' + error.path + ']' : '';

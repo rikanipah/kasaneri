@@ -8,7 +8,7 @@ const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
 
 async function fixture(t, limit = 2) {
   const dir = mkdtempSync(join(tmpdir(), 'tree-action-'));
-  let now = +new Date(2026, 0, 5, 12);
+  let now = Date.UTC(2026, 0, 5, 12);
   const { repository: db } = await openLibraryV48(join(dir, 'library'), join(dir, 'backup'), now);
   t.after(() => {
     db.close();
@@ -145,7 +145,7 @@ test('下一学习日边界上的推送历史不提前占用本日额度', async
   for (let n = 0; n < 4; n++) make(String(n));
   const { sessionId, item } = study.start(null, 'reading');
   study.grade({ sessionId, token: item.token, revision: item.revision, action: 'read' });
-  const end = new Date(2026, 0, 6, study.config().settings.dayStartHour).getTime();
+  const end = Date.UTC(2026, 0, 6, study.config().settings.dayStartHour);
   for (const [when, remaining] of [
     [end, 1],
     [end - 1, 0],

@@ -8,7 +8,7 @@ const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
 
 async function fixture(t) {
   const root = fs.mkdtempSync(join(tmpdir(), 'todo-flow-'));
-  const now = +new Date(2026, 0, 4, 4);
+  const now = Date.UTC(2026, 0, 4, 4);
   const db = (await openLibraryV48(join(root, 'lib'), join(root, 'backup'), now)).repository;
   t.after(() => {
     db.close();

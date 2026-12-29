@@ -189,5 +189,22 @@ export function createShareBook(dir: string, local: string, changed?: () => void
       if (rows.some(r => r.deviceId === deviceId && live(r)))
         save(rows.map(r => (r.deviceId === deviceId && live(r) ? { ...r, status: 'revoked', queued: true } : r)));
     },
+    clearPendingIncoming() {
+      const next = rows.filter(r => !(r.direction === 'in' && r.status === 'pending'));
+      if (next.length !== rows.length) save(next);
+    },
+    requeuePendingOutgoing(deviceId?: string, names?: Map<string, string>) {
+      let changedRow = false;
+      const next = rows.map(r => {
+        if (r.direction !== 'out' || r.status !== 'pending') return r;
+        if (deviceId && r.deviceId !== deviceId) return r;
+        const freshName = names?.get(r.sharedId)?.trim();
+        const nextName = freshName || r.name;
+        if (r.queued && r.name === nextName) return r;
+        changedRow = true;
+        return { ...r, name: nextName, queued: true };
+      });
+      if (changedRow) save(next);
+    },
   };
 }

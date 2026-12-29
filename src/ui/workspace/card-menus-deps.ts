@@ -26,12 +26,6 @@ export type CardMenusDeps = {
     openWorkspace: (id: string) => void;
   };
   views: {
-    browser: {
-      visible: boolean;
-      hasUnsavedEdit(id: string, content: string, answer: string): boolean;
-      reloadEdit(id: string): Promise<void>;
-      refresh(): void;
-    };
     tree: { refresh(ids: Array<string | null>, extra?: string): Promise<void>; reveal(id: string): Promise<void> };
     relationsPanel: {
       openPicker(

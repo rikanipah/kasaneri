@@ -17,6 +17,7 @@ export * from './node-actions';
 export * from './node-operations';
 export * from './scrollbar-sizing';
 export * from './session';
+export * from './solo-stats-boot';
 export * from './terminal';
 export * from './view-state';
 export * from './window-events';

@@ -1,11 +1,27 @@
 /** 向渲染进程暴露编辑、窗口、同步和备份的受限桥接接口。 */
+import { applyWindowTheme, installGradeStyle } from './window-theme';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import { t } from '../core/i18n';
 import type { ActionName, Asset, ReadingBridge } from '../core/model';
 import type { WebImageError } from './assets';
 
+installGradeStyle();
+
 const bridge: ReadingBridge = {
-  request: ((action: ActionName, payload?: unknown) =>
-    ipcRenderer.invoke('reading:request', action, payload)) as ReadingBridge['request'],
+  request: (async (action: ActionName, payload?: unknown) => {
+    const result = await ipcRenderer.invoke('reading:request', action, payload);
+    if (action === 'configGet') applyWindowTheme(result.settings.theme);
+    return result;
+  }) as ReadingBridge['request'],
+  readingPointName: (desired, existing) => {
+    const reply = ipcRenderer.sendSync('reading:reading-point-name', { desired, existing }) as
+      | { name?: unknown; error?: unknown }
+      | undefined;
+    if (!reply || typeof reply.name !== 'string') {
+      throw Error(typeof reply?.error === 'string' ? reply.error : t('无效请求。'));
+    }
+    return reply.name;
+  },
   uiStateGet: key => ipcRenderer.invoke('reading:ui-state-get', key),
   uiStateSet: (key, value) => ipcRenderer.invoke('reading:ui-state-set', key, value),
   getLanguage: () => ipcRenderer.invoke('reading:language-get'),
@@ -33,6 +49,7 @@ const bridge: ReadingBridge = {
   },
   mediaUrl: id => 'reading-asset://local/' + id,
   windowAction: action => ipcRenderer.send('reading:window', action),
+  editAction: action => ipcRenderer.send('reading:edit-action', action),
 
   platform: process.platform,
 
@@ -62,6 +79,18 @@ const bridge: ReadingBridge = {
   },
   closeCardWindow: () => ipcRenderer.send('reading:card-window-close'),
   onCloseRequested: callback => ipcRenderer.on('reading:close-requested', () => callback()),
+  onExportParameters: callback => {
+    ipcRenderer.on('reading:export-parameters', async (_event, token: string, options) => {
+      let choice: boolean | null = null;
+      try {
+        choice = await callback(options);
+      } catch {
+        choice = null;
+      } finally {
+        ipcRenderer.send('reading:export-choice', token, typeof choice === 'boolean' ? 0 : options.cancelId, choice);
+      }
+    });
+  },
   onSwitchSave: callback => {
     ipcRenderer.on(
       'reading:switch-save',
@@ -153,18 +182,35 @@ const bridge: ReadingBridge = {
   syncConflicts: () => ipcRenderer.invoke('sync:conflicts'),
   syncPointIssues: after => ipcRenderer.invoke('sync:point-issues', after),
   syncConflictHistory: () => ipcRenderer.invoke('sync:conflict-history'),
+  syncPeerCardHistory: input => ipcRenderer.invoke('sync:peer-card-history', input),
   syncResolveConflict: (file, choice) => ipcRenderer.invoke('sync:resolve-conflict', file, choice),
   syncChooseContent: (nodeId, heads, selected) => ipcRenderer.invoke('sync:choose-content', nodeId, heads, selected),
   syncDiscardContent: (nodeId, heads) => ipcRenderer.invoke('sync:discard-content', nodeId, heads),
   syncResolveStructure: input => ipcRenderer.invoke('sync:resolve-structure', input),
-  syncSettingsConflicts: () => ipcRenderer.invoke('sync:settings-conflicts'),
+  syncSettingsConflicts: (summary?: true) => ipcRenderer.invoke('sync:settings-conflicts', summary),
   syncResolveSettingsConflict: (key, choice) => ipcRenderer.invoke('sync:resolve-settings-conflict', key, choice),
 
   backupStatus: () => ipcRenderer.invoke('backup:status'),
   forceSync: () => ipcRenderer.invoke('reading:force-sync'),
   archives: (action, id) => ipcRenderer.invoke('archive:manage', action, id),
-  compareArchive: (id, offset) => ipcRenderer.invoke('archive:manage', 'compare', id, offset),
+  compareArchive: (id, offset, group) => ipcRenderer.invoke('archive:manage', 'compare', id, offset, group),
   backupChooseFolder: () => ipcRenderer.invoke('backup:choose'),
-  backupNow: () => ipcRenderer.invoke('backup:now'),
+  backupNow: (taskId?: string) =>
+    taskId === undefined ? ipcRenderer.invoke('backup:now') : ipcRenderer.invoke('backup:now', taskId),
+  onImportCommit: callback => {
+    const listener = (_event: Electron.IpcRendererEvent, taskId: string) => callback(taskId);
+    ipcRenderer.on('reading:import-commit', listener);
+    return () => ipcRenderer.removeListener('reading:import-commit', listener);
+  },
+  cancelBrowserBatch: () => ipcRenderer.invoke('reading:cancel-browser-batch'),
+  cancelTraining: () => ipcRenderer.invoke('reading:cancel-training'),
+  cancelFileImport: taskId => ipcRenderer.invoke('reading:cancel-import', taskId),
+  backupCancel: (taskId: string) => ipcRenderer.invoke('backup:cancel', taskId),
+  onBackupPhase: callback => {
+    const listener = (_event: Electron.IpcRendererEvent, taskId: string, phase: 'copy' | 'pack' | 'publish') =>
+      callback(taskId, phase);
+    ipcRenderer.on('backup:phase', listener);
+    return () => ipcRenderer.removeListener('backup:phase', listener);
+  },
 };
 contextBridge.exposeInMainWorld('reading', bridge);

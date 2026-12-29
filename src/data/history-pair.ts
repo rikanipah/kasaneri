@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { t } from '../core/i18n';
+import { getRustCore } from '../core/rust-core';
 
 export function assertHistoryPair(db: DatabaseSync) {
   const main = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='library_generation'").get();
@@ -50,6 +51,10 @@ export function installHistoryPair(db: DatabaseSync) {
 }
 
 export function inconsistentHistory(dir: string) {
+  const core = getRustCore();
+  if (core && typeof core.storageInconsistentHistory === 'function') {
+    return core.storageInconsistentHistory(dir);
+  }
   const file = join(dir, 'library.sqlite'),
     history = join(dir, 'history.sqlite');
   if (!existsSync(file)) return false;

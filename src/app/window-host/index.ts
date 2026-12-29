@@ -1,12 +1,15 @@
 /** 桌面窗口宿主：管理工作区、子窗口、三区窗口及窗口控制 IPC。 */
 
 import { join } from 'node:path';
-import { BrowserWindow, dialog, type IpcMain, shell, type WebContents } from 'electron';
+import { BrowserWindow, dialog, type IpcMain, type WebContents } from 'electron';
 import { getLocale, t } from '../../core/i18n';
 import type { ZoneActivation } from '../../core/model';
 import type { UnknownObject } from '../../data/contracts';
+import { attachDefaultContextMenu, bindWorkspaceWebContents, registerEditActionIpc } from './context-menu';
 import { createSwitchBarrier } from './switch-barrier';
 import { syncWindowHost } from './sync-window';
+
+export { attachDefaultContextMenu };
 
 interface WorkspaceOptions {
   partition: string;
@@ -21,6 +24,7 @@ export interface WindowHost {
   liveWindow: () => BrowserWindow | undefined;
   isOurWindow: (sender: WebContents) => boolean;
   isSyncWindow: (sender: WebContents) => boolean;
+  sendSyncWindow: (channel: string, ...args: unknown[]) => void;
   isWorkspaceWindow: (win: BrowserWindow) => boolean;
   allWindows: () => BrowserWindow[];
   getMainWindow: () => BrowserWindow | undefined;
@@ -61,6 +65,7 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
   const approvedWindowClosures = new WeakSet<BrowserWindow>();
   const hideOnClose = new WeakSet<BrowserWindow>();
   const pendingCloseRequests = new WeakSet<BrowserWindow>();
+  const childWindows = new Map<string, BrowserWindow>();
   const childWindowQueries = new Map<string, string>();
   let mainWin: BrowserWindow | undefined;
   let reviewWindow: BrowserWindow | null = null;
@@ -68,6 +73,10 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
   const sync = syncWindowHost(baseDir, activateWorkspace);
   const { openSync } = sync;
   const isSyncWindow = (sender: WebContents) => sync.window()?.webContents === sender;
+  const sendSyncWindow = (channel: string, ...args: unknown[]) => {
+    const win = sync.window();
+    if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
+  };
   const switching = createSwitchBarrier(allWindows, () => mainWin, closeExtraWindowsForSwitch);
 
   function windowOf(sender: WebContents): BrowserWindow | null {
@@ -109,8 +118,10 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
   }
 
   function broadcastMain(channel: string, ...args: unknown[]): void {
-    for (const target of [...mainWindows(), ...cardWindows])
-      if (!target.isDestroyed()) target.webContents.send(channel, ...args);
+    const targets = [...mainWindows(), ...cardWindows];
+    const syncWindow = sync.window();
+    if (channel === 'reading:theme' && syncWindow) targets.push(syncWindow);
+    for (const target of targets) if (!target.isDestroyed()) target.webContents.send(channel, ...args);
   }
 
   function broadcastOthers(sender: WebContents, channel: string, ...args: unknown[]): void {
@@ -128,7 +139,7 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
     for (const child of cardWindows) {
       if (child.isDestroyed()) cardWindows.delete(child);
     }
-    const existing = [...cardWindows].find(child => child.getTitle() === key);
+    const existing = childWindows.get(key);
     const signature = JSON.stringify(query);
     if (existing && !existing.isDestroyed()) {
       existing.show();
@@ -142,6 +153,7 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
     const child = new BrowserWindow({
       ...size,
       frame: false,
+      icon: join(baseDir, process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
       backgroundColor: '#1e1e1e',
       show: false,
       webPreferences: {
@@ -155,13 +167,11 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
     });
     child.removeMenu();
     child.setTitle(key);
-    child.webContents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
-      return { action: 'deny' };
-    });
-    child.webContents.on('will-navigate', event => event.preventDefault());
+    bindWorkspaceWebContents(child.webContents);
     child.once('ready-to-show', () => {
-      if (!child.isDestroyed()) child.show();
+      if (child.isDestroyed()) return;
+      if (key === 'IR-stats') child.maximize();
+      child.show();
     });
     child.on('close', event => {
       if (approvedWindowClosures.has(child) || child.webContents.isCrashed()) return;
@@ -170,9 +180,11 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
     });
     child.on('closed', () => {
       cardWindows.delete(child);
+      if (childWindows.get(key) === child) childWindows.delete(key);
       childWindowQueries.delete(key);
     });
     cardWindows.add(child);
+    childWindows.set(key, child);
     options?.bind(child);
     childWindowQueries.set(key, signature);
     void child.loadFile(join(baseDir, 'index.html'), { query: { ...query, locale: getLocale() } });
@@ -217,6 +229,7 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
       minWidth: 760,
       minHeight: 500,
       frame: false,
+      icon: join(baseDir, process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
       backgroundColor: '#1e1e1e',
       show: false,
       webPreferences: {
@@ -228,11 +241,7 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
       },
     });
     win.removeMenu();
-    win.webContents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
-      return { action: 'deny' };
-    });
-    win.webContents.on('will-navigate', event => event.preventDefault());
+    bindWorkspaceWebContents(win.webContents);
     win.on('close', event => {
       if (approvedWindowClosures.has(win)) return;
       event.preventDefault();
@@ -319,6 +328,7 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
 
   function registerIpc(ipcMain: IpcMain): void {
     switching.bind(ipcMain);
+    registerEditActionIpc(ipcMain, isOurWindow);
     ipcMain.on('reading:window', (event, action) => {
       if (switching.busy()) return;
       const target = windowOf(event.sender);
@@ -466,6 +476,7 @@ export function createWindowHost(baseDir: string, options?: WorkspaceOptions): W
     liveWindow,
     isOurWindow,
     isSyncWindow,
+    sendSyncWindow,
     isWorkspaceWindow,
     allWindows,
     getMainWindow: () => mainWin,

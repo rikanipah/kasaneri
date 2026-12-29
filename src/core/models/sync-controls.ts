@@ -62,6 +62,12 @@ export interface LibrarySyncRow {
   sharedId: string;
   phase: 'disabled' | 'pending' | 'paused' | 'offline' | 'syncing' | 'complete' | 'failed';
   lastOk?: number;
+  lastOkPeer?: string;
+  syncStep?: number;
+  transfers?: number;
+  incomingChecks?: number;
+  pendingBytes?: number;
+  pendingCount?: number;
   error?: string;
   running?: boolean;
   conflicts?: number;

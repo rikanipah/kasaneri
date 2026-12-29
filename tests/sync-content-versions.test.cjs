@@ -652,7 +652,7 @@ test('同毫秒位置分叉遇到新墓碑和本机保存，旧选择与删除�
   }finally{first.close();second.close();}
 });
 
-test('同父独立删除按内容去重，不同父的删除仍保留两个版本',()=>{
+test('同父独立删除按内容去重，不同父的删除合为保留双方父链的墓碑',()=>{
   const {first,second}=twoLibraries('content-two-deletes-');
   try{
     const j=new ContentJournal(first);
@@ -665,10 +665,12 @@ test('同父独立删除按内容去重，不同父的删除仍保留两个版�
     const edit=makeContentVersion(nodeId,[base.id],{...base.value,answer:'对端'},101);
     const b=makeContentVersion(nodeId,[edit.id],null,201);
     j.receive([b,edit]);
-    assert.deepEqual(j.apply(nodeId),{status:'conflict',versionIds:[a.id,b.id].sort()});
-    assert.equal(first.getNode(nodeId),null);
-    j.choose(nodeId,[a.id,b.id],a.id);
     assert.equal(j.apply(nodeId).status,'applied');
+    assert.equal(first.getNode(nodeId),null);
+    const {heads}=j.inspect(nodeId);
+    assert.equal(heads.length,1);
+    assert.equal(heads[0].value,null);
+    assert.deepEqual(heads[0].parents,[a.id,b.id].sort());
     assert.deepEqual(j.listConflicts(),[]);
   }finally{first.close();second.close();}
 });
@@ -966,5 +968,58 @@ test('来源卡已在本地彻底清除（含无版本历史与待恢复分叉�
     assert.equal(unblocked.get(extract2.id)?.status,'applied');
     assert.equal(second.getNode(extract2.id)?.sourceId,null);
     assert.equal(second.query('SELECT count(*) AS c FROM sync_content_pending').get().c,0);
+  }finally{first.close();second.close();}
+});
+
+
+test('不同编辑路径得到相同完整内容时收敛，重传不复活旧冲突，离线后继仍保留',()=>{
+  const {first,second}=twoLibraries('content-same-result-');
+  try{
+    const a=new ContentJournal(first),b=new ContentJournal(second);
+    a.captureDirty();b.captureDirty();
+    first.rename(nodeId,'共同结果');
+    const [left]=a.captureDirty();
+    second.rename(nodeId,'中间状态');
+    const [middle]=b.captureDirty();
+    second.rename(nodeId,'共同结果');
+    const [right]=b.captureDirty();
+    assert.notEqual(left.id,right.id);
+    a.receive([right,middle]);b.receive([left]);
+    assert.equal(a.apply(nodeId).status,'applied');
+    assert.equal(b.apply(nodeId).status,'applied');
+    const [joined]=a.inspect(nodeId).heads;
+    assert.deepEqual(joined.parents,[left.id,right.id].sort());
+    assert.equal(b.inspect(nodeId).heads[0].id,joined.id);
+    a.receive([left,right]);assert.deepEqual(a.listConflicts(),[]);
+    const later=makeContentVersion(nodeId,[right.id],{...right.value,answer:'离线新答案'});
+    a.receive([later]);
+    assert.deepEqual(a.apply(nodeId),{status:'conflict',versionIds:[joined.id,later.id].sort()});
+    assert.throws(()=>a.choose(nodeId,[left.id,right.id],left.id),/版本已经变化/);
+  }finally{first.close();second.close();}
+});
+
+
+test('删除裁决实际生效才归档该卡已知排程冲突，其他卡和后到记录不受影响',()=>{
+  const {first,second}=twoLibraries('content-deletion-conflicts-');
+  try{
+    const j=new ContentJournal(first);
+    const base=j.captureDirty().find(v=>v.nodeId===nodeId);
+    const removal=makeContentVersion(nodeId,[base.id],null);
+    first.rename(nodeId,'本机修改');
+    const [edit]=j.captureDirty();
+    j.receive([removal]);
+    const record=(file,id)=>first.setSetting(`syncConflictRecord:${file}`,{file,detail:{nodeId:id},archived:false});
+    const read=file=>first.getSetting(`syncConflictRecord:${file}`);
+    record('known',nodeId);record('other','other-card');
+    const decision=j.choose(nodeId,[edit.id,removal.id],removal.id);
+    assert.equal(read('known').archived,false);
+    assert.equal(j.apply(nodeId,false,decision.id).status,'applied');
+    assert.equal(first.getNode(nodeId),null);
+    assert.equal(read('known').reason,'content-deletion');
+    assert.equal(read('known').archived,true);
+    assert.equal(read('other').archived,false);
+    record('late',nodeId);
+    j.receive([decision]);j.applyPending();
+    assert.equal(read('late').archived,false);
   }finally{first.close();second.close();}
 });

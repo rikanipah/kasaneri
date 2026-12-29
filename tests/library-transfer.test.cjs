@@ -15,10 +15,10 @@ const {
   resolveLibraryPaths,
 } = require('../dist/storage-test.cjs');
 
-test('资料库导出为 .kasaneri、导入为独立新库、以及直接合并到当前库（含重名顺延）', async () => {
+test('资料库导出为 .kn、导入为独立新库、以及直接合并到当前库（含重名顺延）', async () => {
   const root = mkdtempSync(join(tmpdir(), 'kn-lib-transfer-'));
   const srcDir = join(root, 'src-lib');
-  const pkgFile = join(root, 'english.kasaneri');
+  const pkgFile = join(root, 'english.kn');
   const dataDir = join(root, 'app-data');
   const stateDir = join(root, 'app-state');
   const targetDir = join(root, 'target-lib');
@@ -48,7 +48,7 @@ test('资料库导出为 .kasaneri、导入为独立新库、以及直接合并�
     srcRepo.close();
     srcRepo = null;
 
-    // 2. 导出为单文件 .kasaneri
+    // 2. 导出为单文件 .kn
     const exported = await exportLibraryPackage(srcDir, '英语库', pkgFile);
     assert.equal(exported, pkgFile);
     assert.ok(existsSync(pkgFile));
@@ -68,7 +68,11 @@ test('资料库导出为 .kasaneri、导入为独立新库、以及直接合并�
 
     const imp2 = await importLibraryAsNew(stateDir, dataDir, pkgFile);
     assert.notEqual(imp1.created.sharedId, imp2.created.sharedId);
-    assert.equal(imp2.created.name, '英语库-2');
+    assert.equal(imp2.created.name, '英语库(2)');
+    const imp3 = await importLibraryAsNew(stateDir, dataDir, pkgFile, '英语库(2)');
+    assert.equal(imp3.created.name, '英语库(3)');
+    assert.equal(new Set([imp1, imp2, imp3].map(result => result.created.sharedId)).size, 3);
+    await assert.rejects(importLibraryAsNew(stateDir, dataDir, pkgFile, ''), /1 至 64/);
 
     // 4. 直接导入合并到已有目标库（目标库已有同名卡片「重名卡」）
     targetRepo = new Repository(targetDir);
@@ -90,7 +94,7 @@ test('资料库导出为 .kasaneri、导入为独立新库、以及直接合并�
       await ext1.cleanup();
     }
 
-    // 再次合并同一个库：承载文件夹顺延为 (英语库)(2)，卡片顺延为 重名卡(3) / 动词变形(2)
+    // 再次合并同一个库：承载文件夹顺延为 (英语库)(2)，同名卡片保留原标题和独立身份
     const ext2 = await extractLibraryPackage(pkgFile);
     try {
       const report2 = mergeLibraryIntoRepository(targetRepo, ext2.libraryDir, ext2.libraryName);
@@ -100,19 +104,18 @@ test('资料库导出为 .kasaneri、导入为独立新库、以及直接合并�
       await ext2.cleanup();
     }
 
-    const allCardTitles = targetRepo
-      .query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' ORDER BY title")
-      .all()
-      .map(r => r.title);
-    assert.deepEqual(allCardTitles, ['动词变形', '动词变形(2)', '重名卡', '重名卡(2)', '重名卡(3)']);
-
-    const mergedTags = targetRepo
-      .query(
-        "SELECT t.tag FROM node_tags t JOIN nodes n ON n.id=t.node_id WHERE n.title='重名卡(2)' ORDER BY t.tag",
-      )
-      .all()
-      .map(r => r.tag);
-    assert.deepEqual(mergedTags, ['核心', '英语']);
+    const cards = targetRepo
+      .query("SELECT id,title,content FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' ORDER BY title")
+      .all();
+    assert.deepEqual(cards.map(row => row.title), ['动词变形', '动词变形', '重名卡', '重名卡', '重名卡']);
+    assert.equal(new Set(cards.map(row => row.id)).size, 5);
+    const copies = cards.filter(row => row.content === '源库里的重名卡正文');
+    assert.equal(copies.length, 2);
+    assert.equal(cards.filter(row => row.content === '目标库原有的重名卡').length, 1);
+    for (const copy of copies) {
+      const tags = targetRepo.query('SELECT tag FROM node_tags WHERE node_id=? ORDER BY tag').all(copy.id);
+      assert.deepEqual(tags.map(row => row.tag), ['核心', '英语']);
+    }
   } finally {
     try {
       srcRepo?.close();
@@ -127,12 +130,12 @@ test('资料库导出为 .kasaneri、导入为独立新库、以及直接合并�
   }
 });
 
-test('选中卡片保留导出与移除导出（完整保留标签、关系、附件、复习排程与复习日志）', async () => {
+test('选中卡片复制导出与剪切导出（完整保留标签、关系、附件、复习排程与复习日志）', async () => {
   const root = mkdtempSync(join(tmpdir(), 'kn-cards-export-'));
   const srcDir = join(root, 'src-lib');
   const stageKeepDir = join(root, 'stage-keep');
   const stageMoveDir = join(root, 'stage-move');
-  const pkgKeepFile = join(root, 'selected-keep.kasaneri');
+  const pkgKeepFile = join(root, 'selected-keep.kn');
   const targetDir = join(root, 'target-lib');
 
   let srcRepo;
@@ -247,7 +250,7 @@ test('选中卡片保留导出与移除导出（完整保留标签、关系、�
         3200,
       );
 
-    // 1. 保留导出（选 c1、c2，导出为 .kasaneri）：源库不受影响，包内完整包含全部数据
+    // 1. 复制导出（选 c1、c2，导出为 .kn）：源库不受影响，包内完整包含全部数据
     const keepStage = exportSelectedCardsToDirectory(srcRepo, [c1.id, c2.id], stageKeepDir);
     assert.equal(keepStage.cards, 2);
     assert.equal(keepStage.assets, 1);
@@ -262,7 +265,7 @@ test('选中卡片保留导出与移除导出（完整保留标签、关系、�
     assert.equal(srcCountAfterKeep, 3);
     assert.ok(existsSync(join(srcDir, 'assets', relA)));
 
-    // 2. 移除导出（直接合并到目标库，再从源库移除 c1、c2）
+    // 2. 剪切导出（直接合并到目标库，再从源库移除 c1、c2）
     const moveStage = exportSelectedCardsToDirectory(srcRepo, [c1.id, c2.id], stageMoveDir);
     targetRepo = new Repository(targetDir);
     const merged = mergeLibraryIntoRepository(targetRepo, stageMoveDir, '物理库');

@@ -298,14 +298,20 @@ export function checkReadingPermissions(
   schedule: Parameters<typeof import('../src/reading/push').pushSchedule>[0],
   priority: Parameters<typeof import('../src/reading/push').pushPriority>[0],
   due: Parameters<typeof import('../src/reading/actual-due').actualTodoDue>[0],
+  planChange: Parameters<typeof import('../src/reading/schedule').planTodoPriorityChange>[0],
   change: Parameters<typeof import('../src/reading/schedule').changeTodoPriority>[0],
   action: Parameters<typeof import('../src/reading/actions').applyReadingAction>[0],
 ) {
   void priority.repository.getNode;
   void due.repository.reading.readingLoads;
   void schedule.repository.reading.lastTodoEvent;
+  void planChange.repository.reading.lastTodoEvent;
   void change.repository.reading.retimeTodo;
   void action.repository.reading.insertReadingLog;
+  // @ts-expect-error 只读规划优先度换档不得写入设置。
+  void planChange.repository.setSetting;
+  // @ts-expect-error 只读规划优先度换档不得直接改期。
+  void planChange.repository.reading.retimeTodo;
   // @ts-expect-error 继承优先级无需读取历史或改期。
   void priority.repository.reading;
   // @ts-expect-error 计算排期不能写入调整值。

@@ -264,7 +264,7 @@ test('BF-4: buryRelatedCards keeps original due_at, sets buried_until, survives 
       const again = study.snapshot();
       study.grade({ sessionId: again.sessionId, token: again.item.token, revision: again.item.revision, rating: 4 });
       assert.ok(repo.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(parent.id), 'grading again re-buries parent');
-      const boundary = new Date(now); boundary.setHours(4, 0, 0, 0); if (boundary.getTime() <= now) boundary.setDate(boundary.getDate() + 1);
+      const boundary = new Date(now); boundary.setUTCHours(4, 0, 0, 0); if (boundary.getTime() <= now) boundary.setUTCDate(boundary.getUTCDate() + 1);
       now = boundary.getTime() + 1000;
       study.invalidate();
       study.counts();
@@ -369,10 +369,13 @@ test('BF-6: trash restore after original folder deleted updates subtree folder_i
       repo.remove(customFolder.id, 'branch');
       repo.trashRestore(topic.id);
 
-      // Both topic AND child must now have folder_id === 'folder:unfiled', NOT deleted customFolder.id!
+      // 原位置已不存在时落入「默认文件夹 → 恢复」，不再引用已删除的 customFolder.id。
+      const restoreFolder = repo.children({ parentId: 'folder:unfiled' }).items.find(item => item.title === '恢复');
+      assert.ok(restoreFolder, '恢复文件夹已按需创建在默认文件夹下');
+      assert.equal(repo.getNode(topic.id).parentId, restoreFolder.id);
       assertAllDbInvariants(repo);
-      assert.equal(repo.getNode(topic.id).folderId, 'folder:unfiled');
-      assert.equal(repo.getNode(child.id).folderId, 'folder:unfiled');
+      assert.equal(repo.getNode(topic.id).folderId, restoreFolder.id);
+      assert.equal(repo.getNode(child.id).folderId, restoreFolder.id);
 
       // Test physical asset cleanup on trashPurge
       const hash = 'a'.repeat(64);

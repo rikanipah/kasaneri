@@ -1,4 +1,4 @@
-// 扫描可能没有登记关联行的旧正文、恢复快照和同步候选。
+// 核对正文、快照和待处理同步版本中的附件引用。
 import type { SqlCore } from '../connection';
 export function excludeCacheReferences(sql: Pick<SqlCore, 'query'>, free: Set<string>): boolean {
   // 包括软删除卡和旧导入缺失的关联行。无法解码时不返回许可。
@@ -23,4 +23,52 @@ export function excludeCacheReferences(sql: Pick<SqlCore, 'query'>, free: Set<st
     if (!free.size) return false;
   }
   return true;
+}
+
+const legacyAssetRef = /\[\[asset:([^|\]]+)/g;
+
+export function extractNodeAssetIds(
+  content: string,
+  answer: string,
+  contentObjects: string,
+  answerObjects: string,
+): string[] {
+  const ids = new Set<string>();
+  for (const encoded of [contentObjects, answerObjects]) {
+    if (!encoded || encoded === '[]') continue;
+    try {
+      const parsed = JSON.parse(encoded) as Array<{ embed?: { assetId?: string } }>;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const id = item?.embed?.assetId;
+          if (typeof id === 'string' && id) ids.add(id);
+        }
+      }
+    } catch {
+      // 历史损坏对象数组跳过，不阻塞其余附件引用提取
+    }
+  }
+  for (const text of [content, answer]) {
+    if (!text || !text.includes('[[asset:')) continue;
+    legacyAssetRef.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = legacyAssetRef.exec(text)) !== null) {
+      if (match[1]) ids.add(match[1]);
+    }
+  }
+  return [...ids];
+}
+
+// 只从待处理卡片按节点索引查找。选择冲突版本并应用后，对应卡片退出待处理队列。
+export function pendingAssetIds(sql: Pick<SqlCore, 'query'>): Set<string> {
+  const ids = new Set<string>();
+  if (!sql.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sync_content_pending'").get()) return ids;
+  for (const row of sql
+    .query(`SELECT v.value->>'$.content' AS content,v.value->>'$.answer' AS answer
+      FROM sync_content_pending p CROSS JOIN sync_content_versions v ON v.node_id=p.node_id
+      WHERE instr(v.value,'[[asset:')>0`)
+    .iterate()) {
+    for (const id of extractNodeAssetIds(String(row.content ?? ''), String(row.answer ?? ''), '[]', '[]')) ids.add(id);
+  }
+  return ids;
 }

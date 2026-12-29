@@ -179,3 +179,25 @@ test('旧牌组仅在本地过滤废弃字段，保留有效值及来源，拒�
   put(mixed);
   assert.deepEqual(a.sync.snapshots(), [first]);
 }));
+
+
+test('kn-triple-settings：真实库中同牌组三端分叉一次选定，过期列表和重复传输不能覆盖',()=>pair(async(a,b)=>{
+  await a.save({newPerDay:11});
+  b.sync.receive(a.sync.snapshots());await b.read();
+  await a.save({newPerDay:21});await b.save({newPerDay:31});
+  const [tablet]=b.sync.snapshots();
+  const [stale]=a.sync.receive([tablet],'平板').conflicts;
+  const value={newPerDay:41};
+  const phone={...tablet,deviceId:'phone',value,valueHash:settingsHash(value)};
+  const [candidate]=a.sync.receive([phone],'手机').conflicts;
+  assert.equal(a.db.listSettingsConflicts().length,2);
+  assert.throws(()=>a.db.resolveSettingsConflict(stale.key,'remote'));
+  assert.equal((await a.read()).effective.newPerDay,21);
+  a.db.resolveSettingsConflict(candidate.key,'remote');
+  assert.equal((await a.read()).effective.newPerDay,41);
+  assert.deepEqual(a.db.listSettingsConflicts(),[]);
+  for(const item of [phone,tablet]) assert.equal(a.sync.receive([item]).skipped,1);
+  assert.equal(b.sync.receive(a.sync.snapshots()).applied.length,1);
+  assert.equal((await b.read()).effective.newPerDay,41);
+  assert.deepEqual(a.db.listSettingsConflicts(),[]);
+}));

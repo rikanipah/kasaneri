@@ -2,3 +2,4 @@
 export * from './conflict-files';
 export * from './conflict-store';
 export * from './resolve-conflict';
+export * from './tree-judge';

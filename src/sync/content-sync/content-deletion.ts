@@ -1,20 +1,13 @@
 /** 按指定删除版本核验落地结果。恢复只允许使用已归档删除的直接活父版本。 */
 import { hasDeletionScheduleConflict, readDeletionEvents } from '../store';
-import { bindTodoStart } from '../op-reducers';
+import { callRustDomain } from '../../core/rust-core';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { complexImageMarkers } from '../../core/complex-image-markers';
 import { localContentAsset } from './content-assets';
-import { hasImageMarker, inspectEditChoice } from './content-edit-choice';
+import { inspectEditChoice } from './content-edit-choice';
 import { confirmedChildren, type MovedChild } from './content-promotion';
 import type { ContentJournal } from './content-journal';
-import {
-  contentVersionCandidates,
-  isVersionId,
-  makeContentVersion,
-  validateContentVersion,
-  type ContentVersion,
-} from './content-versions';
+import { contentVersionCandidates, validateContentVersion, type ContentVersion } from './content-versions';
 
 export type DeletionRequest = { deletion: ContentVersion; restore: boolean; historyDigest?: string };
 export type DeletionReceiptReason =
@@ -33,29 +26,15 @@ export type DeletionReceipt = {
 };
 
 export function deletionRequest(raw: unknown, restore: unknown, historyDigest?: unknown): DeletionRequest | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (restore !== undefined && typeof restore !== 'boolean') return null;
-  const v = raw as ContentVersion;
-  if (
-    Object.keys(v).some(key => !['id', 'nodeId', 'parents', 'value', 'createdAt'].includes(key)) ||
-    typeof v.nodeId !== 'string' ||
-    !v.nodeId.trim() ||
-    v.nodeId === 'folder:unfiled' ||
-    v.value !== null ||
-    !Array.isArray(v.parents) ||
-    v.parents.length !== 1 ||
-    !isVersionId(v.parents[0]) ||
-    !isVersionId(v.id) ||
-    !Number.isSafeInteger(v.createdAt) ||
-    Number(v.createdAt) < 0 ||
-    makeContentVersion(v.nodeId, v.parents, null).id !== v.id
-  )
-    return null;
-  if (historyDigest !== undefined && !isVersionId(historyDigest)) return null;
-  return { deletion: v, restore: restore === true, ...(historyDigest === undefined ? {} : { historyDigest }) };
+  return callRustDomain<{ request: DeletionRequest | null }>('planContentDeletionRequest', {
+    raw,
+    restore,
+    historyDigest,
+  }).request;
 }
 
 type Journal = Pick<ContentJournal, 'readVersions' | 'inspect' | 'receive' | 'apply'>;
+type HeadDecision = 'true' | 'false' | 'mirror' | 'needChoice';
 
 // 收到删除后可能已有别的设备送来新正文。只识别直接复原和沿用现有选项的裁决，
 // 不把任意挂在删除下的改写当作原卡恢复，也不为回执自动应用这种改写。
@@ -66,73 +45,73 @@ function knownHead(
   parent: ContentVersion,
   head: ContentVersion,
 ) {
-  if (head.id === deletionId) return true;
-  if (!head.parents.includes(deletionId)) return false;
-  let selected = parent.value;
-  let mirror = false;
-  if (head.parents.length === 2) {
-    const [other] = journal.readVersions(head.parents.filter(id => id !== deletionId));
-    if (
-      !other?.value ||
-      other.nodeId !== head.nodeId ||
-      other.parents.length !== 1 ||
-      other.value.kind !== parent.value?.kind
-    )
-      return false;
-    // 同图单档也要看到真实选择，收到同形合并版本不能代替本机裁决。
-    if (
-      other.parents[0] !== parent.id ||
-      hasImageMarker(other.value) ||
-      (parent.value && hasImageMarker(parent.value))
-    ) {
-      const choice = inspectEditChoice(db, journal, parent, deletionId, other, head);
-      if (!choice) return false;
-      mirror = choice === 'mirror';
-    }
-    // 初始待办凭据不参与正文哈希。编辑沿用原起点，只能为新版本重新绑定校验值。
-    const seed = parent.value?.todoStart;
-    if (head.value && other.value.todoStart?.checksum !== (seed && bindTodoStart(other.id, seed).checksum))
-      return false;
-    selected = head.value === null ? null : other.value;
-  } else if (head.parents.length !== 1) return false;
-  const expected = makeContentVersion(head.nodeId, head.parents, selected);
-  if (expected.id !== head.id || expected.value?.todoStart?.checksum !== head.value?.todoStart?.checksum) return false;
-  return mirror ? 'mirror' : true;
+  const dual = head.parents.length === 2;
+  const other =
+    dual && head.id !== deletionId && head.parents.includes(deletionId)
+      ? (journal.readVersions(head.parents.filter(id => id !== deletionId))[0] ?? null)
+      : null;
+  const decide = (choice: 'local' | 'mirror' | false | null) =>
+    callRustDomain<{ decision: HeadDecision }>('planContentDeletionHead', {
+      deletionId,
+      parent,
+      head,
+      other,
+      choice,
+    }).decision;
+  let decision = decide(null);
+  if (decision === 'needChoice') {
+    if (!other) return false;
+    decision = decide(inspectEditChoice(db, journal, parent, deletionId, other, head));
+  }
+  if (decision === 'true') return true;
+  if (decision === 'mirror') return 'mirror';
+  return false;
 }
 
 // 删除也须保留可恢复的原件。同一文件不因重复引用或多档编辑而重复读盘。
-function intactImages(db: Parameters<typeof localContentAsset>[0], value: NonNullable<ContentVersion['value']>) {
-  if (!hasImageMarker(value)) return true;
-  const markers = complexImageMarkers(value);
-  if (!markers) return false;
-  const ids = new Set(markers.flat().map(m => m.asset));
-  if (!ids.size) return false;
-  for (const id of ids) {
+export function intactImages(db: Parameters<typeof localContentAsset>[0], value: NonNullable<ContentVersion['value']>) {
+  const markers = callRustDomain<{ markers: { asset: string }[][] | null }>(
+    'planContentComplexImageMarkers',
+    {
+      content: value.content,
+      answer: value.answer,
+      sourceId: value.sourceId,
+      anchor: value.anchor,
+    },
+  ).markers;
+  const ids = markers ? [...new Set(markers.flat().map(marker => marker.asset))] : [];
+  const assets = ids.map(id => {
     const local = localContentAsset(db, id);
-    if (!local || local.asset.size > 4 * 1024 * 1024 || !/^image\/(png|jpeg|webp)$/iu.test(local.asset.mime))
-      return false;
+    if (!local) return { id, present: false, size: 0, mime: '', digest: null };
+    let digest: string | null = null;
     try {
-      if (createHash('sha256').update(readFileSync(local.path)).digest('hex') !== id) return false;
+      digest = createHash('sha256').update(readFileSync(local.path)).digest('hex');
     } catch {
-      return false;
+      digest = null;
     }
-  }
-  return true;
+    return { id, present: true, size: local.asset.size, mime: local.asset.mime, digest };
+  });
+  return callRustDomain<{ ok: boolean }>('planContentDeletionImages', {
+    content: value.content,
+    answer: value.answer,
+    markersValid: markers !== null,
+    ids,
+    assets,
+  }).ok;
 }
 
 export type DeletionHistoryStatus = 'ok' | 'history_changed' | 'history_undone' | 'schedule_conflict';
 type HistoryStore = Parameters<typeof readDeletionEvents>[0] & Parameters<typeof hasDeletionScheduleConflict>[0];
 
 export function inspectDeletionHistory(db: HistoryStore, nodeId: string, expected: unknown): DeletionHistoryStatus {
-  if (hasDeletionScheduleConflict(db, nodeId)) return 'schedule_conflict';
-  const rows = readDeletionEvents(db, nodeId);
-  if (rows.some(row => row.undone_at !== null)) return 'history_undone';
-  if (expected === undefined) return rows.length === 0 ? 'ok' : 'history_changed';
-  return createHash('sha256')
-    .update(JSON.stringify(rows.map(row => row.event_id).sort()))
-    .digest('hex') === expected
-    ? 'ok'
-    : 'history_changed';
+  const conflict = hasDeletionScheduleConflict(db, nodeId);
+  const rows = conflict ? [] : readDeletionEvents(db, nodeId);
+  return callRustDomain<{ status: DeletionHistoryStatus }>('planContentDeletionHistory', {
+    conflict,
+    rows,
+    hasExpected: expected !== undefined,
+    expected: expected === undefined ? null : expected,
+  }).status;
 }
 
 export function matchesDeletionHistory(db: HistoryStore, nodeId: string, expected: unknown) {
@@ -216,14 +195,25 @@ export function applyDeletion(
     return report;
   }
   if (head.id === deletionId && restore) {
-    if (before !== 'deleted' || local()?.id !== deletionId || editing) {
-      if (before === 'deleted' && local()?.id === deletionId && editing) {
-        report.editing = true;
-        report.reason = 'editing';
-      }
+    const plan = callRustDomain<{ action: 'return' | 'editing' | 'create'; head?: ContentVersion }>(
+      'planContentDeletionRestore',
+      {
+        nodeId,
+        deletionId,
+        parent,
+        before,
+        localId: before === 'deleted' ? (local()?.id ?? null) : null,
+        editing,
+        now: Date.now(),
+      },
+    );
+    if (plan.action === 'editing') {
+      report.editing = true;
+      report.reason = 'editing';
       return report;
     }
-    head = makeContentVersion(nodeId, [deletionId], parent.value, Date.now());
+    if (plan.action !== 'create' || !plan.head) return report;
+    head = plan.head;
     journal.receive([head]);
   }
   // 只确认原删除、直接恢复或桌面已裁决的双亲版本。其他更长的链留给完整同步。

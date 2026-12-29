@@ -6,14 +6,21 @@ import { bindAppChromeAndBoot } from './app-boot';
 import { initShellChrome } from './app-panels';
 import { bindAppShortcuts } from './app-shortcuts';
 import { mountCardController } from './card-controller';
+import { readWindowFlags } from './card-window';
 import { createWorkspaceCore } from './kernel-state';
 import { localizeMarkup } from './localize-markup';
 import { mountRefreshController, type ShellLayer } from './refresh-controller';
+import { bootSoloStatsWindow } from './solo-stats-boot';
 import { mountTreesController, type TreesLayer } from './trees-controller';
 import { bindWindowEvents } from './window-events';
 
 /** 启动渲染进程主工作区应用。 */
 export function bootRendererApp(): void {
+  const initialFlags = readWindowFlags(location.search);
+  if (initialFlags.mode === 'stats') {
+    bootSoloStatsWindow(initialFlags);
+    return;
+  }
   localizeMarkup();
   for (const problem of registerFeatures()) console.error('[features]', problem);
 

@@ -1,5 +1,6 @@
 /** 内容同步存储：版本表、接收进度、对端水位与孤儿回收 SQL。 */
 import type { Repository } from '../../core/model';
+import { studyClearSession } from './study-clear-sql';
 
 // 每个存储操作仅允许自己的固定语句和调用方式。
 type ContentStatement<SQL extends string, Mode extends 'get' | 'all' | 'run'> = {
@@ -7,6 +8,22 @@ type ContentStatement<SQL extends string, Mode extends 'get' | 'all' | 'run'> = 
 };
 
 type StoredVersion = { version_id: string; node_id: string; parents: string; value: string; created_at: number };
+
+/** 只接受设备显示名：去控制字符、截到 80 字，路径样式（含 / 或 \）一律视为未知。 */
+export function normalizeOriginDeviceName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const name = value
+    .replace(/[\u0000-\u001f\u007f]/gu, '')
+    .trim()
+    .slice(0, 80);
+  if (!name || /[\\/]/u.test(name)) return undefined;
+  return name;
+}
+
+// 来源与正文分开存储，旧端仍可直接校验 value，删除墓碑也保留来源。
+const insertOriginSql = "INSERT OR REPLACE INTO settings(key,value) VALUES('syncContentOrigin:'||?,json_quote(?))";
+const originColumn =
+  "(SELECT json_extract(value,'$') FROM settings WHERE key='syncContentOrigin:'||v.version_id) AS origin_name";
 
 const readMaxContentSeqSql = 'SELECT COALESCE(MAX(seq),0) AS seq FROM sync_content_versions';
 export function readMaxContentSeq(repository: ContentStatement<typeof readMaxContentSeqSql, 'get'>): number {
@@ -25,15 +42,18 @@ export function hasContentVersion(
 const insertContentVersionSql =
   'INSERT INTO sync_content_versions(version_id,node_id,parents,value,created_at,seq) VALUES(?,?,?,?,?,?)';
 export function insertContentVersion(
-  repository: ContentStatement<typeof insertContentVersionSql, 'run'>,
+  repository: ContentStatement<typeof insertContentVersionSql | typeof insertOriginSql, 'run'>,
   versionId: string,
   nodeId: string,
   parents: string,
   value: string,
   createdAt: number,
   seq: number,
+  originDeviceName?: unknown,
 ): void {
   repository.query(insertContentVersionSql).run(versionId, nodeId, parents, value, createdAt, seq);
+  const name = normalizeOriginDeviceName(originDeviceName);
+  if (name) repository.query(insertOriginSql).run(versionId, name);
 }
 
 const insertPendingNodeSql = 'INSERT OR IGNORE INTO sync_content_pending VALUES(?)';
@@ -44,7 +64,7 @@ export function insertPendingNode(
   repository.query(insertPendingNodeSql).run(nodeId);
 }
 
-const readLocalVersionRowSql = `SELECT v.* FROM sync_content_local l
+const readLocalVersionRowSql = `SELECT v.*,${originColumn} FROM sync_content_local l
       JOIN sync_content_versions v ON v.version_id=l.version_id WHERE l.node_id=?`;
 export function readLocalVersionRow(
   repository: ContentStatement<typeof readLocalVersionRowSql, 'get'>,
@@ -168,11 +188,14 @@ export function deleteContentDeletedSchedule(
   repository.query(deleteContentDeletedScheduleSql).run(nodeId);
 }
 
+const deleteOriginsSql =
+  "DELETE FROM settings WHERE key IN (SELECT 'syncContentOrigin:'||version_id FROM sync_content_versions WHERE node_id=?)";
 const deleteContentVersionsSql = 'DELETE FROM sync_content_versions WHERE node_id=?';
 export function deleteContentVersions(
-  repository: ContentStatement<typeof deleteContentVersionsSql, 'run'>,
+  repository: ContentStatement<typeof deleteContentVersionsSql | typeof deleteOriginsSql, 'run'>,
   nodeId: string,
 ): number {
+  repository.query(deleteOriginsSql).run(nodeId);
   return Number(repository.query(deleteContentVersionsSql).run(nodeId).changes);
 }
 
@@ -233,6 +256,22 @@ export function readAckReceipts(
   }>;
 }
 
+const readNodeVersionIdsSql =
+  'SELECT node_id,version_id FROM sync_content_versions WHERE node_id IN (SELECT value FROM json_each(?))';
+export function readNodeVersionIds(
+  repository: ContentStatement<typeof readNodeVersionIdsSql, 'all'>,
+  nodeIdsJson: string,
+): Array<{ node_id: string; version_id: string }> {
+  return repository.query(readNodeVersionIdsSql).all(nodeIdsJson) as Array<{ node_id: string; version_id: string }>;
+}
+
+const readAckReceiptEntriesSql = "SELECT key,value FROM settings WHERE key GLOB 'syncContentAck:*'";
+export function readAckReceiptEntries(
+  repository: ContentStatement<typeof readAckReceiptEntriesSql, 'all'>,
+): Array<{ key: string; value: string }> {
+  return repository.query(readAckReceiptEntriesSql).all() as Array<{ key: string; value: string }>;
+}
+
 const publishConfirmedVersionsSql = `UPDATE sync_content_local SET applied_version_id=version_id
       WHERE applied_version_id IS NOT version_id
         AND version_id IN(SELECT version_id FROM sync_content_versions WHERE seq<=?)`;
@@ -253,7 +292,16 @@ export function findMissingVersionIds(
   return repository.query(findMissingVersionIdsSql).all(idsJson) as Array<{ id: string }>;
 }
 
-const readVersionsByIdsSql = `SELECT v.* FROM json_each(?) requested
+const readExistingVersionIdsSql = `SELECT requested.value AS id FROM json_each(?) requested
+      JOIN sync_content_versions v ON v.version_id=requested.value ORDER BY requested.key`;
+export function readExistingVersionIds(
+  repository: ContentStatement<typeof readExistingVersionIdsSql, 'all'>,
+  idsJson: string,
+): Array<{ id: string }> {
+  return repository.query(readExistingVersionIdsSql).all(idsJson) as Array<{ id: string }>;
+}
+
+const readVersionsByIdsSql = `SELECT v.*,${originColumn} FROM json_each(?) requested
       JOIN sync_content_versions v ON v.version_id=requested.value ORDER BY requested.key`;
 export function readVersionsByIds(
   repository: ContentStatement<typeof readVersionsByIdsSql, 'all'>,
@@ -282,6 +330,19 @@ export function readPendingNodeIds(
   return repository.query(readPendingNodeIdsSql).all() as Array<{
     node_id: string;
   }>;
+}
+
+// 一次查出本批版本涉及节点里已在本机清除的卡片，等价于逐个 localClearId 非空。
+const readClearedNodeIdsSql = `SELECT DISTINCT node_id FROM study_operations
+  WHERE session_id=? AND node_id IN (SELECT value FROM json_each(?))`;
+export function readClearedNodeIds(
+  repository: ContentStatement<typeof readClearedNodeIdsSql, 'all'>,
+  nodeIdsJson: string,
+): string[] {
+  const rows = repository.query(readClearedNodeIdsSql).all(studyClearSession, nodeIdsJson) as Array<{
+    node_id: string;
+  }>;
+  return rows.map(row => String(row.node_id));
 }
 
 const pendingNodeSql = 'SELECT 1 FROM sync_content_pending WHERE node_id=?';
@@ -394,4 +455,14 @@ export function readActiveDescendantIds(
   nodeId: string,
 ): string[] {
   return (db.query(activeDescendantIdsSql).all(nodeId) as Array<{ id: string }>).map(row => String(row.id));
+}
+
+// 仅归档删除裁决落地时已存在的排程冲突。之后离线到达的新记录不受影响。
+const archiveDeletedCardSql = `UPDATE settings
+  SET value=json_set(value,'$.archived',json('true'),'$.reason','content-deletion')
+  WHERE key GLOB 'syncConflictRecord:*' AND json_valid(value)
+  AND json_extract(value,'$.detail.nodeId')=?1 AND json_extract(value,'$.archived')=0
+  AND NOT EXISTS(SELECT 1 FROM nodes WHERE id=?1 AND deleted_at IS NULL)`;
+export function archiveDeletedCardConflicts(db: ContentStatement<typeof archiveDeletedCardSql, 'run'>, id: string) {
+  db.query(archiveDeletedCardSql).run(id);
 }

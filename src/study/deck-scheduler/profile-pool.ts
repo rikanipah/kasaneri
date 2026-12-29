@@ -49,7 +49,7 @@ export class DeckSchedulerPool {
     );
   }
 
-  static async createScheduler(settings: ReviewSettings): Promise<FsrsScheduler> {
+  static async createScheduler(settings: ReviewSettings, dayStartHour?: number): Promise<FsrsScheduler> {
     const version = settings.fsrsVersion || 'FSRS-6';
     const weights = settings.fsrsWeights?.length
       ? version === 'FSRS-6'
@@ -67,13 +67,18 @@ export class DeckSchedulerPool {
       relearningSteps: settings.enableShortTerm ? ((settings.relearningSteps || ['10m']) as Steps) : [],
       allowModelOverride: false,
     });
-    return version === 'FSRS-6' ? wrapFsrs6Scheduler(scheduler, weights) : scheduler;
+    return version === 'FSRS-6' ? wrapFsrs6Scheduler(scheduler, weights, dayStartHour) : scheduler;
   }
 
-  private async prepareProfiles(profiles: DeckProfiles): Promise<void> {
+  private schedulerKey(value: ReviewSettings, dayStartHour = this.settings.dayStartHour): string {
+    return `${dayStartHour}|${profileKey(value)}`;
+  }
+
+  private async prepareProfiles(profiles: DeckProfiles, dayStartHour = this.settings.dayStartHour): Promise<void> {
     for (const value of profiles.all()) {
-      const key = profileKey(value);
-      if (!this.schedulers.has(key)) this.schedulers.set(key, await DeckSchedulerPool.createScheduler(value));
+      const key = this.schedulerKey(value, dayStartHour);
+      if (!this.schedulers.has(key))
+        this.schedulers.set(key, await DeckSchedulerPool.createScheduler(value, dayStartHour));
     }
   }
 
@@ -125,7 +130,7 @@ export class DeckSchedulerPool {
   }
 
   schedulerForDeck(folderId: string | null): FsrsScheduler {
-    return this.schedulers.get(profileKey(this.profiles.resolve(folderId)))!;
+    return this.schedulers.get(this.schedulerKey(this.profiles.resolve(folderId)))!;
   }
 
   invalidateLoadBalancer(): void {
@@ -175,23 +180,12 @@ export class DeckSchedulerPool {
     });
   }
 
-  private writeSettings(
-    settings: StudySettings,
-    shortcuts: ReturnType<typeof normalizeShortcuts>,
-    now: number,
-    profiles: DeckProfiles,
-  ) {
+  private writeSettings(settings: StudySettings, shortcuts: ReturnType<typeof normalizeShortcuts>, now: number) {
     this.repository.setSetting('studySettings', settings);
-    this.repository.setSetting('shortcuts', { ...shortcuts, creationShortcutVersion: 1 });
+    this.repository.setSetting('shortcuts', { ...shortcuts, creationShortcutVersion: 1, parentShortcutVersion: 1 });
     this.repository.setSetting('fontSize', settings.fontSize);
     this.repository.setSetting('theme', settings.theme);
     this.repository.recordSyncedSettingChanges(this.settings, settings, now);
-    if (this.settings.defaultFolderName !== settings.defaultFolderName) {
-      // 目录名称与全文索引共用本次确认事务。只改尚未发布的配置快照中的标题。
-      this.repository.renameDefaultFolder(settings.defaultFolderName);
-      const folder = profiles.folders.get('folder:unfiled');
-      if (folder) profiles.folders.set(folder.id, { ...folder, title: settings.defaultFolderName });
-    }
   }
 
   private writeOverrides(id: string, overrides: Partial<ReviewSettings> | null, now: number) {
@@ -248,7 +242,7 @@ export class DeckSchedulerPool {
             const at = this.now();
             check(at);
             if (deck) this.writeOverrides(deck.folderId, deck.overrides, at);
-            else if (shortcuts) this.writeSettings(settings, shortcuts, at, profiles);
+            else if (shortcuts) this.writeSettings(settings, shortcuts, at);
             apply(at);
           });
           // 提交成功才切换生效配置与调度器，写入异常时原会话和缓存保持原状。
@@ -364,18 +358,18 @@ export class DeckSchedulerPool {
       const profiles = new DeckProfiles(this.repository, settings, id ? { folderId: id, overrides } : undefined);
       const draft = new DeckSchedulerPool(this.repository, settings, this.now);
       for (const value of profiles.all()) {
-        const key = profileKey(value);
+        const key = this.schedulerKey(value, settings.dayStartHour);
         const existing = this.schedulers.get(key);
         if (existing) draft.schedulers.set(key, existing);
       }
-      await draft.prepareProfiles(profiles);
+      await draft.prepareProfiles(profiles, settings.dayStartHour);
       const effective = id ? profiles.resolve(id) : settings;
       if (JSON.stringify(effective.fsrsWeights) !== JSON.stringify(weights)) throw Error(t(staleMessage));
       this.repository.transaction(() => {
         verify();
         const at = this.now();
         if (id) this.writeOverrides(id, overrides, at);
-        else this.writeSettings(settings, this.config().shortcuts, at, profiles);
+        else this.writeSettings(settings, this.config().shortcuts, at);
         batch?.apply(at);
         checkpoint(effective);
       });
@@ -417,13 +411,13 @@ export class DeckSchedulerPool {
       const settings = normalizeSettings(input.settings);
       const shortcuts = normalizeShortcuts(input.shortcuts);
       const profiles = new DeckProfiles(this.repository, settings);
-      await this.prepareProfiles(profiles);
+      await this.prepareProfiles(profiles, settings.dayStartHour);
       const now = this.now();
       // 全部复习牌组已覆盖此参数时，预览返回 null，后续普通保存也不能触发隐式重排。
       const reschedule = settings.rescheduleOnChange && this.changedDecks(profiles).length > 0;
       // 在串行更新内复核，避免预览返回空后其他窗口改动配置导致静默重排。
       if (requirePreview && reschedule) throw Error(t(staleMessage));
-      this.repository.transaction(() => this.writeSettings(settings, shortcuts, now, profiles));
+      this.repository.transaction(() => this.writeSettings(settings, shortcuts, now));
       this.settings = settings;
       this.profiles = profiles;
       this.loadBalancer.invalidate();

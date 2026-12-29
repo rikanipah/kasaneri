@@ -20,7 +20,7 @@ export type OptimizationInput = {
 
 /** 训练与断点复核共享筛选、排序、临时编号和输入值归一化，复核无需加载训练组件。 */
 export function trainingInput(repository: TrainingReader, input: OptimizationInput) {
-  const tz = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+  const tz = input.timezone ?? 'UTC',
     startAt = input.nextDayStartsAt ?? 4;
 
   const limit = input.maxRows === undefined ? -1 : Math.max(8, Math.floor(Number(input.maxRows) || 8));

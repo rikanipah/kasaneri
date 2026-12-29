@@ -4,30 +4,23 @@ import { bindClearExchange } from '../clear-exchange';
 import { assertHoldBatchAllowed } from '../../core/hold-guard';
 import type { KindChangeUndoSnapshot, Material } from '../../core/model';
 import {
-  buryCardRecord,
-  buryRelatedCards,
-  cleanupExpiredBuriedTags,
+  type EnrollmentMemoryMode,
+  type EnrollmentPreview,
   previewEnrollment,
   registerStudyCard,
   restoreEnabledBatch,
   setCardEnabled,
   setCardEnabledBatch,
-  setCardHold,
   setCardPushEnabled,
-  unburyCard,
-  type EnrollmentMemoryMode,
-  type EnrollmentPreview,
 } from './enrollment';
+import { buryCardRecord, buryRelatedCards, cleanupExpiredBuriedTags, setCardHold, unburyCard } from './hold-burial';
 import { applyBatchChanges, type Change, planReschedule } from './reschedule';
 import { resetCardMemory, resetCardTodo, resetCardTodoBatch, clearCardMemoryHistory } from './resets';
 import type { LifecycleEnv } from './env';
-import {
-  changeCardKind,
-  rescheduleCards,
-  undoCardKindChange,
-} from './mutations';
+import { changeCardKind, rescheduleCards, undoCardKindChange } from './mutations';
 
-export type { BuryChange, EnrollmentMemoryMode, EnrollmentPreview } from './enrollment';
+export type { EnrollmentMemoryMode, EnrollmentPreview } from './enrollment';
+export type { BuryChange } from './hold-burial';
 export type { LifecycleEnv } from './env';
 
 export type BatchCommit = [
@@ -67,11 +60,16 @@ export class StudyLifecycle {
     return previewEnrollment(this.env, ids);
   }
 
-  setEnabledBatch(ids: string[], enabled: boolean, decisions?: Record<string, EnrollmentMemoryMode>) {
+  setEnabledBatch(
+    ids: string[],
+    enabled: boolean,
+    decisions?: Record<string, EnrollmentMemoryMode>,
+    check?: (committing?: boolean) => void,
+  ) {
     return this.env.store.repository.transaction(() => {
       const { cardIds, holdIds } = this.env.store.repository.directory.listActiveCardHoldState(ids);
       assertHoldBatchAllowed(cardIds, holdIds, 'enable');
-      return setCardEnabledBatch(this.env, ids, enabled, decisions);
+      return setCardEnabledBatch(this.env, ids, enabled, decisions, check);
     });
   }
 
@@ -135,8 +133,8 @@ export class StudyLifecycle {
     return resetCardTodo(this.env, id);
   }
 
-  resetTodoBatch(ids: string[]) {
-    return resetCardTodoBatch(this.env, ids);
+  resetTodoBatch(ids: string[], check?: (committing?: boolean) => void) {
+    return resetCardTodoBatch(this.env, ids, check);
   }
 
   clearMemoryHistory(id: string) {

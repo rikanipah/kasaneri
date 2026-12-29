@@ -1,6 +1,5 @@
-/** 将外部库合入当前库，普通导入按批次隔离三区目录和参数。 */
 import { bindBatchParameters, nextBatchTitle } from './import-batch';
-import { hasTable, makeFreshId, mergeTitles, mergeIds, mergeNodes } from './merge-source';
+import { hasTable, makeFreshId, mergeIds, mergeNodes } from './merge-source';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { StatementSync } from 'node:sqlite';
@@ -11,6 +10,7 @@ import { normalizeReviewOverrides } from '../../core/settings';
 import { nextBlankTitle } from '../blank-title';
 import type { Repository } from '../database';
 import { ftsIndexSync } from '../fts-sync';
+import { uniqueName } from '../repositories';
 import { bindRelationTarget, transferRelations } from './relation-transfer';
 import { mergeAssetCopier } from './merge-assets';
 import { mergedReviewState } from './review-log-transfer';
@@ -79,8 +79,10 @@ function bindMergeTarget(repository: Repository) {
       index: (nodeId: string) => ftsIndexSync(repository, nodeId, { deferBody: true }),
       rootTitles: (): Pick<StatementSync, 'iterate'> =>
         repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind='folder' AND parent_id IS NULL"),
-      cardTitles: (): Pick<StatementSync, 'iterate'> =>
-        repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'"),
+      folderTitles: (parentId: string | null): Array<{ title: unknown }> =>
+        repository
+          .query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind='folder' AND parent_id IS ?")
+          .all(parentId) as Array<{ title: unknown }>,
       addAsset: (): Pick<StatementSync, 'run'> =>
         repository.query('INSERT OR IGNORE INTO assets(id, filename, mime, size, relative_path) VALUES(?,?,?,?,?)'),
       lastPosition: (): Pick<StatementSync, 'get'> =>
@@ -99,8 +101,10 @@ function bindMergeTarget(repository: Repository) {
         adoptStudyParameters(src, bindStudyWriter(repository)),
       adoptOverrides: (src: PresetReader, now: number) => adoptDeckOverrides(src, repository, now),
       validate: () => validateImportedDecks(repository.db),
-      deckTitles: (): Pick<StatementSync, 'iterate'> =>
-        repository.query('SELECT title FROM review_decks WHERE deleted_at IS NULL AND parent_id IS NULL'),
+      deckTitles: (parentId: string | null): Array<{ title: unknown }> =>
+        repository
+          .query('SELECT title FROM review_decks WHERE deleted_at IS NULL AND parent_id IS ?')
+          .all(parentId) as Array<{ title: unknown }>,
       lastDeckPosition: (): Pick<StatementSync, 'get'> =>
         repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM review_decks'),
       addRootDeck: (): Pick<StatementSync, 'run'> =>
@@ -183,9 +187,8 @@ const reviewsSql = `SELECT node_id, algorithm, algorithm_version, state, due_at,
                     buried_until, learning_step, day_learning, review_deck_id, reps, lapses, scheduled_days, folder_id, eligible
              FROM review_cards`;
 
-// 源库与历史库可共用连接。只有主库端允许维护标题、映射和目录顺序临时表。
+// 源库与历史库可共用连接。只有主库端允许维护映射和目录顺序临时表。
 type MergeSource = Parameters<typeof hasTable>[0] &
-  Parameters<typeof mergeTitles>[0] &
   Parameters<typeof mergeIds>[0] &
   Parameters<typeof mergeNodes>[0] &
   Parameters<typeof adoptStudyParameters>[0] &
@@ -227,17 +230,23 @@ export function mergeSnapshot(
 
   repository.transaction(() => {
     if (!batch && adoptParameters === true) repository.decks.adoptStudy(src);
-    const rootTitles = repository.nodes.rootTitles();
-    const containerTitle = batch
-      ? repository.nodes.batchTitle()
-      : mergeTitles(src, rootTitles.iterate(), 'merge_roots')(baseFolderTitle);
+    const containerTitle = batch ? repository.nodes.batchTitle() : baseFolderTitle;
     const containerFolder = repository.nodes.createContainer(containerTitle, batch);
     const parameters = batch ? repository.nodes.batchParameters(src, !!adoptParameters, containerFolder.id) : undefined;
     report.folderId = containerFolder.id;
     report.folderTitle = containerFolder.title;
 
-    const cardTitles = repository.nodes.cardTitles();
-    const allocateCardTitle = mergeTitles(src, cardTitles.iterate(), 'merge_titles');
+    const usedFolderTitles = new Map<string | null, string[]>();
+    const allocateFolderTitle = (parentId: string | null, desired: string) => {
+      let used = usedFolderTitles.get(parentId);
+      if (!used) {
+        used = repository.nodes.folderTitles(parentId).map(row => String(row.title));
+        usedFolderTitles.set(parentId, used);
+      }
+      const title = uniqueName(desired, used);
+      used.push(title);
+      return title;
+    };
 
     // 1. 合并附件元数据与物理文件（按内容 SHA-256 天然去重）
     if (hasTable(src, 'assets')) {
@@ -286,7 +295,7 @@ export function mergeSnapshot(
       const rawTitle =
         String(n.title || '').trim() ||
         (isFolder ? t('未命名文件夹') : repository.ascendingTodoPriority ? repository.nodes.blankTitle() : t('未命名'));
-      const finalTitle = isFolder ? rawTitle : allocateCardTitle(rawTitle);
+      const finalTitle = isFolder ? allocateFolderTitle(newParentId, rawTitle) : rawTitle;
 
       insNode.run(
         newId,
@@ -348,11 +357,23 @@ export function mergeSnapshot(
       if (srcDecks.get()) {
         const prefix = adoptParameters === undefined ? 'rd_' : 'review-deck:';
         const rootDeckId = makeFreshId(batch ? 'review-deck:import-' : prefix);
-        const deckTitles = repository.decks.deckTitles();
-        const rootDeckTitle = mergeTitles(src, deckTitles.iterate(), 'merge_deck_titles')(baseFolderTitle);
+        const usedDeckTitles = new Map<string | null, string[]>();
+        const allocateDeckTitle = (parentId: string | null, desired: string) => {
+          let used = usedDeckTitles.get(parentId);
+          if (!used) {
+            used = repository.decks.deckTitles(parentId).map(row => String(row.title));
+            usedDeckTitles.set(parentId, used);
+          }
+          const title = uniqueName(desired, used);
+          used.push(title);
+          return title;
+        };
+        const rootDeckTitle = batch
+          ? allocateDeckTitle(DEFAULT_REVIEW_DECK_ID, containerTitle)
+          : allocateDeckTitle(null, baseFolderTitle);
         let deckPos = Number(repository.decks.lastDeckPosition().get()!.p) + 1;
         if (batch)
-          repository.decks.addDeck().run(rootDeckId, DEFAULT_REVIEW_DECK_ID, containerTitle, deckPos++, nowIso, nowIso);
+          repository.decks.addDeck().run(rootDeckId, DEFAULT_REVIEW_DECK_ID, rootDeckTitle, deckPos++, nowIso, nowIso);
         else repository.decks.addRootDeck().run(rootDeckId, rootDeckTitle, deckPos++, nowIso, nowIso);
         // 默认牌组的局部覆盖不能扩散到与它平级的其他牌组。
         const separateDefault =
@@ -373,7 +394,7 @@ export function mergeSnapshot(
           insDeck.run(
             newDeckId,
             parentDeck,
-            String(d.title || t('未命名牌组')),
+            allocateDeckTitle(parentDeck, String(d.title || t('未命名牌组'))),
             deckPos++,
             String(d.created_at || nowIso),
             String(d.updated_at || nowIso),

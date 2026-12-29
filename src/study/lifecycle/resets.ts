@@ -1,4 +1,5 @@
 /** 分别处理复习重置、待办重置与不可逆的算法历史清除。 */
+import { resetDefaults, type ResetDefaults } from './todo-defaults';
 import { randomUUID } from 'node:crypto';
 import { assertHoldBatchAllowed } from '../../core/hold-guard';
 import { captureClearMarker, persistClearMarker, type ClearMarker } from '../clear-exchange';
@@ -75,28 +76,24 @@ export function resetCardMemory(ctx: LifecycleEnv, id: string) {
 }
 
 /** 独立重置待办：待办按新卡重排并解除完成状态，保留优先度、待办历史与复习状态；仍在复习的检测卡不自动推待办。 */
-function resetTodoInTransaction(ctx: LifecycleEnv, id: string, now: number, batch?: { id: string; size: number }) {
+function resetTodoInTransaction(
+  ctx: LifecycleEnv,
+  id: string,
+  now: number,
+  defaults: ResetDefaults,
+  batch?: { id: string; size: number },
+) {
   requireStudyCard(ctx, id);
-  registerStudyCard(ctx, id);
+  registerStudyCard(ctx, id, undefined, defaults);
   const todoBefore = takeTodoSnapshot(ctx.store.repository, id);
   const before = readSchedule(ctx.store.repository, id)!;
   assertNotHeld(before);
-  const reviewing = before.review?.enabled === 1;
-  const after: Schedule = {
-    ...before,
-    reading: {
-      enabled: reviewing ? 0 : 1,
-      due_at: newReadingDueAt(now, ctx.pool.getSettings()),
-      interval_ms: 0,
-      reps: 0,
-      last_read_at: null,
-    },
-  };
+  const after: Schedule = { ...before, reading: before.review?.enabled === 1 ? defaults.reviewing : defaults.reading };
   writeSchedule(ctx.store.repository, id, after);
   clearTodoExtras(ctx.store.repository, id);
   if (ctx.store.repository.ascendingTodoPriority) {
     const prior = ctx.store.repository.getSetting('todoOrigin:' + id) as { paused?: boolean } | null;
-    ctx.store.repository.setSetting('todoOrigin:' + id, todoOrigin(ctx.pool.getSettings(), !!prior?.paused));
+    ctx.store.repository.setSetting('todoOrigin:' + id, prior?.paused ? defaults.pausedOrigin : defaults.origin);
   }
   const written = readSchedule(ctx.store.repository, id)!;
   const eventId = recordStudyChange(
@@ -117,12 +114,13 @@ function resetTodoInTransaction(ctx: LifecycleEnv, id: string, now: number, batc
 }
 
 export function resetCardTodo(ctx: LifecycleEnv, id: string) {
-  const result = ctx.store.repository.transaction(() => resetTodoInTransaction(ctx, id, ctx.now()));
+  const now = ctx.now();
+  const result = ctx.store.repository.transaction(() => resetTodoInTransaction(ctx, id, now, resetDefaults(ctx, now)));
   emitQueueChanged(ctx);
   return result;
 }
 
-export function resetCardTodoBatch(ctx: LifecycleEnv, ids: string[]) {
+export function resetCardTodoBatch(ctx: LifecycleEnv, ids: string[], check?: (committing?: boolean) => void) {
   const unique = [...new Set(ids)];
   if (!unique.length) throw Error(t('无效请求。'));
   const result = ctx.store.repository.transaction(() => {
@@ -131,7 +129,13 @@ export function resetCardTodoBatch(ctx: LifecycleEnv, ids: string[]) {
     if (cardIds.length !== unique.length) throw Error(t('卡片不存在。'));
     const batch = { id: randomUUID(), size: unique.length };
     const now = ctx.now();
-    return unique.map(id => resetTodoInTransaction(ctx, id, now, batch));
+    const defaults = resetDefaults(ctx, now);
+    const changes = unique.map(id => {
+      check?.();
+      return resetTodoInTransaction(ctx, id, now, defaults, batch);
+    });
+    check?.(true);
+    return changes;
   });
   emitQueueChanged(ctx);
   return result;

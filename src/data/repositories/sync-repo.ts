@@ -5,6 +5,76 @@ import type { SqlCore } from '../connection';
 
 export type SyncOpKind = 'review' | 'reading' | 'study' | 'memory' | 'retired';
 
+const MAX_STREAM_LIMIT = 5000;
+const SCHEDULE_SESSION = 'sync-schedule-v1';
+const PRIORITY_SESSION = 'sync-priority-v1';
+const SCHEDULE_PREFIX = 'schedule:';
+const PRIORITY_PREFIX = 'schedule:priority:';
+const MEMORY_PREFIX = 'memory:';
+
+export type SyncOpStreamRow = {
+  seq: number;
+  event_id: string;
+  kind: string;
+};
+
+export type SyncOpReviewLogRow = {
+  event_id: string;
+  node_id: string;
+  reviewed_at: number;
+  rating: number | null;
+  algorithm_version: string | null;
+  before_state: string | null;
+  after_state: string | null;
+  details: string | null;
+  undone_at: number | null;
+};
+
+export type SyncOpReadingLogRow = {
+  event_id: string;
+  node_id: string;
+  reviewed_at: number;
+  action: string | null;
+  before_state: string | null;
+  after_state: string | null;
+  undone_at: number | null;
+};
+
+export type SyncOpStudyOperationRow = {
+  event_id: string;
+  node_id: string;
+  reviewed_at: number;
+  before_state: string;
+  after_state: string;
+};
+
+export type SyncOpMemoryEventRow = {
+  event_id: string;
+  scope: string;
+  a_id: string;
+  b_id: string;
+  state: string;
+  payload: string | null;
+  updated_at: number;
+};
+
+export type SyncOpsStreamPlanRequest = {
+  existingIndexId: string | null;
+  sinceSeq: number;
+  limit: number;
+  indexId: string;
+  studyChanges: boolean;
+};
+
+export interface SyncOpsStreamPlanInput extends SyncOpsStreamPlanRequest {
+  streamRows: SyncOpStreamRow[];
+  reviewRows: SyncOpReviewLogRow[];
+  readingRows: SyncOpReadingLogRow[];
+  scheduleRows: SyncOpStudyOperationRow[];
+  priorityRows: SyncOpStudyOperationRow[];
+  memoryRows: SyncOpMemoryEventRow[];
+}
+
 export class SyncRepository {
   constructor(private readonly sql: SqlCore) {}
 
@@ -74,6 +144,87 @@ export class SyncRepository {
       .query(`INSERT INTO sync_op_peer_cursor(device_id,index_id,seq,updated_at) VALUES(?,?,?,?)
     ON CONFLICT(device_id,index_id) DO UPDATE SET seq=MAX(seq,excluded.seq),updated_at=excluded.updated_at`)
       .run(deviceId, indexId, seq, now);
+  }
+
+  readSyncOpMaxSeq(): number | null {
+    const row = this.sql.query('SELECT MAX(seq) AS seq FROM sync_op_stream').get() as
+      | { seq: number | null }
+      | undefined;
+    return row?.seq === null || row?.seq === undefined ? null : Number(row.seq);
+  }
+
+  readSyncOpStreamRows(sinceSeq: number, bound: number, studyChanges: boolean): SyncOpStreamRow[] {
+    return this.sql
+      .query(
+        `SELECT seq,event_id,kind FROM sync_op_stream WHERE seq>?${
+          studyChanges ? '' : " AND kind<>'study'"
+        } ORDER BY seq LIMIT ?`,
+      )
+      .all(sinceSeq, bound) as SyncOpStreamRow[];
+  }
+
+  readSyncOpReviewRows(ids: string[]): SyncOpReviewLogRow[] {
+    if (!ids.length) return [];
+    return this.sql
+      .query(
+        `SELECT event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details,undone_at
+         FROM hist.review_log WHERE event_id IN(SELECT value FROM json_each(?))
+           AND event_id NOT IN (SELECT substr(key,length('clearRatingResolved:')+1)
+             FROM settings WHERE key GLOB 'clearRatingResolved:*')`,
+      )
+      .all(JSON.stringify(ids)) as SyncOpReviewLogRow[];
+  }
+
+  readSyncOpReadingRows(ids: string[]): SyncOpReadingLogRow[] {
+    if (!ids.length) return [];
+    return this.sql
+      .query(
+        `SELECT event_id,node_id,reviewed_at,action,before_state,after_state,undone_at
+         FROM hist.reading_log WHERE event_id IN(SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(ids)) as SyncOpReadingLogRow[];
+  }
+
+  readSyncOpStudyRows(session: string, ids: string[]): SyncOpStudyOperationRow[] {
+    if (!ids.length) return [];
+    return this.sql
+      .query(
+        `SELECT event_id,node_id,reviewed_at,before_state,after_state
+         FROM hist.study_operations WHERE session_id=? AND event_id IN(SELECT value FROM json_each(?))`,
+      )
+      .all(session, JSON.stringify(ids)) as SyncOpStudyOperationRow[];
+  }
+
+  readSyncOpMemoryRows(ids: string[]): SyncOpMemoryEventRow[] {
+    if (!ids.length) return [];
+    return this.sql
+      .query(
+        `SELECT event_id,scope,a_id,b_id,state,payload,updated_at FROM memory_events
+         WHERE event_id IN(SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(ids)) as SyncOpMemoryEventRow[];
+  }
+
+  /** 汇总一次事件流计划所需的窗口行与日志行，分页、过滤、排序与校验由共享 Rust 决定。 */
+  planSyncOpsStreamInput(request: SyncOpsStreamPlanRequest): SyncOpsStreamPlanInput {
+    const validSince = Number.isSafeInteger(request.sinceSeq) && request.sinceSeq >= 0;
+    const bound =
+      Number.isSafeInteger(request.limit) && request.limit >= 1 ? Math.min(request.limit, MAX_STREAM_LIMIT) + 1 : 0;
+    const streamRows =
+      validSince && bound > 0 ? this.readSyncOpStreamRows(request.sinceSeq, bound, request.studyChanges) : [];
+    const ids = [...new Set(streamRows.map(row => String(row.event_id)))].slice(0, MAX_STREAM_LIMIT);
+    const scheduleIds = ids.filter(id => id.startsWith(SCHEDULE_PREFIX));
+    const priorityIds = scheduleIds.filter(id => id.startsWith(PRIORITY_PREFIX));
+    const memoryIds = ids.filter(id => id.startsWith(MEMORY_PREFIX));
+    return {
+      ...request,
+      streamRows,
+      reviewRows: this.readSyncOpReviewRows(ids),
+      readingRows: this.readSyncOpReadingRows(ids),
+      scheduleRows: scheduleIds.length ? this.readSyncOpStudyRows(SCHEDULE_SESSION, scheduleIds) : [],
+      priorityRows: priorityIds.length ? this.readSyncOpStudyRows(PRIORITY_SESSION, priorityIds) : [],
+      memoryRows: memoryIds.length ? this.readSyncOpMemoryRows(memoryIds) : [],
+    };
   }
 
   getReviewSchedule(nodeId: string): { state: string; due_at: number; stage: number } | undefined {
@@ -197,6 +348,7 @@ export class SyncRepository {
   }
 
   pendingSyncCounts(): {
+    bytes?: number;
     clearPending?: number;
     clearDisputes?: number;
     clearRatings?: number;
@@ -213,6 +365,12 @@ export class SyncRepository {
         "SELECT count(*) AS n FROM settings WHERE key GLOB 'clearRatingDispute:*' OR (key GLOB 'clearMarkerPending:*' AND json_extract(value,'$.disputed')=1)",
       ),
       clearRatings: count("SELECT count(*) AS n FROM settings WHERE key GLOB 'clearRatingPending:*'"),
+      bytes:
+        count(`SELECT coalesce(sum(length(cast(title || content || answer AS blob))),0) AS n
+        FROM sync_content_dirty d JOIN nodes n ON n.id=d.node_id`) +
+        count("SELECT sum(length(cast(value AS blob))) AS n FROM settings WHERE key GLOB 'syncPendingOp:*'") +
+        count(`SELECT sum(length(cast(v.value AS blob))) AS n FROM sync_content_pending p
+          JOIN sync_content_local l ON l.node_id=p.node_id JOIN sync_content_versions v ON v.version_id=l.version_id`),
       dirty: count('SELECT count(*) AS n FROM sync_content_dirty'),
       staged: count("SELECT count(*) AS n FROM settings WHERE key GLOB 'syncPendingOp:*'"),
       pending: count('SELECT count(*) AS n FROM sync_content_pending'),
@@ -230,6 +388,7 @@ export class SyncRepository {
     },
     peer = '',
     file?: string,
+    peerDeviceId = '',
   ): void {
     const stamp = (() => {
       const date = new Date(Number(detail.opAt));
@@ -242,11 +401,28 @@ export class SyncRepository {
     const targetFile = file ?? `${stamp}_${id}.json`;
     if (!/^[0-9TZ-]+_[a-f0-9]{20}\.json$/.test(targetFile) || !detail?.nodeId || !detail.incoming) return;
     const key = 'syncConflictRecord:' + targetFile;
-    const previous = this.sql.getSetting(key) as { peer?: string } | null;
+    const previous = this.sql.getSetting(key) as { peer?: string; peerDeviceId?: string } | null;
     if (previous) {
-      if (peer && !previous.peer) this.sql.setSetting(key, { ...previous, peer });
+      const next = { ...previous };
+      let changed = false;
+      if (peer && !previous.peer) {
+        next.peer = peer;
+        changed = true;
+      }
+      if (peerDeviceId && !previous.peerDeviceId) {
+        next.peerDeviceId = peerDeviceId;
+        changed = true;
+      }
+      if (changed) this.sql.setSetting(key, next);
       return;
     }
-    this.sql.setSetting(key, { file: targetFile, at: detail.opAt, peer, detail, archived: false });
+    this.sql.setSetting(key, {
+      file: targetFile,
+      at: detail.opAt,
+      peer,
+      ...(peerDeviceId ? { peerDeviceId } : {}),
+      detail,
+      archived: false,
+    });
   }
 }

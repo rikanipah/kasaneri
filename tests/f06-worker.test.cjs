@@ -65,7 +65,7 @@ test('F06 Worker rejects malformed scopes, tokens and attempts to swap the draft
   assert.deepEqual(inspect(),before);
 }));
 
-test('F06 Worker global preview, cancel, confirm, replay and original folder rename',()=>fixture(async({call,config,draft,inspect})=>{
+test('F06 Worker global preview, cancel, confirm, replay and fixed default folder',()=>fixture(async({call,config,draft,inspect})=>{
   const before=inspect();
   assert.equal(await call('configPreview',{...draft,settings:{...draft.settings,rescheduleOnChange:false}}),null);
   await assert.rejects(call('configSave',draft),/预览已失效/);
@@ -80,7 +80,7 @@ test('F06 Worker global preview, cancel, confirm, replay and original folder ren
   const {token}=await call('configPreview',draft);
   const actual=await call('configConfirm',{token});
   assert.equal(actual.settings.desiredRetention,.95);
-  assert.equal(inspect().title,'new default');
+  assert.equal(inspect().title,before.title);
   assert.notEqual(inspect().due,before.due);
   await assert.rejects(call('configConfirm',{token}),/预览已失效/);
 }));
@@ -106,19 +106,19 @@ function setupIpc(call,allowed){
   const code=require('esbuild').buildSync({
     entryPoints:[resolve('src/app/main-requests.ts')],bundle:true,platform:'node',format:'cjs',packages:'external',write:false
   }).outputFiles[0].text;
-  const compiled={exports:{}},handlers=new Map(),events=[];
+  const compiled={exports:{}},handlers=new Map(),events=[],themes=[];
   new Function('module','exports','require',code)(compiled,compiled.exports,name=>
     name==='electron'?{ipcMain:{handle:(key,fn)=>handlers.set(key,fn)}}:name==='sharp'?{}:require(name));
   const sender={};
   compiled.exports.registerMainRequests({
     actions:{allowed,studyViewActions:new Set(['configSave','deckConfigSave']),relationViewActions:new Set(),zoneViewActions:new Set()},
     windows:{isOurWindow:x=>x===sender},
-    worker:{call,notifyLocalChange:action=>events.push(action),broadcastOthers:(target,...args)=>{
+    worker:{call,broadcastMain:(...args)=>themes.push(args),notifyLocalChange:action=>events.push(action),broadcastOthers:(target,...args)=>{
       assert.equal(target,sender);events.push(args);
     }}
   });
   const invoke=(name,payload)=>handlers.get('reading:request')({sender},name,payload);
-  return {invoke,events};
+  return {invoke,events,themes};
 }
 
 test('日记只在实际创建时触发一次快速同步与跨窗刷新，复用和请求失败不通知',()=>fixture(async({call})=>{
@@ -145,7 +145,7 @@ test('日记只在实际创建时触发一次快速同步与跨窗刷新，复�
 
 test('F06 IPC forwards actual Worker results and publishes only successful confirmations like saves',()=>fixture(async({call,draft,folderId})=>{
   const allowed=new Set(['configPreview','deckConfigPreview','configConfirm','deckConfigConfirm','configPreviewCancel']);
-  const {invoke,events}=setupIpc(call,allowed);
+  const {invoke,events,themes}=setupIpc(call,allowed);
   for(const deck of [false,true]){
     const preview=deck?'deckConfigPreview':'configPreview',confirm=deck?'deckConfigConfirm':'configConfirm';
     const candidate=deck?{folderId,overrides:{desiredRetention:.97}}:draft;
@@ -154,26 +154,28 @@ test('F06 IPC forwards actual Worker results and publishes only successful confi
     await assert.rejects(invoke(confirm,{token:cancelled.token}),/预览已失效/);
     const {token}=await invoke(preview,candidate);
     assert.deepEqual(events,[]);
+    assert.deepEqual(themes,[]);
     await invoke(confirm,{token});
+    assert.deepEqual(themes.splice(0),deck?[]:[['reading:theme',draft.settings.theme]]);
     assert.deepEqual(events.splice(0),[deck?'deckConfigSave':'configSave',['reading:study-changed',!deck,false,false]]);
     await assert.rejects(invoke(confirm,{token}),/预览已失效/);
     assert.deepEqual(events,[]);
   }
 }));
 
-test('F06 Worker rolls back a failed rename and permits a fresh confirmation',()=>fixture(async({call,config,draft,inspect,libraryDir})=>{
+test('F06 Worker rolls back a failed settings write and permits a fresh confirmation',()=>fixture(async({call,config,draft,inspect,libraryDir})=>{
   const {DatabaseSync}=require('node:sqlite');
   const db=new DatabaseSync(join(libraryDir,'library.sqlite'));
   try{
-    db.exec("CREATE TRIGGER fail_title BEFORE UPDATE OF title ON nodes WHEN NEW.title='new default' BEGIN SELECT RAISE(ABORT,'rename-test'); END");
+    db.exec("CREATE TRIGGER fail_title BEFORE INSERT ON settings WHEN NEW.key='theme' BEGIN SELECT RAISE(ABORT,'setting-test'); END");
     const before=inspect(),first=await call('configPreview',draft);
-    await assert.rejects(call('configConfirm',{token:first.token}),/rename-test/);
+    await assert.rejects(call('configConfirm',{token:first.token}),/setting-test/);
     assert.deepEqual(inspect(),before);
     assert.deepEqual(await call('configGet'),config);
     db.exec('DROP TRIGGER fail_title');
     const retry=await call('configPreview',draft);
     await call('configConfirm',{token:retry.token});
-    assert.equal(inspect().title,'new default');
+    assert.equal(inspect().title,before.title);
     assert.notEqual(inspect().due,before.due);
   }finally{db.close()}
 }));

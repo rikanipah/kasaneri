@@ -48,6 +48,7 @@ export interface DirectoryTreeOptions {
   selectionChanged?: () => void;
   parentFor?: (node: TreeNode) => string | null;
   rowStatus?: (node: TreeNode) => string;
+  rowClass?: (node: TreeNode) => string;
   preserveBranchOrder?: boolean;
   branchCreated?: boolean;
   pinnedRootId?: string | null;
@@ -74,7 +75,7 @@ export interface TreeRenderHost {
   readonly cache: Map<string, { items: TreeNode[]; cursor: ChildrenPage['cursor']; loaded: boolean; loading: boolean }>;
   maxRowWidth: number;
   readonly actions: { context(node: TreeNode | null, event: MouseEvent): void };
-  readonly options: Pick<DirectoryTreeOptions, 'preserveBranchOrder' | 'rowStatus'>;
+  readonly options: Pick<DirectoryTreeOptions, 'preserveBranchOrder' | 'rowStatus' | 'rowClass'>;
   scrollMetrics(): { scale: number };
   toggle(node: TreeNode): Promise<void>;
   load(parentId: string | null, more?: boolean): Promise<void>;
@@ -96,6 +97,7 @@ export function renderTreeRows(host: TreeRenderHost): void {
     const key = row.node ? 'node:' + row.node.id : 'more:' + row.parentId;
     const selected = !!row.node && host.selection.includes(row.node.id);
     const status = row.node && host.options.rowStatus?.(row.node);
+    const extraClass = (row.node && host.options.rowClass?.(row.node)) || '';
     const signature = JSON.stringify([
       row.depth,
       row.last,
@@ -103,6 +105,7 @@ export function renderTreeRows(host: TreeRenderHost): void {
       row.parentId,
       row.node?.title,
       status,
+      extraClass,
       row.node?.kind,
       row.node?.hasChildren,
       row.node?.sourceId,
@@ -121,7 +124,7 @@ export function renderTreeRows(host: TreeRenderHost): void {
     }
     const element = document.createElement('div');
     host.rendered.set(key, { element, signature });
-    element.className = 'tree-row' + (selected ? ' is-active' : '');
+    element.className = 'tree-row' + (selected ? ' is-active' : '') + (extraClass ? ' ' + extraClass : '');
     element.style.top = rowTop;
     element.style.paddingLeft = row.depth * 20 + 3 + 'px';
     if (row.depth) {
@@ -242,4 +245,125 @@ export function renderTreeRows(host: TreeRenderHost): void {
     if (element === reference) reference = reference.nextSibling;
     else host.layer.insertBefore(element, reference);
   }
+}
+
+export function mergeRevealedBranchNode(branch: TreeBranch, node: TreeNode, options: DirectoryTreeOptions): void {
+  const position = branch.items.findIndex(item => item.id === node.id);
+  if (position === -1) branch.items.push(node);
+  else {
+    const loaded = branch.items[position];
+    if (options.branchCreated) node.branchTime = loaded.branchTime;
+    if (loaded.createdTime !== undefined) {
+      node.createdTime = loaded.createdTime;
+      node.dueAt = loaded.dueAt;
+    }
+    branch.items[position] = node;
+  }
+  if (!options.preserveBranchOrder) branch.items.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+}
+
+export function measureMaxRowWidth(rows: readonly TreeRow[], rowStatus?: (node: TreeNode) => string): number {
+  let maxRowWidth = 0;
+  for (const row of rows) {
+    if (!row.node) continue;
+    let textWidth = 0;
+    for (const ch of row.node.title) textWidth += ch.charCodeAt(0) > 0x7f ? 14 : 8;
+    if (rowStatus) for (const ch of rowStatus(row.node)) textWidth += ch.charCodeAt(0) > 0x7f ? 13 : 7;
+    const titleWidth = Math.min(3200, Math.max(120, textWidth + 24));
+    const countsWidth = row.node.kind === 'folder' ? 48 : 0;
+    maxRowWidth = Math.max(maxRowWidth, row.depth * 20 + titleWidth + 52 + countsWidth);
+  }
+  return maxRowWidth;
+}
+
+const MAX_SCROLL_PX = 16_000_000;
+
+export function computeTreeScrollMetrics(host: HTMLElement, rowCount: number, rowHeight: number) {
+  const rawHeight = rowCount * rowHeight;
+  const physHeight = Math.min(rawHeight, MAX_SCROLL_PX);
+  const clientHeight = host.clientHeight || 0;
+  const maxPhys = Math.max(0, physHeight - clientHeight);
+  const maxRaw = Math.max(0, rawHeight - clientHeight);
+  const scale = rawHeight > MAX_SCROLL_PX && maxPhys > 0 ? maxRaw / maxPhys : 1;
+  return { rawHeight, physHeight, scale, maxPhys };
+}
+
+export function applyTreeLayout(host: HTMLElement, spacer: HTMLElement, layer: HTMLElement, maxRowWidth: number): void {
+  const viewportWidth = Math.max(0, host.clientWidth - 16);
+  const width = Math.max(viewportWidth, maxRowWidth);
+  spacer.style.width = width + 'px';
+  layer.style.width = width + 'px';
+}
+
+export function scrollTreeRowIntoView(
+  host: HTMLElement,
+  flattened: readonly TreeRow[],
+  rowHeight: number,
+  index: number,
+): void {
+  const rowTop = index * rowHeight;
+  const centered = rowTop - host.clientHeight / 2 + rowHeight / 2;
+  const { scale, maxPhys } = computeTreeScrollMetrics(host, flattened.length, rowHeight);
+  host.scrollTop = Math.max(0, Math.min(centered / scale, maxPhys));
+  const maxLeft = Math.max(0, host.scrollWidth - host.clientWidth);
+  host.scrollLeft = Math.max(0, Math.min(flattened[index].depth * 20, maxLeft));
+}
+
+export function mountTreeHostDom(
+  host: HTMLElement,
+  handlers: {
+    scheduleRender: () => void;
+    clearSelection: () => void;
+    clickRow: (id: string, event: MouseEvent) => void;
+    contextEmpty: (event: MouseEvent) => void;
+    dragMove: (event: PointerEvent) => void;
+    dragEnd: (event: PointerEvent) => void;
+    dragCancel: (pointerId: number) => void;
+  },
+): { spacer: HTMLDivElement; layer: HTMLDivElement; dispose: () => void } {
+  const spacer = document.createElement('div');
+  spacer.className = 'tree-spacer';
+  const layer = document.createElement('div');
+  layer.className = 'tree-layer';
+  host.append(spacer, layer);
+  const controller = new AbortController();
+  const { signal } = controller;
+  host.addEventListener('scroll', handlers.scheduleRender, { signal });
+  host.addEventListener(
+    'click',
+    event => {
+      if ((event.target as HTMLElement).closest('.tree-row')) return;
+      handlers.clearSelection();
+    },
+    { signal },
+  );
+  layer.addEventListener(
+    'click',
+    event => {
+      const target = event.target as HTMLElement;
+      if (target.closest('.tree-toggle')) return;
+      const id = (target.closest('.tree-row') as HTMLElement | null)?.dataset.id;
+      if (id) handlers.clickRow(id, event);
+    },
+    { signal },
+  );
+  host.oncontextmenu = event => {
+    if ((event.target as HTMLElement).closest('.tree-row')) return;
+    event.preventDefault();
+    handlers.contextEmpty(event);
+  };
+  document.addEventListener('pointermove', handlers.dragMove, { signal });
+  document.addEventListener('pointerup', handlers.dragEnd, { signal });
+  document.addEventListener('pointercancel', event => handlers.dragCancel(event.pointerId), { signal });
+  const observer = new ResizeObserver(handlers.scheduleRender);
+  observer.observe(host);
+  return {
+    spacer,
+    layer,
+    dispose() {
+      controller.abort();
+      observer.disconnect();
+      host.oncontextmenu = null;
+    },
+  };
 }

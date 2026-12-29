@@ -9,17 +9,21 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
+  rmSync,
   openSync,
   readSync,
   closeSync,
   fstatSync,
 } from 'node:fs';
-import { basename, extname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
+import { buildAssetRelativePath } from '../../core/asset-path';
 import { cardParts, readAnchor } from '../../core/card';
 import { locateAnchor, makeAnchor } from '../../content/anchors';
 import type { Asset, NodeInput, NodeKind } from '../../core/model';
 import type { Repository } from '../database';
+import { uniqueName } from '../repositories';
 
 export function mimeType(filename: string): string {
   const types: Record<string, string> = {
@@ -86,14 +90,10 @@ export function importAsset(
       }
       return existing;
     }
-    const extension = extname(path)
-      .toLowerCase()
-      .replace(/[^a-z0-9.]/g, '')
-      .slice(0, 12);
-    const relativePath = id + extension;
-    const directory = join(repository.dataDir, 'assets');
-    mkdirSync(directory, { recursive: true });
-    const target = join(directory, relativePath);
+    const filename = basename(path);
+    const relativePath = buildAssetRelativePath(id, filename);
+    const target = join(repository.dataDir, 'assets', ...relativePath.split('/'));
+    mkdirSync(dirname(target), { recursive: true });
     if (!existsSync(target)) {
       try {
         copyFileSync(path, target, constants.COPYFILE_EXCL);
@@ -102,10 +102,57 @@ export function importAsset(
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       }
     }
-    const asset = { id, filename: basename(path), mime, size, relativePath };
+    const asset = { id, filename, mime, size, relativePath };
     repository.registerAsset(asset);
     return asset;
   });
+}
+
+/** 回滚本次导入复制的附件文件，并清理不再含文件的空哈希父目录。 */
+export function removeCopiedAsset(dataDir: string, relativePath: string): void {
+  const root = join(dataDir, 'assets');
+  const file = join(root, ...relativePath.split(/[\\/]/));
+  rmSync(file, { force: true });
+  for (let parent = dirname(file); parent !== root && parent !== dirname(parent); parent = dirname(parent)) {
+    try {
+      rmdirSync(parent);
+    } catch {
+      break;
+    }
+  }
+}
+
+/** 导入事务回滚后按登记表回收本次新复制的未登记附件；仅保留已有附件并在清理失败时合并错误。 */
+export function rollbackCopiedAssets(
+  repository: {
+    readonly dataDir: string;
+    transaction<T>(fn: () => T): T;
+    registeredAsset(): { get(path: string): unknown };
+  },
+  copiedFiles: ReadonlySet<string>,
+  cause: unknown,
+  reportCleanupErrors = true,
+): never {
+  if (copiedFiles.size) {
+    const cleanupErrors: unknown[] = [];
+    try {
+      repository.transaction(() => {
+        const registered = repository.registeredAsset();
+        for (const rel of copiedFiles) {
+          if (registered.get(rel)) continue;
+          try {
+            removeCopiedAsset(repository.dataDir, rel);
+          } catch (cleanupError) {
+            if (reportCleanupErrors) cleanupErrors.push(cleanupError);
+          }
+        }
+      });
+    } catch (cleanupError) {
+      if (reportCleanupErrors) cleanupErrors.push(cleanupError);
+    }
+    if (cleanupErrors.length) throw Error([cause, ...cleanupErrors].map(String).join('\n'), { cause });
+  }
+  throw cause;
 }
 
 function idValue(value: unknown): string | null {
@@ -173,16 +220,19 @@ export function importVault(repository: VaultTarget, vaultPath: string): { count
   const nodes: NodeInput[] = [];
   let position = 0;
   const folderIds = new Map<string, string>();
+  const usedFolderTitles: string[] = [];
   for (const folder of Array.isArray(legacy.folders) ? legacy.folders : []) {
     if (typeof folder.id !== 'string' || typeof folder.title !== 'string') continue;
     const id = 'folder:' + folder.id;
     folderIds.set(folder.id, id);
+    const title = uniqueName(folder.title, usedFolderTitles);
+    usedFolderTitles.push(title);
     nodes.push({
       id,
       parentId: null,
       sourceId: null,
       kind: 'folder',
-      title: folder.title,
+      title,
       content: '',
       answer: '',
       anchor: null,

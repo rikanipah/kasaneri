@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { openLibraryV48, StudyService, Repository, ContentJournal, makeContentVersion } = require('../dist/storage-test.cjs');
-const day = n => +new Date(2026,11,12+n,4);
+const day = n => Date.UTC(2026,11,12+n,4);
 const now = day(0)+5000;
 async function fixture(t, withPoints=false) {
   const root = fs.mkdtempSync(join(tmpdir(),'kind-change-pair-'));

@@ -1,16 +1,26 @@
 /** 同步运行时共享状态：配置快照、设备标识、状态汇总、失败计数与日志缓存。 */
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import type { WebContents } from 'electron';
 import type { BuildIdentity } from '../../core/build-identity';
-import type { RestoreChannel, RestoreChecks, SettingsConflict, SyncPendingItem } from '../../core/model';
+import type {
+  DeviceProbe,
+  PairNotice,
+  PairRequest,
+  RestoreChannel,
+  RestoreChecks,
+  SettingsConflict,
+  SyncPendingItem,
+} from '../../core/model';
 import type { LanDiscovery, SyncFailureKind, SyncPeer } from '../auth-transport';
 import { type createSyncHttpServer, createSyncRequestVerifier } from '../auth-transport';
 import type { createConflictFiles } from '../conflicts';
 import type { ChangePush } from '../op-reducers';
+import { countSettingsConflicts } from '../../core/sync-conflict-counts';
 import { createDeviceBook } from './device-pairing';
+import { GapProtocolStore, type GapSummary } from './gap-protocol';
 import { createShareBook, type SharingHost } from './share-book';
 
 export const syncDefault = { enabled: true, startEnabled: true, port: 38641, peers: [] as SyncPeer[] };
@@ -22,12 +32,18 @@ export type SyncConfigState = {
   peers: SyncPeer[];
 };
 
+export type DeviceProfile = { name: string; port: number; passphrase: string };
+export type DeviceProfileStore = { read(): DeviceProfile | undefined; write(profile: DeviceProfile): void };
+
 export type SyncDependencies = {
+  deviceProfile?: DeviceProfileStore;
   restore?: RestoreChannel;
   sharing?: SharingHost;
   contentSync?: boolean;
   requirePriorityScale?: boolean;
   pauseOnOpen?: boolean;
+  globalPauseOnOpen?: boolean;
+  isGlobalPaused?: () => boolean;
   call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
   waitForDatabase: () => Promise<void>;
   isDatabaseRunning: () => boolean;
@@ -65,6 +81,7 @@ export type SyncLogEntry = {
   pushed: number;
   ms: number;
   message: string;
+  changed?: boolean;
   kind?: SyncFailureKind;
 };
 
@@ -78,6 +95,12 @@ export type SyncStatus = {
   running: boolean;
   connected: boolean;
   lastOk: number;
+  lastOkPeer?: string;
+  syncStep?: number;
+  transfers?: number;
+  incomingChecks?: number;
+  pendingBytes?: number;
+  pendingCount?: number;
   lastCheck: number;
   okPeers: number;
   failedPeers: number;
@@ -87,9 +110,14 @@ export type SyncStatus = {
   conflicts: number;
   contentConflicts: number;
   structureConflicts?: number;
+  /** 结构等待条目数，仅用于从待写回卡片数中扣除；冲突数只看 structureConflicts 的分区数。 */
+  structurePendingEntries?: number;
   settingsConflicts: number;
   pendingItems: SyncPendingItem[];
+  receivedIds?: string[];
   pendingCountsKnown?: boolean;
+  pendingApplyKnown?: boolean;
+  pendingApply?: number;
   dirtyContent: number;
   stagedOps: number;
   clearPending?: number;
@@ -102,6 +130,7 @@ export type SyncStatus = {
   restoreChecks?: RestoreChecks;
   peerVersions: Record<string, string>;
   lastCycle?: SyncCycleSummary;
+  gapSummary?: GapSummary;
 };
 
 export type SyncFailureEvent = {
@@ -120,6 +149,18 @@ export type SyncFailureState = {
 
 export type PeerBackoff = { failures: number; until: number };
 export type ContentWait = { signature: string; reported: boolean };
+export type OutgoingPairState = {
+  requestId: string;
+  deviceId: string;
+  name: string;
+  addresses: string[];
+  lastAddress: string;
+  verifiedAt: number;
+  sentAt: number;
+  expiresAt: number;
+  secret: string;
+  probes: DeviceProbe[];
+};
 
 export type SyncServer = ReturnType<typeof createSyncHttpServer>;
 export type SyncVerifier = ReturnType<typeof createSyncRequestVerifier>;
@@ -131,6 +172,10 @@ export type RuntimeState = {
   sharedId?: string;
   retryShares?: () => Promise<void>;
   devices: ReturnType<typeof createDeviceBook>;
+  gapStore: GapProtocolStore;
+  pairRequests: Map<string, PairRequest>;
+  outgoingPairRequests: Map<string, OutgoingPairState>;
+  pairNotices: PairNotice[];
   discoveryRequested?: boolean;
   deps: SyncDependencies;
   status: SyncStatus;
@@ -164,6 +209,9 @@ export type RuntimeState = {
   failureCounts: Partial<Record<SyncFailureKind, number>>;
   failureTotal: number;
   conflicts?: ConflictFiles;
+  nudgeDeviceProbe?: (deviceId?: string, remoteIp?: string) => void;
+  onGlobalPauseChanged?: (paused: boolean) => void;
+  resendPendingShares?: (deviceId?: string) => void;
 };
 
 export function librarySyncAllowed(state: RuntimeState): boolean {
@@ -171,18 +219,18 @@ export function librarySyncAllowed(state: RuntimeState): boolean {
   return isLibrarySyncEnabled ? isLibrarySyncEnabled() : true;
 }
 
-export function readLastOk(stateDir: string): number {
+function readLastSuccess(stateDir: string) {
   try {
-    const raw = JSON.parse(readFileSync(join(stateDir, 'sync-last-ok.json'), 'utf8')) as { at?: number };
-    return Number(raw?.at) || 0;
+    const raw = JSON.parse(readFileSync(join(stateDir, 'sync-last-ok.json'), 'utf8')) as { at?: number; peer?: string };
+    return { lastOk: Number(raw?.at) || 0, lastOkPeer: typeof raw.peer === 'string' ? raw.peer : undefined };
   } catch {
-    return 0;
+    return { lastOk: 0 };
   }
 }
 
-export function writeLastOk(stateDir: string, at: number, writeLog: SyncDependencies['writeLog']): void {
+export function writeLastOk(stateDir: string, at: number, writeLog: SyncDependencies['writeLog'], peer?: string): void {
   try {
-    writeFileSync(join(stateDir, 'sync-last-ok.json'), JSON.stringify({ at }), 'utf8');
+    writeFileSync(join(stateDir, 'sync-last-ok.json'), JSON.stringify({ at, peer }), 'utf8');
   } catch (error) {
     writeLog('sync:last-ok-write', error);
   }
@@ -204,13 +252,56 @@ export function readDeviceId(stateDir: string, writeLog: SyncDependencies['write
   return id;
 }
 
+const SYNC_ACTIVITY_LIMIT = 100;
+
+function readSyncActivity(
+  stateDir: string,
+  writeLog: (label: string, error: unknown) => void,
+): { sharedId: string; entry: SyncLogEntry }[] {
+  const file = join(stateDir, 'sync-activity.json');
+  if (!existsSync(file)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is { sharedId: string; entry: SyncLogEntry } =>
+          Boolean(item) &&
+          typeof item.sharedId === 'string' &&
+          Boolean(item.entry) &&
+          typeof item.entry.at === 'number' &&
+          typeof item.entry.message === 'string',
+      )
+      .slice(0, SYNC_ACTIVITY_LIMIT);
+  } catch (error) {
+    writeLog('sync:activity-read', error);
+    return [];
+  }
+}
+
+function writeSyncActivity(
+  stateDir: string,
+  rows: { sharedId: string; entry: SyncLogEntry }[],
+  writeLog: (label: string, error: unknown) => void,
+): void {
+  const file = join(stateDir, 'sync-activity.json');
+  const tmp = file + '.' + process.pid + '.tmp';
+  try {
+    writeFileSync(tmp, JSON.stringify(rows.slice(0, SYNC_ACTIVITY_LIMIT)), 'utf8');
+    renameSync(tmp, file);
+  } catch (error) {
+    writeLog('sync:activity-write', error);
+  }
+}
+
 export function runtimeIdentity(deps: SyncDependencies, changed?: () => void) {
   const deviceId = readDeviceId(deps.stateDir, deps.writeLog);
   return {
     deviceId,
-    activity: new Array<{ sharedId: string; entry: SyncLogEntry }>(),
+    activity: readSyncActivity(deps.stateDir, deps.writeLog),
     shares: createShareBook(deps.stateDir, deviceId, changed),
     devices: createDeviceBook(deps.stateDir, deviceId, changed),
+    gapStore: new GapProtocolStore(deps.stateDir, deviceId),
     verify: createSyncRequestVerifier(join(deps.stateDir, 'sync-requests.sqlite')),
   };
 }
@@ -225,7 +316,7 @@ export function createRuntimeState(deps: SyncDependencies, identity: ReturnType<
       error: '',
       running: false,
       connected: false,
-      lastOk: readLastOk(deps.stateDir),
+      ...readLastSuccess(deps.stateDir),
       lastCheck: 0,
       okPeers: 0,
       failedPeers: 0,
@@ -248,6 +339,9 @@ export function createRuntimeState(deps: SyncDependencies, identity: ReturnType<
     passphrase: '',
     deviceName: hostname(),
     ...identity,
+    pairRequests: new Map(),
+    outgoingPairRequests: new Map(),
+    pairNotices: [],
     sharedId: deps.sharing?.registry().libraries.find(entry => entry.id === (deps.libraryId?.() ?? 'default'))
       ?.sharedId,
     server: null,
@@ -272,10 +366,11 @@ export function createRuntimeState(deps: SyncDependencies, identity: ReturnType<
 export function pushSyncLog(state: RuntimeState, entry: SyncLogEntry): void {
   if (state.activity && state.sharedId) {
     state.activity.unshift({ sharedId: state.sharedId, entry });
-    if (state.activity.length > 30) state.activity.length = 30;
+    if (state.activity.length > SYNC_ACTIVITY_LIMIT) state.activity.length = SYNC_ACTIVITY_LIMIT;
+    writeSyncActivity(state.deps.stateDir, state.activity, state.deps.writeLog);
   }
   state.status.logs.unshift(entry);
-  if (state.status.logs.length > 30) state.status.logs.length = 30;
+  if (state.status.logs.length > SYNC_ACTIVITY_LIMIT) state.status.logs.length = SYNC_ACTIVITY_LIMIT;
 }
 
 export function recordFailure(
@@ -299,7 +394,7 @@ export async function refreshSettingsConflicts(state: RuntimeState): Promise<voi
   const { call, isDatabaseRunning, writeLog } = state.deps;
   if (!isDatabaseRunning()) return;
   try {
-    state.status.settingsConflicts = (await call<SettingsConflict[]>('syncSettingsConflicts')).length;
+    state.status.settingsConflicts = countSettingsConflicts(await call<SettingsConflict[]>('syncSettingsConflicts'));
   } catch (error) {
     writeLog('sync:settings-conflicts', error);
   }
@@ -314,6 +409,7 @@ export async function refreshPendingCounts(state: RuntimeState): Promise<void> {
       clearPending?: number;
       clearDisputes?: number;
       clearRatings?: number;
+      bytes?: number;
       dirty: number;
       staged: number;
       pending: number;
@@ -327,6 +423,8 @@ export async function refreshPendingCounts(state: RuntimeState): Promise<void> {
     state.status.clearRatings = Number(counts?.clearRatings) || 0;
     state.status.stagedOps = Number(counts?.staged) || 0;
     state.status.contentPending = Number(counts?.pending) || 0;
+    state.status.pendingBytes = counts?.bytes;
+    state.status.pendingCount = state.status.dirtyContent + state.status.contentPending + state.status.stagedOps;
   } catch (error) {
     writeLog('sync:pending-counts', error);
   }

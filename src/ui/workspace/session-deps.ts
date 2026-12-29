@@ -24,7 +24,7 @@ export type SessionDeps = {
     canUndo: () => boolean;
   };
   views: {
-    browser: () => { visible: boolean; flushEdit: () => Promise<void>; hide: () => void };
+    browser: () => { visible: boolean; hide: () => void };
     tree: () => {
       update(node: TreeNode): void;
       reveal(id: string): void;

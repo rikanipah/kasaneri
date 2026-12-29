@@ -1,3 +1,4 @@
+import { createFieldPins } from './create-pins';
 import { t } from '../../core/i18n';
 import { DEFAULT_REVIEW_DECK_ID } from '../../core/model';
 import { splitTags, tagLabel } from '../../core/tags';
@@ -67,6 +68,8 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     details.open = true;
     const summary = document.createElement('summary');
     summary.textContent = label;
+    summary.id = id + '-label';
+    control.setAttribute('aria-labelledby', summary.id);
     details.append(summary, control);
     return details;
   };
@@ -76,10 +79,10 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
   titleInput.placeholder = t('留空则按正文自动生成');
   const contentInput = document.createElement('textarea');
   contentInput.id = 'add-content';
-  contentInput.placeholder = t('正文（Markdown）。检测卡请在要挖空的位置写 [...]');
+  contentInput.placeholder = t('Markdown，检测卡用 [...] 挖空');
   const answerInput = document.createElement('textarea');
   answerInput.id = 'add-answer';
-  answerInput.placeholder = t('答案（检测卡必填，否则不进复习队列）');
+  answerInput.placeholder = t('检测卡必填，留空不进复习队列');
   const titleSection = section('add-title-section', t('标题'), titleInput);
   const frontSection = section('add-front', t('正面'), contentInput);
   const backSection = section('add-back', t('背面'), answerInput);
@@ -95,11 +98,16 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
   const tagInput = document.createElement('input');
   tagInput.type = 'text';
   tagInput.id = 'add-tag-input';
+  tagInput.setAttribute('aria-label', t('标签'));
   tagInput.placeholder = t('输入标签后回车');
   const tagsBox = document.createElement('div');
   tagsBox.className = 'add-tags';
   tagsBox.append(chips, tagInput);
   const tagsSection = section('add-tags-section', t('标签'), tagsBox);
+  const pins = createFieldPins(form, deps.message);
+  pins.bind('title', titleSection, titleInput);
+  pins.bind('content', frontSection, contentInput);
+  pins.bind('answer', backSection, answerInput);
   const renderTags = () => {
     chips.replaceChildren();
     for (const tag of tags) {
@@ -113,11 +121,23 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
         const at = tags.indexOf(tag);
         if (at >= 0) tags.splice(at, 1);
         renderTags();
+        tagsChanged();
       };
       chip.append(remove);
       chips.append(chip);
     }
   };
+  const tagsChanged = pins.bind(
+    'tags',
+    tagsSection,
+    tagInput,
+    () => [...tags, tagInput.value].filter(Boolean).join(' '),
+    value => {
+      tags.splice(0, tags.length, ...splitTags(value));
+      tagInput.value = '';
+      renderTags();
+    },
+  );
   const commitTag = (value: string) => {
     let added = false;
     for (const tag of splitTags(value)) {
@@ -127,6 +147,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     }
     tagInput.value = '';
     if (added) renderTags();
+    tagsChanged();
   };
   tagInput.addEventListener('keydown', event => {
     if (event.key === 'Enter' || event.key === ',' || event.key === '，') {
@@ -136,6 +157,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     }
     if (event.key === 'Backspace' && !tagInput.value && tags.length) {
       tags.pop();
+      tagsChanged();
       renderTags();
     }
   });
@@ -242,17 +264,14 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
     const content = contentInput.value;
     const answer = kind === 'cloze' ? answerInput.value : '';
     const title = titleInput.value.trim();
-    if (!title && !content.trim() && !answer.trim()) {
-      deps.message(t('请先填写正文或标题。'));
-      contentInput.focus();
-      return;
-    }
+    commitTag(tagInput.value);
     busy = true;
     try {
       await deps.enqueue(async () => {
         const created = await deps.request<{ node?: { id?: string } }>('create', {
           parentId: 'folder:unfiled',
           kind,
+          ...(kind === 'cloze' && reviewDeckId ? { reviewDeckId } : {}),
           ...(title ? { title } : {}),
           content,
           answer,
@@ -265,11 +284,7 @@ export async function mountAddCardWindow(deps: AddCardDeps): Promise<void> {
           }
           for (const tag of tags) await deps.request('addCardTag', { id, tag });
         }
-        contentInput.value = '';
-        answerInput.value = '';
-        titleInput.value = '';
-        tags.length = 0;
-        renderTags();
+        pins.reset();
         fitTitle();
         deps.message(t('已添加，可继续添加下一张。'));
         contentInput.focus({ preventScroll: true });

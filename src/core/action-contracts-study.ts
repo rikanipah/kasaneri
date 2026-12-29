@@ -114,7 +114,7 @@ export interface StudyActionContracts {
   undoPauseCard: { input: { change: StudyChangeRecord | null; sessionId?: string }; output: StudySnapshot | null };
   reviewFocus: { input: { id: string; mode?: 'cards' | 'reading' }; output: StudySnapshot | null };
   reviewStart: {
-    input: { folderId?: string | null; mode?: 'cards' | 'reading' } | undefined;
+    input: { folderId?: string | null; mode?: 'cards' | 'reading'; cardIds?: string[] } | undefined;
     output: StudySnapshot;
   };
   reviewStop: { input: { mode: 'cards' | 'reading' } | undefined; output: boolean };
@@ -154,14 +154,14 @@ export interface StudyActionContracts {
     input: { folderId?: string | null; range?: string; days?: number } | undefined;
     output: unknown;
   };
-  optimizeDeck: { input: OptimizeRequest; output: OptimizeResult };
+  optimizeDeck: { input: OptimizeRequest; output: OptimizeResult | { cancelled: true } };
   optimizeBatchDraft: {
     input: import('./optimization-batch').OptimizationDraftInput;
-    output: import('./optimization-batch').OptimizationDraftState;
+    output: import('./optimization-batch').OptimizationDraftState | { cancelled: true };
   };
   optimizeBatch: {
     input: import('./optimization-batch').OptimizationBatchInput;
-    output: import('./optimization-batch').OptimizationBatchState;
+    output: import('./optimization-batch').OptimizationBatchState | { cancelled: true };
   };
   optimizeDeckApply: { input: { folderId: string | null }; output: OptimizeResult };
   retentionReport: {

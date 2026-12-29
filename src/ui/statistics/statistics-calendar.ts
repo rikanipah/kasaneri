@@ -1,6 +1,15 @@
 /** 年度日历按学习日和系统区域的周起点排列。 */
-import { t } from '../../core/i18n';
-import { el, fmtInt, hideStatsTooltip, interpolateBlues, makeCard, showStatsTooltip, svgEl } from './statistics-svg';
+import { t, getLocale } from '../../core/i18n';
+import {
+  el,
+  fmtInt,
+  hideStatsTooltip,
+  onStatsLeave,
+  interpolateBlues,
+  makeCard,
+  showStatsTooltip,
+  svgEl,
+} from './statistics-svg';
 
 function localWeekStart() {
   const locale = new Intl.Locale(Intl.DateTimeFormat().resolvedOptions().locale) as Intl.Locale & {
@@ -33,13 +42,14 @@ export function renderCalendarCard(calendar: Record<string, number>, unitLabel: 
   body.append(nav, host);
 
   const draw = () => {
+    hideStatsTooltip();
     yearLabel.textContent = String(year);
     prevBtn.disabled = year <= minYear;
     nextBtn.disabled = year >= maxYear;
 
-    const jan1 = new Date(year, 0, 1);
-    const dec31 = new Date(year, 11, 31);
-    const startOffset = (jan1.getDay() - firstDayOfWeek + 7) % 7;
+    const jan1 = new Date(Date.UTC(year, 0, 1));
+    const dec31 = new Date(Date.UTC(year, 11, 31));
+    const startOffset = (jan1.getUTCDay() - firstDayOfWeek + 7) % 7;
     const daysInYear = Math.round((dec31.getTime() - jan1.getTime()) / 86400000) + 1;
 
     let maxCount = 0;
@@ -86,17 +96,23 @@ export function renderCalendarCard(calendar: Record<string, number>, unitLabel: 
       svg.append(label);
     }
 
-    const isDark = !document.documentElement.classList.contains('theme-light');
-    const emptyFill = isDark ? '#333333' : '#e4e6eb';
+    const weekdayFmt = new Intl.DateTimeFormat(getLocale(), { weekday: 'long' });
+    const longWeekdays = Array.from({ length: 7 }, (_, i) => weekdayFmt.format(new Date(2024, 0, 7 + i)));
+    const delegateEvents = typeof SVGElement !== 'undefined';
+    const dayLines = delegateEvents ? new Map<string, string[]>() : null;
+    const jan1Dow = jan1.getUTCDay();
 
     for (let dayIdx = 0; dayIdx < daysInYear; dayIdx++) {
-      const d = new Date(year, 0, 1 + dayIdx);
-      const dateStr = `${year}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const d = new Date(Date.UTC(year, 0, 1 + dayIdx));
+      const dateStr = `${year}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
       const count = Number(calendar[dateStr] || 0);
       const col = Math.floor((startOffset + dayIdx) / 7);
       const row = (startOffset + dayIdx) % 7;
       const ratio = maxCount > 0 && count > 0 ? Math.sqrt(count / maxCount) : 0;
-      const fill = count > 0 ? interpolateBlues(0.22 + ratio * (isDark ? 0.62 : 0.78)) : emptyFill;
+      const fill =
+        count > 0
+          ? `color-mix(in srgb, ${interpolateBlues(0.22 + ratio * 0.62)} 61%, light-dark(#b7e4fc,#b5e1ff))`
+          : 'var(--stats-empty)';
       const rect = svgEl('rect', {
         x: marginLeft + col * step,
         y: marginTop + row * step,
@@ -107,13 +123,29 @@ export function renderCalendarCard(calendar: Record<string, number>, unitLabel: 
         fill,
         class: count > 0 ? 'stats-cal-cell is-active' : 'stats-cal-cell',
       });
-      if (dateStr <= todayStr || count > 0) {
-        rect.addEventListener('mousemove', ev =>
-          showStatsTooltip(ev, [dateStr, `${fmtInt(count)} ${unitLabel}`], host),
-        );
-        rect.addEventListener('mouseleave', hideStatsTooltip);
+      const lines = [dateStr + ' · ' + longWeekdays[(jan1Dow + dayIdx) % 7]!, `${fmtInt(count)} ${unitLabel}`];
+      if (dateStr > todayStr) lines.push(t('尚未到来'));
+      rect.setAttribute('aria-label', lines.join(', '));
+      if (dayLines) {
+        dayLines.set(dateStr, lines);
+      } else {
+        const show = (ev: MouseEvent) => showStatsTooltip(ev, lines, host);
+        rect.addEventListener('mousemove', show);
+        rect.addEventListener('click', show);
+        onStatsLeave(rect);
       }
       svg.append(rect);
+    }
+    if (dayLines) {
+      const showDelegated = (ev: MouseEvent) => {
+        const day = (ev.target as Element | null)?.getAttribute?.('data-day');
+        const lines = day ? dayLines.get(day) : undefined;
+        if (lines) showStatsTooltip(ev, lines, host);
+        else hideStatsTooltip();
+      };
+      svg.addEventListener('mousemove', showDelegated);
+      svg.addEventListener('click', showDelegated);
+      onStatsLeave(svg);
     }
     host.replaceChildren(svg);
   };
@@ -131,4 +163,11 @@ export function renderCalendarCard(calendar: Record<string, number>, unitLabel: 
   };
   draw();
   return card;
+}
+
+/** 基于统一学习日标签偏移，避免使用设备所在地日期。 */
+export function dayKey(today: string, offset: number): string {
+  const time = new Date(today + 'T00:00:00Z');
+  time.setUTCDate(time.getUTCDate() + offset);
+  return time.toISOString().slice(0, 10);
 }

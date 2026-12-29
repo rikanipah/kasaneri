@@ -94,7 +94,8 @@ export { writeSnapshot, validateSnapshot, restoreSnapshot } from '../src/app/sna
 export { moveAcrossVolumes, moveLibrary, recoverLibraryMove } from '../src/app/library-move';
 export { recordStudyChange } from '../src/sync/op-reducers';
 export { exchangeHistory } from '../src/sync/runtime/history-exchange';
-export { pushEvents } from '../src/sync/runtime/event-transfer';
+export { bindRepositoryOperations } from '../src/worker/repository-operations';
+export { pushEvents, streamSync } from '../src/sync/runtime/event-transfer';
 export { ShareDraft } from '../src/ui/preferences/sync-overview/sharing';
 export { createSharingHost } from '../src/app/library-host/sharing';
 export { DatabaseClient } from '../src/app/database-client';
@@ -142,7 +143,7 @@ export {
   ADDRESS_PROBE_BUDGET_MS,
 } from '../src/sync/auth-transport';
 export { failureKind, SYNC_FAILURE_KINDS } from '../src/sync/auth-transport';
-export { syncPeerPost } from '../src/sync/auth-transport';
+export { deviceProof, syncPeerPost } from '../src/sync/auth-transport';
 export { syncErrorMessage, fetchCauseDetail } from '../src/sync/auth-transport';
 export { pullContentVersions, pullAsset, ASSET_PARALLEL_CHUNKS } from '../src/sync/auth-transport';
 export { CONTENT_ASSET_CHUNK } from '../src/sync/content-sync';
@@ -283,7 +284,17 @@ export {
   createCardViewStateStore,
 } from '../src/ui/workspace';
 export { LoadBalancer, constrainedFuzzBounds, stableRandom } from '../src/study/deck-scheduler';
-export { dayStartMs, offsetStudyDayStart, studyDayInterval } from '../src/core/study-day';
+export {
+  dayStartMs,
+  offsetStudyDayStart,
+  studyDayInterval,
+  studyDayIndex,
+  createStudyDayLocator,
+  validStudyDate,
+  studyHistoryCutoff,
+} from '../src/core/study-day';
+export { todoOrigin, evaluateTodo, retimeTodo } from '../src/core/todo-cycle';
+export { balancedReviewDay } from '../src/core/study-fuzz';
 export {
   algorithmOverdueDays,
   isVisibleByActualDue,
@@ -325,8 +336,15 @@ export function applyClearDecisions(db: Parameters<typeof receiveClearDecisions>
   return receiveClearDecisions(db, items, replayClearedRatings);
 }
 export { linuxDataDirectory, usesLibraryChooser } from '../src/app/paths';
-export { onboardingDefaults, validateLibraryChoice, prepareLibraryStartup } from '../src/app/startup-library';
+export {
+  childLibraryDestination,
+  inspectLibraryDestination,
+  onboardingDefaults,
+  validateLibraryChoice,
+  prepareLibraryStartup,
+} from '../src/app/startup-library';
 export { pullReadingPoints } from '../src/sync/auth-transport';
+export { actualTodoDue } from '../src/reading/actual-due';
 export { rankedTodo } from '../src/reading/queue/ranked';
 export {
   fsrs6Float32ForgettingCurve,
@@ -334,7 +352,30 @@ export {
   fsrs6Float32Step,
   wrapFsrs6Scheduler,
 } from '../src/core/fsrs6-f32';
+export { getRustCore, isRustCoreLoaded, rustCoreVersion } from '../src/core/rust-core';
+export { RustStorageSession, RustSqliteConnection } from '../src/data/rust-storage-client';
+export { rustSync } from '../src/sync/rust-sync-client';
+export { requestToken } from '../src/sync/auth-transport';
+export { expiredSnapshots } from '../src/core/snapshot-retention';
 export { complexImageMarkers } from '../src/core/complex-image-markers';
 
+export { forceIndexChanges } from '../src/app/force-index';
 export { createRestoreChannel, distributeRestore } from '../src/app/restore-distribution';
 export { saveBeforeRestore } from '../src/app/snapshot';
+export { diffTextSegments } from '../src/core/text-diff';
+export { buildAssetRelativePath, isValidAssetRelativePath, safeAssetFilename } from '../src/core/asset-path';
+export { pruneArchivedSwap } from '../src/app/restore-prune';
+export {
+  collectTrees,
+  exchangeTrees,
+  listTreeConflicts,
+  resolveTreeConflict,
+  planSelection,
+  applySelectionWrites,
+} from '../src/sync/tree-sync';
+export { judgeTreeConflict, planTreeExchange, planTreeSelection, planTreeDeleteLinkage } from '../src/sync/conflicts/tree-judge';
+
+export { createShareBook } from '../src/sync/runtime/share-book';
+export { validGrant } from '../src/sync/runtime/library-sharing';
+
+export { sendBlock, receiveBlock, blockSize } from '../src/app/restore-blocks';

@@ -49,14 +49,14 @@ export type { SyncApplyResult, SyncConflict, SyncOp };
 type PendingKey = ReturnType<typeof pendingSyncOpKey>;
 
 // 每批只绑定一次。规约执行器不持有连接、任意配置写入或自由 SQL 入口。
-function batchAccess(db: Repository) {
+function batchAccess(db: Repository, source?: { peer: string; deviceId: string }) {
   return {
     transaction: <T>(run: () => T) => db.transaction(run),
     pending: (key: PendingKey) => db.getSetting(key),
     ratingResolved: (id: string) => db.getSetting('clearRatingResolved:' + id),
     deleteSetting: (key: PendingKey) => deleteSetting(db, key),
     insertPendingOpSetting: (key: PendingKey, value: string) => insertPendingOpSetting(db, key, value),
-    rememberScheduleConflict: (conflict: SyncConflict) => db.sync.rememberScheduleConflict(conflict),
+    rememberScheduleConflict: (conflict: SyncConflict) => db.sync.rememberScheduleConflict(conflict, source?.peer, undefined, source?.deviceId),
     appendSyncOp: appendSyncOp.bind(null, db),
     applyLeechEffect: applyLeechEffect.bind(null, db),
     applyMemoryOp: applyMemoryOp.bind(null, db),
@@ -90,8 +90,8 @@ function batchAccess(db: Repository) {
 
 export type BatchAccess = ReturnType<typeof batchAccess>;
 
-export function applySyncOps(db: Repository, ops: SyncOp[], options?: { clockToleranceMs?: number }): SyncApplyResult {
-  return applyBatch(batchAccess(db), ops, options);
+export function applySyncOps(db: Repository, ops: SyncOp[], options?: { clockToleranceMs?: number; source?: { peer: string; deviceId: string } }): SyncApplyResult {
+  return applyBatch(batchAccess(db, options?.source), ops, options);
 }
 
 function applyBatch(access: BatchAccess, ops: SyncOp[], options: { clockToleranceMs?: number } = {}): SyncApplyResult {

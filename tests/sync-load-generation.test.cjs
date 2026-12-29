@@ -301,3 +301,71 @@ for(const next of ['shutdown','beta','rollback']){
     assert.deepEqual(f.count(),empty);
   });
 }
+
+test('桌面同步按本次打开逐库恢复，重载、切库和备份不会擅自启动',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'kn-sync-open-')),handlers=new Map(),listens=[];
+  const entry=id=>({id,name:id,sharedId:randomUUID(),createdAt:new Date().toISOString()});
+  const libraries=[entry('alpha'),entry('beta')];
+  let activeId='alpha';
+  t.mock.method(require('node:net').Server.prototype,'listen',function(options){
+    listens.push(options.host);
+    this.emit('listening');
+    return this;
+  });
+  const service=createSyncService({
+    stateDir:root,dataDir:root,pauseOnOpen:true,libraryId:()=>activeId,
+    sharing:{registry:()=>({schemaVersion:2,activeId,libraries}),
+      background:{open(){throw Error('未共享的库不应打开后台 Worker')}}},
+    isLibrarySyncEnabled:()=>true,isDatabaseRunning:()=>true,waitForDatabase:async()=>{},
+    getVersion:()=>'isolated',isMainWindow:()=>true,isSyncWindow:()=>true,isEditingElsewhere:()=>false,
+    writeLog:()=>{},call:async(action,payload)=>{
+      if(action==='settingGet')return payload.key==='syncSettings'?{startEnabled:activeId==='alpha',peers:[]}:null;
+      if(action==='syncSettingsConflicts'||action==='syncConflictRecords')return [];
+      return {};
+    }
+  });
+  t.after(async()=>{try{await service.suspend()}finally{rmSync(root,{recursive:true,force:true})}});
+  service.registerIpc({handle:(name,fn)=>handlers.set(name,fn)});
+  const invoke=(name,arg)=>handlers.get('sync:'+name)({sender:{}},arg);
+  const status=()=>invoke('status',{light:true});
+  const manage=(action,libraryId)=>invoke('manage',{action,libraryId});
+  const check=async enabled=>{
+    const current=await status();
+    assert.equal(current.librarySyncEnabled,enabled);
+    assert.equal(current.config.enabled,enabled);
+    assert.equal((await invoke('configuration')).config.enabled,enabled);
+    assert.equal(current.libraries.find(row=>row.libraryId===activeId).paused,!enabled);
+  };
+  await service.loadSettings();
+  await check(false);
+  libraries.push(entry('added'));
+  await service.refreshLibrarySyncState('added');
+  assert.equal((await status()).libraries.find(row=>row.libraryId==='added').paused,true);
+  await service.loadSettings();
+  await invoke('now');
+  await check(false);
+  assert.equal(listens.length,0);
+  await manage('resume',activeId);
+  await check(true);
+  assert.ok(listens.length>0);
+  await service.withPausedLibrary(activeId,async()=>{
+    await check(false);
+    await assert.rejects(manage('resume',activeId),/正在备份/);
+  });
+  await check(false);
+  await manage('resume',activeId);
+  await assert.rejects(service.withPausedLibrary(activeId,async()=>{throw Error('export failed')}),/export failed/);
+  await service.loadSettings();
+  await check(false);
+  await service.suspend('beta');activeId='beta';await service.loadSettings();
+  await check(false);
+  await manage('resume','beta');
+  await check(true);
+  await service.loadSettings();
+  await check(true);
+  await service.suspend('alpha');activeId='alpha';await service.loadSettings();
+  await check(false);
+  assert.equal((await status()).libraries.find(row=>row.libraryId==='beta').paused,false);
+  await service.suspend('beta');activeId='beta';await service.loadSettings();
+  await check(false);
+});

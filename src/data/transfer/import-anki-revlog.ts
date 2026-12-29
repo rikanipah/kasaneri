@@ -21,6 +21,16 @@ export function isAnkiRating(row: Row): boolean {
   );
 }
 
+// left 的低三位表示含当前步在内的剩余步数，学习和再学习使用各自的步长表。
+function importedStep(card: Row, stage: number, config: Row | undefined) {
+  if (stage !== 1 && stage !== 3) return 0;
+  const section = config?.[stage === 1 ? 'new' : 'lapse'] as { delays?: unknown } | undefined;
+  const steps = section?.delays;
+  const remaining = Number(card.left) % 1000;
+  if (!Array.isArray(steps) || !Number.isInteger(remaining) || remaining < 1 || remaining > steps.length) return 0;
+  return steps.length - remaining;
+}
+
 export function buildImportedAnkiCardState(
   nodeId: string,
   cardRow: Row,
@@ -28,6 +38,7 @@ export function buildImportedAnkiCardState(
   dueAt: number,
   now: number,
   lastReviewAt: number | null,
+  config: Row | undefined,
 ) {
   let cdata: { s?: unknown; d?: unknown; lrt?: unknown } = {};
   try {
@@ -56,7 +67,7 @@ export function buildImportedAnkiCardState(
     reps: Number(cardRow.reps || 0),
     lapses: Number(cardRow.lapses || 0),
     scheduledDays: ivl,
-    learningStep: 0,
+    learningStep: importedStep(cardRow, stage, config),
   };
 }
 
@@ -74,7 +85,7 @@ type HistoryTarget = AnkiTrainingContextTarget &
 export function importAnkiRevlogs(
   repository: HistoryTarget,
   sourceKey: string,
-  revRows: Row[],
+  revRows: Iterable<Row>,
   cardIdMap: Map<string, string>,
   existing: Map<string, string>,
 ): number {

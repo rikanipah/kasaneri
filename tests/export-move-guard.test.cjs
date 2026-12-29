@@ -1,4 +1,4 @@
-/** 移除导出使用隔离资料库验证数据变化、目标提交及失败重试。 */
+/** 剪切导出使用隔离资料库验证数据变化、目标提交及失败重试。 */
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
@@ -134,7 +134,7 @@ test('stale worker guard cannot clean a different library even with identical ca
   }finally{await first.close();}
   // 保证文件与选择均有效，旧库凭据才是这里唯一的拒绝原因。
   const {exportLibraryPackage}=require('../dist/storage-test.cjs');
-  const path=await exportLibraryPackage(targetDir,'Synthetic',join(root,'destination.kasaneri'));
+  const path=await exportLibraryPackage(targetDir,'Synthetic',join(root,'destination.kn'));
   const written=lstatSync(path,{bigint:true});
   const file={path,stamp:[written.dev,written.ino,written.ctimeNs,written.mtimeNs,written.size].join(':')};
   assert.ok(staged.move);
@@ -231,7 +231,7 @@ test('removal preview uses the original expanded descendants, not copied ancesto
 test('a failed prepublish recheck never replaces an existing export destination', async t => {
   const {root,db,dir,id}=fixture(t);
   const {exportLibraryPackage} = require('../dist/storage-test.cjs');
-  const destination=join(root,'destination.kasaneri');
+  const destination=join(root,'destination.kn');
   const old=Buffer.from('pre-existing synthetic destination');
   writeFileSync(destination,old);
   let checks=0;
@@ -243,5 +243,5 @@ test('a failed prepublish recheck never replaces an existing export destination'
   assert.deepEqual(readFileSync(destination),old);
   assert.ok(exists(db,id));
   assert.equal(checks,1);
-  assert.ok(!require('node:fs').readdirSync(root).some(file=>file.startsWith('destination.kasaneri.') && file.endsWith('.tmp')));
+  assert.ok(!require('node:fs').readdirSync(root).some(file=>file.startsWith('destination.kn.') && file.endsWith('.tmp')));
 });

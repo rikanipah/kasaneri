@@ -1,13 +1,35 @@
 /** 生成与校验同步请求签名，拦截时钟偏差和重放。 */
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
+import { getRustCore } from '../../core/rust-core';
 import { createNonceInserter } from '../store';
 
 export const SYNC_CLOCK_TOLERANCE_MS = 2 * 60 * 1000;
 export const SYNC_PROTOCOL_HEADER = 'x-sync-protocol';
 
+export interface PairMessagePayload {
+  deviceId?: unknown;
+  name?: unknown;
+  port?: unknown;
+  addresses?: unknown;
+  decision?: unknown;
+  requestId?: unknown;
+  proof?: unknown;
+}
+
+export interface PairResponse {
+  ok?: boolean;
+  accepted?: boolean;
+  requestId?: string;
+  proof?: string;
+}
+
 /** 配对响应绑定本次随机挑战和设备标识，不复用普通请求的签名格式。 */
 export function deviceProof(passphrase: string, challenge: string, deviceId: string): string {
+  const core = getRustCore();
+  if (core && typeof core.syncDeviceProof === 'function') {
+    return core.syncDeviceProof(passphrase, challenge, deviceId);
+  }
   return createHmac('sha256', passphrase)
     .update(JSON.stringify(['kasaneri-device-v1', challenge, deviceId]))
     .digest('hex');
@@ -17,6 +39,10 @@ const nonceHeader = 'x-sync-nonce';
 const tokenHeader = 'x-sync-token';
 
 export function syncToken(passphrase: string, method: string, path: string, body: string): string {
+  const core = getRustCore();
+  if (core && typeof core.syncTokenV1 === 'function') {
+    return core.syncTokenV1(passphrase, method, path, body);
+  }
   const key = createHash('sha256')
     .update('ir-sync-v1:' + passphrase)
     .digest();
@@ -33,6 +59,10 @@ export function requestToken(
   timestamp: string,
   nonce: string,
 ): string {
+  const core = getRustCore();
+  if (core && typeof core.syncRequestTokenV2 === 'function') {
+    return core.syncRequestTokenV2(passphrase, method, path, body, timestamp, nonce);
+  }
   const key = createHash('sha256')
     .update('ir-sync-v2:' + passphrase)
     .digest();

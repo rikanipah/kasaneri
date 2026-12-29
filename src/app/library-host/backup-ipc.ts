@@ -1,4 +1,5 @@
-import { archiveRoot, prune } from '../archive-store';
+import { archivePolicy } from '../../data/archive-revision';
+import { archiveRoot, prune, retained, versions } from '../archive-store';
 import { serializeArchive, createArchive, unpackArchive } from '../archives';
 import { compareArchive } from '../../data/archive-compare';
 /** 每个资料库独立记住整库包的目标目录。选择、窗口保存与写入期间均核对库身份。 */
@@ -32,6 +33,11 @@ async function available(folder: string) {
 export function registerBackupIpc(ipc: Pick<IpcMain, 'handle'>, host: BackupHost) {
   const { windows } = host;
   let busy = false;
+  let active: { sender: WebContents; id: string; cancel: () => boolean } | undefined;
+  ipc.handle('backup:cancel', (event, id: unknown) => {
+    if (!active || active.sender !== event.sender || active.id !== id) return false;
+    return active.cancel();
+  });
 
   function context(sender: WebContents) {
     const owner = windows.windowOf(sender);
@@ -64,8 +70,10 @@ export function registerBackupIpc(ipc: Pick<IpcMain, 'handle'>, host: BackupHost
     };
   }
 
-  async function execute(sender: WebContents, chooseOnly: boolean) {
+  async function execute(sender: WebContents, chooseOnly: boolean, taskId?: unknown) {
     const { owner, source, check } = context(sender);
+    if (taskId !== undefined && (typeof taskId !== 'string' || !taskId || taskId.length > 128))
+      throw Error(t('无效请求。'));
     if (busy) throw Error(t('正在备份…'));
     busy = true;
     try {
@@ -88,15 +96,44 @@ export function registerBackupIpc(ipc: Pick<IpcMain, 'handle'>, host: BackupHost
       // 不持有快照队列等窗口回执，避免保存操作反向等待本次导出。
       const lease = await windows.prepareSnapshotRestore(owner, 'backup');
       try {
+        const cancelled = Error(t('已取消'));
+        let stopping = false;
+        let canCancel = false;
         const valid = () => {
           check();
           lease.assertValid();
+          if (stopping) throw cancelled;
         };
+        const phase = (stage: 'copy' | 'pack' | 'publish') => {
+          valid();
+          canCancel = stage === 'copy';
+          if (typeof taskId === 'string') sender.send('backup:phase', taskId, stage);
+        };
+        if (typeof taskId === 'string') {
+          active = {
+            sender,
+            id: taskId,
+            cancel: () => {
+              if (!canCancel || stopping) return false;
+              check();
+              stopping = true;
+              return true;
+            },
+          };
+        }
         return await host.snapshot(async () => {
           valid();
-          const path = await host.paused(source.id, () =>
-            writeBackupPackage(source.library, source.name, folder, valid, source.locations),
-          );
+          let path: string;
+          try {
+            phase('copy');
+            valid();
+            path = await host.paused(source.id, () =>
+              writeBackupPackage(source.library, source.name, folder, valid, source.locations, phase),
+            );
+          } catch (error) {
+            if (error !== cancelled) throw error;
+            return { ...state, config: { ...state.config, folder }, result: { ok: false, cancelled: true } };
+          }
           const at = Date.now();
           const next = { ...state.config, folder, lastAt: at };
           const status = { path, at, error: '' };
@@ -116,17 +153,18 @@ export function registerBackupIpc(ipc: Pick<IpcMain, 'handle'>, host: BackupHost
         lease.cancel();
       }
     } finally {
+      active = undefined;
       busy = false;
     }
   }
-  ipc.handle('archive:manage', async (event, action: unknown, id?: unknown, offset: unknown = 0) => {
+  ipc.handle('archive:manage', async (event, action: unknown, id?: unknown, offset: unknown = 0, group?: unknown) => {
     const { owner, source, check } = context(event.sender);
     const dir = archiveRoot(source.library);
     if (action === 'compare' && typeof id === 'string' && typeof offset === 'number') {
       return host.snapshot(() =>
         unpackArchive(source.library, id, async path => {
           check();
-          return compareArchive(source.library, join(path, 'library'), offset);
+          return compareArchive(source.library, join(path, 'library'), offset, group);
         }),
       );
     }
@@ -146,12 +184,16 @@ export function registerBackupIpc(ipc: Pick<IpcMain, 'handle'>, host: BackupHost
     return host.snapshot(() =>
       serializeArchive(source.library, async () => {
         check();
-        const rows = await prune(dir, Date.now(), action === 'delete' ? String(id) : undefined);
+        const start = archivePolicy(source.library);
+        const rows =
+          action === 'delete'
+            ? await prune(dir, Date.now(), String(id), start)
+            : retained(await versions(dir), Date.now(), start);
         return rows.map(({ id, reason, at, parent }) => ({ id, reason, at, parent }));
       }),
     );
   });
   ipc.handle('backup:status', event => read(context(event.sender).check));
   ipc.handle('backup:choose', event => execute(event.sender, true));
-  ipc.handle('backup:now', event => execute(event.sender, false));
+  ipc.handle('backup:now', (event, taskId: unknown) => execute(event.sender, false, taskId));
 }

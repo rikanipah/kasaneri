@@ -13,6 +13,7 @@ import {
   chmodSync,
   existsSync,
   createWriteStream,
+  readdirSync,
   rmSync,
 } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
@@ -81,6 +82,23 @@ mkdirSync(output, { recursive: true });
 copyTree(unpack, output);
 const app = join(output, 'resources/app');
 copyApplication(app);
+// 目标平台 core-rs 原生模块不可沿用 Windows 的 .node；优先用显式提供的 Linux 模块，否则在 Linux 上本地构建。
+const linuxNative = process.env.KASANERI_LINUX_NATIVE || resolve('native', 'kasaneri-core.linux-x64.node');
+if (!existsSync(linuxNative)) {
+  throw Error('缺少 Linux 原生模块：' + linuxNative + '（先交叉构建或设置 KASANERI_LINUX_NATIVE 指向已编译的 linux-x64 .node）');
+}
+const nativeBytes = readFileSync(linuxNative);
+if (nativeBytes.length < 4096) throw Error('Linux 原生模块无效（过小）：' + linuxNative);
+if (process.env.KASANERI_LINUX_NATIVE_DIGEST && createHash('sha256').update(nativeBytes).digest('hex') !== process.env.KASANERI_LINUX_NATIVE_DIGEST)
+  throw Error('Linux 原生模块摘要不匹配：' + linuxNative);
+const nativeDir = join(app, 'native');
+mkdirSync(nativeDir, { recursive: true });
+copyTree(linuxNative, join(nativeDir, 'kasaneri-core.linux-x64.node'));
+if (!nativeBytes.equals(readFileSync(join(nativeDir, 'kasaneri-core.linux-x64.node'))))
+  throw Error('Linux 原生模块回读不一致');
+for (const name of readdirSync(nativeDir)) {
+  if (name.startsWith('kasaneri-core.') && name !== 'kasaneri-core.linux-x64.node') rmSync(join(nativeDir, name));
+}
 copyNativeDependencies(app);
 pruneForeignPlatforms(app, 'linux');
 copyLicenses(join(output, 'licenses'));

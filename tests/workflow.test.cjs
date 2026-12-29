@@ -123,7 +123,7 @@ test('new tests start in push; enrollment, suspension and type conversion preser
   let p=s.start(null,'reading');assert.equal(p.item.id,c.id);assert.equal(p.item.isTest,true);
   // 首次稍后在下一学习日的日切到期，读完保留阅读增长间隔。
   const later=new Date(p.item.pushPreview.later);
-  assert.equal(later.getHours(),s.config().settings.dayStartHour);
+  assert.equal(later.getUTCHours(),s.config().settings.dayStartHour);
   assert.equal(later.getMinutes(),0);
   assert.equal(later.getSeconds(),0);
   assert.ok(p.item.pushPreview.later>Date.now());
@@ -152,9 +152,9 @@ test('a fixed push deferral preserves the reading interval and count, previews t
   const before=state();now=before.due_at;
   await service.saveConfig({settings:{...config.settings,readingLaterDays:3},shortcuts:config.shortcuts});
   item=service.refresh();
-  const postponed=new Date(now);postponed.setHours(config.settings.dayStartHour,0,0,0);
-  if(postponed.getTime()>now)postponed.setDate(postponed.getDate()-1);
-  postponed.setDate(postponed.getDate()+3);
+  const postponed=new Date(now);postponed.setUTCHours(config.settings.dayStartHour,0,0,0);
+  if(postponed.getTime()>now)postponed.setUTCDate(postponed.getUTCDate()-1);
+  postponed.setUTCDate(postponed.getUTCDate()+3);
   assert.equal(item.item.pushPreview.later,postponed.getTime());
   assert.equal(item.item.pushPreview.laterDays,3);
   assert.ok(item.item.pushPreview.read>=now+day);
@@ -246,7 +246,7 @@ test('repeated later keeps reading progress and uses the next local study day ac
  assert.equal(normalizeSettings({readingLaterDays:'0'}).readingLaterDays,1);
  assert.equal(normalizeSettings({readingLaterDays:7}).readingLaterDays,7);
  for(const hour of [3,5]){
-  const db=repo();let now=new Date(2026,10,30,hour,30).getTime();
+  const db=repo();let now=Date.UTC(2026,10,30,hour,30);
   try{
    const service=await StudyService.create(db,()=>now),config=service.config();
    await service.saveConfig({settings:{...config.settings,dayStartHour:4},shortcuts:config.shortcuts});
@@ -257,7 +257,7 @@ test('repeated later keeps reading progress and uses the next local study day ac
    for(let i=0;i<5;i++){
     const snapshot=service.start(null,'reading');
     assert.equal(snapshot.item.id,card.id);
-    const expected=new Date(2026,10,30+(hour<4?0:1)+i,4).getTime();
+    const expected=Date.UTC(2026,10,30+(hour<4?0:1)+i,4);
     assert.equal(snapshot.item.pushPreview.later,expected);
     service.grade({sessionId:snapshot.sessionId,token:snapshot.item.token,revision:snapshot.item.revision,action:'later'});
     assert.equal(state().due_at,expected);
@@ -270,7 +270,7 @@ test('repeated later keeps reading progress and uses the next local study day ac
 });
 
 test('enrollment explicitly preserves or resets memory, keeps history and can undo either choice',async()=>{
- const db=repo();let now=new Date(2026,11,1,12).getTime();
+ const db=repo();let now=Date.UTC(2026,11,1,12);
  try{
   const service=await StudyService.create(db,()=>now),folder=db.create({kind:'folder',title:'入队验收'}).node;
   await service.hierarchyChanged();
@@ -309,7 +309,7 @@ test('enrollment explicitly preserves or resets memory, keeps history and can un
 });
 
 test('pausing review starts fresh reading progress while preserving memory, reading history and undo',async()=>{
- const db=repo();let now=new Date(2026,11,1,12).getTime();
+ const db=repo();let now=Date.UTC(2026,11,1,12);
  try{
   const service=await StudyService.create(db,()=>now),folder=db.create({kind:'folder',title:'暂停进度'}).node;
   await service.hierarchyChanged();
@@ -327,7 +327,7 @@ test('pausing review starts fresh reading progress while preserving memory, read
   const before=reading(),remembered=memory(),history=logs();
   assert.ok(before.reps>0);
   now++;
-  const pausedDue=new Date(now);pausedDue.setHours(4,0,0,0);
+  const pausedDue=new Date(now);pausedDue.setUTCHours(4,0,0,0);
   const change=service.setEnabled(card.id,false);
   assert.deepEqual({...reading()},{...before,enabled:1,due_at:pausedDue.getTime(),interval_ms:0,reps:0,last_read_at:null});
   assert.deepEqual(memory(),remembered);

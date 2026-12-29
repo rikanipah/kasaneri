@@ -1,4 +1,5 @@
 /** 主工作区全局快捷键动作装配。 */
+import { isProtectedTodoFolder } from '../../core/default-containers';
 import type { HighlightKey, NodeKind, TreeNode } from '../../core/model';
 import type { Draft } from '../primitives';
 import { ReadingEditor, toggleCellInline, toggleWrap } from '../editor';
@@ -283,7 +284,7 @@ export function bindAppShortcuts({ state, ui, services, cards, navigation, actio
     },
     rename: () => {
       const node = state.getSelectedNode() || state.getCurrentDraft()?.note;
-      if (node) actions.renameNode(node);
+      if (node && !isProtectedTodoFolder(node)) actions.renameNode(node);
     },
     collapseAll: () => void services.enqueue(navigation.collapseAll),
     deleteCurrentCard: () => {

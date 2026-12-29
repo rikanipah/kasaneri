@@ -7,7 +7,7 @@ import {
   fmtDurationDays,
   fmtInt,
   fmtNum,
-  hideStatsTooltip,
+  onStatsLeave,
   interpolateBlues,
   interpolateRdYlGn,
   makeCard,
@@ -20,12 +20,18 @@ import {
   svgEl,
   type BarColumn,
 } from './statistics-svg';
-export function renderCardCountsCard(cardCounts: M.CardCountsData): HTMLElement {
-  const { card, body } = makeCard(t('卡片数量'));
+type PieRow = { label: string; count: number; color: string };
+
+function renderPieCard(
+  title: string,
+  toggleLabel: string,
+  rowsFor: (separateInactive: boolean) => { rows: PieRow[]; total: number },
+): HTMLElement {
+  const { card, body } = makeCard(title);
   let separateInactive = true;
   const controls = el('div', '', 'stats-controls-row');
   controls.append(
-    makeCheckbox(t('分开统计暂停/搁置的卡片'), separateInactive, checked => {
+    makeCheckbox(toggleLabel, separateInactive, checked => {
       separateInactive = checked;
       draw();
     }),
@@ -34,21 +40,7 @@ export function renderCardCountsCard(cardCounts: M.CardCountsData): HTMLElement 
   body.append(controls, layout);
 
   const draw = () => {
-    const set = separateInactive ? cardCounts?.excludingInactive || {} : cardCounts?.includingInactive || {};
-    const rows = [
-      { label: t('未学习'), count: Number(set.newCards || 0), color: '#6baed6' },
-      { label: t('学习中'), count: Number(set.learn || 0), color: '#fd8d3c' },
-      { label: t('重学中'), count: Number(set.relearn || 0), color: '#f46d43' },
-      { label: t('欠熟练'), count: Number(set.young || 0), color: '#74c476' },
-      { label: t('已熟练'), count: Number(set.mature || 0), color: '#31a354' },
-      ...(separateInactive
-        ? [
-            { label: t('已暂停'), count: Number(set.suspended || 0), color: '#f0d44c' },
-            { label: t('已搁置'), count: Number(set.buried || 0), color: '#868e96' },
-          ]
-        : []),
-    ];
-    const total = Number(set.total || rows.reduce((s, r) => s + r.count, 0));
+    const { rows, total } = rowsFor(separateInactive);
     const size = 220,
       cx = 110,
       cy = 110,
@@ -57,7 +49,7 @@ export function renderCardCountsCard(cardCounts: M.CardCountsData): HTMLElement 
       viewBox: `0 0 ${size} ${size}`,
       class: 'stats-pie-svg',
       role: 'img',
-      'aria-label': t('卡片数量'),
+      'aria-label': title,
     });
     if (total <= 0) {
       svg.append(svgEl('circle', { cx, cy, r, fill: 'var(--background-hover)' }));
@@ -78,7 +70,10 @@ export function renderCardCountsCard(cardCounts: M.CardCountsData): HTMLElement 
         shape.addEventListener('mousemove', ev =>
           showStatsTooltip(ev, [row.label, `${fmtInt(row.count)} (${pct})`], layout),
         );
-        shape.addEventListener('mouseleave', hideStatsTooltip);
+        shape.addEventListener('click', ev =>
+          showStatsTooltip(ev, [row.label, fmtInt(row.count) + ' (' + pct + ')'], layout),
+        );
+        onStatsLeave(shape);
         svg.append(shape);
         angle += slice;
       }
@@ -105,6 +100,46 @@ export function renderCardCountsCard(cardCounts: M.CardCountsData): HTMLElement 
   };
   draw();
   return card;
+}
+
+export function renderCardCountsCard(cardCounts: M.CardCountsData): HTMLElement {
+  return renderPieCard(t('复习卡片'), t('分开统计暂停/搁置的卡片'), separateInactive => {
+    const set = separateInactive ? cardCounts?.excludingInactive || {} : cardCounts?.includingInactive || {};
+    const rows: PieRow[] = [
+      { label: t('未学习'), count: Number(set.newCards || 0), color: 'var(--stats-new)' },
+      { label: t('学习中'), count: Number(set.learn || 0), color: 'var(--stats-learn)' },
+      { label: t('重学中'), count: Number(set.relearn || 0), color: 'var(--stats-relearn)' },
+      { label: t('欠熟练'), count: Number(set.young || 0), color: 'var(--stats-young)' },
+      { label: t('已熟练'), count: Number(set.mature || 0), color: 'var(--stats-mature)' },
+      ...(separateInactive
+        ? [
+            { label: t('已暂停'), count: Number(set.suspended || 0), color: 'var(--stats-suspended)' },
+            { label: t('已搁置'), count: Number(set.buried || 0), color: '#868e96' },
+          ]
+        : []),
+    ];
+    return { rows, total: Number(set.total || rows.reduce((s, r) => s + r.count, 0)) };
+  });
+}
+
+export function renderTodoCountsCard(todoCounts?: M.TodoCountsData): HTMLElement {
+  return renderPieCard(t('待办卡片'), t('分开统计留存判断 / 已搁置的卡片'), separateInactive => {
+    const set: Partial<M.TodoCountSet> =
+      (separateInactive ? todoCounts?.excludingInactive : todoCounts?.includingInactive) || {};
+    const rows: PieRow[] = [
+      { label: t('新卡片'), count: Number(set.fresh || 0), color: 'var(--stats-new)' },
+      { label: t('常规待办（已评价）'), count: Number(set.regular || 0), color: 'var(--stats-mature)' },
+      { label: t('待办暂停检测卡'), count: Number(set.pausedCloze || 0), color: 'var(--stats-learn)' },
+      { label: t('已完成'), count: Number(set.completed || 0), color: 'var(--stats-young)' },
+      ...(separateInactive
+        ? [
+            { label: t('留存判断'), count: Number(set.hold || 0), color: 'var(--stats-suspended)' },
+            { label: t('已搁置'), count: Number(set.buried || 0), color: '#868e96' },
+          ]
+        : []),
+    ];
+    return { rows, total: Number(set.total || rows.reduce((s, r) => s + r.count, 0)) };
+  });
 }
 
 function medianText(dist: M.DistributionData, format: (n: number) => string) {
@@ -255,7 +290,7 @@ export function renderRetrievabilityCard(retrievability: M.RetrievabilityData): 
     body.append(
       el(
         'p',
-        t('已学卡缺少 FSRS-7 快轨，记忆预测不可用。') + ' ' + t('{0} 张卡片', fmtInt(retrievability.unavailable)),
+        t('已学卡缺少记忆状态，记忆预测不可用。') + ' ' + t('{0} 张卡片', fmtInt(retrievability.unavailable)),
         'preference-hint',
       ),
     );

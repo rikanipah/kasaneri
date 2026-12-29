@@ -1,3 +1,5 @@
+import { callRustDomain } from '../../core/rust-core';
+import { syncCategory, type AppCategory } from './app-category';
 import { createSocket, type Socket } from 'node:dgram';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
@@ -8,13 +10,13 @@ import { networkInterfaces } from 'node:os';
  * 目的：对端地址是手填的静态 IP，DHCP 换租约之后就永久失联；有了广播，地址可以自己长回来。
  */
 export const LAN_DISCOVERY_PORT = 38642;
-export const LAN_ANNOUNCE_INTERVAL_MS = 30_000;
+export const LAN_ANNOUNCE_INTERVAL_MS = 10_000;
 
 export const LAN_ANNOUNCE_TTL_MS = 90_000;
 
 export const LAN_CACHE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-export type LanAnnounce = { deviceId: string; name: string; port: number; addresses: string[] };
+export type LanAnnounce = { deviceId: string; name: string; port: number; addresses: string[]; probe?: boolean };
 export type LanPeer = LanAnnounce & { at: number };
 
 const APP_TAG = 'kasaneri';
@@ -52,30 +54,18 @@ export function isLanAddress(address: string): boolean {
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
-export function parseAnnounce(raw: string): LanAnnounce | null {
-  let value: Partial<LanAnnounce> & { app?: unknown; v?: unknown };
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!value || value.app !== APP_TAG || value.v !== 1) return null;
-  const deviceId = typeof value.deviceId === 'string' ? value.deviceId : '';
-  const port = Number(value.port);
-  if (!deviceId || !Number.isSafeInteger(port) || port < 1 || port > 65535) return null;
-  const addresses = Array.isArray(value.addresses)
-    ? value.addresses.filter((item: unknown) => typeof item === 'string' && isLanAddress(item))
-    : [];
-  return { deviceId, name: typeof value.name === 'string' ? value.name : '', port, addresses };
+export function parseAnnounce(raw: string, category = syncCategory()): LanAnnounce | null {
+  return callRustDomain<LanAnnounce | null>('parseLanAnnouncement', { raw, category });
 }
 
 export function loadDiscoveryCache(
   raw: string,
   retentionMs = LAN_CACHE_RETENTION_MS,
   now = Date.now(),
+  category = syncCategory(),
 ): Map<string, LanPeer> {
   const result = new Map<string, LanPeer>();
-  let parsed: Record<string, Partial<LanPeer>>;
+  let parsed: Record<string, Partial<LanPeer> & { appCategory?: unknown }>;
   try {
     parsed = JSON.parse(raw);
   } catch {
@@ -84,6 +74,7 @@ export function loadDiscoveryCache(
   if (!parsed || typeof parsed !== 'object') return result;
   for (const [deviceId, value] of Object.entries(parsed)) {
     if (!value || typeof value.at !== 'number' || !Number.isFinite(value.at) || now - value.at > retentionMs) continue;
+    if (category && value.appCategory !== category) continue;
     const port = Number(value.port);
     if (!Number.isSafeInteger(port) || port < 1 || port > 65535) continue;
     const addresses = Array.isArray(value.addresses)
@@ -101,10 +92,10 @@ export function loadDiscoveryCache(
   return result;
 }
 
-export function serializeDiscoveryCache(peers: Map<string, LanPeer>): string {
-  const out: Record<string, Omit<LanPeer, 'deviceId'>> = Object.create(null);
+export function serializeDiscoveryCache(peers: Map<string, LanPeer>, category = syncCategory()): string {
+  const out: Record<string, Omit<LanPeer, 'deviceId'> & { appCategory?: AppCategory }> = Object.create(null);
   for (const [deviceId, peer] of peers)
-    out[deviceId] = { name: peer.name, port: peer.port, addresses: peer.addresses, at: peer.at };
+    out[deviceId] = { appCategory: category, name: peer.name, port: peer.port, addresses: peer.addresses, at: peer.at };
   return JSON.stringify(out);
 }
 
@@ -115,6 +106,7 @@ export type LanDiscovery = {
 
   lastSeenAt: (deviceId: string) => number;
   snapshot: () => LanPeer[];
+  announceNow?: (probe?: boolean) => void;
 };
 
 export function createLanDiscovery(options: {
@@ -129,6 +121,8 @@ export function createLanDiscovery(options: {
   cacheFile?: string;
   retentionMs?: number;
 }): LanDiscovery {
+  const appCategory = syncCategory();
+  const discoveryPort = appCategory === 'test' ? 38644 : LAN_DISCOVERY_PORT;
   const retention = options.retentionMs ?? LAN_CACHE_RETENTION_MS;
   const peers = new Map<string, LanPeer>();
   if (options.cacheFile && existsSync(options.cacheFile)) {
@@ -169,24 +163,27 @@ export function createLanDiscovery(options: {
     persistTimer.unref?.();
   };
 
-  const announce = () => {
+  const announce = (probe = false, directTarget?: string) => {
     if (closed) return;
     const payload = Buffer.from(
       JSON.stringify({
         app: APP_TAG,
+        appCategory,
         v: 1,
         deviceId: options.deviceId,
         name: options.name(),
         port: options.port(),
         addresses: (options.staticAddresses?.() ?? []).filter(isLanAddress),
+        ...(probe ? { probe: true } : {}),
       }),
     );
     const targets = new Set<string>(broadcastAddresses());
+    if (directTarget && isLanAddress(directTarget)) targets.add(directTarget);
 
     for (const address of options.unicastTargets?.() ?? []) if (isLanAddress(address)) targets.add(address);
     for (const address of targets) {
       try {
-        socket.send(payload, 0, payload.length, LAN_DISCOVERY_PORT, address);
+        socket.send(payload, 0, payload.length, discoveryPort, address);
       } catch {
         // 单网口广播失败忽略，继续尝试其他广播地址
       }
@@ -199,28 +196,31 @@ export function createLanDiscovery(options: {
 
     const from = remote?.address && isLanAddress(remote.address) ? remote.address : '';
     const addresses = from ? [...new Set([from, ...parsed.addresses])] : parsed.addresses;
-    const peer: LanPeer = { ...parsed, addresses, at: Date.now() };
+    const { probe, ...rest } = parsed;
+    const peer: LanPeer = { ...rest, addresses, at: Date.now() };
     peers.set(peer.deviceId, peer);
     // 同名、同端口的两台在线设备仍按设备 ID 分列。
     schedulePersist();
     options.onAnnounce?.(peer);
+    if (probe) announce(false, from || undefined);
   });
   socket.on('error', () => {});
-  socket.bind({ port: LAN_DISCOVERY_PORT, exclusive: false }, () => {
+  socket.bind({ port: discoveryPort, exclusive: false }, () => {
     if (closed) return;
     try {
       socket.setBroadcast(true);
     } catch {
       // 部分虚拟网卡或受限环境不支持广播标志
     }
+    announce(true);
   });
 
   timer = setInterval(() => {
     prune();
-    announce();
+    announce(false);
   }, LAN_ANNOUNCE_INTERVAL_MS);
   timer.unref?.();
-  setTimeout(() => announce(), 2_000).unref?.();
+  setTimeout(() => announce(true), 1_200).unref?.();
 
   return {
     close: () => {
@@ -243,5 +243,6 @@ export function createLanDiscovery(options: {
       prune();
       return [...peers.values()].sort((a, b) => b.at - a.at);
     },
+    announceNow: (probe = true) => announce(probe),
   };
 }

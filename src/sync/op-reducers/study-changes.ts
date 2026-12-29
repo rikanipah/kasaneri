@@ -348,6 +348,18 @@ function setUndo(db: Repository, op: SyncOp, target: UndoTarget, undone: boolean
   markStudyOperationUndone(db, target.id, op.nodeId, value);
 }
 
+// 安卓留存操作可能多带一个与 state 完全相同的 stage 镜像；仅比较已生效的留存后态，原事件不改写。
+function matchesHeldResult(current: Schedule, after: Schedule) {
+  if (sameSchedule(current, after)) return true;
+  const a = current.review, b = after.review;
+  if (!current.hold || !after.hold || !a || !b || a.stage !== b.stage || a.enabled || b.enabled) return false;
+  if (!b.state.includes('"stage"')) return false;
+  const state = JSON.parse(b.state);
+  if (state?.stage !== b.stage || state.state !== b.stage) return false;
+  const { stage: _mirror, ...original } = state;
+  return JSON.stringify(original) === a.state && sameSchedule(current, { ...after, review: { ...b, state: a.state } });
+}
+
 export function applyStudyChange(db: Repository, op: SyncOp, current: Schedule) {
   const details = change(op),
     before = parseSchedule(op.beforeState),
@@ -384,7 +396,7 @@ export function applyStudyChange(db: Repository, op: SyncOp, current: Schedule) 
   if (
     shift
       ? !compatibleShift(db, op.nodeId, shift, current, before, after)
-      : !sameSchedule(current, before) && !sameSchedule(current, after)
+      : !sameSchedule(current, before) && !matchesHeldResult(current, after)
   ) {
     let target: UndoTarget | undefined;
     if (details.target) {
@@ -439,7 +451,7 @@ export function applyStudyChange(db: Repository, op: SyncOp, current: Schedule) 
   if (
     (shift && current.reading.due_at !== after.reading.due_at) ||
     (after.buriedUntil !== undefined && after.buriedUntil !== current.buriedUntil) ||
-    !sameSchedule(current, after) ||
+    !matchesHeldResult(current, after) ||
     details.action === 'undo' ||
     (dayLearning !== undefined && current.review?.day_learning !== dayLearning)
   )

@@ -34,6 +34,8 @@ export interface CatalogQuery {
   conflictIds?: string[];
   kinds?: NodeKind[];
   statuses?: CatalogStatus[];
+  tags?: string[];
+  tagMode?: 'and' | 'or';
   sort?: 'created' | 'updated' | 'title' | 'due' | 'kind' | 'folder' | 'state' | 'reps';
   direction?: 'asc' | 'desc';
   offset?: number;

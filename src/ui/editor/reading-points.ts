@@ -1,9 +1,12 @@
 /** 锚点层具名阅读点编辑器状态、显式动作命令与撤销原子恢复合同（与 attachmentField 彻底分离）。 */
 import { invertedEffects, isolateHistory } from '@codemirror/commands';
-import { StateEffect, StateField, type EditorState, type Extension, type Transaction } from '@codemirror/state';
+import { Annotation, StateEffect, StateField, Transaction, type EditorState, type Extension } from '@codemirror/state';
 import { Decoration, EditorView, type DecorationSet } from '@codemirror/view';
 import { transformRanges, type AnchorRange, type DocumentChange } from '../../content/anchors';
 import { attachmentCharacter } from '../../core/attachment-document';
+import { callRustDomain } from '../../core/rust-core';
+import { MAX_STORED_READING_POINT_NAME } from './reading-point-store';
+import { tableLayoutScope } from './widgets/table-layout';
 
 export interface ReadingPointMark {
   readonly id: string;
@@ -77,6 +80,7 @@ export function defaultReadingPointName(paragraphText: string, maxLength = 40): 
 
 export const addReadingPointEffect = StateEffect.define<ReadingPointMark>();
 export const renameReadingPointEffect = StateEffect.define<{ id: string; name: string }>();
+const acceptReadingPointNamesAnnotation = Annotation.define<boolean>();
 export const removeReadingPointEffect = StateEffect.define<string>();
 export const restoreReadingPointsEffect = StateEffect.define<readonly ReadingPointMark[]>();
 export const setReadingPointVisibilityEffect = StateEffect.define<boolean>();
@@ -87,6 +91,46 @@ const EMPTY_LAYER: ReadingPointLayerState = {
   visible: true,
   flashingId: null,
 };
+
+/** 同一渲染进程内按卡片编辑区登记当前点位，供同卡另一编辑区判重时读取已有名称。 */
+const scopedPoints = new Map<string, readonly ReadingPointMark[]>();
+
+function rememberScopePoints(state: EditorState, points: readonly ReadingPointMark[]): void {
+  const scope = state.facet(tableLayoutScope);
+  if (scope) scopedPoints.set(scope, points);
+}
+
+function scopeSection(state: EditorState): { cardId: string; section: 'question' | 'answer' } | null {
+  const scope = state.facet(tableLayoutScope);
+  const at = scope.lastIndexOf('.');
+  if (at <= 0) return null;
+  const section = scope.slice(at + 1);
+  if (section !== 'question' && section !== 'answer') return null;
+  return { cardId: scope.slice(0, at), section };
+}
+
+/** 同卡内已有名称（排除自身）；跨题面/答案区共享同一张卡片的判重范围。 */
+function cardPointNames(state: EditorState, layer: ReadingPointLayerState, excludeId?: string): string[] {
+  const names = layer.points.filter(point => point.id !== excludeId).map(point => point.name);
+  const scope = scopeSection(state);
+  if (!scope) return names;
+  const otherScope = `${scope.cardId}.${scope.section === 'question' ? 'answer' : 'question'}`;
+  for (const point of scopedPoints.get(otherScope) ?? []) names.push(point.name);
+  return names;
+}
+
+/** 阅读点名称统一调用共享 Rust 重名规则；桌面渲染进程经同步桥接，测试/宿主环境直接调用核心。 */
+function resolveReadingPointName(desired: string, existing: readonly string[]): string {
+  const bridge = typeof window !== 'undefined' ? window.reading : undefined;
+  if (bridge && typeof bridge.readingPointName === 'function') {
+    return bridge.readingPointName(desired, existing);
+  }
+  return callRustDomain<string>('uniqueName', {
+    desired,
+    existing: [...existing],
+    maxLength: MAX_STORED_READING_POINT_NAME,
+  });
+}
 
 function mapReadingPoints(points: readonly ReadingPointMark[], tr: Transaction): readonly ReadingPointMark[] {
   if (!tr.docChanged || !points.length) return points;
@@ -105,12 +149,16 @@ function mapReadingPoints(points: readonly ReadingPointMark[], tr: Transaction):
       const last = point.ranges.at(-1);
       if (first && last && last.end <= tr.startState.doc.length) {
         const line = tr.startState.doc.lineAt(first.start);
-        const replacement = changes.find(c =>
-          c.fromA <= first.start && c.toA >= last.end && c.toB > c.fromB &&
-          c.fromA >= line.from && c.toA <= line.to && (c.fromA > line.from || c.toA < line.to)
+        const replacement = changes.find(
+          c =>
+            c.fromA <= first.start &&
+            c.toA >= last.end &&
+            c.toB > c.fromB &&
+            c.fromA >= line.from &&
+            c.toA <= line.to &&
+            (c.fromA > line.from || c.toA < line.to),
         );
-        if (replacement)
-          mapped.push({ ...point, ranges: [{ start: replacement.fromB, end: replacement.toB }] });
+        if (replacement) mapped.push({ ...point, ranges: [{ start: replacement.fromB, end: replacement.toB }] });
       }
       changed = true;
       continue;
@@ -126,7 +174,10 @@ function mapReadingPoints(points: readonly ReadingPointMark[], tr: Transaction):
 }
 
 export const readingPointField = StateField.define<ReadingPointLayerState>({
-  create: () => EMPTY_LAYER,
+  create: state => {
+    rememberScopePoints(state, []);
+    return EMPTY_LAYER;
+  },
   update(value, tr) {
     let points = value.points;
     let visible = value.visible;
@@ -174,6 +225,8 @@ export const readingPointField = StateField.define<ReadingPointLayerState>({
       flashingId = null;
     }
 
+    if (points !== value.points) rememberScopePoints(tr.state, points);
+
     if (points === value.points && visible === value.visible && flashingId === value.flashingId) {
       return value;
     }
@@ -194,8 +247,7 @@ export function buildReadingPointDecorations(state: EditorState): DecorationSet 
   const flashing = flashingReadingPointId(state);
   const docLength = state.doc.length;
   for (const point of visibleReadingPoints(state)) {
-    const className =
-      point.id === flashing ? 'reading-point-highlight is-flashing' : 'reading-point-highlight';
+    const className = point.id === flashing ? 'reading-point-highlight is-flashing' : 'reading-point-highlight';
     for (const range of point.ranges) {
       const from = Math.max(0, Math.min(docLength, range.start));
       const to = Math.max(from, Math.min(docLength, range.end));
@@ -211,20 +263,34 @@ export function readingPointExtension(
   onChange?: (points: readonly ReadingPointMark[]) => void,
 ): Extension {
   const field = initial
-    ? readingPointField.init(() => ({
-        points: initial.points ? clonePoints(initial.points) : [],
-        visible: initial.visible ?? true,
-        flashingId: initial.flashingId ?? null,
-      }))
+    ? readingPointField.init(state => {
+        const points = initial.points ? clonePoints(initial.points) : [];
+        rememberScopePoints(state, points);
+        return {
+          points,
+          visible: initial.visible ?? true,
+          flashingId: initial.flashingId ?? null,
+        };
+      })
     : readingPointField;
   const changes = onChange
     ? EditorView.updateListener.of(({ startState, state, transactions = [] }) => {
-        if (transactions.some(tr => tr.isUserEvent('select.attachmentMode'))) return;
+        if (
+          transactions.some(
+            tr => tr.isUserEvent('select.attachmentMode') || tr.annotation(acceptReadingPointNamesAnnotation),
+          )
+        )
+          return;
         const points = listReadingPoints(state);
         if (points !== listReadingPoints(startState)) onChange(points);
       })
     : [];
-  return [field, readingPointHistory, changes, EditorView.decorations.compute([readingPointField], buildReadingPointDecorations)];
+  return [
+    field,
+    readingPointHistory,
+    changes,
+    EditorView.decorations.compute([readingPointField], buildReadingPointDecorations),
+  ];
 }
 
 /** 仅由显式主动命令创建具名阅读点（普通打字、选字、制卡绝不自动触发）。 */
@@ -252,7 +318,8 @@ export function addReadingPoint(
   }
   if (to <= from) return null;
   const paragraphText = state.doc.lineAt(from).text;
-  const name = options.name?.trim() || defaultReadingPointName(paragraphText);
+  const desired = options.name?.trim() || defaultReadingPointName(paragraphText);
+  const name = resolveReadingPointName(desired, cardPointNames(state, layer));
   const id = options.id?.trim() || `rp-${crypto.randomUUID()}`;
   const mark: ReadingPointMark = { id, name, ranges: [{ start: from, end: to }] };
   target.dispatch(
@@ -269,13 +336,39 @@ export function renameReadingPoint(target: ReadingPointTarget, id: string, name:
   const layer = state.field(readingPointField, false);
   const trimmed = name.trim();
   if (!layer || !trimmed || !layer.points.some(point => point.id === id)) return false;
+  const resolved = resolveReadingPointName(trimmed, cardPointNames(state, layer, id));
   target.dispatch(
     state.update({
-      effects: renameReadingPointEffect.of({ id, name: trimmed }),
+      effects: renameReadingPointEffect.of({ id, name: resolved }),
       annotations: isolateHistory.of('full'),
     }),
   );
   return true;
+}
+
+/** 接收外部已裁决的阅读点名称：仅更新仍等于 before 的同 id 点位，不改正文、范围或历史，不判重。 */
+export function acceptReadingPointNames(
+  target: ReadingPointTarget,
+  changes: readonly { id: string; before: string; name: string }[],
+): void {
+  const { state } = target;
+  const layer = state.field(readingPointField, false);
+  if (!layer || !changes.length) return;
+  const byId = new Map(changes.map(change => [change.id, change]));
+  let changed = false;
+  const points = layer.points.map(point => {
+    const change = byId.get(point.id);
+    if (!change || point.name !== change.before || point.name === change.name) return point;
+    changed = true;
+    return { ...point, name: change.name };
+  });
+  if (!changed) return;
+  target.dispatch(
+    state.update({
+      effects: restoreReadingPointsEffect.of(points),
+      annotations: [Transaction.addToHistory.of(false), acceptReadingPointNamesAnnotation.of(true)],
+    }),
+  );
 }
 
 export function removeReadingPoint(target: ReadingPointTarget, id: string): boolean {

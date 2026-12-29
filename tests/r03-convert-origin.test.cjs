@@ -9,7 +9,7 @@ const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
 for (const kind of ['topic', 'material']) {
   test('复习检测卡转 ' + kind + ' 应在转型时重取待办初值 12，后续全局变更不追溯', async t => {
     const root = mkdtempSync(join(tmpdir(), 'v48-origin-'));
-    const now = +new Date(2026, 11, 16, 9);
+    const now = Date.UTC(2026, 11, 16, 9);
     let db;
     t.after(() => {
       db?.close();
@@ -42,7 +42,7 @@ for (const kind of ['topic', 'material']) {
     const after = origin();
     await defaults(20);
     const { item } = study.start(null, 'reading');
-    const due = n => +new Date(2026, 11, 16 + n, 4);
+    const due = n => Date.UTC(2026, 11, 16 + n, 4);
     assert.equal(item.pushPreview.read, due(12));
     assert.equal(item.pushPreview.later, due(12));
     assert.equal(after.read, 12);

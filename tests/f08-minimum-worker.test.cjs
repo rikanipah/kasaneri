@@ -21,10 +21,10 @@ test('F08 最低建议留存率只取全局或目标组的生效配置，不更�
     const service = await StudyService.create(db);
     const settings = service.config();
     await service.saveConfig({ ...settings, settings:{ ...settings.settings, fsrsVersion:'FSRS-6', fsrsWeights:[], rescheduleOnChange:false } });
-    const native = await DefaultScheduler({ version:'FSRS-7' });
+    const native = await DefaultScheduler({ version:'FSRS-6' });
     const weights = Array.from(native.model.config.weights);
     weights[2] *= 1.2;
-    await service.saveDeckConfig({ folderId:parent, overrides:{fsrsVersion:'FSRS-7',fsrsWeights:weights} });
+    await service.saveDeckConfig({ folderId:parent, overrides:{fsrsVersion:'FSRS-6',fsrsWeights:weights} });
     const id = db.create({kind:'cloze',parentId,title:'检测',content:'问题',answer:'答案'}).node.id;
     service.register(id);
     service.setEnabled(id,true);
@@ -48,7 +48,7 @@ test('F08 最低建议留存率只取全局或目标组的生效配置，不更�
     const inherited = await estimate({folderId:child});
     assert.equal(global.version,'FSRS-6');
     assert.equal(global.source,'default');
-    assert.equal(inherited.version,'FSRS-7');
+    assert.equal(inherited.version,'FSRS-6');
     assert.equal(inherited.source,'custom');
     assert.deepEqual(await estimate({folderId:parent}),inherited);
     for (const r of [global,inherited]) {

@@ -23,15 +23,52 @@ export function createLibraryListener(
   let queue = Promise.resolve();
   let shuttingDown = false;
 
-  // 设备握手和邀请可独立于首库，库数据仍逐请求经过 canTransfer 的授权检查。
+  // 设备握手和邀请可独立于首库，库数据仍逐请求经过 canTransfer 的授权检查。全局暂停时关闭监听。
   function listening(owner: RuntimeState) {
-    return owner.config.enabled && (librarySyncAllowed(owner) || !!owner.passphrase);
+    return (
+      owner.config.enabled && !owner.deps.isGlobalPaused?.() && (!owner.deps.pauseOnOpen || librarySyncAllowed(owner))
+    );
   }
+  // 验签并取得库租约后才算入站在途。只等本次暂停前已受理的请求，不等待慢连接发完请求体。
+  const incoming = new Map<Promise<void>, string | undefined>();
   function select(route?: ShareRoute): SyncTarget | undefined {
+    const target = resolveTarget(route);
+    if (!target) return;
+    const sharedId = route?.sharedId ?? front?.sharedId;
+    return {
+      secret: target.secret,
+      async open() {
+        const lease = await target.open();
+        if (!lease) return;
+        let finish: () => void;
+        const done = new Promise<void>(resolve => {
+          finish = resolve;
+        });
+        incoming.set(done, sharedId);
+        return {
+          deps: lease.deps,
+          release() {
+            try {
+              lease.release?.();
+            } finally {
+              incoming.delete(done);
+              finish();
+            }
+          },
+        };
+      },
+    };
+  }
+  function drain(sharedId?: string) {
+    const pending: Promise<void>[] = [];
+    for (const [done, id] of incoming) if (sharedId === undefined || sharedId === id) pending.push(done);
+    return Promise.all(pending);
+  }
+  function resolveTarget(route?: ShareRoute): SyncTarget | undefined {
     if (shuttingDown) return;
     const owner = front;
     if (route && route.sharedId !== owner?.sharedId) return background.target(route);
-    if (!owner || !listening(owner) || (!owner.passphrase && remote) || (route && !canTransfer(owner, route))) return;
+    if (!owner || !listening(owner) || (route && !canTransfer(owner, route))) return;
     const secret = owner.passphrase;
     return {
       secret,
@@ -49,16 +86,13 @@ export function createLibraryListener(
     const fallback = background.port();
     const extra = !shuttingDown && !!fallback;
     const shouldListen = !shuttingDown && (enabled || extra);
-    const external = !!(enabled && owner?.passphrase) || extra;
+    const external = !!enabled || extra;
     const nextPort =
-      extra && !(enabled && owner?.passphrase)
-        ? server?.listening && remote
-          ? port
-          : fallback!
-        : (owner?.config.port ?? port);
+      extra && !enabled ? (server?.listening && remote ? port : fallback!) : (owner?.config.port ?? port);
     if (server && (!shouldListen || !server.listening || port !== nextPort || remote !== external)) {
       const previous = server;
       server = undefined;
+      if (front) front.server = null;
       await closeSyncServer(previous);
     }
     if (!shouldListen || !owner || shuttingDown || owner !== front) return;
@@ -104,6 +138,7 @@ export function createLibraryListener(
   return {
     port: () => (server?.listening ? port : undefined),
     refresh,
+    drain,
     attach,
     detach,
     stop() {

@@ -1,6 +1,6 @@
-/** 在完整可出范围逐行比较，常规选卡只保留当前最优项及置尾次序。 */
-import { dayStartMs, studyDayInterval } from '../../core/study-day';
-import type { ReadingQueueCandidateRow } from '../../core/model';
+/** 在完整可出范围收集配额允许的候选并批量委托共享 Rust 核心执行七级优先度排序。 */
+import { callRustDomain } from '../../core/rust-core';
+import { hostTimeZone } from '../../core/study-day';
 import type { ReadingQueuePort } from './index';
 
 type RankingPort = Pick<ReadingQueuePort, 'now' | 'hasDailyQuota'> & {
@@ -8,49 +8,27 @@ type RankingPort = Pick<ReadingQueuePort, 'now' | 'hasDailyQuota'> & {
   repository: { reading: Pick<ReadingQueuePort['repository']['reading'], 'iterateQueueByPriority'> };
 };
 
-function rank(row: ReadingQueueCandidateRow, port: RankingPort, late: number) {
-  const normal = row.action === 'later' || row.action === 'read';
-  const days =
-    normal || row.pending
-      ? Math.max(1, Math.round(Number(row.interval_ms) / 86400000))
-      : Math.max(1, Math.round(row.sort_days ?? port.settings.newCardSortBaseDays));
-  return {
-    id: row.id,
-    priority: row.priority ?? 5,
-    kind: row.kind === 'cloze' ? (row.paused ? 0 : 1) : row.kind === 'material' ? 2 : 3,
-    late,
-    days,
-    state: row.pending ? 0 : normal ? 2 : 1,
-    read: Number(row.action === 'read'),
-    created: Date.parse(row.created ?? '') || 0,
-  };
-}
-type Rank = ReturnType<typeof rank>;
-function compare(a: Rank, b: Rank) {
-  return (
-    b.priority - a.priority ||
-    a.kind - b.kind ||
-    b.late * a.days - a.late * b.days ||
-    a.state - b.state ||
-    a.days - b.days ||
-    a.read - b.read ||
-    a.created - b.created ||
-    (a.id < b.id ? -1 : a.id === b.id ? 0 : 1)
-  );
-}
 export function rankedTodo(
   port: RankingPort,
   folderId: string | null,
   deferred?: ReadonlySet<string>,
   probeOtherThan?: string,
-) {
-  const all: Rank[] = [];
-  let best: Rank | undefined;
-  const tail = new Set<string>();
-  // 配额在本次只读选卡期间不变。局部缓存只活到本次扫描结束，不跨评价、撤销或日界线。
+): string[] {
+  const candidates: Array<{
+    id: string;
+    priority: number | null;
+    kind: string;
+    paused: boolean;
+    action: string | null;
+    intervalMs: number | null;
+    sortDays: number | null;
+    dueAt: number;
+    algorithmDue: number | null;
+    created: string | number | null;
+  }> = [];
+  let topPriority = -Infinity;
   const quota = new Map<string | null, boolean>();
-  const hour = port.settings.dayStartHour;
-  const today = dayStartMs(port.now, hour);
+
   for (const row of port.repository.reading.iterateQueueByPriority(folderId, port.now)) {
     let available = quota.get(row.folder_id);
     if (available === undefined) {
@@ -63,20 +41,38 @@ export function rankedTodo(
       if (row.id !== probeOtherThan) return [row.id];
       continue;
     }
-    if (deferred?.has(row.id)) {
-      tail.add(row.id);
-      continue;
+    const prio = row.priority ?? 5;
+    // 单张选卡（含 deferred 模式）优先度为第一排序键：非置尾候选已出现更高档时跳过更低档。
+    if (deferred && !deferred.has(row.id)) {
+      if (prio < topPriority) continue;
+      if (prio > topPriority) topPriority = prio;
     }
-    // 优先度是第一排序键。单张选卡已有更优项时，无需换算低档的学习日和创建时间。
-    if (best && (row.priority ?? 5) < best.priority) continue;
-    const due = row.algorithm_due ?? row.due_at;
-    const late = due >= today ? 0 : Math.max(0, studyDayInterval(due, port.now, hour));
-    const item = rank(row, port, late);
-    if (!deferred) all.push(item);
-    else if (!best || compare(item, best) < 0) best = item;
+    candidates.push({
+      id: row.id,
+      priority: prio,
+      kind: row.kind ?? 'topic',
+      paused: Boolean(row.paused),
+      action: row.action ?? null,
+      intervalMs: row.interval_ms !== null && row.interval_ms !== undefined ? Number(row.interval_ms) : null,
+      sortDays: row.sort_days !== null && row.sort_days !== undefined ? Number(row.sort_days) : null,
+      dueAt: Number(row.due_at),
+      algorithmDue: row.algorithm_due !== null && row.algorithm_due !== undefined ? Number(row.algorithm_due) : null,
+      created: row.created ?? null,
+    });
   }
-  if (!deferred) return all.sort(compare).map(r => r.id);
-  if (best) return [best.id];
-  for (const id of deferred) if (tail.has(id)) return [id];
-  return [];
+
+  if (probeOtherThan !== undefined || candidates.length === 0) return [];
+  const res = callRustDomain<{ ids: string[] }>('rankTodoCandidates', {
+    nowMs: Math.trunc(port.now),
+    dayStartHour: Math.max(0, Math.min(23, Math.trunc(port.settings.dayStartHour))),
+    newCardSortBaseDays:
+      typeof port.settings.newCardSortBaseDays === 'number' && Number.isFinite(port.settings.newCardSortBaseDays)
+        ? port.settings.newCardSortBaseDays
+        : 1,
+    tz: hostTimeZone(),
+    candidates,
+    deferredIds: deferred ? [...deferred] : null,
+    limit: null,
+  });
+  return res.ids;
 }

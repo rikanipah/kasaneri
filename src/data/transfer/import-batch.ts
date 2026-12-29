@@ -1,7 +1,7 @@
-/** 三个区共用批次名。来源的全局参数只在映射后的来源根目录生效。 */
 import { t } from '../../core/i18n';
 import { normalizeReviewOverrides, normalizeSettings } from '../../core/settings';
 import type { Repository } from '../database';
+import { uniqueName } from '../repositories';
 import { sourceFields } from './import-parameters';
 
 export function nextBatchTitle(db: Pick<Repository, 'query'>) {
@@ -9,12 +9,9 @@ export function nextBatchTitle(db: Pick<Repository, 'query'>) {
     db.query(`SELECT title FROM nodes WHERE parent_id='folder:unfiled' AND kind='folder' AND deleted_at IS NULL
  UNION ALL SELECT title FROM review_decks WHERE parent_id='review-deck:default' AND deleted_at IS NULL
  UNION ALL SELECT title FROM system_folders WHERE parent_id='system-folder:default' AND deleted_at IS NULL`);
-  const used = new Set<string>();
-  for (const row of names.iterate()) used.add(String(row.title));
-  const name = t('导入');
-  let i = 1;
-  while (used.has(name + '(' + i + ')')) i++;
-  return name + '(' + i + ')';
+  const used: string[] = [];
+  for (const row of names.iterate()) used.push(String(row.title));
+  return uniqueName(t('导入') + '(1)', used);
 }
 
 export function bindBatchParameters(

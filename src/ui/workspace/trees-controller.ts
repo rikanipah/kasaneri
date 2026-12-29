@@ -78,9 +78,15 @@ export function mountTreesController(k: WorkspaceCore, card: CardEditorLayer, ge
           await save();
           await window.reading.focusTodoCard(id);
         },
-        focusSystemCard: async id => {
-          await save();
-          await window.reading.openSystemWindow(id);
+        createCard: async id => {
+          if (zone === 'review') {
+            await enqueue(async () => {
+              await save();
+              await window.reading.openAddCardWindow(id);
+            });
+          } else {
+            await card.newNode('material', 'folder:unfiled', undefined, undefined, { systemFolderId: id });
+          }
         },
         startTriage: zoneTriage ? node => zoneTriage.start(node) : undefined,
         pick: (folders, excluded, root, move) =>

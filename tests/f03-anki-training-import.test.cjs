@@ -103,7 +103,7 @@ test('Anki 导入按本地学习日逐条截断，原生训练不接收手动和
 test('Anki 卡未提供 lrt 时，不用手动改期和无评分预览推迟最后评分时间', async t => {
   const { db, check } = await imported(t);
   const latest = modes.map((_, i) => {
-    const row = db.query('SELECT state FROM review_cards WHERE node_id=?').get('820' + (1700000000000 + i));
+    const row = db.query('SELECT state FROM review_cards JOIN external_links USING(node_id) WHERE external_id=?').get('card:' + (1700000000000 + i));
     return (Date.parse(JSON.parse(row.state).lastReviewAt) - cutoff - i * 60000) / day;
   });
   assert.deepEqual(latest, modes.map(() => 81));
@@ -153,7 +153,7 @@ test('直接读取 Anki 集合时保护明确的 lrt，缺失时只用最后一�
 test('倒序 JSONL 按评分时间取最新值，保留明确 lrt、重置后的新卡状态和全部原始事件', async t => {
   const { db, check } = await imported(t, true);
   for (let i = 0; i < modes.length; i++) {
-    const row = db.query('SELECT state FROM review_cards WHERE node_id=?').get('820' + (1700000000000 + i));
+    const row = db.query('SELECT state FROM review_cards JOIN external_links USING(node_id) WHERE external_id=?').get('card:' + (1700000000000 + i));
     const actual = JSON.parse(row.state).lastReviewAt;
     const expected = i === 0 ? 1700000000000 : cutoff + i * 60000 + 81 * day;
     assert.equal(actual, i === 1 ? null : new Date(expected).toISOString(), modes[i]);

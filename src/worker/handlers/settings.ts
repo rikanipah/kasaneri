@@ -1,4 +1,5 @@
 /** Worker 设置键值、附件管理与关闭动作处理器。 */
+import { retentionValue, validArchiveDayStart } from '../../core/setting-access';
 import { join } from 'node:path';
 import {
   readAssetTrashId,
@@ -11,6 +12,7 @@ import {
 import { imagePreview } from '../../data/image-preview';
 import { importAsset } from '../../data/transfer';
 import { asStr, type WorkerAccess, type WorkerHandlers, type WorkerActionHandler } from '../context';
+import { resolveReadingPointPatchNames } from '../../data/repositories';
 import { withReadingPointSave } from '../../sync/content-sync';
 import { invalidStudyRequest } from '../../data/contracts';
 
@@ -39,6 +41,12 @@ export const SETTINGS_HANDLERS: SettingActions &
   settingGet: (ctx, payload) => ctx.repository.getSetting(readSettingRead(payload).key),
   settingSet: (ctx, payload, body) => {
     const input = readSettingWrite(payload);
+    if (input.key === 'archiveDayStartMinutes' && !validArchiveDayStart(input.value)) invalidStudyRequest();
+    if (
+      (input.key === 'snapshotHours' || input.key === 'archiveDays' || input.key === 'protectionCount') &&
+      retentionValue(input.key, input.value) !== input.value
+    )
+      invalidStudyRequest();
     if (input.key === 'diaryFolder') {
       const { value } = input;
       if (!value || typeof value !== 'object' || Array.isArray(value) || !('folderId' in value)) invalidStudyRequest();
@@ -49,11 +57,14 @@ export const SETTINGS_HANDLERS: SettingActions &
     }
     if (input.key.startsWith('cardReadingPoints:')) {
       const id = input.key.slice('cardReadingPoints:'.length);
-      return withReadingPointSave(ctx.repository, id, () => undefined, {
-        value: input.value,
+      const value = resolveReadingPointPatchNames(input.value, body.before);
+      withReadingPointSave(ctx.repository, id, () => undefined, {
+        value,
         revision: body.revision,
         before: body.before,
       });
+      if (value !== input.value && Array.isArray(value)) return { pointNames: value.map(point => point.name) };
+      return undefined;
     }
     ctx.repository.setSetting(input.key, input.value);
     return undefined;

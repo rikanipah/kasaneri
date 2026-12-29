@@ -21,7 +21,7 @@ function counts(value: Summary['total']) {
   );
   const reasons = {
     'history-gap': t('复习历史不完整'),
-    'missing-fast': t('缺少 FSRS-7 快轨'),
+    'missing-fast': t('缺少记忆状态'),
     'invalid-state': t('记忆状态无效'),
     'invalid-interval': t('复习间隔无效'),
   };

@@ -167,6 +167,7 @@ export function toggleSessionCardHold(host: SessionActionHost): void {
     const flagsAfter = await host.studyRequest('nodeStudy', { id });
     if (flagsAfter) host.deps.state.patchCardFlags(id, flagsAfter);
     else host.deps.state.patchCardFlags(id, { hold, reviewEnabled: false, enabled: false });
+    await host.deps.services.refreshLater?.(true);
     if (hold && host.study?.item?.id === id) {
       host.study = await host.studyRequest('reviewRefresh');
       await host.present();
@@ -182,6 +183,7 @@ export function toggleSessionCardHold(host: SessionActionHost): void {
         applied();
         const flags = await host.studyRequest('nodeStudy', { id });
         if (flags) host.deps.state.patchCardFlags(id, flags);
+        await host.deps.services.refreshLater?.(true);
         if (host.study) {
           host.study = await host.studyRequest('reviewRefresh');
           await host.present();

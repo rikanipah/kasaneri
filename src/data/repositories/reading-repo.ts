@@ -157,10 +157,13 @@ export class ReadingRepository {
   }
 
   readingLoads(id: string, start: number, end: number): Iterable<{ due: number; count: number }> {
+    // 按相对 start 的 UTC 学习日聚合，每 86400000ms 一个桶，避免调用方按任意到期时间戳逐个跨桥。
     return this.sql
-      .query(`SELECT due_at AS due, count(*) AS count FROM reading_state
-        WHERE enabled=1 AND eligible=1 AND due_at>=? AND due_at<? AND node_id<>? GROUP BY due_at`)
-      .iterate(start, end, id) as Iterable<{ due: number; count: number }>;
+      .query(`SELECT ? + bucket * 86400000 AS due, count(*) AS count FROM (
+          SELECT CAST((due_at - ?) / 86400000 AS INTEGER) AS bucket FROM reading_state
+          WHERE enabled=1 AND eligible=1 AND due_at>=? AND due_at<? AND node_id<>?
+        ) GROUP BY bucket ORDER BY due`)
+      .iterate(start, start, start, end, id) as Iterable<{ due: number; count: number }>;
   }
 
   iterateQueueByPriority(folderId: string | null, now: number): Iterable<ReadingQueueCandidateRow> {
@@ -212,25 +215,53 @@ export class ReadingRepository {
     now: number,
     eventId: string,
     undo: boolean,
+    restore?: string,
   ): void {
     if (!undo) {
       this.sql
         .query(`INSERT INTO study_operations
         (event_id,session_id,node_id,kind,reviewed_at,before_state,after_state)
-        VALUES(?,'card-history-v1',?,'schedule',?,'{}',?)`)
-        .run(eventId, id, now, JSON.stringify({ operation: 'priority', before, after }));
+        VALUES(?,'card-history-v1',?,'schedule',?,?,?)`)
+        .run(eventId, id, now, restore ?? '{}', JSON.stringify({ operation: 'priority', before, after }));
       return;
     }
     // 手动调回旧值仍是新操作。只允许逆序撤销同卡尚未撤销的优先度事件，含同毫秒连续修改。
     const latest = this.sql
-      .query(`SELECT event_id,after_state FROM study_operations
+      .query(`SELECT event_id,before_state,after_state FROM study_operations
       WHERE node_id=? AND session_id='card-history-v1' AND kind='schedule' AND undone_at IS NULL
         AND CASE WHEN json_valid(after_state) THEN json_extract(after_state,'$.operation') END='priority'
       ORDER BY rowid DESC LIMIT 1`)
-      .get(id) as { event_id: string; after_state: string } | undefined;
+      .get(id) as { event_id: string; before_state: string; after_state: string } | undefined;
     const event = latest && JSON.parse(latest.after_state);
     if (latest?.event_id !== eventId || event.before !== after || event.after !== before)
       throw Error(t('卡片的排程已变化，无法撤销。'));
+    const saved = JSON.parse(latest.before_state);
+    if (saved.plan) {
+      const { plan, due, interval, last, reps, previous } = saved;
+      const key = 'todoAdjustment:' + id;
+      const state = this.sql
+        .query(
+          'SELECT due_at,interval_ms,last_read_at,reps FROM reading_state WHERE node_id=? AND enabled=1 AND eligible=1',
+        )
+        .get(id) as { due_at: number; interval_ms: number; last_read_at: number; reps: number } | undefined;
+      const adjustment = this.sql.getSetting(key) as { event: string; cycle: unknown } | null;
+      if (
+        !state ||
+        ![due, interval, last, reps].every(Number.isSafeInteger) ||
+        interval < 0 ||
+        state.due_at !== plan.dueAt ||
+        state.interval_ms !== plan.intervalMs ||
+        state.last_read_at !== last ||
+        state.reps !== reps ||
+        this.lastTodoEvent(id, last)?.event_id !== plan.event ||
+        adjustment?.event !== plan.event ||
+        JSON.stringify(adjustment?.cycle) !== JSON.stringify(plan.cycle)
+      )
+        throw Error(t('卡片的排程已变化，无法撤销。'));
+      this.retimeTodo(id, due, interval);
+      if (previous === null) this.sql.query('DELETE FROM settings WHERE key=?').run(key);
+      else this.sql.setSetting(key, previous);
+    }
     this.sql.query('UPDATE study_operations SET undone_at=? WHERE event_id=?').run(now, eventId);
   }
 

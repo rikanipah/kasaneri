@@ -1,7 +1,7 @@
 /** 编辑器插入菜单、附件重命名/复制/打开菜单及图片遮挡编辑入口。 */
 import { t } from '../../core/i18n';
 import { parseAssetEmbed } from '../../core/image-occlusion';
-import type { ImageOcclusionRequest, Material } from '../../core/model';
+import type { ImageOcclusionRequest } from '../../core/model';
 import { arrangeContextMenu } from '../preferences';
 import { editImageOcclusion, markMenuTones, positionMenu } from '../primitives';
 import type { CardMenus, CardMenusDeps } from './card-menus-deps';
@@ -21,16 +21,19 @@ export function createAttachmentMenus(
     const menu = menuElement();
     menu.replaceChildren();
     const items: Array<readonly [string, () => void]> = [
+      ['粘贴', () => window.reading?.editAction?.('paste')],
       ['插入附件…', attachment],
       ['插入外部文件链接…', fileLink],
     ];
     if (addReadingPoint) items.push(['添加阅读点', addReadingPoint]);
-    for (const [label, action] of items) {
+    for (const [index, [label, action]] of items.entries()) {
+      if (index === 1) menu.append(document.createElement('hr'));
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = t(label);
       button.dataset.action = label;
       button.setAttribute('role', 'menuitem');
+      button.onmousedown = e => e.preventDefault();
       button.onclick = () => {
         menu.hidden = true;
         action();
@@ -136,13 +139,6 @@ export function createAttachmentMenus(
         deps.recordUndo({
           run: async applied => {
             await deps.save();
-            if (deps.browser.visible) {
-              for (const id of new Set([...undo.created, ...undo.changes.map(change => change.id)])) {
-                const note = await deps.request<Material | null>('get', { id });
-                if (note && deps.browser.hasUnsavedEdit(id, note.content, note.answer))
-                  throw Error(t('请先保存浏览器里的卡片编辑。'));
-              }
-            }
             await requestOcclusion('undoImageOcclusion', undo);
             applied();
             await deps.refreshOcclusionViews(sourceId, undo, true);

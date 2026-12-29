@@ -100,15 +100,13 @@ test('a new library adopts only the confirmed ID, cannot overwrite a namesake, a
  const {a,b,secret}=await setup(t);
  const [inv]=await a.invite(b);
  const accept=name=>b.shares('accept',{inviteId:inv.inviteId,name});
- await assert.rejects(accept('total'));
  const existing=join(b.parent,'AlreadyHere');fs.mkdirSync(existing);fs.writeFileSync(join(existing,'note'),'keep');
- await assert.rejects(accept('AlreadyHere'));
+ await accept('AlreadyHere');
  assert.equal(fs.readFileSync(join(existing,'note'),'utf8'),'keep');
- assert.equal((await b.shares())[0].status,'pending');
- await accept('Study');
- const incoming=b.registry().libraries.find(r=>r.name==='Study');
+ // 依据 `md/对齐/00-总则与术语.md` 第 0.1 节第 10 项：重名从 (2) 起取首个可用编号。
+ const incoming=b.registry().libraries.find(r=>r.name==='AlreadyHere(2)');
  assert.equal(incoming.sharedId,inv.sharedId);
- assert.equal(incoming.path,join(b.parent,'Study'));
+ assert.equal(incoming.path,join(b.parent,'AlreadyHere(2)'));
  assert.equal(JSON.parse(fs.readFileSync(join(incoming.path,'.kasaneri-identity.json'),'utf8')).sharedId,inv.sharedId);
  const db=new Repository(join(incoming.path,'library'));
  try{
@@ -305,11 +303,13 @@ test('离线设备按共享授权接收分块快照，先备份再恢复，重�
  const bytes=require('node:crypto').randomBytes(1250000),asset=require('node:crypto').createHash('sha256').update(bytes).digest('hex');
  fs.mkdirSync(join(left,'assets'),{recursive:true});fs.writeFileSync(join(left,'assets',asset),bytes);
  db.registerAsset({id:asset,filename:'test.bin',mime:'application/octet-stream',size:bytes.length,relativePath:asset});
+ db.setSetting('settingsLocalDeviceId','source-device');
  db.setSetting('syncDeviceName','source-PC');
  db.close();
  const snap=await writeSnapshot(left,a.parent);
  const {repository:old}=await openLibraryV48(right,join(b.parent,'upgrade'),Date.now());
  const stale=old.create({kind:'folder',title:'离线旧数据'}).node;
+ old.setSetting('settingsLocalDeviceId','receiver-device');
  old.setSetting('syncDeviceName','receiving-PC');old.close();
  for(let n=0;n<2;n++)await restoreSnapshot(snap,left,async()=>{},distributeRestore(inv.sharedId));
  const source=new Repository(left);
@@ -328,7 +328,7 @@ test('离线设备按共享授权接收分块快照，先备份再恢复，重�
    assert.equal(received.offer.generation,generation);
    const {DatabaseSync}=require('node:sqlite');
    const staged=new DatabaseSync(join(received.folder,'library','library.sqlite'),{readOnly:true});
-   try{assert.equal(staged.prepare("SELECT COUNT(*) n FROM settings WHERE key IN ('syncSecret','syncDeviceName','backupSettings','syncSettings')").get().n,0)}finally{staged.close()}
+   try{assert.equal(staged.prepare("SELECT COUNT(*) n FROM settings WHERE key IN ('syncSecret','syncDeviceName','backupSettings','syncSettings','settingsLocalDeviceId')").get().n,0)}finally{staged.close()}
    await b.stop();await b.disconnect();
    await restoreSnapshot(received.folder,right,async()=>{backup=await saveBeforeRestore(right)},distributeRestore(sharedId,received));
    completed.resolve();
@@ -349,6 +349,7 @@ test('离线设备按共享授权接收分块快照，先备份再恢复，重�
  try{
    assert.equal(restored.getSetting('localRestoreGeneration'),generation);
    assert.equal(restored.getSetting('syncDeviceName'),'receiving-PC');
+   assert.equal(restored.localSettingsDeviceId(),'receiver-device');
    assert.equal(restored.getNode(card.id).content,'快照正文');
    assert.equal(restored.getNode(stale.id),null);
    assert.deepEqual(fs.readFileSync(join(right,'assets',asset)),bytes);
@@ -482,4 +483,99 @@ test('共享保存部分失败后只重试尚未成功的项目', async t => {
   await assert.rejects(draft.save(bridge), /已保存 1 项/);
   await draft.save(bridge);
   assert.deepEqual(sent, ['one', 'two', 'two']);
+});
+
+test('断联各自强制后，单方向请求也让双方识别分叉并暂停，确认任一方可接续',{timeout:45000},async t=>{
+ const {openLibraryV48,createArchive,unpackArchive,restoreSnapshot,createRestoreChannel,distributeRestore}=require('../dist/storage-test.cjs');
+ const channels={};
+ const {a,b}=await setup(t,true,channels);
+ const [inv]=await a.invite(b);
+ await b.shares('accept',{inviteId:inv.inviteId,name:'Study'});
+ const shared=inv.sharedId,incoming=b.registry().libraries.find(r=>r.sharedId===shared);
+ await b.switchTo(incoming.id);
+ const dirs=[join(a.dataDir,'library'),join(incoming.path,'library')],machines=[a,b];
+ const paused=machines.map(()=>Promise.withResolvers());
+ const read=(dir,file)=>JSON.parse(fs.readFileSync(join(dir,file),'utf8'));
+ async function initiate(dir){
+  const prior=await createArchive(dir,'force');
+  await unpackArchive(dir,prior.id,folder=>restoreSnapshot(folder,dir,async()=>{},distributeRestore(shared,undefined,true)));
+  return read(dir,'recovery.json');
+ }
+ const original=[];
+ for(const [i,m] of machines.entries()){
+  await m.stop();
+  const dir=dirs[i],{repository:db}=await openLibraryV48(dir,join(m.parent,'upgrade'));
+  try{db.create({kind:'folder',title:'断联'+i})}finally{db.close()}
+  original.push((await initiate(dir)).generation);
+  channels[m.name]=createRestoreChannel(()=>dir,async()=>assert.fail('未经确认不得覆盖'),paused[i].reject,async id=>{
+   assert.equal(id,shared);
+   await m.invoke('manage',{action:'pause',libraryId:m.current().id});
+   paused[i].resolve();
+  });
+ }
+ assert.notEqual(original[0],original[1]);
+ // 只让 B 取 A 的恢复块。不能指望 A 暂停前还有一次反方向请求。
+ channels.A.receive=async()=>{return false};
+ for(const [i,m] of machines.entries()){await m.connect(dirs[i]);await m.start()}
+ await b.invoke('now',undefined,'main').catch(()=>null);
+ const timeout=AbortSignal.timeout(15000);
+ await Promise.race([Promise.all(paused.map(x=>x.promise)),new Promise((_,reject)=>timeout.addEventListener('abort',()=>reject(Error('未双侧暂停')),{once:true}))]);
+ for(const [i,m] of machines.entries()){
+  const state=await m.invoke('status',{light:true});
+  const row=state.libraries.find(x=>x.sharedId===shared);
+  assert.equal(row.phase,'paused');
+  assert.match(row.error,/两端都发起过强制同步/);
+  assert.equal(read(dirs[i],'recovery.json').generation,original[i]);
+  assert.deepEqual(read(dirs[i],'recovery-forks.json').ids,[original[1-i]]);
+  await m.stop();await m.disconnect();
+ }
+ for(const dir of dirs){
+  const next=await initiate(dir);
+  assert.ok(original.every(id=>next.parents.includes(id)));
+ }
+});
+
+test('恢复首块未声明强制、属于同一条链或授权已失效时，不登记分叉',{timeout:15000},async t=>{
+ const {createRestoreChannel}=require('../dist/storage-test.cjs');
+ const root=fs.mkdtempSync(join(os.tmpdir(),'kn-fork-guard-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const sharedId=randomUUID(),generation='a'.repeat(64),from='b'.repeat(64);
+ const offer={sharedId,generation,force:true,source:'c'.repeat(64),digest:'d'.repeat(64),size:1,parents:[null],uses:1};
+ const save=value=>fs.writeFileSync(join(root,'recovery.json'),JSON.stringify(value));
+ save(offer);
+ let pauses=0;
+ const channel=createRestoreChannel(()=>root,async()=>assert.fail(),assert.fail,async()=>{pauses++});
+ const probe=(forceParents,permitted=true)=>channel.read(sharedId,generation,from,0,{forceParents,permitted:()=>permitted});
+ assert.equal((await probe(undefined)).bytes,'');
+ assert.equal((await probe([generation])).bytes,'');
+ assert.equal((await probe([null],false)).bytes,'');
+ for(const parents of [[from],['invalid'],Array(257).fill(null),{}])await assert.rejects(probe(parents),/完整性/);
+ save({...offer,force:undefined});
+ assert.equal(await probe([null]),null);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(pauses,0);
+ assert.equal(channel.forkWarning(sharedId),undefined);
+ assert.equal(fs.existsSync(join(root,'recovery-forks.json')),false);
+});
+
+test('设备或资料库暂停时仍可勾选并保存共享邀请，不要求先恢复同步', async t => {
+  const { ShareDraft } = require('../dist/storage-test.cjs');
+  const { a, b } = await setup(t);
+  await a.invoke('devices', { action: 'pause', deviceId: b.id });
+  await a.invoke('manage', { action: 'pause', libraryId: a.current().id });
+  global.document = { createElement: () => ({ children: [], append(...args) { this.children.push(...args); } }) };
+  t.after(() => delete global.document);
+  const bridge = { read: async () => [a.registry()], devices: cmd => a.invoke('devices', cmd), shares: cmd => a.invoke('shares', cmd) };
+  const draft = new ShareDraft([]);
+  const pausedDevice = (await a.invoke('devices', { action: 'list' })).paired.find(d => d.deviceId === b.id);
+  assert.equal(pausedDevice.paused, true);
+  const [box] = draft.option(a.current(), pausedDevice, false).children;
+  assert.equal(box.disabled, false, '暂停状态应允许勾选共享对象');
+  box.checked = true;
+  box.onchange();
+  await draft.save(bridge);
+  const rows = await a.shares();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].deviceId, b.id);
+  assert.equal(rows[0].status, 'pending');
 });

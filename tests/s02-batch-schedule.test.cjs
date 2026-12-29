@@ -4,6 +4,8 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const esbuild = require('esbuild');
+const { getRustCore } = require('../dist/storage-test.cjs');
+const callRustDomain = (op, args) => JSON.parse(getRustCore().domainCallJson(op, JSON.stringify(args)));
 
 const src = file => join(__dirname, '..', 'src', file);
 const i18n = { exports: {} };
@@ -45,18 +47,37 @@ class Element {
   }
 }
 
+function loadTs(file, deps) {
+  const { code } = esbuild.transformSync(readFileSync(src(file), 'utf8'), { loader: 'ts', format: 'cjs' });
+  const mod = { exports: {} };
+  const document = { createElement: tag => new Element(tag) };
+  new Function('module', 'exports', 'require', 'document', 'window', code)(mod, mod.exports, () => deps, document, {
+    reading: {},
+  });
+  return mod.exports;
+}
+
 async function panel(reading) {
   const mod = { exports: {} },
     document = { createElement: tag => new Element(tag) };
   const deps = {
     t,
+    callRustDomain,
     getLocale,
     errorText: e => e.message,
     preferenceHint: () => new Element('p'),
-    readingPointIssues: () => new Element('p'),
     clearRatingPanel: () => async () => {},
   };
-  new Function('module', 'require', 'document', 'window', code)(mod, () => deps, document, { reading });
+  // 冲突面板已拆出结构分区与共享计数模块，按真实导出注入，其余依赖仍走最小桩。
+  const counts = loadTs('core/sync-conflict-counts.ts', deps);
+  const sections = loadTs('features/sync/conflict-sections.ts', { t, getLocale, ...counts });
+  const modules = { './conflict-sections': sections, '../../core/sync-conflict-counts': counts };
+  new Function('module', 'require', 'document', 'window', code)(
+    mod,
+    specifier => modules[specifier] ?? deps,
+    document,
+    { reading },
+  );
   const manager = mod.exports.createConflictManager({ section: () => new Element('section') });
   await new Promise(setImmediate);
   return manager;

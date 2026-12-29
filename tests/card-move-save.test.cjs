@@ -74,7 +74,7 @@ test('refusal and timeout each release only their own cards and let a valid retr
     const request = barrier.acquire(owner, ['A1']);
     const { token } = selected.events[0];
     if (mode === 'refused') reply(selected, token, false);
-    await assert.rejects(request, /保存失败.*移除导出已取消/);
+    await assert.rejects(request, /保存失败.*剪切导出已取消/);
     reply(selected, token, true);
     assert.equal(barrier.has('A1'), false);
     assert.deepEqual(selected.events[1], {token,cards:null});
@@ -95,7 +95,7 @@ test('navigation invalidates a granted save, and a new matching renderer is neve
     if (mode === 'owner-navigates') owner.emit('did-start-loading');
     if (mode === 'editor-crash') selected.emit('render-process-gone');
     if (mode === 'new-matching-editor') byEditor.set(unrelated, ['A1']);
-    assert.throws(() => lease.assertValid(), /保存失败.*移除导出已取消/);
+    assert.throws(() => lease.assertValid(), /保存失败.*剪切导出已取消/);
     lease.release();
     assert.equal(barrier.has('A1'), false);
   }

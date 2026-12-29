@@ -30,7 +30,7 @@ export function backoffDelay(failures: number, jitter = Math.random()): number {
   return base * Math.max(0, 1 + (jitter * 0.2 - 0.1));
 }
 
-function peerContext(state: RuntimeState): PeerSyncContext {
+function peerContext(state: RuntimeState, name: string): PeerSyncContext {
   return {
     contentSync: state.deps.contentSync,
     identity: {
@@ -44,6 +44,8 @@ function peerContext(state: RuntimeState): PeerSyncContext {
     status: state.status,
     state: {
       call: state.deps.call,
+      sharedId: state.sharedId,
+      gapStore: state.gapStore,
       nudgeAddresses: state.nudgeAddresses,
       reportedPeerVersions: state.reportedPeerVersions,
       contentWaitByDevice: state.contentWaitByDevice,
@@ -58,9 +60,12 @@ function peerContext(state: RuntimeState): PeerSyncContext {
       recordFailure: (kind, peer, address, message) => recordFailure(state, kind, peer, address, message),
     },
     sync: {
-      writeConflicts: (conflicts, peer) => state.conflicts!.writeConflicts(conflicts, peer),
+      writeConflicts: (conflicts, peer, deviceId) => state.conflicts!.writeConflicts(conflicts, peer, deviceId),
       promoteLegacyDecisions: () => state.conflicts!.promoteLegacyDecisions(),
-      saveLastOk: at => writeLastOk(state.deps.stateDir, at, state.deps.writeLog),
+      saveLastOk: at => {
+        state.status.lastOkPeer = name;
+        writeLastOk(state.deps.stateDir, at, state.deps.writeLog, name);
+      },
       refreshPendingCounts: () => refreshPendingCounts(state),
     },
   };
@@ -78,7 +83,11 @@ async function syncWithPeer(
 ): Promise<{ deviceId: string }> {
   const route = shareRoute(state, expectedId);
   try {
-    const context = peerContext(state);
+    const name =
+      state.devices.list().find(d => d.deviceId === expectedId)?.name ??
+      state.config.peers.find(p => p.address === base)?.name ??
+      base;
+    const context = peerContext(state, name);
     context.sync.delivery = delivery;
     const result = await runSyncWithPeer(context, base, signal, onConnect, expectedId, route);
     if (route && !signal.aborted && result.deviceId === route.targetId)
@@ -90,22 +99,37 @@ async function syncWithPeer(
       const { restore, getVersion, call } = state.deps;
       if (restore && (error as { path?: string }).path === '/sync/ping') {
         const secret = state.passphrase;
-        const queued = await pullRestore(restore.receive, route, base, secret, getVersion(), call, signal, commit => {
-          // 关库期间原会话自身已停用，提交前仍需复核配对关系和原邀请。
-          if (commit) {
-            if (!validGrant(state, state.sharedId, { ...route, deviceId: route.targetId, targetId: route.deviceId }))
+        const peerDevice = state.devices.list().find(d => d.deviceId === route.targetId);
+        const queued = await pullRestore(
+          restore.receive,
+          route,
+          base,
+          secret,
+          getVersion(),
+          call,
+          signal,
+          commit => {
+            // 关库期间原会话自身已停用，提交前仍需复核配对关系和原邀请。
+            if (commit) {
+              if (!validGrant(state, state.sharedId, { ...route, deviceId: route.targetId, targetId: route.deviceId }))
+                throw Error(t('共享状态已改变，请刷新。'));
+              return;
+            }
+            signal.throwIfAborted();
+            const grant = shareRoute(state, expectedId);
+            if (!grant || grant.inviteId !== route.inviteId || secret !== state.passphrase)
               throw Error(t('共享状态已改变，请刷新。'));
-            return;
-          }
-          signal.throwIfAborted();
-          const grant = shareRoute(state, expectedId);
-          if (!grant || grant.inviteId !== route.inviteId || secret !== state.passphrase)
-            throw Error(t('共享状态已改变，请刷新。'));
-        });
+          },
+          { peerDeviceId: route.targetId, peerName: peerDevice?.name, localName: state.deviceName },
+        );
         if (queued) throw new RestoreQueued();
       }
     }
     throw error;
+  } finally {
+    state.status.syncStep = undefined;
+    state.status.running = false;
+    state.status.activePeer = '';
   }
 }
 
@@ -129,7 +153,7 @@ async function syncPeerWithRetry(
   try {
     return await syncWithPeer(state, address, signal, onConnect, expectedId, delivery);
   } catch (error) {
-    if (signal.aborted || !transient(error)) throw error;
+    if (signal.aborted || (error as { path?: string })?.path === '/sync/health' || !transient(error)) throw error;
     await new Promise(resolve => setTimeout(resolve, 1500));
     if (signal.aborted) throw error;
     return await syncWithPeer(state, address, signal, onConnect, expectedId, delivery);
@@ -149,7 +173,7 @@ export function scheduleAutomaticSync(state: RuntimeState): void {
 }
 
 function backgroundSync(state: RuntimeState): void {
-  if (!state.deps.isDatabaseRunning() || !state.passphrase) return;
+  if (!state.deps.isDatabaseRunning()) return;
   void runSyncCycle(state)
     .then(async () => {
       if (!state.pendingNudge) return;
@@ -186,7 +210,7 @@ export async function nudgePeersToPull(state: RuntimeState): Promise<void> {
 export function createRuntimeChangePush(state: RuntimeState): ChangePush {
   return createChangePush({
     push: async () => {
-      if (!state.deps.isDatabaseRunning() || !state.passphrase) return;
+      if (!state.deps.isDatabaseRunning()) return;
       await runSyncCycle(state);
       if (!state.config.enabled || !librarySyncAllowed(state)) return;
       scheduleAutomaticSync(state);
@@ -197,7 +221,7 @@ export function createRuntimeChangePush(state: RuntimeState): ChangePush {
 }
 
 export function notifyLocalChange(state: RuntimeState, action?: string): void {
-  if (!state.config.enabled || !librarySyncAllowed(state) || !sharedPeers(state).length || !state.passphrase) return;
+  if (!state.config.enabled || !librarySyncAllowed(state) || !sharedPeers(state).length) return;
   if (action && !isLocalChangeAction(action)) return;
   if (action === 'deckConfigSave') {
     if (!state.deps.requirePriorityScale || !state.deps.isDatabaseRunning()) return;
@@ -234,7 +258,8 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
   const okAddresses: string[] = [];
 
   const peerResults: SyncPeerResult[] = [...(state.status.peers || [])];
-  state.status.running = true;
+  // 探测不可达只更新连接诊断；握手后的错误保留同步失败记录。
+  let offlineOnly = true;
   state.status.lastCheck = started;
 
   // A legacy peer can have several addresses. Once any address is paired,
@@ -274,6 +299,7 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
       const pinned = state.devices.pinnedId(configured[0].address);
       const bound = pinned ? state.devices.list().find(device => device.deviceId === pinned) : undefined;
       if (pinned && !bound) {
+        offlineOnly = false;
         failures.push(t('设备标识与对端不匹配，已拒绝连接。'));
         continue;
       }
@@ -310,17 +336,21 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
         ? [...candidates.filter(peer => peer.address === winner), ...candidates.filter(peer => peer.address !== winner)]
         : candidates;
       let deviceOk = false,
-        lastError: unknown,
-        skipped = 0,
-        attempted = 0;
+        lastError: unknown;
       const recordPeerError = (peer: { address: string }, error: unknown, startedAt: number) => {
         lastError = error;
         const count = (state.peerBackoff.get(peer.address)?.failures ?? 0) + 1;
         state.peerBackoff.set(peer.address, { failures: count, until: Date.now() + backoffDelay(count) });
-        const message = syncErrorMessage(error);
+        const message = syncErrorMessage(error, delivery.awaiting);
         const kind = failureKind(error);
         recordFailure(state, kind, name, peer.address, message);
         record(peer.address, name, false, message);
+        if (
+          (error as { path?: string })?.path === '/sync/health' &&
+          ['refused', 'reset', 'unreachable', 'dns', 'timeout'].includes(kind)
+        )
+          return;
+        offlineOnly = false;
         const signature = 'error:' + name + '@' + peer.address + ':' + message;
         if (signature !== state.lastLogSignature) {
           state.lastLogSignature = signature;
@@ -338,29 +368,23 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
       };
       if (!winner && activeCandidates.length >= 2 && probeErrors.size === activeCandidates.length && !signal.aborted) {
         for (const peer of activeCandidates) {
-          attempted++;
           recordPeerError(peer, probeErrors.get(peer.address), started);
         }
       } else
         for (const peer of ordered) {
           if (signal.aborted) break;
-          const backoff = state.peerBackoff.get(peer.address);
-
-          if (backoff && backoff.until > Date.now() && candidates.length > 1) {
-            skipped++;
-            continue;
-          }
-          attempted++;
+          if (backedOff(peer)) continue;
           const startedAt = Date.now();
           delivery = {};
           initialPull = state.status.pulled;
-          state.status.activePeer = peer.address;
           try {
             const reachable = await syncPeerWithRetry(
               state,
               peer.address,
               signal,
               () => {
+                state.status.running = true;
+                state.status.activePeer = peer.address;
                 connected = true;
                 state.status.connected = true;
               },
@@ -383,11 +407,10 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
 
       if (deviceOk) state.deviceFailures.delete(name);
       else {
+        if (!lastError) offlineOnly = false;
         const message = lastError
-          ? syncErrorMessage(lastError)
-          : attempted
-            ? t('连接超时（5 秒）。')
-            : state.deviceFailures.get(name) || t('对端暂时不可达，正在退避重试。');
+          ? syncErrorMessage(lastError, delivery.awaiting)
+          : state.deviceFailures.get(name) || t('对端暂时不可达，正在退避重试。');
         state.deviceFailures.set(name, message);
         failures.push(name + '（' + candidates.map(peer => peer.address).join(' / ') + '）：' + message);
       }
@@ -398,9 +421,9 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
     state.status.okPeers = succeeded;
     state.status.failedPeers = failures.length;
     state.status.peers = peerResults;
-    state.status.activePeer = '';
-    state.status.error = failures.join('；');
-    if (failures.length) {
+    const offline = failures.length > 0 && offlineOnly && !connected && !signal.aborted;
+    state.status.error = offline ? t('离线') : failures.join('；');
+    if (failures.length && !offline) {
       const signature = 'fail:' + failures.join('|');
       if (signature !== state.lastFailureSignature) {
         state.lastFailureSignature = signature;
@@ -429,6 +452,5 @@ async function performSyncCycle(state: RuntimeState, peers: SyncPeer[], signal: 
       ms: Date.now() - started,
       failed: failures.length,
     };
-    state.status.running = false;
   }
 }

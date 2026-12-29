@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { Repository, StudyService } = require('../dist/storage-test.cjs');
+const { Repository, StudyService, CardRelations } = require('../dist/storage-test.cjs');
 
 const scratch = mkdtempSync(join(tmpdir(), 'kn-inc-counts-'));
 after(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }));
@@ -267,6 +267,69 @@ test('复习评价后计数缓存失效，撤销再评仍先给出未作答的�
     snap = grade(2);
     assert.equal(snap.item.id, second);
     assert.equal(snap.counts.review, 98);
+  } finally {
+    repo.close();
+  }
+});
+
+test('06-02 关联搁置后改保护、先修多子卡重来撤销与末个子操作冲突整批回滚，每步对照重开全量计数', async () => {
+  const now = Date.UTC(2026, 11, 17, 6);
+  const { dir, repo } = await makeReviewFixture('0602-undo-counts', 6, now);
+  const checkFullCounts = async (study, folderId = null) => {
+    const freshRepo = new Repository(dir, join(dir, 'trash'));
+    try {
+      const fresh = await StudyService.create(freshRepo, () => now);
+      assert.deepEqual(study.counts(folderId), fresh.counts(folderId));
+    } finally {
+      freshRepo.close();
+    }
+  };
+  try {
+    const study = await StudyService.create(repo, () => now);
+    const parent = 'rc-00000';
+    const child1 = 'rc-00001';
+    const child2 = 'rc-00002';
+    const related = 'rc-00003';
+    // 建立先修：child1 和 child2 依赖 parent
+    const relations = new CardRelations(repo);
+    relations.addPrerequisite(parent, child1, 'child');
+    relations.addPrerequisite(parent, child2, 'child');
+    study.invalidate();
+
+    // 1) 单卡评分 + 撤销（对照全量计数）
+    let snap = study.start(null, 'cards');
+    snap = study.focus(related, 'cards');
+    snap = study.grade({ sessionId: snap.sessionId, token: snap.item.token, revision: snap.item.revision, rating: 3 });
+    await checkFullCounts(study);
+    snap = study.undo();
+    assert.equal(snap.item.id, related);
+    await checkFullCounts(study);
+
+    // 2) 多子卡重来（parent + child1 + child2），再令末个子卡 child2 发生后续修改 -> 整批撤销必须原子失败，parent 与 child1 均不变
+    snap = study.focus(parent, 'cards');
+    const c1Rev = repo.query('SELECT revision FROM review_cards WHERE node_id=?').get(child1).revision;
+    const c2Rev = repo.query('SELECT revision FROM review_cards WHERE node_id=?').get(child2).revision;
+    snap = study.grade({
+      sessionId: snap.sessionId,
+      token: snap.item.token,
+      revision: snap.item.revision,
+      rating: 1,
+      againChildren: [
+        { id: child1, revision: c1Rev },
+        { id: child2, revision: c2Rev },
+      ],
+    });
+    await checkFullCounts(study);
+
+    const parentAfter = repo.query('SELECT due_at, stage, reps, revision FROM review_cards WHERE node_id=?').get(parent);
+    const c1After = repo.query('SELECT due_at, stage, reps, revision FROM review_cards WHERE node_id=?').get(child1);
+
+    // 修改末个子卡 child2 的排程，触发末个子操作冲突
+    repo.query('UPDATE review_cards SET due_at=due_at+999999 WHERE node_id=?').run(child2);
+    assert.throws(() => study.undo(), /排程/);
+    // 整批回滚：parent 与 child1 保持重来后状态，未被部分撤销
+    assert.deepEqual(repo.query('SELECT due_at, stage, reps, revision FROM review_cards WHERE node_id=?').get(parent), parentAfter);
+    assert.deepEqual(repo.query('SELECT due_at, stage, reps, revision FROM review_cards WHERE node_id=?').get(child1), c1After);
   } finally {
     repo.close();
   }

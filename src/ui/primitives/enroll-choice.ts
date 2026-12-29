@@ -64,15 +64,7 @@ export function chooseEnrollmentMemoryDialog(
   });
 }
 
-export async function resolveEnrollmentMemory(
-  studyRequest: StudyRequest,
-  ids: string[],
-): Promise<EnrollmentDecision> {
-  const preview = await studyRequest('previewStudyEnrollment', { ids });
-  if (!preview.needChoice) return { cancel: false, decisions: {} };
-  const choice = await chooseEnrollmentMemoryDialog(preview.total, preview.needChoice);
-  if (choice === 'cancel') return { cancel: true, decisions: {} };
-  const decisions: Record<string, EnrollmentMemoryChoice> = {};
-  for (const id of preview.choiceIds) decisions[id] = choice;
-  return { cancel: false, decisions };
+export async function resolveEnrollmentMemory(_studyRequest: StudyRequest, _ids: string[]): Promise<EnrollmentDecision> {
+  // 加入复习直接保留原有记忆数据；重置/归零由待办树右键检测卡显式执行。
+  return { cancel: false, decisions: {} };
 }

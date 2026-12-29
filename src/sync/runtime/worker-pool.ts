@@ -1,6 +1,7 @@
 /** 后台租约按库独占，正在启动、工作和回收的数据库都占用名额。 */
 import { t } from '../../core/i18n';
 import type { LibraryEntry, LibrarySyncRow } from '../../core/model';
+import { countConflictObjects, structureConflictCount } from '../../core/sync-conflict-counts';
 import { createSessionState, readSyncSettings, syncPaths } from './session-data';
 import type { BackgroundClient, BackgroundHost } from './share-book';
 import {
@@ -28,16 +29,18 @@ export type Job = {
 
 type Counts = NonNullable<Job['conflictCounts']> & Partial<Pick<RuntimeState['status'], 'pendingItems'>>;
 
+// status.structureConflicts 在同步入站时已折算为分区数；仅缺该值时按等待项推断待办分区。
 function structureCount(status: Counts) {
-  return (
-    status.structureConflicts ??
-    status.pendingItems?.filter(item => ['children', 'structure', 'cycle', 'restore'].includes(item.reason)).length ??
-    0
-  );
+  return status.structureConflicts ?? structureConflictCount(undefined, status.pendingItems);
 }
 
 export function countConflicts(status: Counts) {
-  return status.conflicts + status.contentConflicts + status.settingsConflicts + structureCount(status);
+  return countConflictObjects({
+    schedule: status.conflicts,
+    content: status.contentConflicts,
+    structure: structureCount(status),
+    settings: status.settingsConflicts,
+  });
 }
 
 export function syncRow(entry: LibraryEntry, state?: RuntimeState): LibrarySyncRow {
@@ -61,6 +64,12 @@ export function syncRow(entry: LibraryEntry, state?: RuntimeState): LibrarySyncR
     sharedId: entry.sharedId,
     phase,
     lastOk: status?.lastOk,
+    lastOkPeer: status?.lastOkPeer,
+    syncStep: status?.syncStep,
+    transfers: status?.transfers,
+    incomingChecks: status?.incomingChecks,
+    pendingCount: status?.pendingCountsKnown ? status.pendingCount : undefined,
+    pendingBytes: status?.pendingCountsKnown ? status.pendingBytes : undefined,
     error: status?.error || undefined,
     running: !!status?.running,
     clearPending: status?.clearPending,
@@ -189,12 +198,12 @@ export function createWorkerPool(
       state.config.enabled = true;
       state.config.port = connection.config.port;
     }
-    if (state.config.enabled && state.passphrase) {
+    if (state.config.enabled) {
       await Promise.all([conflicts.listScheduleConflicts(), refreshSettingsConflicts(state)]);
       check();
     }
     job.secret = state.config.enabled ? state.passphrase : undefined;
-    job.port = job.secret ? state.config.port : undefined;
+    job.port = job.secret !== undefined ? state.config.port : undefined;
     return state;
   }
 

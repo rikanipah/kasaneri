@@ -13,6 +13,7 @@ type BatchAction<Draft extends boolean> = WorkerActionHandler<{
     readonly runOptimizationBatch: (
       input: Draft extends true ? OptimizationDraftInput : OptimizationBatchInput,
       draft: Draft,
+      control?: import('../../core/optimization-batch').TrainingControl,
     ) => ReturnType<BatchRunner>;
   };
 }>;
@@ -76,5 +77,7 @@ export type StudyHandlers = WorkerHandlers<{
     TrainingAccess & WorkerAccess<{ study: ProfileRead | 'saveConfig' | 'saveDeckConfig' }>
   >;
   optimizeDeckList: WorkerActionHandler<{ readonly study: Parameters<typeof optimizationScope>[0] }>;
-  retentionReport: WorkerActionHandler<{ readonly repository: Parameters<typeof retentionReport>[0] }>;
+  retentionReport: WorkerActionHandler<
+    { readonly repository: Parameters<typeof retentionReport>[0] } & WorkerAccess<{ study: 'config' }>
+  >;
 };

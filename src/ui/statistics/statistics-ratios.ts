@@ -3,19 +3,17 @@ import { t } from '../../core/i18n';
 import type * as M from '../../core/model';
 import {
   defaultBounds,
-  drawAxes,
   el,
   fmtInt,
   fmtNum,
   hideStatsTooltip,
+  onStatsLeave,
   interpolateBlues,
-  interpolateRdYlGn,
   makeCard,
   makeRadioGroup,
   niceTicks,
   renderHistogramSvg,
   showStatsTooltip,
-  svgEl,
   type BarColumn,
 } from './statistics-svg';
 
@@ -23,7 +21,7 @@ export function renderTrueRetentionCard(trueRetention: M.TrueRetentionData, span
   const { card, body } = makeCard(
     t('记忆保留率'),
     t(
-      '按本地学习日统计，近几天含今天。计入复习、筛选复习和上次间隔至少 1 天的学习与重学。重来为失败，其余评价为通过。',
+      '按学习日统计，近几天含今天。计入复习、筛选复习和上次间隔至少 1 天的学习与重学。重来为失败，其余评价为通过。',
     ),
   );
   let filter: 'young' | 'mature' | 'all' = 'all';
@@ -177,7 +175,8 @@ export function renderAnswerButtonsCard(answerButtons: M.AnswerButtonsData, span
     range = val;
     draw();
   });
-  const host = el('div', '', 'stats-full');
+  card.classList.add('stats-answer-card');
+  const host = el('div', '', 'stats-answers');
   body.append(controls, host);
 
   const draw = () => {
@@ -192,96 +191,108 @@ export function renderAnswerButtonsCard(answerButtons: M.AnswerButtonsData, span
       { label: t('已熟练'), counts: grp.mature, ms: grp.durationMs.mature },
       { label: t('筛选复习'), counts: grp.filtered, ms: grp.durationMs.filtered },
     ];
-    const table = el('table', '', 'stats-retention-table');
-    const header = el('tr');
-    header.append(...['', t('复习次数'), t('通过率'), t('用时（秒）')].map(label => el('th', label)));
-    table.append(header);
-    const summary = (label: string, counts: number[], ms: number | null) => {
+    const table = el('table', '', 'stats-answer-table');
+    const header = table.createTHead().insertRow();
+    for (const title of [
+      t('学习状态'),
+      t('复习次数'),
+      t('通过率'),
+      grp.missingTime ? t('已记录用时（秒）') : t('用时（秒）'),
+    ]) {
+      const th = el('th', title);
+      th.scope = 'col';
+      header.append(th);
+    }
+    const rows = table.createTBody();
+    function summary(section: HTMLTableSectionElement, label: string, counts: number[], ms: number | null) {
       const total = counts.reduce((a, b) => a + b, 0);
-      const tr = el('tr');
+      const tr = section.insertRow();
+      const th = el('th', label);
+      th.scope = 'row';
       tr.append(
-        el('th', label),
+        th,
         el('td', fmtInt(total)),
         el('td', total ? fmtNum((100 * (total - counts[0])) / total, 1) + '%' : t('不可用')),
         el('td', ms == null || !total ? t('不可用') : fmtNum(ms / 1000, 3)),
       );
-      table.append(tr);
-    };
-    for (const group of groups) summary(group.label, group.counts, group.ms);
+      return tr;
+    }
+
+    const ratings = [t('重来'), t('困难'), t('良好'), t('简单')];
+    const totals = ratings.map((_, i) => groups.reduce((sum, g) => sum + g.counts[i], 0));
     summary(
+      table.createTFoot(),
       t('总计'),
-      [0, 1, 2, 3].map(i => groups.reduce((sum, g) => sum + g.counts[i], 0)),
-      groups.reduce<number | null>((sum, g) => (sum == null || g.ms == null ? null : sum + g.ms), 0),
+      totals,
+      groups
+        .filter(g => g.counts.some(Boolean))
+        .reduce<number | null>((sum, g) => (g.ms == null ? sum : (sum ?? 0) + g.ms), null),
     );
-    const btnLabels = [t('重来'), t('困难'), t('良好'), t('简单')];
-    const btnColors = [interpolateRdYlGn(0), interpolateRdYlGn(0.32), interpolateRdYlGn(0.72), interpolateRdYlGn(0.95)];
-    const allCounts = groups.flatMap(g => g.counts.map(Number));
-    const maxVal = Math.max(1, ...allCounts);
-    const yInfo = niceTicks(0, maxVal, 4);
-
-    const bounds = defaultBounds();
-    const left = bounds.marginLeft,
-      right = bounds.width - bounds.marginRight;
-    const top = bounds.marginTop,
-      bottom = bounds.height - bounds.marginBottom;
-    const yScale = (v: number) => bottom - (v / yInfo.max) * (bottom - top);
-    const groupW = (right - left) / groups.length;
-
-    const svgHost = el('div', '', 'stats-svg-host');
-    const svg = svgEl('svg', {
-      viewBox: `0 0 ${bounds.width} ${bounds.height}`,
-      class: 'anki-graph-svg',
-      role: 'img',
-      'aria-label': t('回答按钮'),
+    const legend = el('div', '', 'stats-answer-legend');
+    ratings.forEach((label, i) => {
+      const item = el('span', label);
+      item.append(el('strong', fmtInt(totals[i])));
+      legend.append(item);
     });
-
-    drawAxes(
-      svg,
-      bounds,
-      yInfo.ticks,
-      yScale,
-      groups.map((g, i) => ({ x: left + (i + 0.5) * groupW, label: g.label })),
-    );
-
-    const barsGroup = svgEl('g', { class: 'bars' });
-    const hoverGroup = svgEl('g', { class: 'hover-columns' });
-    const barW = Math.min(28, groupW * 0.18);
-    const barGap = 3;
-    const clusterW = 4 * barW + 3 * barGap;
-
-    groups.forEach((g, gi) => {
-      const gx = left + gi * groupW + (groupW - clusterW) / 2;
-      const groupTotal = g.counts.reduce((s: number, n: number) => s + Number(n || 0), 0);
-      const groupCorrect = g.counts.slice(1).reduce((s: number, n: number) => s + Number(n || 0), 0);
-      const correctPct = groupTotal ? fmtNum((groupCorrect / groupTotal) * 100, 1) : '0';
-      g.counts.forEach((raw: number, bi: number) => {
-        const val = Number(raw || 0);
-        const h = val > 0 ? Math.max(1.5, (val / yInfo.max) * (bottom - top)) : 0;
-        const bx = gx + bi * (barW + barGap);
-        barsGroup.append(svgEl('rect', { x: bx, y: bottom - h, width: barW, height: h, rx: 1, fill: btnColors[bi]! }));
-        const hit = svgEl('rect', { x: bx, y: top, width: barW, height: bottom - top });
-        hit.addEventListener('mousemove', ev => {
-          const pct = groupTotal ? fmtNum((val / groupTotal) * 100, 1) : '0';
-          showStatsTooltip(
-            ev,
-            [
-              `${g.label} · ${btnLabels[bi]}`,
-              groupTotal ? `${fmtInt(val)} (${pct}%)` : fmtInt(val),
-              !groupTotal
-                ? t('不可用')
-                : t('本组正确率：{0}%（{1}/{2}）', correctPct, fmtInt(groupCorrect), fmtInt(groupTotal)),
-            ],
-            svgHost,
-          );
-        });
-        hit.addEventListener('mouseleave', hideStatsTooltip);
-        hoverGroup.append(hit);
+    const peak = Math.max(1, ...groups.flatMap(group => group.counts));
+    const scale = niceTicks(0, peak, Math.min(4, peak));
+    const plot = el('div', '', 'stats-answer-plot');
+    const axis = el('div', '', 'stats-answer-axis');
+    axis.setAttribute('aria-hidden', 'true');
+    plot.style.setProperty('--tick-width', fmtInt(scale.max).length + 'ch');
+    for (const n of scale.ticks) {
+      const tick = el('span', fmtInt(n));
+      tick.style.bottom = (100 * n) / scale.max + '%';
+      axis.append(tick);
+    }
+    plot.append(axis);
+    for (const group of groups) {
+      const row = summary(rows, group.label, group.counts, group.ms);
+      const column = el('div', '', 'stats-answer-group');
+      column.tabIndex = 0;
+      column.setAttribute('role', 'img');
+      const bars = el('div', '', 'stats-answer-bars');
+      const count = group.counts.reduce((sum, n) => sum + n, 0);
+      const correct = count - group.counts[0];
+      const lines = [group.label];
+      group.counts.forEach((n, i) => {
+        const bar = el('span');
+        bar.style.height = n ? `max(2px, ${(100 * n) / scale.max}%)` : '0';
+        bars.append(bar);
+        const share = count ? ` (${fmtNum((100 * n) / count, 1)}%)` : '';
+        lines.push(`${ratings[i]}  ${fmtInt(n)}${share}`);
       });
-    });
-
-    svg.append(barsGroup, hoverGroup);
-    svgHost.append(svg);
-    host.replaceChildren(svgHost, table);
+      if (count) {
+        lines.push(
+          t('本组正确率：{0}%（{1}/{2}）', fmtNum((100 * correct) / count, 1), fmtInt(correct), fmtInt(count)),
+        );
+      } else {
+        bars.append(el('small', fmtInt(0)));
+      }
+      column.setAttribute('aria-label', lines.join(', '));
+      column.append(bars, el('span', group.label));
+      const show = (ev: MouseEvent) => {
+        row.classList.add('is-active');
+        showStatsTooltip(ev, lines, host);
+      };
+      const hide = () => {
+        row.classList.remove('is-active');
+        hideStatsTooltip();
+      };
+      column.addEventListener('mousemove', show);
+      column.addEventListener('click', show);
+      onStatsLeave(column, hide);
+      column.addEventListener('focus', () => {
+        const rect = column.getBoundingClientRect();
+        show(new MouseEvent('focus', { clientX: rect.left + rect.width / 2, clientY: rect.top }));
+      });
+      column.addEventListener('blur', hide);
+      column.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape') hide();
+      });
+      plot.append(column);
+    }
+    host.replaceChildren(legend, plot, table);
   };
   draw();
   return card;

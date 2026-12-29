@@ -130,6 +130,21 @@ export function zoneBranchesSql(zone: ZoneKind, tables: ZoneTables): string {
 }
 
 // 位置路径只含结构信息，不能把本机排程和导入时间带入跨库路径比较。
+export function groupZoneBranches(
+  rows: TreeRow[],
+  filterRoot: (root: TreeNode[]) => TreeNode[],
+): Array<{ parentId: string | null; items: TreeNode[] }> {
+  const groups = new Map<string | null, TreeNode[]>();
+  for (const row of rows) {
+    const items = groups.get(row.parentId);
+    if (items) items.push(displayNode(row));
+    else groups.set(row.parentId, [displayNode(row)]);
+  }
+  const root = groups.get(null);
+  if (root) groups.set(null, filterRoot(root));
+  return [...groups].map(([parentId, items]) => ({ parentId, items }));
+}
+
 export function treeNode({ cardRow: _, hasChildren, createdAt: _created, dueAt: _due, ...row }: TreeRow): TreeNode {
   return { ...row, hasChildren: Boolean(hasChildren) };
 }

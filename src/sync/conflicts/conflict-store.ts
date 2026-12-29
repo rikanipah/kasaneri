@@ -1,6 +1,6 @@
 /** 将排程冲突与同步回放一起持久化，文件输出可由这些记录恢复。 */
 import { retiredConflict } from '../op-reducers';
-import { createHash } from 'node:crypto';
+import { callRustDomain } from '../../core/rust-core';
 import type { Repository } from '../../core/model';
 import type { SyncConflict } from '../op-reducers';
 
@@ -9,18 +9,19 @@ export interface StoredScheduleConflict {
   file: string;
   at: number;
   peer: string;
+  /** 写入冲突时已核验的对端设备标识；旧记录可能缺失，缺失时不推测来源。 */
+  peerDeviceId?: string;
   detail: SyncConflict;
   archived: boolean;
   reason?: string;
 }
 export function scheduleConflictFile(conflict: SyncConflict): string {
-  const date = new Date(Number(conflict.opAt));
-  const stamp = (Number.isFinite(date.getTime()) ? date : new Date(0)).toISOString().replace(/[:.]/g, '-');
-  const id = createHash('sha256')
-    .update(JSON.stringify([conflict.opId, conflict.local?.id, conflict.localAt]))
-    .digest('hex')
-    .slice(0, 20);
-  return stamp + '_' + id + '.json';
+  return callRustDomain<string>('planSyncConflictFile', {
+    opId: conflict.opId,
+    localId: conflict.local?.id,
+    localAt: conflict.localAt,
+    opAt: conflict.opAt,
+  });
 }
 export function rememberScheduleConflict(
   repository: Parameters<typeof retiredConflict>[0] & {
@@ -29,9 +30,10 @@ export function rememberScheduleConflict(
   detail: SyncConflict,
   peer = '',
   file = scheduleConflictFile(detail),
+  peerDeviceId?: string,
 ): void {
   if (retiredConflict(repository, detail.nodeId, detail.opId, detail.local?.id)) return;
-  repository.sync.rememberScheduleConflict(detail, peer, file);
+  repository.sync.rememberScheduleConflict(detail, peer, file, peerDeviceId);
 }
 export function storedScheduleConflicts(repository: {
   readonly sync: { listSettingsByGlob(pattern: 'syncConflictRecord:*', orderDesc: true): string[] };

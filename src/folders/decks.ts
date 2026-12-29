@@ -16,23 +16,28 @@ type DeckProposal = { folderId: string; overrides: Partial<ReviewSettings> | nul
 
 export class DeckProfiles {
   readonly folders: Map<string, FolderInfo>;
-  readonly global: ReviewSettings;
+  private baseGlobal: ReviewSettings;
+  private readonly legacy: boolean;
   private readonly configurable: Set<string>;
   private overrides = new Map<string, Partial<ReviewSettings>>();
   private effective = new Map<string, ReviewSettings>();
+  private childrenByParent?: Map<string, string[]>;
+  get global(): ReviewSettings {
+    return this.baseGlobal;
+  }
   constructor(
     repository: DeckProfileReader,
     settings: StudySettings,
     proposed?: DeckProposal | readonly DeckProposal[],
   ) {
-    this.global = reviewSettings(settings);
+    this.baseGlobal = reviewSettings(settings);
     const decks = repository.reviewDecks();
     this.folders = new Map([...repository.folders(), ...decks].map(folder => [folder.id, folder]));
-    const legacy = !repository.ascendingTodoPriority;
-    this.configurable = new Set(legacy ? this.folders.keys() : decks.map(deck => deck.id));
+    this.legacy = !repository.ascendingTodoPriority;
+    this.configurable = new Set(this.legacy ? this.folders.keys() : decks.map(deck => deck.id));
     for (const row of repository.directory.listDeckOverrides()) {
       if (!this.configurable.has(row.folderId)) continue;
-      const fields = normalizeReviewOverrides(JSON.parse(row.rawOverrides), legacy);
+      const fields = normalizeReviewOverrides(JSON.parse(row.rawOverrides), this.legacy);
       if (fields && Object.keys(fields).length) this.overrides.set(row.folderId, fields);
     }
     // 先叠加各组最终覆盖，再统一解析继承。跳过组沿用原覆盖，显式 null 恢复继承。
@@ -45,10 +50,37 @@ export class DeckProfiles {
         if (seen.has(folderId)) throw Error(t('牌组复习设置无效。'));
         seen.add(folderId);
         if (overrides === null) this.overrides.delete(folderId);
-        else this.overrides.set(folderId, structuredClone(normalizeReviewOverrides(overrides, legacy) || {}));
+        else this.overrides.set(folderId, structuredClone(normalizeReviewOverrides(overrides, this.legacy) || {}));
       }
     }
     for (const id of this.folders.keys()) this.resolve(id);
+  }
+  /** 按序增量叠加单个组的参数覆盖，仅失效受影响子树，避免批量恢复平方级重建。 */
+  stageOverrides(folderId: string | null, overrides: Partial<ReviewSettings>): void {
+    if (!folderId) {
+      this.baseGlobal = reviewSettings({ ...this.baseGlobal, ...overrides } as StudySettings);
+      this.effective.clear();
+      return;
+    }
+    if (!this.configurable.has(folderId)) throw Error(t('牌组不存在或已删除。'));
+    const merged = normalizeReviewOverrides({ ...this.overrides.get(folderId), ...overrides }, this.legacy) || {};
+    this.overrides.set(folderId, structuredClone(merged));
+    if (!this.childrenByParent) {
+      this.childrenByParent = new Map();
+      for (const folder of this.folders.values()) {
+        if (!folder.parentId || folder.id.startsWith('review-deck:import-')) continue;
+        let list = this.childrenByParent.get(folder.parentId);
+        if (!list) this.childrenByParent.set(folder.parentId, (list = []));
+        list.push(folder.id);
+      }
+    }
+    const queue = [folderId];
+    for (let i = 0; i < queue.length; i++) {
+      const current = queue[i];
+      this.effective.delete(current);
+      const children = this.childrenByParent.get(current);
+      if (children) for (const child of children) queue.push(child);
+    }
   }
   private baseline(parent: ReviewSettings): ReviewSettings {
     // 复习排程向上就近继承：未覆盖的字段始终沿用最近父级生效值，局部覆盖只改本字段。
@@ -135,7 +167,7 @@ export function profileKey(value: ReviewSettings) {
     value.desiredRetention,
     value.maximumInterval,
     value.enableShortTerm,
-    value.fsrsVersion || 'FSRS-7',
+    value.fsrsVersion || 'FSRS-6',
     value.fsrsWeights,
     value.learningSteps,
     value.relearningSteps,

@@ -59,7 +59,7 @@ for (const length of [17, 19]) {
           const scheduler = wrapFsrs6Scheduler(await DefaultScheduler({
             version: 'FSRS-6', weights: migrated, desiredRetention: 0.9, maximumInterval: 3650,
             enableFuzz: false, enableShortTerm: false, learningSteps: [], relearningSteps: [], allowModelOverride: false,
-          }));
+          }), migrated, 4);
           cases.push({ id, scheduler, weights });
         }
         const original = raw();

@@ -27,7 +27,7 @@ function sha256(filePath) {
 test('流式 ZIP 打包解包大文件与已压缩媒体并忽略 library/cache', async () => {
   const src = join(scratch, 'src-large');
   const out = join(scratch, 'out-large');
-  const zip = join(scratch, 'large.kasaneri');
+  const zip = join(scratch, 'large.kn');
   mkdirSync(join(src, 'library', 'assets', 'aa'), { recursive: true });
   mkdirSync(join(src, 'library', 'cache'), { recursive: true });
 
@@ -49,7 +49,7 @@ test('流式 ZIP 打包解包大文件与已压缩媒体并忽略 library/cache'
 test('ZIP64 格式往返：包含 ZIP64 EOCD、Locator 与扩展字段', async () => {
   const src = join(scratch, 'src-z64');
   const out = join(scratch, 'out-z64');
-  const zip = join(scratch, 'z64.kasaneri');
+  const zip = join(scratch, 'z64.kn');
   mkdirSync(join(src, 'nested'), { recursive: true });
   writeFileSync(join(src, 'manifest.json'), JSON.stringify({ format: 'library-package', ok: true }));
   writeFileSync(join(src, 'nested', 'data.bin'), randomBytes(512 * 1024));
@@ -67,7 +67,7 @@ test('ZIP64 格式往返：包含 ZIP64 EOCD、Locator 与扩展字段', async (
 test('大量附件条目流式往返与 CRC 损坏检测', async () => {
   const src = join(scratch, 'src-many');
   const out = join(scratch, 'out-many');
-  const zip = join(scratch, 'many.kasaneri');
+  const zip = join(scratch, 'many.kn');
   mkdirSync(join(src, 'assets'), { recursive: true });
   for (let i = 0; i < 600; i++) {
     writeFileSync(join(src, 'assets', `f-${String(i).padStart(4, '0')}.txt`), `payload-${i}`);
@@ -78,7 +78,7 @@ test('大量附件条目流式往返与 CRC 损坏检测', async () => {
   assert.equal(readFileSync(join(out, 'assets', 'f-0000.txt'), 'utf8'), 'payload-0');
   assert.equal(readFileSync(join(out, 'assets', 'f-0599.txt'), 'utf8'), 'payload-599');
 
-  const broken = join(scratch, 'broken.kasaneri');
+  const broken = join(scratch, 'broken.kn');
   const raw = Buffer.from(readFileSync(zip));
   const localSig = raw.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
   raw[localSig + 14] ^= 0xff;

@@ -61,7 +61,11 @@ export async function newNode(
   parentId: string | null,
   content?: string | AttachmentDocument,
   anchor?: { from: number; to: number; section: 'question' | 'answer'; revision: number },
-  { wrapId, stayInBrowser }: { jump?: boolean; wrapId?: string; stayInBrowser?: boolean } = {},
+  {
+    wrapId,
+    stayInBrowser,
+    systemFolderId,
+  }: { systemFolderId?: string; jump?: boolean; wrapId?: string; stayInBrowser?: boolean } = {},
 ): Promise<void> {
   const title = kind === 'folder' ? await deps.services.ask(t('新建文件夹'), '') : '';
   if (kind === 'folder' && !title) return;
@@ -78,6 +82,7 @@ export async function newNode(
         : { content };
     const payload = {
       parentId: target,
+      ...(systemFolderId ? { systemFolderId } : {}),
       kind,
       ...body,
       ...(title ? { title } : {}),
@@ -111,7 +116,10 @@ export async function newNode(
         },
       });
     } else recordCreation(deps, node);
-    await deps.views.tree.refresh([target], parentId && parentId !== 'folder:unfiled' ? parentId : undefined);
+    await deps.views.tree.refresh(
+      [systemFolderId ?? target],
+      parentId && parentId !== 'folder:unfiled' ? parentId : undefined,
+    );
     if (inHandSession) {
       adoptStudySnapshot(deps.views.session, study);
     } else if (kind === 'folder') {
@@ -149,18 +157,7 @@ export async function createTopicInDefaultFolder(
   deps: NodeActionsDeps,
   content?: string | AttachmentDocument,
 ): Promise<void> {
-  let parentId: string | null = null;
-  try {
-    const saved = await deps.services.request<{ folderId?: string } | null>('settingGet', {
-      key: 'defaultTopicFolder',
-    });
-    parentId = saved?.folderId || null;
-  } catch {}
-  if (parentId) {
-    const folder = await deps.services.request<TreeNode | null>('get', { id: parentId });
-    if (folder?.kind !== 'folder') parentId = null;
-  }
-  await newNode(deps, 'topic', parentId ?? 'folder:unfiled', content);
+  await newNode(deps, 'topic', 'folder:unfiled', content);
 }
 
 export function saveName(deps: NodeActionsDeps, node: TreeNode, title: string): Promise<void> {

@@ -25,7 +25,7 @@ test('整库重开：记忆关系、目录与垃圾桶一起原样恢复',()=>{
     assert.equal(child.parentId,parent.id);
     assert.deepEqual(relations.list(parent.id).map(row=>({...row})),[{...memory,title:'检测子卡'}]);
     assert.deepEqual(relations.list(child.id).map(row=>({...row})),[{...memory,title:'检测题'}]);
-    // 1.205：主题也能有记忆树——子卡沿用主题类型
+    // 1.205：主题也能有关联树——子卡沿用主题类型
     const topicChild=relations.createChild(existing.id,'主题子卡').node;
     assert.equal(topicChild.kind,'topic');
     assert.equal(topicChild.parentId,existing.id);
@@ -65,7 +65,7 @@ test('整库重开：记忆关系、目录与垃圾桶一起原样恢复',()=>{
   }finally{db.close();}
 });
 
-test('记忆树只围绕聚焦卡：父级 / 子级 / 同级（并列）/ 关联卡，不做多级嵌套',()=>{
+test('关联树只围绕聚焦卡：父级 / 子级 / 同级（并列）/ 关联卡，不做多级嵌套',()=>{
   const root=os.tmpdir();
   mkdirSync(root,{recursive:true});
   const db=new Repository(join(mkdtempSync(join(root,'memory-tree-')),'library'));
@@ -93,19 +93,19 @@ test('记忆树只围绕聚焦卡：父级 / 子级 / 同级（并列）/ 关联
     assert.ok(cards.has(sibling.id),'同级要在树里');
     assert.equal(cards.has(linked.id),true,'关联卡会单独占一行（↗）');
     assert.equal(cards.has(parent.id),true);
-    assert.equal(cards.has(folder.id),false,'文件夹不进记忆树');
+    assert.equal(cards.has(folder.id),false,'文件夹不进关联树');
 
     // 以子卡的子卡（孙级）为焦点：只显示它自己这一层，不再往上搬两层
-    // 目录子卡不进记忆树：它以自己为焦点时只看手动的记忆关系
+    // 目录子卡不进关联树：它以自己为焦点时只看手动的记忆关系
     const nativeTree=relations.tree(native.id);
-    assert.deepEqual(nativeTree.roots,[native.id],'记忆树独立：不显示目录父级');
+    assert.deepEqual(nativeTree.roots,[native.id],'关联树独立：不显示目录父级');
     assert.equal(nativeTree.cards.some(card=>card.id===parent.id),false);
 
     // 没有父级时照样能并列：手动挂在「无父级的聚焦卡」下 = 子级，同级只在有父级时出现
     const orphan=db.create({kind:'topic',parentId:folder.id,title:'无父级卡'}).node;
     assert.deepEqual(relations.tree(orphan.id).roots,[orphan.id]);
 
-    // 目录树搬家不动记忆树：手动记忆上级优先，根还是它
+    // 目录树搬家不动关联树：手动记忆上级优先，根还是它
     db.move(child.id,destination.id);
     const moved=relations.tree(child.id);
     assert.deepEqual(moved.roots,[parent.id],'手动记忆上级优先于新的目录父级');
@@ -119,12 +119,12 @@ test('记忆树只围绕聚焦卡：父级 / 子级 / 同级（并列）/ 关联
       [{id:sibling.id,title:sibling.title,kind:sibling.kind}]);
     assert.equal(relations.remove(child.id,{parentId:child.id,childId:sibling.id,kind:'related'}),true);
 
-    // 删掉记忆关系：记忆树里就不再有这张子卡（目录树不受影响）
+    // 删掉记忆关系：关联树里就不再有这张子卡（目录树不受影响）
     assert.equal(relations.remove(leaf.id,{parentId:child.id,childId:leaf.id,kind:'memory'}),true);
     const afterRemoval=relations.tree(child.id).cards.find(card=>card.id===child.id);
     assert.equal(afterRemoval.children.includes(leaf.id),false);
     assert.deepEqual(afterRemoval.memoryChildren,[]);
-    // 记忆树独立：目录上 leaf 在 parent 下级，记忆上反过来挂也不成环
+    // 关联树独立：目录上 leaf 在 parent 下级，记忆上反过来挂也不成环
     assert.equal(relations.addMemoryChild(leaf.id,parent.id),true);
     assert.equal(relations.addMemoryChild(child.id,sibling.id),true);
     assert.ok(relations.tree(child.id).cards.find(card=>card.id===child.id).memoryChildren.includes(sibling.id));
@@ -179,7 +179,7 @@ test('定向相关卡片：高亮挂在关联行上，跟着来源正文搬移�
     assert.equal(db.getNode(target.id).sourceId,null,'目标卡的上级关系不受影响');
     const relations=new CardRelations(db);
     assert.ok(relations.list(source.id).some(row=>row.kind==='related'&&(row.childId===target.id||row.parentId===target.id)),
-      '同时进记忆树的关联 '+JSON.stringify({source:source.id,target:target.id,
+      '同时进关联树的关联 '+JSON.stringify({source:source.id,target:target.id,
         relations:relations.list(source.id),raw:db.query('SELECT * FROM card_relations').all()}));
     // 在来源正文前面插字：高亮区间跟着搬
     db.save({id:source.id,revision:db.getNode(source.id).revision,content:'AB彼の失敗を笑う',answer:''});
@@ -260,7 +260,7 @@ test('schema 23→25：自动标题最终上限 40 字（正文改过也认、�
 });
 
 
-test('记忆树拖动：只改记忆关系、目录树不动，手动关系优先显示',()=>{
+test('关联树拖动：只改记忆关系、目录树不动，手动关系优先显示',()=>{
   const library=join(mkdtempSync(join(os.tmpdir(),'memory-move-')),'library');
   const db=new Repository(library);
   try{
@@ -277,19 +277,19 @@ test('记忆树拖动：只改记忆关系、目录树不动，手动关系优�
     assert.equal(relations.tree(a.id).cards.find(card=>card.id===a.id).children.includes(b.id),false);
     // 已经在目标下面：不动也不报错
     assert.equal(relations.moveMemoryChild(b.id,c.id).changed,false);
-    // 记忆树独立：目录上的父子关系不参与成环，记忆上把 a 搬到 b 下是允许的
+    // 关联树独立：目录上的父子关系不参与成环，记忆上把 a 搬到 b 下是允许的
     assert.equal(relations.moveMemoryChild(a.id,b.id).changed,true);
     assert.equal(db.getNode(a.id).parentId,folder.id);
     assert.deepEqual(relations.tree(b.id).cards.find(card=>card.id===b.id).children,[a.id]);
     assert.throws(()=>relations.moveMemoryChild(b.id,b.id),/另一张/);
-    // 摘掉这条记忆关系：记忆树里就不再有 b（目录树里 b 仍挂在 a 下，但记忆树独立）
+    // 摘掉这条记忆关系：关联树里就不再有 b（目录树里 b 仍挂在 a 下，但关联树独立）
     assert.equal(relations.remove(b.id,{parentId:c.id,childId:b.id,kind:'memory'}),true);
     assert.equal(relations.tree(a.id).cards.find(card=>card.id===a.id).children.includes(b.id),false);
     assert.equal(db.getNode(b.id).parentId,a.id);
   } finally{db.close();}
 });
 
-test('记忆树：关联卡只带出自己，不展开它的其它记忆分支',()=>{
+test('关联树：关联卡只带出自己，不展开它的其它记忆分支',()=>{
   const library=join(mkdtempSync(join(os.tmpdir(),'memory-related-')),'library');
   const db=new Repository(library);
   try{
@@ -316,7 +316,7 @@ test('记忆树：关联卡只带出自己，不展开它的其它记忆分支',
   } finally{db.close();}
 });
 
-test('记忆树下缘拖到自己的子级：与子级互换，其他子级进一级，可撤回',()=>{
+test('关联树下缘拖到自己的子级：与子级互换，其他子级进一级，可撤回',()=>{
   const library=join(mkdtempSync(join(os.tmpdir(),'memory-swap-')),'library');
   const db=new Repository(library);
   try{
@@ -367,7 +367,7 @@ test('定向关联搜索：只搜目录树直接一级',()=>{
   } finally{db.close();}
 });
 
-test('记忆树遇到环也不会无限递归',()=>{
+test('关联树遇到环也不会无限递归',()=>{
   const library=join(mkdtempSync(join(os.tmpdir(),'memory-cycle-')),'library');
   const db=new Repository(library);
   try{
@@ -383,7 +383,7 @@ test('记忆树遇到环也不会无限递归',()=>{
   } finally{db.close();}
 });
 
-test('记忆树上缘：拖子卡到父卡上缘同样互换，可撤回',()=>{
+test('关联树上缘：拖子卡到父卡上缘同样互换，可撤回',()=>{
   const library=join(mkdtempSync(join(os.tmpdir(),'memory-parent-swap-')),'library');
   const db=new Repository(library);
   try{
@@ -406,7 +406,7 @@ test('记忆树上缘：拖子卡到父卡上缘同样互换，可撤回',()=>{
   } finally{db.close();}
 });
 
-test('记忆边成环只看记忆树：目录父子不参与',()=>{
+test('记忆边成环只看关联树：目录父子不参与',()=>{
   const library=join(mkdtempSync(join(os.tmpdir(),'memory-independent-')),'library');
   const db=new Repository(library);
   try{

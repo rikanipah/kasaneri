@@ -64,6 +64,7 @@ export interface StudySettings {
   prerequisiteReviewDays: number;
 
   dayStartHour: number;
+  actualDayStartHour: number;
   trashRetentionDays: number;
   defaultPriority: number;
 
@@ -107,6 +108,9 @@ export interface StudySettings {
   customCss: string;
 
   defaultFolderName: string;
+  defaultTodoEnabled: boolean;
+  defaultReviewEnabled: boolean;
+  defaultSystemEnabled: boolean;
 }
 export const DEFAULT_SETTINGS: StudySettings = {
   desiredRetention: 0.9,
@@ -140,6 +144,7 @@ export const DEFAULT_SETTINGS: StudySettings = {
   rescheduleOnChange: false,
   prerequisiteReviewDays: 4,
   dayStartHour: 4,
+  actualDayStartHour: 0,
   trashRetentionDays: TRASH_RETENTION_RANGE[0],
   defaultPriority: 5,
   learnAheadMinutes: 20,
@@ -169,6 +174,9 @@ export const DEFAULT_SETTINGS: StudySettings = {
   confirmBatchTodoReset: true,
   customCss: '',
   defaultFolderName: '默认',
+  defaultTodoEnabled: true,
+  defaultReviewEnabled: true,
+  defaultSystemEnabled: true,
 };
 export const REVIEW_KEYS = [
   'desiredRetention',
@@ -286,6 +294,7 @@ export function normalizeSettings(input: unknown): StudySettings {
   if (typeof value.rescheduleOnChange !== 'boolean') throw Error(t('重新排程设置无效。'));
   number('prerequisiteReviewDays', 1, 36500, true);
   number('dayStartHour', 0, 23, true);
+  number('actualDayStartHour', 0, 23, true);
   if (typeof value.showHardRating !== 'boolean' || typeof value.showEasyRating !== 'boolean')
     throw Error(t('回答按钮设置无效。'));
   if (typeof value.audioAutoplay !== 'boolean') throw Error(t('音频自动播放设置无效。'));
@@ -339,19 +348,15 @@ export function normalizeSettings(input: unknown): StudySettings {
       .includes(value.reviewOrder)
   )
     throw Error(t('复习排列顺序无效。'));
-  if (value.theme !== 'dark') value.theme = 'dark';
+  if (value.theme !== 'light' && value.theme !== 'system') value.theme = 'dark';
   if (typeof value.fontFamily !== 'string' || value.fontFamily.length > 160 || /[\r\n]/.test(value.fontFamily))
     throw Error(t('正文字体无效。'));
   value.fontFamily = value.fontFamily.trim();
   if (typeof value.customCss !== 'string') throw Error(t('自定义样式无效。'));
   value.customCss = value.customCss.slice(0, 20000);
-  if (
-    typeof value.defaultFolderName !== 'string' ||
-    !value.defaultFolderName.trim() ||
-    value.defaultFolderName.trim().length > 80
-  )
-    throw Error(t('默认文件夹名称需为 1–80 个字符。'));
-  value.defaultFolderName = value.defaultFolderName.trim();
+  // 保留历史字段的读取兼容性，但旧配置不再拥有修改内置目录的权限。
+  value.defaultFolderName = defaults.defaultFolderName;
+  for (const key of ['defaultTodoEnabled', 'defaultReviewEnabled', 'defaultSystemEnabled'] as const) value[key] = true;
   const out = { ...defaults };
   for (const key of Object.keys(DEFAULT_SETTINGS) as Array<keyof StudySettings>) assignSetting(out, key, value[key]);
   return out;
@@ -361,6 +366,7 @@ export function normalizeSettings(input: unknown): StudySettings {
 const syncKeys = [
   ...REVIEW_KEYS,
   'dayStartHour',
+  'actualDayStartHour',
   'readingInitialDays',
   'readingLaterDays',
   'laterThreshold',
@@ -384,6 +390,9 @@ const syncKeys = [
   'loadBalance',
   'reviewFuzz',
   'interdayLearningMix',
+  'defaultTodoEnabled',
+  'defaultReviewEnabled',
+  'defaultSystemEnabled',
 ] as const satisfies readonly (keyof StudySettings)[];
 export const SYNC_SETTING_KEYS = [...new Set(syncKeys)] as const;
 export function isCompatibleFsrsPair(version: StudySettings['fsrsVersion'], weights: number[]): boolean {

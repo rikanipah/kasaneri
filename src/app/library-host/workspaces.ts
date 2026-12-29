@@ -3,16 +3,29 @@ import { watchArchives } from '../archives';
 import { checkBeforeOpen } from './read-only';
 import { registerInventory } from './inventory';
 import { registerSyncStorage } from './sync-storage';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { session, type IpcMain, type BrowserWindow, type WebContents } from 'electron';
+import { BrowserWindow, dialog, session, type IpcMain, type WebContents } from 'electron';
 import { getLocale, t } from '../../core/i18n';
 import type { LibraryEntry } from '../../core/model';
 import { assetHandler } from '../assets';
 import { registerBackupIpc } from './backup-ipc';
 import { backupLocations } from '../backup-extras';
 import { DatabaseClient } from '../database-client';
-import { setLibrarySyncEnabled, checkedLibraryPaths, readLibraryRegistry, isLibrarySyncEnabled } from '../libraries';
+import {
+  setLibrarySyncEnabled,
+  setLibrarySyncGroup,
+  checkedLibraryPaths,
+  dedupeLibraryLabel,
+  readLibraryRegistry,
+  isLibrarySyncEnabled,
+  registerLibraryAtPath,
+  rootOf,
+  saveEntry,
+} from '../libraries';
+import { libraryLabel } from '../library-identity';
+import { relocateLibrary } from '../library-move';
 import { LocalUiState } from '../local-state';
 import { prepareLibraryV48 } from '../open-library-v48';
 
@@ -36,6 +49,7 @@ export type WorkspaceIpcFactory = (options: {
 
 interface Options {
   sync: () => ReturnType<typeof createSyncService> | undefined;
+  relocateActive: (id: string, parent: string) => Promise<unknown>;
   baseDir: string;
   stateDir: string;
   dataDir: () => string;
@@ -133,14 +147,20 @@ export function createLibraryWindows(
         return registry();
       });
       scope.handle('sync:status', async () => {
-        const config = await ipc.call<{ startEnabled: boolean; peers: unknown[] }>('settingGet', {
+        const config = await ipc.call<{ peers: unknown[] }>('settingGet', {
           key: 'syncSettings',
         });
         const row = options.sync()?.libraryRow(id);
+        const enabled =
+          !!row &&
+          !row.paused &&
+          row.phase !== 'paused' &&
+          row.phase !== 'disabled' &&
+          isLibrarySyncEnabled(registry(), id);
         return {
           status: row ? { ...row, connected: row.phase === 'complete' } : {},
-          config: { enabled: !!config?.startEnabled, peers: config?.peers ?? [] },
-          librarySyncEnabled: isLibrarySyncEnabled(registry(), id),
+          config: { enabled, peers: config?.peers ?? [] },
+          librarySyncEnabled: enabled,
         };
       });
       registerLibraryManager(scope, {
@@ -266,6 +286,97 @@ export function createLibraryWindows(
       const result = setLibrarySyncEnabled(stateDir, id, enabled);
       await options.sync()?.refreshLibrarySyncState(id);
       return result;
+    });
+
+    ipcMain.handle('sync:set-library-group', (event, id: unknown, group: unknown) => {
+      if (!primary.isSyncWindow(event.sender) || typeof id !== 'string' || typeof group !== 'string') {
+        throw Error(t('无效请求。'));
+      }
+      return setLibrarySyncGroup(stateDir, id, group);
+    });
+
+    ipcMain.handle('sync:rename-library', async (event, id: unknown, name: unknown) => {
+      if (!primary.isSyncWindow(event.sender) || typeof id !== 'string' || typeof name !== 'string') {
+        throw Error(t('无效请求。'));
+      }
+      const label = libraryLabel(name);
+      if (!label) throw Error(t('资料库名称不能为空。'));
+      const registry = readLibraryRegistry(stateDir);
+      const entry = registry.libraries.find(row => row.id === id);
+      if (!entry) throw Error(t('资料库不存在。'));
+      const finalLabel = dedupeLibraryLabel(registry, label, entry.id);
+      return saveEntry(stateDir, registry, { ...entry, displayName: finalLabel }).registry;
+    });
+
+    ipcMain.handle('sync:pick-directory', async (event, defaultPath?: unknown) => {
+      if (!primary.isSyncWindow(event.sender)) throw Error(t('无效请求。'));
+      const owner = BrowserWindow.fromWebContents(event.sender);
+      const initial =
+        typeof defaultPath === 'string' && defaultPath.trim() && existsSync(defaultPath.trim())
+          ? defaultPath.trim()
+          : undefined;
+      const result = owner
+        ? await dialog.showOpenDialog(owner, {
+            title: t('选择资料库目录'),
+            defaultPath: initial,
+            properties: ['openDirectory', 'createDirectory'],
+          })
+        : await dialog.showOpenDialog({
+            title: t('选择资料库目录'),
+            defaultPath: initial,
+            properties: ['openDirectory', 'createDirectory'],
+          });
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    });
+
+    ipcMain.handle('sync:add-library-path', async (event, rawPath: unknown) => {
+      if (!primary.isSyncWindow(event.sender) || typeof rawPath !== 'string' || !rawPath.trim()) {
+        throw Error(t('无效请求。'));
+      }
+      const target = resolve(rawPath.trim());
+      if (!isAbsolute(target) || !existsSync(target)) throw Error(t('所选目录不存在。'));
+      const norm = (p: string) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+      const registry = readLibraryRegistry(stateDir);
+      const existing = registry.libraries.find(item => norm(rootOf(dataDir(), item)) === norm(target));
+      if (existing) {
+        const next = setLibrarySyncEnabled(stateDir, existing.id, true);
+        await options.sync()?.refreshLibrarySyncState(existing.id);
+        return { registry: next, id: existing.id };
+      }
+      const registered = registerLibraryAtPath(stateDir, dataDir(), target);
+      const next = setLibrarySyncEnabled(stateDir, registered.entry.id, true);
+      await options.sync()?.refreshLibrarySyncState(registered.entry.id);
+      return { registry: next, id: registered.entry.id };
+    });
+
+    ipcMain.handle('sync:move-library-path', async (event, id: unknown, sharedId: unknown, rawPath: unknown) => {
+      if (
+        !primary.isSyncWindow(event.sender) ||
+        typeof id !== 'string' ||
+        typeof sharedId !== 'string' ||
+        typeof rawPath !== 'string' ||
+        !rawPath.trim()
+      ) {
+        throw Error(t('无效请求。'));
+      }
+      const registry = readLibraryRegistry(stateDir);
+      const entry = registry.libraries.find(row => row.id === id && row.sharedId === sharedId);
+      if (!entry) throw Error(t('资料库不存在。'));
+      if (entry.layout !== 'named' || entry.id === 'default' || !entry.path) {
+        throw Error(t('默认内置目录不支持移动。'));
+      }
+      const typed = resolve(rawPath.trim());
+      const norm = (p: string) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+      if (norm(typed) === norm(entry.path)) return { path: entry.path };
+      const parent = basename(typed) === entry.name && !existsSync(typed) ? dirname(typed) : typed;
+      if (!isAbsolute(parent) || !existsSync(parent)) throw Error(t('目标父目录不存在。'));
+      const retained =
+        entry.id === registry.activeId
+          ? await options.relocateActive(entry.id, parent).then(() => undefined)
+          : await options.locks.target(entry.id, () => relocateLibrary(stateDir, dataDir(), entry, parent));
+      await options.sync()?.refreshLibrarySyncState(entry.id);
+      const updated = readLibraryRegistry(stateDir).libraries.find(row => row.id === entry.id);
+      return { path: updated?.path ?? entry.path, retained };
     });
 
     ipcMain.handle('sync:browse-library', async (event, sharedId: unknown, card?: unknown) => {

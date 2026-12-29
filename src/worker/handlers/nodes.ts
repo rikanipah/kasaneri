@@ -1,5 +1,7 @@
 /** Worker 节点、目录树、标签与元数据动作处理器。 */
 import { documentStamp } from '../../content/anchors';
+import { callRustDomain } from '../../core/rust-core';
+import { dayStartMs } from '../../core/study-day';
 import { t } from '../../core/i18n';
 import type { NodeMetadata } from '../../core/model';
 import { splitTags } from '../../core/tags';
@@ -12,8 +14,10 @@ import {
   validStudyId,
 } from '../../data/contracts';
 import type { writeDirectoryMove } from '../../data/directory-moves';
+import { withMoveCancelCheck } from '../../data/directory-moves-cancel';
 import type { DirectoryProjection } from '../../folders/directory';
 import { asStr, type WorkerHandlers, type WorkerActionHandler, type WorkerAccess } from '../context';
+import { cancellableWrite } from './cancellable-write';
 
 type SeedFlag = { readonly repository: { setSetting(key: 'studySeededV3', value: true): void } };
 type CardKey = `${'highlights' | 'cardSplit' | 'cardReadingPoints' | 'cardViewState'}:${string}`;
@@ -24,14 +28,19 @@ type CardContext = WorkerAccess<{
 type DiaryContext = WorkerAccess<{
   repository: 'transaction' | 'getNode' | 'create';
   nodes: 'diaryChild';
-  study: 'register' | 'hierarchyChanged';
+  study: 'register' | 'hierarchyChanged' | 'config';
   directory: 'invalidate';
   ops: 'scheduleFtsFlush';
 }> &
-  SeedFlag & { readonly repository: { getSetting(key: 'diaryFolder'): unknown } };
+  SeedFlag & {
+    readonly repository: {
+      getSetting(key: `diaryDay:${string}`): unknown;
+      setSetting(key: `diaryDay:${string}`, value: string): void;
+    };
+  };
 type Creation = WorkerAccess<{
-  repository: 'uniqueCardTitle' | 'transaction';
-  study: 'register' | 'recordDirectExcerpt' | 'invalidate';
+  repository: 'transaction';
+  study: 'register' | 'invalidate';
   directory: 'invalidate';
   ops: 'scheduleFtsFlush';
 }> &
@@ -39,6 +48,7 @@ type Creation = WorkerAccess<{
 type CreateContext = Creation &
   WorkerAccess<{
     repository: 'getNode' | 'create' | 'move';
+    zones: 'moveCards';
     study: 'verifyReading' | 'hierarchyChanged' | 'refresh';
     relations: 'addPrerequisite';
   }>;
@@ -120,23 +130,26 @@ export const NODE_HANDLERS: WorkerHandlers<{
   path: (ctx, _payload, body) => ctx.repository.path(asStr(body.id)),
   openDiary: async (ctx, payload) => {
     if (payload !== undefined) invalidStudyRequest();
-    const now = new Date();
+    const now = new Date(dayStartMs(Date.now(), ctx.study.config().settings.actualDayStartHour));
     const pad = (n: number) => String(n).padStart(2, '0');
-    const title = [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join('-');
+    const title = [now.getUTCFullYear(), pad(now.getUTCMonth() + 1), pad(now.getUTCDate())].join('-');
     const repo = ctx.repository;
     const result = repo.transaction(() => {
-      const saved = repo.getSetting('diaryFolder');
-      const id = saved && typeof saved === 'object' && 'folderId' in saved ? saved.folderId : null;
-      const chosen = typeof id === 'string' && id ? repo.getNode(id) : null;
-      let folder = chosen?.kind === 'folder' ? chosen : repo.nodes.diaryChild(null, '日记');
+      const key = `diaryDay:${title}` as const;
+      const target = repo.getSetting(key);
+      const live = typeof target === 'string' ? repo.getNode(target) : null;
+      if (live && callRustDomain<string | null>('diaryTarget', { liveId: live.id })) {
+        return { node: live, created: false, folderCreated: false };
+      }
+      const defaultParent = repo.getNode('folder:unfiled')?.kind === 'folder' ? 'folder:unfiled' : null;
+      let folder = repo.nodes.diaryChild(defaultParent, '日记', 'folder');
       const folderCreated = !folder;
       if (!folder) {
-        folder = repo.create({ kind: 'folder', parentId: null, title: '日记' }).node;
+        folder = repo.create({ kind: 'folder', parentId: defaultParent, title: '日记' }).node;
         ctx.study.register(folder.id);
       }
-      const existing = repo.nodes.diaryChild(folder.id, title);
-      if (existing) return { node: existing, created: false, folderCreated };
-      const { node } = repo.create({ kind: 'topic', parentId: folder.id, title });
+      const { node } = repo.create({ kind: 'topic', parentId: folder.id, title }, undefined, true);
+      repo.setSetting(key, node.id);
       ctx.study.register(node.id);
       repo.setSetting('studySeededV3', true);
       return { node, created: true, folderCreated };
@@ -151,19 +164,13 @@ export const NODE_HANDLERS: WorkerHandlers<{
   create: async (ctx, payload) => createNode(ctx, payload),
   createMemoryChild: async (ctx, payload) => {
     const input = readCreateMemoryChild(payload);
-    const trimmed = input.title.trim();
-    const title = trimmed ? ctx.repository.uniqueCardTitle(trimmed) : undefined;
-    let sourceScheduleChanged = false;
     const created = ctx.repository.transaction(() => {
-      const created = ctx.relations.createChild(input.id, title ?? input.title, input.kind);
+      const created = ctx.relations.createChild(input.id, input.title.trim(), input.kind);
       ctx.study.register(created.node.id);
-      ctx.study.register(input.id);
-      sourceScheduleChanged = ctx.study.recordDirectExcerpt(input.id, created.node.id);
       ctx.repository.setSetting('studySeededV3', true);
       return created;
     });
     ctx.directory.invalidate();
-    if (sourceScheduleChanged) ctx.study.invalidate(false);
     ctx.ops.scheduleFtsFlush();
     return created;
   },
@@ -179,7 +186,17 @@ export const NODE_HANDLERS: WorkerHandlers<{
   },
   move: async (ctx, payload) => moveNode(ctx, 'move', payload),
   restoreMove: async (ctx, payload) => moveNode(ctx, 'restoreMove', payload),
-  moveCards: async (ctx, payload) => moveNode(ctx, 'moveCards', payload),
+  moveCards: async (ctx, payload, body) => {
+    const change = cancellableWrite(body.cancelBuffer, check =>
+      ctx.ops.writeDirectoryMove('moveCards', withMoveCancelCheck(payload, check)),
+    );
+    if (!change) return { moved: [], order: [], affectedParents: [] };
+    if (change.affectedParents.length) {
+      ctx.directory.invalidate();
+      await ctx.study.hierarchyChanged();
+    }
+    return change;
+  },
   restoreMovedCards: async (ctx, payload) => moveNode(ctx, 'restoreMovedCards', payload),
   moveAsParent: async (ctx, payload) => moveNode(ctx, 'moveAsParent', payload),
   restoreParentMove: async (ctx, payload) => moveNode(ctx, 'restoreParentMove', payload),
@@ -244,12 +261,7 @@ export const NODE_HANDLERS: WorkerHandlers<{
 
 async function createNode(ctx: CreateContext, payload: unknown) {
   const createInput = readCreateRequest(payload);
-  const explicitCreateTitle =
-    createInput.kind !== 'folder' && createInput.title?.trim()
-      ? ctx.repository.uniqueCardTitle(createInput.title.trim())
-      : undefined;
   const { prerequisite, wrapId, readingSession } = createInput;
-  let sourceScheduleChanged = false;
   const created = ctx.repository.transaction(() => {
     const directSourceId = (() => {
       if (createInput.kind === 'folder') return null;
@@ -282,9 +294,9 @@ async function createNode(ctx: CreateContext, payload: unknown) {
       )
         throw Error(t('选区无效。'));
     }
-    const created = ctx.repository.create(
-      explicitCreateTitle ? { ...createInput, title: explicitCreateTitle } : createInput,
-    );
+    const created = ctx.repository.create(createInput);
+    if (createInput.systemFolderId)
+      ctx.repository.zones.moveCards('system', [created.node.id], createInput.systemFolderId);
     if (wrapId !== undefined) {
       const wrapped = typeof wrapId === 'string' ? ctx.repository.getNode(wrapId) : null;
       if (
@@ -296,18 +308,14 @@ async function createNode(ctx: CreateContext, payload: unknown) {
         throw Error(t('卡片位置已变化，请重试。'));
       ctx.repository.move(wrapId, created.node.id, undefined, undefined, true);
     }
-    ctx.study.register(created.node.id);
-    if (directSourceId) {
-      ctx.study.register(directSourceId);
-      sourceScheduleChanged = ctx.study.recordDirectExcerpt(directSourceId, created.node.id);
-    }
+    ctx.study.register(created.node.id, createInput.reviewDeckId);
     if (prerequisite && createInput.sourceId)
       ctx.relations.addPrerequisite(createInput.sourceId, created.node.id, prerequisite);
     ctx.repository.setSetting('studySeededV3', true);
     return created;
   });
   ctx.directory.invalidate();
-  if (prerequisite || sourceScheduleChanged) ctx.study.invalidate(Boolean(prerequisite));
+  if (prerequisite) ctx.study.invalidate(true);
   if (wrapId || created.node.kind === 'folder') await ctx.study.hierarchyChanged();
   ctx.ops.scheduleFtsFlush();
   const study = readingSession ? (ctx.study.refresh('reading') ?? undefined) : undefined;

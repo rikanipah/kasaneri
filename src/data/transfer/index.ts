@@ -11,3 +11,5 @@ export { mergeIntoLibrary as mergeLibraryIntoRepository } from './merge-library'
 export { exportSelectedCardsToDirectory } from './move-guard';
 export { mergeMovedCards, removeExportedNodes } from './move-target';
 export { previewExportRemoval, sameExportScope, type ExportSelectionScope } from './export-cards';
+
+export { importAndroidData } from './android-data';

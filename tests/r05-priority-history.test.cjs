@@ -110,3 +110,40 @@ test('Worker 优先度变更保留旧调用及会话返回值，拒绝伪造或�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('临近到期换档舍入到今天，凭原事件撤销精确恢复，拒绝覆盖后续评价',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'priority-zero-'));
+  let now=new Date(2026,0,12,12).getTime();
+  const db=(await openLibraryV48(join(root,'db'),join(root,'backup'),now)).repository;
+  t.after(()=>{db.close();rmSync(root,{recursive:true,force:true})});
+  const study=await StudyService.create(db,()=>now);
+  const parentId=db.create({kind:'folder',title:'优先度'}).node.id;
+  await study.hierarchyChanged();
+  const {id}=db.create({kind:'topic',parentId,title:'归零'}).node;
+  study.register(id);
+  study.setPriority(id,0);
+  const read=()=>db.query('SELECT due_at,interval_ms FROM reading_state WHERE node_id=?').get(id);
+  for(let i=0;i<10;i++){
+    study.gradeTreeReading({id,action:'read'});
+    now=read().due_at+3600000;
+  }
+  study.gradeTreeReading({id,action:'read'});
+  const original=read();
+  now=original.due_at-86400000;
+  for(const stale of [false,true]){
+    const eventId=randomUUID();
+    study.setPriority(id,10,undefined,{eventId,expected:0});
+    assert.ok(read().due_at<=now);
+    const undo=()=>study.setPriority(id,0,undefined,{eventId,expected:10,undo:true});
+    if(stale){
+      study.gradeTreeReading({id,action:'later'});
+      const current=read();
+      assert.throws(undo,/无法撤销/);
+      assert.deepEqual(read(),current);
+    }else{
+      undo();
+      assert.deepEqual(read(),original);
+      assert.equal(db.getSetting('todoAdjustment:'+id),null);
+    }
+  }
+});

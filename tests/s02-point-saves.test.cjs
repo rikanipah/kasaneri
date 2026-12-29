@@ -18,6 +18,7 @@ const api=local('esbuild').build({
 });
 function element(){return {children:[],dataset:{},remove(){},append(child){this.children.push(child)},classList:{add(){},toggle(){}},setAttribute(){},style:{setProperty(){}}}}
 const mark=name=>[{id:'point',name,section:'answer',ranges:[{start:0,end:2}]}];
+const point=(id,name,start=0)=>({id,name,ranges:[{start,end:start+2}]});
 async function fixture(t){
   const {handlers,exchange}=await api;
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'point-save-'));
@@ -129,3 +130,46 @@ test('WorkspaceEditor 写入中再次改名逐次核对前态，删除正文和�
   assert.equal(db.getNode(id).answer,'');
   assert.equal(ui.hasPendingEdits,false);
 });
+
+for (const action of ['settingSet', 'save']) {
+  test(`WorkspaceEditor ${action} 同名顺延后以落盘值继续保存，写入期间的新编辑不丢失`, async t => {
+    const {act,db,id,key}=await fixture(t);
+    const {WorkspaceEditor}=await api;
+    const writes=[];
+    const gate=Promise.withResolvers(), started=Promise.withResolvers();
+    const ui=new WorkspaceEditor(element(),{
+      drafts:{
+        onSaved(){},onAutosave(){},onChange(){},
+        request:async(name,input)=>{
+          assert.equal(name,action);
+          if (!writes.length) { started.resolve(); await gate.promise; }
+          else assert.deepEqual((input.readingPointChange ?? input).before,writes.at(-1));
+          const result=act(name,input);
+          writes.push(db.getSetting(key));
+          return result;
+        },
+      },
+      view:{writeSplit(){}},outline:{refresh(){}},navigation:{},selection:{},attachments:{},
+    });
+    ui.mount({note:db.getNode(id),readingPoints:null},{presentation:()=>({})});
+    const front=ui.editors.question,back=ui.editors.answer;
+    const point=(id,name)=>({id,name,ranges:[{start:0,end:2}]});
+    const edit=(n,name)=>{
+      front.points=[point('q1','重点')];
+      back.points=[point('a1',name)];
+      back.options.onReadingPointsChanged();
+      if (action==='save') front.options.onChange('front'+n,true,{text:'front'+n,objects:[]});
+    };
+    edit(1,'重点');
+    const saving=ui.save();
+    await started.promise;
+    edit(2,'后续');
+    gate.resolve();
+    await saving;
+    edit(3,'最终');
+    await ui.save();
+    assert.deepEqual(writes.map(row=>row.map(p=>p.name)),[['重点','重点(2)'],['重点','后续'],['重点','最终']]);
+    assert.equal(db.getNode(id).content,action==='save'?'front3':'front');
+    assert.equal(ui.hasPendingEdits,false);
+  });
+}

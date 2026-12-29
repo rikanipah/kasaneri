@@ -11,14 +11,16 @@ import type {
   SyncConflictItem,
 } from '../../core/model';
 import type { DirectoryTree } from '../trees';
+import type { BrowserZone } from './browser-containers';
 import { ReviewBrowserTable } from './browser-table';
+import type { TagSummary } from './browser-tags';
 
 const browserExpandLimit = 1000;
 const reviewPageSize = 10000;
 
 export interface BrowserReloadHost {
   readonly visible: boolean;
-  readonly zone: 'main' | 'review' | 'system';
+  readonly zone: BrowserZone;
   readonly pickOptions: CardPickOptions | null;
   sequence: number;
   readonly reviewTable: ReviewBrowserTable | null;
@@ -27,6 +29,9 @@ export interface BrowserReloadHost {
   folderId: string | null;
   readonly kinds: Set<NonNullable<CatalogQuery['kinds']>[number]>;
   statuses: Set<CatalogStatus>;
+  readonly tags?: Set<string>;
+  readonly tagMode?: 'and' | 'or';
+  allTags?: TagSummary[];
   groups: Map<string | null, CatalogTreeNode[]>;
   nodes: Map<string, CatalogTreeNode | CatalogRow>;
   parents: Map<string, string | null>;
@@ -47,11 +52,13 @@ export interface BrowserReloadHost {
 export function buildBrowserQueryInput(host: BrowserReloadHost): CatalogQuery {
   const kinds =
     host.zone === 'review' ? ['cloze' as const] : host.zone === 'system' ? ['material' as const] : [...host.kinds];
+  const tags = host.tags?.size ? [...host.tags] : undefined;
   return {
     query: (host.element('browser-query') as HTMLInputElement).value,
     folderId: host.folderId,
     kinds,
     statuses: [...host.statuses],
+    ...(tags ? { tags, tagMode: host.tagMode ?? 'and' } : {}),
     ...(host.pickOptions ? { pick: host.pickOptions } : {}),
     ...(host.statuses.has('conflict') ? { conflictIds: [...host.conflicts.keys()] } : {}),
   };
@@ -62,8 +69,8 @@ export async function refreshBrowserFolders(
   renderFilters: (folders: FolderInfo[]) => void,
 ): Promise<void> {
   const zone = host.zone;
-  const [folders, counts] = await Promise.all([
-    zone === 'main'
+  const [folders, counts, tagList] = await Promise.all([
+    zone === 'main' || zone === 'all'
       ? window.reading.request<FolderInfo[]>('folders')
       : window.reading.request<FolderInfo[]>('zoneContainers', { zone }),
     zone === 'review'
@@ -73,16 +80,18 @@ export async function refreshBrowserFolders(
             .request<Record<string, number>>('systemFolderCounts')
             .then(map => Object.fromEntries(Object.entries(map).map(([id, total]) => [id, { total }])))
         : window.reading.request<typeof host.folderCounts>('folderCounts'),
+    window.reading.request<TagSummary[]>('allTags').catch(() => [] as TagSummary[]),
   ]);
   if (!host.visible) return;
   host.folderCounts = counts;
+  host.allTags = tagList;
   if (host.folderId && !folders.some(folder => folder.id === host.folderId)) host.folderId = null;
   const scroll = host.filters.scrollTop;
   renderFilters(folders);
   host.filters.scrollTop = scroll;
 }
 
-export function getBrowserExpandLimit(zone: 'main' | 'review' | 'system', pickOptions: CardPickOptions | null): number {
+export function getBrowserExpandLimit(zone: BrowserZone, pickOptions: CardPickOptions | null): number {
   return zone === 'main' && !pickOptions ? Infinity : browserExpandLimit;
 }
 
@@ -94,7 +103,7 @@ export async function reloadBrowser(host: BrowserReloadHost, expandOnOpen = fals
   if (!host.visible) return;
   await host.beforeQuery();
   const sequence = ++host.sequence;
-  if (host.zone === 'review' && host.reviewTable) {
+  if ((host.zone === 'review' || host.zone === 'all') && host.reviewTable) {
     await reloadReviewTable(host, host.reviewTable, sequence, createdId);
     return;
   }
@@ -123,6 +132,7 @@ export async function reloadBrowser(host: BrowserReloadHost, expandOnOpen = fals
   const limit = expandLimit(host);
   if (expandOnOpen && host.total <= limit) await host.cardTree.expandAll(limit);
   else await host.cardTree.reset();
+  if (sequence !== host.sequence || !host.visible) return;
   const target =
     createdId && host.nodes.has(createdId)
       ? createdId
@@ -131,6 +141,7 @@ export async function reloadBrowser(host: BrowserReloadHost, expandOnOpen = fals
         : host.groups.get(null)?.[0]?.id;
   if (target) {
     await host.cardTree.reveal(target);
+    if (sequence !== host.sequence || !host.visible) return;
     host.cardTree.selectNode(target);
   } else host.cardTree.clearSelection();
   host.selectedIds = new Set(host.cardTree.selectionIds());
@@ -188,10 +199,11 @@ async function reloadReviewTable(
   let batch = await load(query, seekId);
   if (!batch) return;
   if (createdId && !batch.items.some(row => row.id === createdId)) {
-    batch = await load({ query: '', kinds: ['cloze'] }, createdId);
+    batch = await load({ query: '', ...(host.zone === 'review' ? { kinds: ['cloze'] } : {}) }, createdId);
     if (!batch) return;
     host.folderId = null;
     host.statuses.clear();
+    host.tags?.clear();
     (host.element('browser-query') as HTMLInputElement).value = '';
     host.highlightFilters();
   }
@@ -252,7 +264,7 @@ async function reloadReviewTable(
 
 export interface BrowserOpenHost extends BrowserReloadHost {
   visible: boolean;
-  zone: 'main' | 'review' | 'system';
+  zone: BrowserZone;
   pickOptions: CardPickOptions | null;
   reviewTable: ReviewBrowserTable | null;
   groupOpen: Record<string, boolean>;
@@ -275,26 +287,15 @@ export interface BrowserOpenHost extends BrowserReloadHost {
   runReload(): void;
 }
 
-export async function openBrowser(
-  host: BrowserOpenHost,
-  status?: 'conflict',
-  initialId?: string | null,
-  zone: 'main' | 'review' | 'system' = 'main',
-): Promise<void> {
-  await host.beforeOpen();
-  host.visible = true;
-  host.host.hidden = false;
-  host.rule.hidden = false;
-  host.filters.hidden = false;
-  host.setVisibility(true);
-  host.pickOptions = await window.reading.cardPickerOptions();
-  host.zone = host.pickOptions ? 'main' : zone;
-  const flat = host.zone === 'review',
-    tablePane = host.element('browser-table-pane');
+export async function syncBrowserViewMode(host: BrowserOpenHost, openSequence: number): Promise<boolean> {
+  const flat = host.zone === 'review' || host.zone === 'all';
+  const tablePane = host.element('browser-table-pane');
   tablePane.hidden = !flat;
-  host.host.querySelector<HTMLElement>('.browser-tree-pane')!.hidden = flat;
+  const treePane = host.host.querySelector<HTMLElement>('.browser-tree-pane');
+  if (treePane) treePane.hidden = flat;
   host.element('browser-expand').hidden = flat;
   if (flat) {
+    const needLoad = !host.reviewTable;
     host.reviewTable ??= new ReviewBrowserTable(tablePane, {
       select: (ids, id) => host.updateSelection(ids, id),
       open: row => {
@@ -304,8 +305,32 @@ export async function openBrowser(
       sort: () => host.runReload(),
       hasConflict: id => host.hasConflict(id),
     });
-    await host.reviewTable.loadSettings();
+    if (needLoad) {
+      await host.reviewTable.loadSettings();
+      if (!host.visible || openSequence !== host.sequence) return false;
+    }
   }
+  return true;
+}
+
+export async function openBrowser(
+  host: BrowserOpenHost,
+  status?: 'conflict',
+  initialId?: string | null,
+  zone: BrowserZone = 'main',
+): Promise<void> {
+  await host.beforeOpen();
+  host.visible = true;
+  const openSequence = ++host.sequence;
+  host.host.hidden = false;
+  host.rule.hidden = false;
+  host.filters.hidden = false;
+  host.setVisibility(true);
+  host.pickOptions = await window.reading.cardPickerOptions();
+  if (!host.visible || openSequence !== host.sequence) return;
+  host.zone = host.pickOptions ? 'main' : zone;
+  const flat = host.zone === 'review' || host.zone === 'all';
+  if (!(await syncBrowserViewMode(host, openSequence))) return;
   const [layout, ratio, width] = await Promise.all([
     window.reading.request<{ groups?: Record<string, boolean>; decks?: string[] } | null>('settingGet', {
       key: 'browserFilterLayout',
@@ -313,6 +338,7 @@ export async function openBrowser(
     window.reading.request<number>('settingGet', { key: 'browserSplit' }),
     window.reading.request<number>('settingGet', { key: 'browserEditorWidth' }),
   ]);
+  if (!host.visible || openSequence !== host.sequence) return;
   if (layout) {
     host.groupOpen = { ...host.groupOpen, ...layout.groups };
     host.expandedDecks = new Set(layout.decks ?? []);
@@ -330,18 +356,25 @@ export async function openBrowser(
     host.statuses = new Set(['conflict']);
   }
   await host.refreshFolders();
+  if (!host.visible || openSequence !== host.sequence) return;
   await host.loadConflicts().catch(() => {});
+  if (!host.visible || openSequence !== host.sequence) return;
   await reloadBrowser(host, true);
+  if (!host.visible) return;
+  const postReloadSequence = host.sequence;
   if (initialId && host.nodes.has(initialId)) {
     if (flat) host.reviewTable?.focus(initialId);
     else {
       await host.cardTree.reveal(initialId);
+      if (!host.visible || postReloadSequence !== host.sequence) return;
       host.activeId = initialId;
       host.selectedIds = new Set([initialId]);
       host.highlight();
       await host.showInformation();
     }
+    if (!host.visible || postReloadSequence !== host.sequence) return;
     if (status === 'conflict' && host.hasConflict(initialId)) await host.openConflict(initialId);
   }
+  if (!host.visible || postReloadSequence !== host.sequence) return;
   (host.element('browser-query') as HTMLInputElement).focus();
 }

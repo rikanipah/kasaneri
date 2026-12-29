@@ -67,7 +67,7 @@ test('体系和复习分支的创建时间、手动位置和到期时间只用�
   }
 });
 
-test('记忆树直属按创建时间，先修和关联取本次建立时间，重复记录不提前', async t => {
+test('关联树直属按创建时间，先修和关联取本次建立时间，重复记录不提前', async t => {
   const { db, card, folder } = fixture(t);
   const center = card('Center', 100, folder, 'cloze');
   const child = card('Child', 50, center);

@@ -1,10 +1,10 @@
-/** 同步管理独立窗口创建：继承主窗口深浅色主题并默认最大化。 */
+/** 同步管理独立窗口创建：继承主窗口深浅色主题并默认最大化（无小窗闪烁）。 */
 import { join } from 'node:path';
-import { BrowserWindow, nativeTheme } from 'electron';
+import { BrowserWindow, screen } from 'electron';
 import { getLocale, t } from '../../core/i18n';
+import { attachDefaultContextMenu } from './context-menu';
 
-const THEME_PROBE =
-  "document.documentElement.classList.contains('theme-light') || document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'";
+const THEME_PROBE = "document.documentElement.dataset.themeMode || 'dark'";
 
 export async function createSyncManagerWindow(
   owner: BrowserWindow,
@@ -12,31 +12,60 @@ export async function createSyncManagerWindow(
   activate: (win: BrowserWindow) => void,
   onClosed: (win: BrowserWindow) => void,
 ): Promise<BrowserWindow> {
-  const theme =
-    (await owner.webContents.executeJavaScript(THEME_PROBE).catch(() => 'dark')) === 'light' ? 'light' : 'dark';
-  nativeTheme.themeSource = theme;
+  const theme = await owner.webContents.executeJavaScript(THEME_PROBE).catch(() => 'dark');
+  const display =
+    owner && !owner.isDestroyed() ? screen.getDisplayMatching(owner.getBounds()) : screen.getPrimaryDisplay();
+  const { workArea } = display;
+  const restoredWidth = Math.min(1280, Math.max(720, workArea.width - 80));
+  const restoredHeight = Math.min(840, Math.max(480, workArea.height - 80));
+  let customRestored = false;
   const win = new BrowserWindow({
-    width: 1280,
-    height: 840,
+    x: workArea.x,
+    y: workArea.y,
+    width: workArea.width,
+    height: workArea.height,
     minWidth: 720,
     minHeight: 480,
+    icon: join(baseDir, process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     backgroundColor: theme === 'light' ? '#f6f5f9' : '#1c1c1c',
     frame: false,
     show: false,
+    paintWhenInitiallyHidden: true,
     autoHideMenuBar: true,
     title: t('同步管理'),
     webPreferences: { preload: join(baseDir, 'sync-preload.cjs'), sandbox: true, contextIsolation: true },
   });
   win.webContents.ipc.on('sync:window', (_, action: unknown) => {
     if (action === 'minimize') win.minimize();
-    if (action === 'maximize') win.isMaximized() ? win.unmaximize() : win.maximize();
+    if (action === 'maximize') {
+      if (win.isMaximized()) {
+        win.unmaximize();
+        if (!customRestored) {
+          customRestored = true;
+          win.setBounds({
+            x: Math.round(workArea.x + (workArea.width - restoredWidth) / 2),
+            y: Math.round(workArea.y + (workArea.height - restoredHeight) / 2),
+            width: restoredWidth,
+            height: restoredHeight,
+          });
+        }
+      } else {
+        win.maximize();
+      }
+    }
     if (action === 'close') win.close();
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', event => event.preventDefault());
+  attachDefaultContextMenu(win.webContents);
   win.once('closed', () => onClosed(win));
   try {
+    const ready = new Promise<void>(resolve => {
+      win.once('ready-to-show', () => resolve());
+      win.once('closed', () => resolve());
+    });
     await win.loadFile(join(baseDir, 'sync.html'), { query: { locale: getLocale(), theme } });
+    await ready;
     if (!win.isDestroyed()) {
       win.maximize();
       activate(win);

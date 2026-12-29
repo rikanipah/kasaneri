@@ -75,6 +75,7 @@ export type ContextMenuDeps = {
     ): Promise<void>;
     rename(node: TreeNode): Promise<void>;
     remove(node: TreeNode, mode?: 'single' | 'branch'): Promise<void>;
+    clear(node: TreeNode): Promise<void>;
     open: (id: string, source?: Anchor, force?: boolean) => Promise<void>;
   };
   actions: {
@@ -101,19 +102,38 @@ export function treeReadingButtons(
   views: ContextMenuDeps['views'],
   node: TreeNode,
   item: (label: string, run: () => void) => HTMLButtonElement,
+  menu: HTMLElement,
+  onEnrollCloze?: () => void,
 ): HTMLButtonElement[] {
   const grade = views.gradeTreeReading;
   if (!grade || views.session.study?.item?.id === node.id) return [];
-  const buttons = [item('读完', () => grade(node.id, 'read')), item('稍后', () => grade(node.id, 'later'))];
-  if (node.kind !== 'cloze') buttons.push(item('完成', () => grade(node.id, 'dismiss')));
+  menu.append(document.createElement('hr'));
+  const heading = document.createElement('div');
+  heading.className = 'context-menu-title';
+  heading.textContent = t('待办评价');
+  menu.append(heading);
+  const buttons = [
+    item('读完', () => grade(node.id, 'read')),
+    item('稍后', () => grade(node.id, 'later')),
+    item('置于末尾', () => {}),
+  ];
+  if (node.kind === 'cloze') {
+    if (onEnrollCloze) buttons.push(item('加入复习', onEnrollCloze));
+  } else {
+    buttons.push(item('完成', () => grade(node.id, 'dismiss')));
+  }
   for (const button of buttons) button.disabled = true;
   return buttons;
 }
 
 export function positionMenu(menu: HTMLElement, event: MouseEvent): void {
+  if (!menu.querySelector('.library-switcher-scroll')) menu.classList.remove('library-switcher-menu');
+  menu.style.maxHeight = '';
   menu.hidden = false;
-  menu.style.left = Math.max(0, Math.min(event.clientX, innerWidth - menu.offsetWidth - 6)) + 'px';
-  menu.style.top = Math.max(0, Math.min(event.clientY, innerHeight - menu.offsetHeight - 6)) + 'px';
+  const top = Math.max(6, Math.min(event.clientY, innerHeight - menu.offsetHeight - 6));
+  menu.style.left = Math.max(6, Math.min(event.clientX, innerWidth - menu.offsetWidth - 6)) + 'px';
+  menu.style.top = top + 'px';
+  menu.style.maxHeight = Math.max(120, innerHeight - top - 8) + 'px';
 }
 
 export function showBrowserTrashContext(

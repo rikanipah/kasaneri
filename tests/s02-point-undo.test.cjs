@@ -4,6 +4,7 @@ const local=require('node:module').createRequire(path.resolve('package.json'));
 const {Repository,StudyService,openLibraryV48}=local('./dist/storage-test.cjs');
 const api=local('esbuild').build({
   stdin:{contents:`
+    export {readLegacyDocument} from './src/core/attachment-document';
     export {WORKER_ACTION_HANDLERS as handlers} from './src/worker/handlers';
     export {createUndoBridge} from './src/ui/workspace/app-undo';
     export {createUndoStack} from './src/ui/primitives/undo-stack';
@@ -39,7 +40,8 @@ async function fixture(t){
   study.register(id);
   const key='cardReadingPoints:'+id;
   const act=(action,body)=>lib.handlers[action]({repository:db,study,ops:{scheduleFtsFlush(){}}},body,body);
-  act('settingSet',{key,value:[point,answer]});
+  // 旧库可能已有跨区同名点，直接构造历史快照，验证撤销原样恢复。新建时的顺延由命名测试覆盖。
+  db.setSetting(key,[point,answer]);
   const points=()=>db.getSetting(key),note=()=>db.getNode(id);
   const proof=()=>({revision:note().revision,before:points()});
   const reopen=async()=>{db.close();db=new Repository(folder);study=await StudyService.create(db)};
@@ -48,7 +50,7 @@ async function fixture(t){
     services:{save:async()=>{},request:act},
     undoStack:stack,
     editor:{workspaceEditor:editor},
-    views:{browser:()=>({hasUnsavedEdit:()=>false,reloadEdit:async()=>{}}),session:{applyPresentation(){}}},
+    views:{browser:()=>({reloadEdit:async()=>{}}),session:{applyPresentation(){}}},
     refresh:{counts:async()=>{},anchors:async()=>{}}
   });
   const view={contentDOM:{querySelectorAll:()=>[]},composing:false,
@@ -172,4 +174,175 @@ test('正文撤销已提交后刷新失败，重做仍可用；未提交的失�
   await assert.rejects(pending, error => error === problem);
   assert.equal(stack.latest(), entry);
   assert.equal(stack.nextRedo(), undefined);
+});
+
+test('06-01 正文+附件对象+锚点+阅读点组合故障：提交前失败零改写，提交后刷新失败保留重做且重开同版', async t => {
+  const lib = await api;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'v48-0601-combo-'));
+  const folder = path.join(dir, 'base');
+  let db = (await openLibraryV48(folder, path.join(dir, 'bak'), Date.now())).repository;
+  t.after(() => {
+    try {
+      db.close();
+    } catch {}
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  let study = await StudyService.create(db);
+  const parentId = db.create({ kind: 'folder', title: 'F' }).node.id;
+  const assetId = 'a'.repeat(64);
+  const beforeMarkdown = `AB![[asset:${assetId}|pic.png]]CD`;
+  const beforeDoc = lib.readLegacyDocument(beforeMarkdown);
+  assert.equal(beforeDoc.objects.length, 1);
+  const afterDoc = lib.readLegacyDocument('ABXY');
+  const source = db.create({
+    kind: 'topic',
+    title: 'Source',
+    parentId,
+    content: beforeDoc.text,
+    answer: '',
+    documents: { content: beforeDoc, answer: lib.readLegacyDocument('') },
+  }).node;
+  study.register(source.id);
+  const child = db.create({
+    kind: 'material',
+    title: 'Child',
+    parentId: source.id,
+    sourceId: source.id,
+    content: 'AB',
+  }).node;
+  db.query('UPDATE nodes SET anchor=? WHERE id=?').run(
+    JSON.stringify({
+      quote: 'AB',
+      prefix: '',
+      suffix: '\uFFFCCD',
+      start: 0,
+      ranges: [{ start: 0, end: 2 }],
+      highlight: 'extract',
+      nodeId: child.id,
+      section: 'question',
+    }),
+    child.id,
+  );
+  study.register(child.id);
+
+  const key = 'cardReadingPoints:' + source.id;
+  const act = (action, body) => lib.handlers[action]({ repository: db, study, ops: { scheduleFtsFlush() {} } }, body, body);
+  const ptBefore = [{ id: 'p1', name: '初始点', section: 'question', ranges: [{ start: 0, end: 2 }] }];
+  const ptAfter = [{ id: 'p1', name: '初始点', section: 'question', ranges: [{ start: 0, end: 4 }] }];
+  act('settingSet', { key, value: ptBefore });
+
+  // 应用一轮含附件移除、锚点变更与阅读点变化的编辑并落盘
+  const cur0 = db.getNode(source.id);
+  act('save', {
+    id: source.id,
+    revision: cur0.revision,
+    content: afterDoc.text,
+    answer: '',
+    documents: { content: afterDoc, answer: lib.readLegacyDocument('') },
+    readingPointChange: { revision: cur0.revision, before: db.getSetting(key), value: ptAfter },
+    anchors: [{ id: child.id, section: 'question', ranges: [{ start: 0, end: 4 }] }],
+  });
+
+  const stack = lib.createUndoStack();
+  const workspace = { inert: false };
+  let failSave = true;
+  let failRefresh = false;
+  let pending;
+  const liveDraft = {
+    note: db.getNode(source.id),
+    content: afterDoc.text,
+    answer: '',
+    savedContent: afterDoc.text,
+    savedAnswer: '',
+    documents: { content: afterDoc, answer: lib.readLegacyDocument('') },
+  };
+  const bridge = lib.createUndoBridge({
+    services: {
+      enqueue: run => (pending = run()),
+      save: async () => {
+        if (failSave) throw Error('pre-save failed');
+      },
+      request: act,
+    },
+    undoStack: stack,
+    editor: {
+      workspaceEditor: {
+        current: liveDraft,
+        editors: { question: { setUndoPending() {}, restoreDocument() {} } },
+        flushEditorChanges() {},
+        forgetDraft() {},
+        acceptUndoPoints() {},
+        beginTextUndo() {},
+      },
+      editorStack: () => workspace,
+      focusedEditor: () => null,
+    },
+    views: {
+      browser: () => ({ visible: false, reloadEdit: async () => {}, refresh: async () => {} }),
+      session: { applyPresentation() {}, renderControls() {} },
+      open: async () => {},
+    },
+    refresh: {
+      counts: async () => {},
+      anchors: async () => {
+        if (failRefresh) throw Error('anchor refresh failed');
+      },
+    },
+  });
+
+  const recordEdit = () =>
+    bridge.recordTextChange(
+      {
+        note: cur0,
+        content: beforeMarkdown,
+        answer: '',
+        documents: { content: beforeDoc, answer: lib.readLegacyDocument('') },
+      },
+      'question',
+      afterDoc.text,
+      false,
+      undefined,
+      [{ id: child.id, ranges: [{ start: 0, end: 2 }], expected: [{ start: 0, end: 4 }] }],
+      {
+        before: [{ id: 'p1', name: '初始点', ranges: [{ start: 0, end: 2 }] }],
+        after: [{ id: 'p1', name: '初始点', ranges: [{ start: 0, end: 4 }] }],
+      },
+    );
+
+  // 1) 提交前保存失败：不得改写正文/附件/锚点/点位，失效项照常退栈
+  recordEdit();
+  bridge.undoLatest();
+  await assert.rejects(pending, /pre-save failed/);
+  assert.equal(db.getNode(source.id).content, afterDoc.text);
+  assert.equal(db.getNode(source.id).documents.content.objects.length, 0);
+  assert.deepEqual(db.getNode(child.id).anchor.ranges, [{ start: 0, end: 4 }]);
+  assert.deepEqual(db.getSetting(key), ptAfter);
+  assert.equal(stack.size(), 0);
+
+  // 2) 提交后刷新失败：DB 已落盘恢复正文+附件+锚点+点位，逆向重做项保留且未二次移栈
+  failSave = false;
+  failRefresh = true;
+  recordEdit();
+  bridge.undoLatest();
+  await assert.rejects(pending, /anchor refresh failed/);
+  assert.equal(workspace.inert, false);
+  assert.equal(stack.size(), 0);
+  assert.ok(stack.nextRedo(), '提交后刷新失败应保留逆向重做记录');
+  assert.equal(db.getNode(source.id).content, beforeMarkdown);
+  assert.equal(db.getNode(source.id).documents.content.text, beforeDoc.text);
+  assert.equal(db.getNode(source.id).documents.content.objects.length, 1);
+  assert.equal(db.getNode(source.id).documents.content.objects[0].embed.assetId, assetId);
+  assert.deepEqual(db.getNode(child.id).anchor.ranges, [{ start: 0, end: 2 }]);
+  assert.deepEqual(db.getSetting(key), ptBefore);
+
+  // 3) 解除刷新故障后执行重做：再次恢复编辑态，重开数据库完全一致
+  failRefresh = false;
+  const redoEntry = stack.nextRedo();
+  await redoEntry.run(inv => stack.transfer(redoEntry, true, inv));
+  db.close();
+  db = new Repository(folder);
+  assert.equal(db.getNode(source.id).content, afterDoc.text);
+  assert.equal(db.getNode(source.id).documents.content.objects.length, 0);
+  assert.deepEqual(db.getNode(child.id).anchor.ranges, [{ start: 0, end: 4 }]);
+  assert.deepEqual(db.getSetting(key), ptAfter);
 });

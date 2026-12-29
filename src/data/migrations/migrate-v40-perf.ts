@@ -8,7 +8,8 @@ import { extractNodeAssetIds } from '../repositories';
 const REVIEW_LOG_METRIC_ASSIGN = `
   before_stage=COALESCE(
     CASE WHEN json_valid(before_state) THEN CAST(json_extract(before_state,'$.state') AS INTEGER) END,
-    CASE WHEN json_valid(details) THEN CAST(json_extract(details,'$.anki.type') AS INTEGER) END,
+    CASE WHEN json_valid(details) THEN CASE CAST(json_extract(details,'$.anki.type') AS INTEGER)
+      WHEN 0 THEN 1 WHEN 1 THEN 2 WHEN 2 THEN 3 WHEN 3 THEN 4 WHEN 4 THEN 4 WHEN 5 THEN 5 END END,
     0
   ),
   last_interval=CASE

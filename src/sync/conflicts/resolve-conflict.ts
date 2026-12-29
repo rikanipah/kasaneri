@@ -9,6 +9,7 @@ import {
 import { isDeepStrictEqual as equal } from 'node:util';
 import { archiveScheduleConflict, scheduleConflictFile, type StoredScheduleConflict } from './conflict-store';
 import { t } from '../../core/i18n';
+import { callRustDomain } from '../../core/rust-core';
 import type { Repository } from '../../core/model';
 import { applyLeechEffect, collectSyncOps, syncedReviewColumns, type SyncConflict, type SyncOp } from '../op-reducers';
 import { parseSchedule, readSchedule, sameSchedule, selectStudyChange, studyChangePrefix } from '../op-reducers';
@@ -24,52 +25,55 @@ export interface SyncDecision {
   round?: number;
 }
 export const isStudyDecision = (item: SyncDecision) => item.pair.some(id => id.startsWith(studyChangePrefix));
-const prefix = 'syncDecision:';
-const pairOf = (left: string, right: string): [string, string] => (left < right ? [left, right] : [right, left]);
-const decisionKey = (pair: [string, string]) => `${prefix}${JSON.stringify(pair)}` as const;
+const pairPlan = (left: string, right: string) =>
+  callRustDomain<{ pair: [string, string]; decisionKey: `syncDecision:${string}` }>('planSyncDecisionPair', {
+    left,
+    right,
+  });
+const pairOf = (left: string, right: string): [string, string] => pairPlan(left, right).pair;
+const decisionKey = (pair: [string, string]) => pairPlan(pair[0], pair[1]).decisionKey;
 const roundOf = (decision: SyncDecision) => decision.round ?? 0;
 const disputeKey = (pair: [string, string], selected: string, round: number) =>
-  `syncDecisionDispute:${JSON.stringify(round ? [...pair, selected, round] : [...pair, selected])}` as const;
+  callRustDomain<`syncDecisionDispute:${string}`>('planSyncDecisionDisputeKey', { pair, selected, round });
 type DecisionReader = { getSetting(key: ReturnType<typeof decisionKey> | ReturnType<typeof disputeKey>): unknown };
+type DecisionReadPlan = {
+  resolution: SyncConflictResolution | null;
+  disputeKey: `syncDecisionDispute:${string}` | null;
+};
+function readDecision(repository: DecisionReader, localId: string, incomingId: string): DecisionReadPlan {
+  const { decisionKey: key } = pairPlan(localId, incomingId);
+  return callRustDomain<DecisionReadPlan>('planSyncDecisionRead', {
+    localId,
+    incomingId,
+    decision: repository.getSetting(key),
+  });
+}
 function activeDispute(
   repository: DecisionReader,
   current: SyncDecision,
 ): { local: SyncDecision; incoming: SyncDecision } | null {
-  const other = current.pair.find(id => id !== current.operationId);
-  return other
-    ? (repository.getSetting(disputeKey(current.pair, other, roundOf(current))) as {
-        local: SyncDecision;
-        incoming: SyncDecision;
-      } | null)
-    : null;
+  const { disputeKey: key } = callRustDomain<DecisionReadPlan>('planSyncDecisionRead', { decision: current });
+  return key ? (repository.getSetting(key) as { local: SyncDecision; incoming: SyncDecision } | null) : null;
 }
 export function syncDecisionFor(repository: DecisionReader, conflict: SyncConflict): SyncConflictResolution | null {
   if (!conflict?.local?.id || !conflict?.incoming?.id) return null;
-  const decision = repository.getSetting(
-    decisionKey(pairOf(conflict.local.id, conflict.incoming.id)),
-  ) as SyncDecision | null;
-  if (!decision) return null;
-  return {
-    choice: decision.operationId === conflict.local.id ? 'local' : 'incoming',
-    at: decision.at,
-    operationId: decision.operationId,
-  };
+  return readDecision(repository, conflict.local.id, conflict.incoming.id).resolution;
 }
 export function collectSyncDecisions(repository: {
   readonly sync: { listSettingsByGlob(pattern: 'syncDecision:*'): string[] };
 }): SyncDecision[] {
-  return repository.sync.listSettingsByGlob('syncDecision:*').map(raw => JSON.parse(raw));
+  return callRustDomain<SyncDecision[]>('planSyncDecisionCollect', {
+    raw: repository.sync.listSettingsByGlob('syncDecision:*'),
+  });
 }
 export function syncDecisionDispute(
   repository: DecisionReader,
   conflict: SyncConflict,
 ): { local: SyncDecision; incoming: SyncDecision } | null {
   if (!conflict?.local?.id || !conflict?.incoming?.id) return null;
-  const pair = pairOf(conflict.local.id, conflict.incoming.id);
-  const current = repository.getSetting(decisionKey(pair)) as SyncDecision | null;
-  return current ? activeDispute(repository, current) : null;
+  const { disputeKey: key } = readDecision(repository, conflict.local.id, conflict.incoming.id);
+  return key ? (repository.getSetting(key) as { local: SyncDecision; incoming: SyncDecision } | null) : null;
 }
-
 function reviewSchedule(state: string) {
   const parsed = JSON.parse(state);
   const due = Date.parse(parsed?.dueAt ?? parsed?.due);
@@ -87,8 +91,7 @@ function readingSchedule(state: unknown): number[] {
     throw Error(t('冲突中的阅读排程不完整。'));
   return values as number[];
 }
-
-// 冲突双方的排程选择与裁决存档分权，远端裁决不允许写本地选择记录。
+// 冲突双方排程选择与裁决存档分权，远端裁决不允许写本地选择记录。
 function selectionAccess(db: Repository) {
   return {
     getNode: (id: string) => db.getNode(id),
@@ -96,6 +99,7 @@ function selectionAccess(db: Repository) {
     selectStudyChange: selectStudyChange.bind(null, db),
     applyLeechEffect: applyLeechEffect.bind(null, db),
     syncedReviewColumns: syncedReviewColumns.bind(null, db),
+    getSetting: (key: 'studySettings') => db.getSetting(key) as { dayStartHour?: unknown } | null,
     getReviewSchedule: (id: string) => db.sync.getReviewSchedule(id),
     getReadingState: (id: string) => db.sync.getReadingState(id),
     getReviewEnabled: (id: string) => db.sync.getReviewEnabled(id),
@@ -132,8 +136,10 @@ function incomingAccess(db: Repository) {
 function localAccess(db: Repository) {
   return {
     ...commonAccess(db),
-    getSetting: (key: DecisionKey | DisputeKey | ResolutionKey) => db.getSetting(key),
+    getSetting: (key: DecisionKey | DisputeKey | ResolutionKey | `syncConflictRecord:${string}`) => db.getSetting(key),
     saveResolution: (key: ResolutionKey, value: SyncConflictResolution) => db.setSetting(key, value),
+    saveConflictRecord: (key: `syncConflictRecord:${string}`, value: StoredScheduleConflict) =>
+      db.setSetting(key, value),
     retiredConflict: retiredConflict.bind(null, db),
     acceptLegacyRejoin: acceptLegacyRejoin.bind(null, db),
     archiveScheduleConflict: archiveScheduleConflict.bind(null, db),
@@ -142,7 +148,6 @@ function localAccess(db: Repository) {
 
 export type IncomingDecisionAccess = ReturnType<typeof incomingAccess>;
 export type LocalResolutionAccess = ReturnType<typeof localAccess>;
-
 function applySelection(
   repository: ReturnType<typeof selectionAccess>,
   incoming: SyncOp,
@@ -193,69 +198,115 @@ function applySelection(
     repository.updateReadingSchedule(next, node.id);
   } else throw Error(t('无法识别冲突类型。'));
 }
-
+type ConflictWrite =
+  | { type: 'decision'; key: DecisionKey; value: SyncDecision }
+  | { type: 'dispute'; key: DisputeKey; value: { local: SyncDecision; incoming: SyncDecision } }
+  | { type: 'resolution'; key: ResolutionKey; value: SyncConflictResolution }
+  | { type: 'archive'; key: `syncConflictRecord:${string}`; value: StoredScheduleConflict }
+  | { type: 'leech'; op: SyncOp; side: 'previous' | 'after' }
+  | {
+      type: 'reviewSchedule';
+      nodeId: string;
+      state: string;
+      dueAt: number;
+      stage: number;
+      dayLearning: number;
+      learningStep: number;
+      algorithmVersion: string | null;
+      updatedAt: number;
+    }
+  | { type: 'readingSchedule'; nodeId: string; next: number[] };
+type ConflictDelegate = { incoming: SyncOp; local: SyncOp; selected: SyncOp; legacyRejoinCandidate?: boolean };
+type WriteAccess = Pick<IncomingDecisionAccess, 'selection' | 'saveDecision'> &
+  Partial<Pick<IncomingDecisionAccess, 'saveDispute'>> &
+  Partial<Pick<LocalResolutionAccess, 'saveResolution' | 'saveConflictRecord'>>;
+function applyConflictWrites(repository: WriteAccess, writes: ConflictWrite[] | undefined): void {
+  for (const write of writes ?? []) {
+    if (write.type === 'decision') repository.saveDecision(write.key, write.value);
+    else if (write.type === 'dispute') repository.saveDispute!(write.key, write.value);
+    else if (write.type === 'resolution') repository.saveResolution!(write.key, write.value);
+    else if (write.type === 'archive') repository.saveConflictRecord!(write.key, write.value);
+    else if (write.type === 'leech') repository.selection.applyLeechEffect(write.op, write.side);
+    else if (write.type === 'reviewSchedule') repository.selection.updateReviewSchedule(write);
+    else repository.selection.updateReadingSchedule(write.next, write.nodeId);
+  }
+}
+function conflictState(selection: ReturnType<typeof selectionAccess>, ops: SyncOp[]) {
+  const ids = [...new Set(ops.map(op => op.nodeId))];
+  const each = <T>(read: (id: string) => T) => Object.fromEntries(ids.map(id => [id, read(id)])) as Record<string, T>;
+  return {
+    nodes: each(id => {
+      const node = selection.getNode(id);
+      return node ? { id: node.id, kind: node.kind } : null;
+    }),
+    review: each(id => selection.getReviewSchedule(id) ?? null),
+    reading: each(id => selection.getReadingState(id) ?? null),
+    reviewEnabled: each(id => selection.getReviewEnabled(id) ?? null),
+    studySettings: selection.getSetting('studySettings') ?? null,
+  };
+}
+const CONFLICT_ERRORS =
+  '卡片已清除算法数据，旧请求已失效。|冲突选择无效。|这份记录缺少双方原始操作，无法应用。|这份冲突已经选择过。|原始操作已改变或撤销，无法应用。|同步选择格式无效。|卡片已删除。|冲突中的复习排程不完整。|卡片的复习排程已变化，旧冲突不能覆盖。|冲突中的阅读排程不完整。|卡片的推送方式已改变。|卡片的阅读排程已变化，旧冲突不能覆盖。|无法识别冲突类型。'.split(
+    '|',
+  );
+function conflictError(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  const key = CONFLICT_ERRORS.find(entry => message.includes(entry));
+  return key ? Error(t(key)) : error instanceof Error ? error : Error(message);
+}
 export function applySyncDecisions(db: Repository, values: unknown): { applied: number; errors: string[] } {
   return applyDecisions(incomingAccess(db), values);
 }
-
+type ApplyItem = { error?: string; applied?: boolean; writes?: ConflictWrite[]; delegate?: ConflictDelegate };
 function applyDecisions(repository: IncomingDecisionAccess, values: unknown) {
   if (!Array.isArray(values) || values.length > 200) throw Error(t('同步选择批次无效。'));
+  const ordered = repository.orderEnrollmentDecisions(values);
+  const ids = ordered.flatMap(value =>
+    Array.isArray(value?.pair) ? value.pair.filter((id: unknown): id is string => typeof id === 'string') : [],
+  );
+  const ops = repository.collectSyncOps(ids);
+  const decisions: Record<string, SyncDecision | null> = {};
+  const disputes: Record<string, { local: SyncDecision; incoming: SyncDecision } | null> = {};
+  for (const value of ordered) {
+    if (!Array.isArray(value?.pair) || value.pair.length !== 2) continue;
+    if (typeof value.pair[0] !== 'string' || typeof value.pair[1] !== 'string') continue;
+    const { pair, decisionKey: key } = pairPlan(value.pair[0], value.pair[1]);
+    decisions[key] = repository.getSetting(key) as SyncDecision | null;
+    if (typeof value.operationId === 'string') {
+      const dispute = disputeKey(pair, value.operationId, value.round ?? 0);
+      disputes[dispute] = repository.getSetting(dispute) as { local: SyncDecision; incoming: SyncDecision } | null;
+    }
+  }
+  const plan = callRustDomain<{ items: ApplyItem[] }>('planConflictApplyDecisions', {
+    values: ordered,
+    now: Date.now(),
+    decisions,
+    disputes,
+    ops,
+    ...conflictState(repository.selection, ops),
+  });
   const errors: string[] = [];
   let applied = 0;
-  for (const value of repository.orderEnrollmentDecisions(values)) {
+  for (const item of plan.items) {
+    if (!item.writes?.length && !item.delegate && !item.applied) {
+      if (item.error) errors.push(t(item.error));
+      continue;
+    }
     try {
-      if (
-        !Array.isArray(value?.pair) ||
-        value.pair.length !== 2 ||
-        !value.pair.every((id: unknown) => typeof id === 'string' && /^[\w:-]{8,80}$/.test(id)) ||
-        value.pair[0] === value.pair[1] ||
-        !value.pair.includes(value.operationId) ||
-        !Number.isFinite(value.at) ||
-        value.at <= 0 ||
-        (value.round !== undefined && (!Number.isSafeInteger(value.round) || value.round < 0))
-      )
-        throw Error(t('同步选择格式无效。'));
-      const pair = pairOf(value.pair[0], value.pair[1]),
-        key = decisionKey(pair);
-      const event: SyncDecision = { pair, operationId: value.operationId, at: value.at, round: value.round ?? 0 };
       repository.transaction(() => {
-        const current = repository.getSetting(key) as SyncDecision | null;
-        if (current) {
-          if (roundOf(current) > roundOf(event)) return;
-          if (roundOf(current) === roundOf(event)) {
-            if (current.operationId === event.operationId) return;
-            const conflictKey = disputeKey(pair, event.operationId, roundOf(event));
-            if (!repository.getSetting(conflictKey))
-              repository.saveDispute(conflictKey, { local: current, incoming: event });
-            return;
-          }
-        }
-        const logs = repository.collectSyncOps(pair);
-        const selected = logs.find(op => op.id === event.operationId);
-        const other = logs.find(op => op.id !== event.operationId);
-        if (
-          !selected ||
-          !other ||
-          selected.nodeId !== other.nodeId ||
-          selected.kind !== other.kind ||
-          selected.undoneAt ||
-          other.undoneAt
-        )
-          throw Error(t('双方原始操作尚未齐全，或其中一条已撤销。'));
-        applySelection(repository.selection, selected, other, selected);
-        repository.saveDecision(key, event);
-        applied++;
+        if (item.delegate)
+          applySelection(repository.selection, item.delegate.incoming, item.delegate.local, item.delegate.selected);
+        applyConflictWrites(repository, item.writes);
       });
-      const current = repository.getSetting(key) as SyncDecision | null;
-      if (current && roundOf(current) === roundOf(event) && current.operationId !== event.operationId)
-        errors.push(t('两端选择不同，已保留双方选择，请在冲突详情再次选择。'));
+      if (item.applied) applied++;
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
+      continue;
     }
+    if (item.error) errors.push(t(item.error));
   }
   return { applied, errors: [...new Set(errors)] };
 }
-
 export function supersededPause(
   repository: Parameters<typeof legacyPauseSuccessor>[0] &
     DecisionReader & { getSetting(key: `syncConflictRecord:${string}`): unknown },
@@ -369,7 +420,6 @@ export function isObsoleteConflict(repository: ConflictReader, conflict: SyncCon
 
   return false;
 }
-
 function latestCardActivity(repository: ActivityReader, nodeId: string): number {
   let review = 0,
     reading = 0;
@@ -397,70 +447,53 @@ export function resolveSyncConflict(
   return resolveLocal(localAccess(repository), file, conflict, choice);
 }
 
+type ResolvePlan = { result: SyncConflictResolution; writes: ConflictWrite[]; delegate?: ConflictDelegate };
 function resolveLocal(
   repository: LocalResolutionAccess,
   file: string,
   conflict: SyncConflict,
   choice: SyncConflictChoice,
 ): SyncConflictResolution {
-  if (conflict?.incoming && repository.retiredConflict(conflict.nodeId, conflict.incoming.id, conflict.local?.id))
-    throw Error(t('卡片已清除算法数据，旧请求已失效。'));
-  if (!isConflictFile(file) || !['local', 'incoming'].includes(choice)) throw Error(t('冲突选择无效。'));
   const incoming = conflict?.incoming,
     local = conflict?.local;
-  if (
-    !incoming ||
-    !local ||
-    incoming.id === local.id ||
-    incoming.kind !== local.kind ||
-    incoming.nodeId !== conflict.nodeId ||
-    local.nodeId !== conflict.nodeId
-  )
-    throw Error(t('这份记录缺少双方原始操作，无法应用。'));
-  return repository.transaction(() => {
-    const key = conflictResolutionKey(file);
-    const previous = repository.getSetting(key) as SyncConflictResolution | null;
-    const selected = choice === 'local' ? local : incoming;
-    const pair = pairOf(local.id, incoming.id),
-      sharedKey = decisionKey(pair);
-    const shared = repository.getSetting(sharedKey) as SyncDecision | null;
-    const reselect = shared && activeDispute(repository, shared);
-    if (shared && !reselect) {
-      if (shared.operationId !== selected.id) throw Error(t('这份冲突已经选择过。'));
-      return { choice, at: shared.at, operationId: shared.operationId };
-    }
-    if (!shared && previous && previous.operationId !== selected.id) throw Error(t('这份冲突已经选择过。'));
-    const logs = repository.collectSyncOps([incoming.id, local.id]);
-    const isCurrent = (op: SyncOp) =>
-      logs.some(
-        row =>
-          row.id === op.id &&
-          row.kind === op.kind &&
-          row.nodeId === op.nodeId &&
-          row.afterState === op.afterState &&
-          row.reviewedAt === op.reviewedAt &&
-          !row.undoneAt,
-      );
-    if (!isCurrent(incoming) || !isCurrent(local)) throw Error(t('原始操作已改变或撤销，无法应用。'));
-    if (!previous || reselect) {
-      const accepted =
-        !shared &&
-        !previous &&
-        choice === 'incoming' &&
-        incoming.kind === 'schedule' &&
-        repository.selection.getNode(incoming.nodeId)?.kind === 'cloze' &&
-        repository.acceptLegacyRejoin(file, conflict);
-      if (!accepted) applySelection(repository.selection, incoming, local, selected);
-    }
-    const result = !reselect && previous ? previous : { choice, at: Date.now(), operationId: selected.id };
-    repository.saveResolution(key, result);
-    repository.archiveScheduleConflict(file, '已选择');
-    repository.saveDecision(sharedKey, {
-      pair,
-      operationId: selected.id,
-      at: result.at,
-      round: shared ? roundOf(shared) + 1 : 0,
+  const retired = Boolean(incoming && repository.retiredConflict(conflict.nodeId, incoming.id, local?.id));
+  const ids = [incoming?.id, local?.id].filter((id): id is string => typeof id === 'string');
+  const ops = repository.collectSyncOps(ids);
+  const pair = typeof incoming?.id === 'string' && typeof local?.id === 'string' ? pairOf(local.id, incoming.id) : null;
+  const sharedKey = pair ? decisionKey(pair) : null;
+  const shared = sharedKey ? (repository.getSetting(sharedKey) as SyncDecision | null) : null;
+  const decisions: Record<string, SyncDecision | null> = sharedKey ? { [sharedKey]: shared } : {};
+  const disputes: Record<string, { local: SyncDecision; incoming: SyncDecision } | null> = {};
+  const dispute = shared
+    ? callRustDomain<DecisionReadPlan>('planSyncDecisionRead', { decision: shared }).disputeKey
+    : null;
+  if (dispute)
+    disputes[dispute] = repository.getSetting(dispute) as { local: SyncDecision; incoming: SyncDecision } | null;
+  let plan: ResolvePlan;
+  try {
+    plan = callRustDomain<ResolvePlan>('planConflictResolve', {
+      file,
+      choice,
+      conflict: conflict ?? null,
+      now: Date.now(),
+      retired,
+      decisions,
+      disputes,
+      ops,
+      resolution: repository.getSetting(conflictResolutionKey(file)) ?? null,
+      conflictRecord: repository.getSetting(`syncConflictRecord:${file}`) ?? null,
+      ...conflictState(repository.selection, ops),
     });
-    return result;
+  } catch (error) {
+    throw conflictError(error);
+  }
+  return repository.transaction(() => {
+    if (plan.delegate) {
+      const { incoming: side, local: other, selected, legacyRejoinCandidate } = plan.delegate;
+      const accepted = Boolean(legacyRejoinCandidate && repository.acceptLegacyRejoin(file, conflict));
+      if (!accepted) applySelection(repository.selection, side, other, selected);
+    }
+    applyConflictWrites(repository, plan.writes);
+    return plan.result;
   });
 }

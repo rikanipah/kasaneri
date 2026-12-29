@@ -1,10 +1,11 @@
 /** 管理窗口只接受本窗口的请求。涉及当前工作区的操作交回原窗口保存并执行。 */
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { BrowserWindow, dialog, shell, type IpcMain } from 'electron';
 import { getLocale, t } from '../../core/i18n';
 import type { LibraryIntent, LibraryEntry } from '../../core/model';
 import {
   checkedLibraryPaths,
+  dedupeLibraryLabel,
   prepareLibraryDirectory,
   readLibraryRegistry,
   registerLibraryAtPath,
@@ -31,7 +32,7 @@ async function initialize(host: ManagerHost, choice: StartupConfiguration) {
   const { stateDir, dataDir } = host;
   const { dataDir: root, initialOptions, displayName } = choice;
   if (!initialOptions) return registerLibraryAtPath(stateDir, dataDir(), root, undefined, true).entry;
-  const { created } = prepareLibraryDirectory(stateDir, dataDir(), basename(root), dirname(root));
+  const { created } = prepareLibraryDirectory(stateDir, dataDir(), { root, existingEmpty: !!choice.legacyEmpty });
   const { repository } = await openLibraryV48(
     join(root, 'library'),
     join(stateDir, 'upgrade-snapshots'),
@@ -47,10 +48,7 @@ async function initialize(host: ManagerHost, choice: StartupConfiguration) {
     repository.close();
   }
   const registry = readLibraryRegistry(stateDir);
-  if (
-    readDirectoryIdentity(root) !== created.sharedId ||
-    registry.libraries.some(l => l.sharedId === created.sharedId || l.name.toLowerCase() === created.name.toLowerCase())
-  )
+  if (readDirectoryIdentity(root) !== created.sharedId || registry.libraries.some(l => l.sharedId === created.sharedId))
     throw Error(t('资料库名称或目录已存在。'));
   return saveEntry(stateDir, registry, { ...created, displayName, syncEnabled: sync }).entry;
 }
@@ -69,7 +67,9 @@ export function registerLibraryManager(ipc: IpcMain, host: ManagerHost) {
       parent: owner,
       modal: true,
       title: t('管理资料库…'),
+      icon: join(__dirname, process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
       frame: false,
+      backgroundColor: '#1c1c1c',
       width: 900,
       height: 640,
       minWidth: 640,
@@ -121,6 +121,9 @@ export function registerLibraryManager(ipc: IpcMain, host: ManagerHost) {
       if (busy || !current || win.isDestroyed()) throw Error(t('无效请求。'));
       busy = true;
       try {
+        // 按 md/对齐/01-数据.md:162，资料库管理窗口不再提供跨库导出与合并入口。
+        if (action === 'exportTo' || action === 'merge')
+          throw Error(t('已取消资料库合并与局部传输，请使用整库备份或设备间同步。'));
         if (action === 'create') {
           const choice = await showOnboarding(join(dirname(dataDir()), 'Study-01'), stateDir, win);
           if (!choice) return;
@@ -143,10 +146,11 @@ export function registerLibraryManager(ipc: IpcMain, host: ManagerHost) {
           throw Error(t('资料库身份不一致，请检查原目录和副本。'));
         const { id, sharedId, path } = entry;
         if (action === 'switch') return finish({ action: 'openWindow', id });
-        if (action === 'exportTo') return finish({ action, id });
         if (action === 'detach' || action === 'delete') return finish({ action, id, sharedId, path });
         if (action === 'rename') {
-          saveEntry(stateDir, snapshot, { ...entry, displayName: libraryLabel(label) });
+          const normalized = libraryLabel(label);
+          const finalLabel = normalized ? dedupeLibraryLabel(snapshot, normalized, entry.id) : undefined;
+          saveEntry(stateDir, snapshot, { ...entry, displayName: finalLabel });
           return;
         }
         if (action === 'show') {
@@ -170,7 +174,7 @@ export function registerLibraryManager(ipc: IpcMain, host: ManagerHost) {
         }
         if (
           id === (host.activeId ?? snapshot.activeId) &&
-          (action === 'export' || action === 'backup' || action === 'merge' || action === 'preview')
+          (action === 'export' || action === 'backup' || action === 'preview')
         )
           return finish({ action });
         throw Error(t('无效请求。'));
@@ -180,7 +184,14 @@ export function registerLibraryManager(ipc: IpcMain, host: ManagerHost) {
     });
     win.once('ready-to-show', () => win.show());
     try {
-      await win.loadFile(join(__dirname, 'onboarding.html'), { query: { manager: '1', locale: getLocale() } });
+      const theme = await owner.webContents
+        .executeJavaScript(
+          "({theme:document.documentElement.dataset.themeMode||'dark',accent:getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()})",
+        )
+        .catch(() => ({ theme: 'dark', accent: '' }));
+      await win.loadFile(join(__dirname, 'onboarding.html'), {
+        query: { manager: '1', locale: getLocale(), ...theme },
+      });
       return await closed;
     } catch (error) {
       if (!win.isDestroyed()) win.destroy();

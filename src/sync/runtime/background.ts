@@ -19,19 +19,26 @@ export function createBackgroundSync(
   host: BackgroundHost,
 ) {
   const jobs = new Map<string, Job>();
-  const pausedLibraries = new Set<string>();
+  // 桌面端只记录本次已恢复的库，新登记的库也从暂停开始。其余调用者保留默认开启策略。
+  const defaultPaused = !!deps.pauseOnOpen && !deps.globalPauseOnOpen;
+  const overrides = new Set<string>();
+  const individuallyPaused = (id: string) => defaultPaused !== overrides.has(id);
+  const setPaused = (id: string, pause: boolean) => {
+    if (pause === defaultPaused) overrides.delete(id);
+    else overrides.add(id);
+  };
   const reserved = new Set<string>();
   const switching = new Set<string>();
   const summaries = new Map<string, LibrarySyncRow>();
   const interval = host.intervalMs ?? 60_000;
   let entries: LibraryEntry[] = [];
   let foreground: RuntimeState | undefined;
-  let globalPause = false;
+  let globalPause = !!deps.globalPauseOnOpen;
   let connectionRevision = 0;
   let stopped = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let wakeAt = Infinity;
-  const paused = (id: string) => globalPause || pausedLibraries.has(id);
+  const paused = (id: string) => globalPause || individuallyPaused(id);
   const live = (job: Job) => !stopped && jobs.get(job.entry.sharedId) === job;
   const pool = createWorkerPool(deps, identity, host, {
     live,
@@ -44,7 +51,7 @@ export function createBackgroundSync(
   });
   const listener = createLibraryListener(deps, identity.verify, {
     port: () => {
-      for (const job of jobs.values()) if (job.secret) return job.port;
+      for (const job of jobs.values()) if (job.secret !== undefined) return job.port;
     },
     target,
   });
@@ -52,7 +59,7 @@ export function createBackgroundSync(
 
   function target(route: ShareRoute): SyncTarget | undefined {
     const job = jobs.get(route.sharedId);
-    if (!job?.secret || !validGrant(identity, job.entry.sharedId, route)) return;
+    if (!job || job.secret === undefined || !validGrant(identity, job.entry.sharedId, route)) return;
     const secret = job.secret;
     return {
       secret,
@@ -126,13 +133,12 @@ export function createBackgroundSync(
       const { state, release } = await pending;
       try {
         if (!live(job)) return;
-        if (!state.config.enabled || !state.passphrase) {
+        if (!state.config.enabled) {
           delay = Infinity;
           job.last = syncRow(job.entry, state);
           return;
         }
-        if (!foreground?.passphrase || !foreground.config.enabled || !foreground.deps.isLibrarySyncEnabled?.())
-          await listener.refresh();
+        if (!foreground?.config?.enabled || !foreground?.deps?.isLibrarySyncEnabled?.()) await listener.refresh();
         if (!live(job)) return;
         state.config.port = listener.port() || state.config.port;
         await runSyncCycle(state);
@@ -224,7 +230,7 @@ export function createBackgroundSync(
       else if (!state && (!job || !job.last)) {
         row.phase = 'pending';
         row.error = undefined;
-      } else if (job?.running) row.phase = 'syncing';
+      }
       if (job && job.entry.id === entry.id && row.libraryId === entry.id && row.sharedId === entry.sharedId) {
         const counts = state?.status ?? job.conflictCounts;
         if (counts) row.conflicts = countConflicts(counts);
@@ -233,13 +239,11 @@ export function createBackgroundSync(
         row.clearRatings = job.clearCounts?.clearRatings;
         row.clearCountsUnknown = row.clearPending === undefined;
       }
-      row.paused = pausedLibraries.has(entry.id);
+      row.paused = individuallyPaused(entry.id);
       row.canRescan =
         row.phase !== 'disabled' &&
         !paused(entry.id) &&
-        (state === foreground && foreground
-          ? foreground.config.enabled && !!foreground.passphrase && sharedPeers(foreground).length > 0
-          : !!job);
+        (state === foreground && foreground ? foreground.config.enabled && sharedPeers(foreground).length > 0 : !!job);
       row.running = row.phase === 'syncing';
       return row;
     });
@@ -273,12 +277,11 @@ export function createBackgroundSync(
       }
     } else {
       const pause = command.action === 'pause';
-      if (id) {
-        if (pause) pausedLibraries.add(id);
-        else pausedLibraries.delete(id);
-      } else globalPause = pause;
+      if (id) setPaused(id, pause);
+      else globalPause = pause;
       if (affectsFront && paused(owner.deps.libraryId?.() ?? 'default')) owner.cycleController?.abort();
-      await reconcile();
+      const affected = id ? entries.find(entry => entry.id === id) : undefined;
+      await Promise.all([reconcile(), pause ? listener.drain(affected?.sharedId) : undefined]);
     }
   }
 
@@ -342,7 +345,8 @@ export function createBackgroundSync(
   }
 
   async function suspend(nextId?: string) {
-    if (deps.pauseOnOpen && nextId) pausedLibraries.add(nextId);
+    if (deps.globalPauseOnOpen && !globalPause) await manage({ action: 'pause' });
+    if (defaultPaused && nextId) setPaused(nextId, true);
     if (foreground) {
       const old = entries.find(entry => entry.sharedId === foreground?.sharedId);
       if (old) {
@@ -380,8 +384,7 @@ export function createBackgroundSync(
       return reconcile();
     },
     async attach(state: RuntimeState) {
-      if (stopped && deps.pauseOnOpen)
-        for (const entry of deps.sharing!.registry().libraries) pausedLibraries.add(entry.id);
+      if (stopped && defaultPaused) overrides.clear();
       stopped = false;
       switching.clear();
       foreground = state;

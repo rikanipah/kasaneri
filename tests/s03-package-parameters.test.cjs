@@ -42,7 +42,7 @@ for (const [label, globalParams, deckParams] of [
   test('V48 新库导入' + label + '，采用与跳过均保留原排程和历史', async () => {
     const root = mkdtempSync(join(tmpdir(), 'kn-s03-package-'));
     const source = join(root, 'source'),
-      pkgFile = join(root, 'sample.kasaneri');
+      pkgFile = join(root, 'sample.kn');
     const stateDir = join(root, 'state'),
       dataDir = join(root, 'data');
     let db,

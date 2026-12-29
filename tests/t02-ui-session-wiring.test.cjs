@@ -20,15 +20,6 @@ const {
   serializeReadingPoints,
 } = require(join(REPO, 'dist', 'storage-test.cjs'));
 
-const DAY = 86400000;
-function studyDayAt(ts, dayStartHour, offsetDays) {
-  const d = new Date(ts);
-  if (d.getHours() < dayStartHour) d.setDate(d.getDate() - 1);
-  d.setHours(dayStartHour, 0, 0, 0);
-  d.setDate(d.getDate() + offsetDays);
-  return d.getTime();
-}
-
 async function startClient(root, name) {
   const worker = new Worker(join(REPO, 'dist', 'worker.cjs'), {
     workerData: { libraryDir: join(root, name), trashDir: join(root, name + '-trash'), locale: 'zh-CN' },
@@ -210,7 +201,6 @@ test('T02-UI-1: 活动待办会话内 Alt+A/S/D 摘录建子卡 C 携带凭据�
     ui.setDraft(openedB.note);
     const cred = { sessionId: snap.sessionId, token: snap.item.token };
 
-    const beforeNow = Date.now();
     ui.creators.createExcerpt(ui.state.draft, 'question', 'extract', 0, 5);
     await ui.drain();
 
@@ -235,13 +225,9 @@ test('T02-UI-1: 活动待办会话内 Alt+A/S/D 摘录建子卡 C 携带凭据�
     const cardC = children[0];
     assert.equal(cardC.kind, 'material');
 
-    const afterNow = Date.now();
     const flagsC = (await req('openCard', { id: cardB.id })).flags;
     assert.equal(flagsC.pushEnabled, true);
-    assert.ok(
-      flagsC.dueAt >= studyDayAt(beforeNow, 4, 1) && flagsC.dueAt <= studyDayAt(afterNow, 4, 1),
-      'B 应进入处理后待评价（下一学习日）',
-    );
+    assert.equal(flagsC.dueAt, openedB.flags.dueAt);
     const refreshed = await req('reviewRefresh', { mode: 'reading' });
     assert.equal(refreshed.item?.id, cardB.id, '刷新后仍留在 B');
     assert.equal(refreshed.item?.token, cred.token);
@@ -267,10 +253,9 @@ test('T02-UI-1: 活动待办会话内 Alt+A/S/D 摘录建子卡 C 携带凭据�
     assert.equal(st.schema, 47);
     assert.equal(st.row.enabled, 1);
     assert.equal(st.row.reps, 0, '不得伪造评价次数');
-    assert.equal(st.row.interval_ms, DAY);
+    assert.equal(st.row.interval_ms, 0);
     assert.equal(st.logs, 0, '不得伪造阅读日志');
-    assert.ok(st.pending, '处理后待评价标记应激活');
-    assert.equal(st.pending.childId, cardC.id, '标记保留当前周期首张子卡');
+    assert.equal(st.pending, null);
   } finally {
     await client.close().catch(() => {});
     rmSync(root, { recursive: true, force: true });
@@ -291,7 +276,6 @@ test('T02-UI-2: 活动待办会话内 Alt+Q/W/E 包父卡携带凭据、留在 B
     ui.setDraft(openedB.note);
     const flagsBefore = openedB.flags;
 
-    const beforeNow = Date.now();
     // fromShortcut / jumpToParent 传 true，模拟 Alt+Q/W/E 在会话内也不得跳走
     ui.creators.createParentAbove('topic', ui.state.draft, 'question', 0, 4, true);
     await ui.drain();
@@ -317,12 +301,8 @@ test('T02-UI-2: 活动待办会话内 Alt+Q/W/E 包父卡携带凭据、留在 B
     const movedB = await req('get', { id: cardB.id });
     assert.equal(movedB.parentId, parentCard.id, 'B 应被包入新父卡');
 
-    const afterNow = Date.now();
     const flagsAfterCreate = (await req('openCard', { id: cardB.id })).flags;
-    assert.ok(
-      flagsAfterCreate.dueAt >= studyDayAt(beforeNow, 4, 1) && flagsAfterCreate.dueAt <= studyDayAt(afterNow, 4, 1),
-      'B 进入处理后待评价',
-    );
+    assert.equal(flagsAfterCreate.dueAt, flagsBefore.dueAt);
 
     // 前端撤销这次包父卡（undoCreation）
     assert.equal(ui.state.undoStack.length, 1);
@@ -372,7 +352,6 @@ test('T02-UI-3: newNode 对在手卡建子卡/wrapId 附带凭据并留 B；非�
     ui.setDraft(openedB.note);
 
     // 1) 树上/快捷键对当前在手待办卡 B 新建子卡
-    const beforeNow = Date.now();
     await newNode(ui.nodeDeps, 'material', cardB.id, undefined);
     let creates = ui.callsOf('create');
     assert.equal(creates.length, 1);
@@ -385,11 +364,11 @@ test('T02-UI-3: newNode 对在手卡建子卡/wrapId 附带凭据并留 B；非�
     assert.equal(ui.sessionView.study.item?.token, cred.token);
     assert.equal((await req('children', { parentId: cardB.id })).items.length, 1);
     const flagsB1 = (await req('openCard', { id: cardB.id })).flags;
-    assert.ok(flagsB1.dueAt >= studyDayAt(beforeNow, 4, 1), 'B 进入处理后待评价');
+    assert.equal(flagsB1.dueAt, openedB.flags.dueAt);
     const adoptedAfterInHand = ui.sessionView.study;
 
-    // 2) 对非当前会话卡 X 新建子卡：不附带 readingSession，仍建卡并排程 X
-    const beforeX = Date.now();
+    // 2) 对非当前会话卡 X 新建子卡：不附带 readingSession，仍建卡且不改 X 排程
+    const beforeX = (await req('openCard',{id:cardX.id})).flags.dueAt;
     await newNode(ui.nodeDeps, 'material', cardX.id, undefined);
     creates = ui.callsOf('create');
     assert.equal(creates.length, 2);
@@ -401,7 +380,7 @@ test('T02-UI-3: newNode 对在手卡建子卡/wrapId 附带凭据并留 B；非�
     assert.equal(ui.state.opened[0], childX[0].id);
     assert.equal(ui.sessionView.study, adoptedAfterInHand, '非在手卡建卡不应覆盖工作区会话快照');
     const flagsX = (await req('openCard', { id: cardX.id })).flags;
-    assert.ok(flagsX.dueAt >= studyDayAt(beforeX, 4, 1), '来源卡 X 排程照常触发');
+    assert.equal(flagsX.dueAt, beforeX);
 
     // 3) 普通文件夹下新建顶层卡：不附带 readingSession
     await newNode(ui.nodeDeps, 'topic', folder.id, undefined);
@@ -477,7 +456,7 @@ test('T02-UI-4: 过期令牌/已停止会话负向拦截：前端持旧凭据发
   }
 });
 
-test('T02-UI-5: 会话外对已完成卡 B 制卡不附带凭据并再激活；活动会话对非当前卡同样不附带；撤销恢复已完成态并刷新会话计数', { timeout: 25000 }, async () => {
+test('T02-UI-5: 会话外对已完成卡 B 制卡不附带凭据且保留完成；活动会话对非当前卡同样不附带；撤销恢复已完成态并刷新会话计数', { timeout: 25000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 't02-ui5-'));
   const libDir = join(root, 'library');
   const client = await startClient(root, 'library');
@@ -500,10 +479,9 @@ test('T02-UI-5: 会话外对已完成卡 B 制卡不附带凭据并再激活；�
     assert.equal(dismissedB.flags.dismissed, true);
     assert.equal(dismissedB.flags.pushEnabled, false);
 
-    // A) 会话外直接制卡：不附带 readingSession，B 自动再激活
+    // A) 会话外直接制卡：不附带 readingSession，B 保留完成
     const ui = createUi(client, null);
     ui.setDraft(dismissedB.note);
-    const beforeNow = Date.now();
     ui.creators.createExcerpt(ui.state.draft, 'question', 'extract', 0, 9);
     await ui.drain();
     let creates = ui.callsOf('create');
@@ -512,10 +490,10 @@ test('T02-UI-5: 会话外对已完成卡 B 制卡不附带凭据并再激活；�
     const childC = (await req('children', { parentId: cardB.id })).items[0];
     assert.ok(childC);
     assert.equal(ui.state.opened[0], childC.id, '会话外建卡照常打开新卡');
-    const reactivated = await req('openCard', { id: cardB.id });
-    assert.equal(reactivated.flags.dismissed, false, '已完成卡直接制卡应自动再激活');
-    assert.equal(reactivated.flags.pushEnabled, true);
-    assert.ok(reactivated.flags.dueAt >= studyDayAt(beforeNow, 4, 1));
+    const afterCreate = await req('openCard', { id: cardB.id });
+    assert.equal(afterCreate.flags.dismissed,true);
+    assert.equal(afterCreate.flags.pushEnabled,false);
+    assert.equal(afterCreate.flags.dueAt,dismissedB.flags.dueAt);
 
     // 前端撤销：子卡移除、B 恢复已完成态、计数刷新
     const countsBeforeUndo = ui.state.counts;
@@ -535,7 +513,6 @@ test('T02-UI-5: 会话外对已完成卡 B 制卡不附带凭据并再激活；�
     const ui2 = createUi(client, snapA);
     const reopenedB = await req('openCard', { id: cardB.id });
     ui2.setDraft(reopenedB.note);
-    const beforeB2 = Date.now();
     ui2.creators.createExcerpt(ui2.state.draft, 'question', 'extract', 0, 9);
     await ui2.drain();
     creates = ui2.callsOf('create');
@@ -545,9 +522,9 @@ test('T02-UI-5: 会话外对已完成卡 B 制卡不附带凭据并再激活；�
     assert.equal(ui2.sessionView.study, snapA, '不应覆盖 A 的工作区会话快照');
     const childC2 = (await req('children', { parentId: cardB.id })).items[0];
     assert.ok(childC2);
-    const reactivated2 = await req('openCard', { id: cardB.id });
-    assert.equal(reactivated2.flags.dismissed, false, '非当前会话卡直接制卡仍应再激活');
-    assert.ok(reactivated2.flags.dueAt >= studyDayAt(beforeB2, 4, 1));
+    const afterCreate2 = await req('openCard', { id: cardB.id });
+    assert.equal(afterCreate2.flags.dismissed,true);
+    assert.equal(afterCreate2.flags.dueAt,dismissedB.flags.dueAt);
     const liveA = await req('reviewRefresh', { mode: 'reading' });
     assert.equal(liveA.item?.id, cardA.id);
     assert.equal(liveA.item?.token, credA.token);
@@ -677,7 +654,7 @@ test('T02-UI-7: newNode wrapId 包父卡撤销（undoCreation）恢复位置与�
   }
 });
 
-test('自动推送制卡后额度已满，保留在手待评价卡且不再推送普通卡', { timeout: 30000 }, async () => {
+test('自动推送制卡后额度已满，不再绕过配额推送来源卡', { timeout: 30000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'reading-quota-excerpt-'));
   const client = await startClient(root, 'library');
   try {
@@ -703,13 +680,12 @@ test('自动推送制卡后额度已满，保留在手待评价卡且不再推�
     await ui.drain();
     assert.equal(ui.callsOf('create').length, 1);
     assert.equal(ui.sessionView.study.item?.token, token);
-    // 已推送处理一张，降低当日额度后仍须保留待评价卡，但同目录普通卡不得再推送。
+    // 已推送处理一张，降低当日额度后来源卡和同目录普通卡都不得再推送。
     const other = (await req('create', { kind: 'topic', parentId: folder.id, title: '普通卡', content: '普通正文' })).node;
     await quota(1);
     assert.equal((await req('configGet')).settings.readingPerDay, 1);
     const live = await req('reviewRefresh', { mode: 'reading' });
-    assert.equal(live.item?.id, id);
-    assert.equal(live.item.token, token);
+    assert.equal(live.item,null);
     assert.equal(live.counts.readingDue, 0);
     const restart = await req('reviewStart', { folderId: folder.id, mode: 'reading' });
     assert.equal(restart.item, null);
@@ -718,7 +694,7 @@ test('自动推送制卡后额度已满，保留在手待评价卡且不再推�
     assert.equal((await req('openCard', { id: other.id })).flags.pushEnabled, true);
     await client.close();
     const st = readState(join(root, 'library'), id);
-    assert.ok(st.pending);
+    assert.equal(st.pending,null);
     assert.equal(st.row.reps, 0);
     assert.equal(st.logs, 0);
     assert.equal(readState(join(root, 'library'), start.item.id).logs, 1);
@@ -728,7 +704,7 @@ test('自动推送制卡后额度已满，保留在手待评价卡且不再推�
   }
 });
 
-test('待评价卡加入留存后退出会话，重开库恢复阅读点与视图，取消留存保留待评价状态', { timeout: 30000 }, async () => {
+test('建卡后来源卡加入留存后退出会话，重开库恢复阅读点与视图，取消留存保留原排程', { timeout: 30000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'reading-view-hold-'));
   let client = await startClient(root, 'library');
   try {
@@ -737,7 +713,8 @@ test('待评价卡加入留存后退出会话，重开库恢复阅读点与视�
     const start = await req('reviewStart', { folderId: folder.id, mode: 'reading' });
     assert.equal(start.item.id, id);
     const ui = createUi(client, start);
-    ui.setDraft((await req('openCard', { id })).note);
+    const source = await req('openCard', {id});
+    ui.setDraft(source.note);
     const points = serializeReadingPoints([{ id: 'mark', name: '重点', section: 'question', ranges: [{ start: 6, end: 10 }] }]);
     await req('settingSet', { key: readingPointsSettingKey(id), value: points });
     await req('settingSet', { key: cardViewStateKey(id), value: { position: 17 } });
@@ -746,7 +723,7 @@ test('待评价卡加入留存后退出会话，重开库恢复阅读点与视�
     const child = (await req('children', { parentId: id })).items[0];
     assert.equal(ui.sessionView.study.item?.id, id);
     const due = (await req('openCard', { id })).flags.dueAt;
-    assert.ok(due > Date.now());
+    assert.equal(due,source.flags.dueAt);
     await req('setCardHold', { id, hold: true });
     assert.notEqual((await req('reviewRefresh', { mode: 'reading' })).item?.id, id);
     await client.close();
@@ -770,7 +747,7 @@ test('待评价卡加入留存后退出会话，重开库恢复阅读点与视�
     assert.deepEqual(restored.viewState, { position: 17 });
     await client.close();
     const st = readState(join(root, 'library'), id);
-    assert.equal(st.pending.childId, child.id);
+    assert.equal(st.pending,null);
     assert.equal(st.logs, 0);
     assert.equal(st.row.reps, 0);
   } finally {
@@ -950,7 +927,7 @@ test('快捷键按当前配置分发，会话评分、暂停、留存、单次�
   assert.deepEqual(calls, ['bury', 'tags', 'undo', 'redo', 'redo', 'tags']);
 });
 
-for (const mode of ['排程冲突', '写入失败', '子卡替换', '父卡移位', '普通父卡']) {
+for (const mode of ['来源卡已完成', '写入失败', '子卡替换', '父卡移位', '普通父卡']) {
   test('新建父卡撤销整体保护：' + mode, { timeout: 20000 }, async t => {
     const { DatabaseSync } = require('node:sqlite');
     const { openLibraryV48 } = require(join(REPO, 'dist', 'storage-test.cjs'));
@@ -987,7 +964,7 @@ for (const mode of ['排程冲突', '写入失败', '子卡替换', '父卡移�
       try { return fn(db); } finally { db.close(); }
     };
     let childId = card.id, outerId = folder.id;
-    if (mode === '排程冲突') {
+    if (mode === '来源卡已完成') {
       const { sessionId, item } = ui.sessionView.study;
       await req('reviewGrade', { sessionId, token: item.token, revision: item.revision, action: 'dismiss' });
     } else if (mode === '写入失败') {
@@ -1001,8 +978,14 @@ for (const mode of ['排程冲突', '写入失败', '子卡替换', '父卡移�
     }
     const before = readState(dir, card.id);
     let applied = false;
+    if (mode === '来源卡已完成') {
+      await undo.run(() => { applied = true; });
+      assert.deepEqual(readState(dir, card.id), before);
+      assert.equal((await req('get', { id: childId })).parentId, outerId);
+      return;
+    }
     await assert.rejects(undo.run(() => { applied = true; }),
-      mode === '写入失败' ? /stop-undo/ : mode === '排程冲突' ? /排程已变化/ : /原始操作已改变/);
+      mode === '写入失败' ? /stop-undo/ : /原始操作已改变/);
     assert.equal(applied, false);
     assert.equal(ui.callsOf('restoreMove').length, 0);
     assert.equal((await req('get', { id: childId })).parentId, parentId);

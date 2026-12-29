@@ -1,5 +1,6 @@
 /** 只在导入开始时绑定一次。附件、索引和记忆事件沿用当前事务，不向导入逻辑传递库连接。 */
 import type { StatementSync } from 'node:sqlite';
+import { normalizeSettings } from '../../core/settings';
 import { appendSyncOp, recordMemoryEvent, type MemoryEdge } from '../../sync/op-reducers';
 import { nextBlankTitle } from '../blank-title';
 import type { Repository } from '../database';
@@ -28,8 +29,10 @@ function bindCommon(repository: Repository) {
     parameters: applyAnkiParameters.bind(null, repository),
     record: (edge: ImportedMembership, now: number) => recordMemoryEvent(repository, edge, now),
     markSeeded: () => repository.setSetting('studySeededV3', true),
-    titles: (): Pick<StatementSync, 'all'> =>
-      repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'"),
+    deckTitles: (parentId: string | null): Array<{ title: unknown }> =>
+      repository
+        .query('SELECT title FROM review_decks WHERE deleted_at IS NULL AND parent_id IS ?')
+        .all(parentId) as Array<{ title: unknown }>,
     registeredAsset: (): Pick<StatementSync, 'get'> => repository.query('SELECT 1 FROM assets WHERE relative_path=?'),
   };
 }
@@ -53,6 +56,10 @@ export function bindAnkiExport(repository: Repository) {
       repository.query('INSERT INTO anki_sources(source_key,imported_at,details) VALUES(?,?,?)'),
     deck: (): Pick<StatementSync, 'get'> => repository.query('SELECT deleted_at FROM review_decks WHERE id=?'),
     position: (): Pick<StatementSync, 'get'> => repository.query('SELECT position FROM nodes WHERE id=?'),
+    folderTitles: (parentId: string | null): Array<{ title: unknown }> =>
+      repository
+        .query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind='folder' AND parent_id IS ?")
+        .all(parentId) as Array<{ title: unknown }>,
     addDeck: (): Pick<StatementSync, 'run'> =>
       repository.query(`INSERT INTO review_decks(id,parent_id,title,position,created_at,updated_at)
        VALUES(?,?,?,?,?,?)`),
@@ -90,6 +97,7 @@ export function bindAnkiExport(repository: Repository) {
 export function bindAnkiPackage(repository: Repository) {
   return {
     ...bindCommon(repository),
+    dayStartHour: () => normalizeSettings(repository.getSetting('studySettings')).dayStartHour,
     history: importAnkiRevlogs.bind(null, repository),
     ensureDefaultFolder: repository.ensureDefaultFolder.bind(repository),
     index: (id: string) => ftsIndexSync(repository, id, { deferBody: true }),
@@ -115,8 +123,8 @@ export function bindAnkiPackage(repository: Repository) {
     addTag: (): Pick<StatementSync, 'run'> =>
       repository.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)'),
     addReview: (): Pick<StatementSync, 'run'> =>
-      repository.query(`INSERT INTO review_cards(node_id,algorithm,algorithm_version,state,due_at,enabled,revision,updated_at,stage,review_deck_id)
-             VALUES(?,'fsrs','ts-fsrs/6.0.0:FSRS-6',?,?,?,0,?,?,?)`),
+      repository.query(`INSERT INTO review_cards(node_id,algorithm,algorithm_version,state,due_at,enabled,revision,updated_at,stage,review_deck_id,learning_step,day_learning)
+             VALUES(?,'fsrs','ts-fsrs/6.0.0:FSRS-6',?,?,?,0,?,?,?,?,?)`),
     addReading: (): Pick<StatementSync, 'run'> =>
       repository.query('INSERT OR IGNORE INTO reading_state(node_id,due_at,enabled) VALUES(?,?,0)'),
     updateSource: (): Pick<StatementSync, 'run'> =>

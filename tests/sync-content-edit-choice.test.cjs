@@ -70,7 +70,7 @@ test('资料库包及导入快照不继承本机多档裁决，原件、相似�
     } finally { copy.close(); }
   };
   for (const include of [true, false]) {
-    const pkg = await exportLibraryPackage(source, '示例', join(root, include + '.kasaneri'), undefined, include);
+    const pkg = await exportLibraryPackage(source, '示例', join(root, include + '.kn'), undefined, include);
     const unpacked = await extractLibraryPackage(pkg);
     try { check(unpacked.libraryDir); } finally { await unpacked.cleanup(); }
   }

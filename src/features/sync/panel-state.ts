@@ -13,6 +13,7 @@ export type SyncStatus = Awaited<ReturnType<typeof window.reading.syncStatus>>;
 export class SyncPanelState {
   draft: SyncDraft = { enabled: true, startEnabled: true, port: 38641, peers: [] };
   hasPassphrase = false;
+  passphrase = '';
   name = '';
   status: SyncStatus | null = null;
   conflicts: SettingsConflict[] = [];
@@ -30,6 +31,7 @@ export class SyncPanelState {
       ),
     };
     this.hasPassphrase = Boolean(state.hasPassphrase);
+    this.passphrase = typeof state.passphrase === 'string' ? state.passphrase : '';
     this.name = state.deviceName || '';
   }
 

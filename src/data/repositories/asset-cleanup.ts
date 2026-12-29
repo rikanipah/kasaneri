@@ -1,6 +1,8 @@
 /** 在卡片删除事务中登记附件回收意图，提交后按批校验并重试文件清理。 */
-import { lstatSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, rmdirSync, unlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { isValidAssetRelativePath } from '../../core/asset-path';
+import { pendingAssetIds } from './cache-references';
 import type { Repository } from '../database';
 import { extractNodeAssetIds, hasSnapshotAssets } from './asset-repo';
 
@@ -32,13 +34,7 @@ const FILES_PER_TURN = 4;
 const fold = (path: string) => path.replaceAll('\\', '/').toLowerCase();
 
 function localPath(id: string, path: string): boolean {
-  if (!/^[0-9a-f]{64}$/.test(id)) return false;
-  const parts = path.split(/[\\/]/);
-  if (parts.length !== 1 && (parts.length !== 2 || parts[0] !== id.slice(0, 2))) return false;
-  const name = parts.at(-1)!;
-  return (
-    name === id || (name.startsWith(id) && /^\.[a-z0-9.]{1,11}$/.test(name.slice(id.length)) && !name.endsWith('.'))
-  );
+  return isValidAssetRelativePath(id, path);
 }
 
 function unlinkFile(dataDir: string, job: Job): boolean {
@@ -54,6 +50,14 @@ function unlinkFile(dataDir: string, job: Job): boolean {
     const info = lstatSync(file);
     if (!info.isFile() || info.size !== job.size || Math.trunc(info.mtimeMs) > job.created) return false;
     unlinkSync(file);
+    const root = join(dataDir, 'assets');
+    for (let parent = dirname(file); parent !== root && parent !== dirname(parent); parent = dirname(parent)) {
+      try {
+        rmdirSync(parent);
+      } catch {
+        break;
+      }
+    }
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
@@ -227,6 +231,7 @@ export class AssetCleanup {
   }
 
   private references(batch: Batch): Map<string, { live: boolean; referenced: boolean; same: boolean }> {
+    const pending = pendingAssetIds(this.store);
     const snapshots = hasSnapshotAssets(this.store)
       ? "OR EXISTS(SELECT 1 FROM local_snapshot_assets WHERE asset_id=(j.value->>'$.id'))"
       : '';
@@ -237,7 +242,11 @@ export class AssetCleanup {
         EXISTS(SELECT 1 FROM node_assets WHERE asset_id=(j.value->>'$.id')) ${snapshots} AS referenced
       FROM json_each(?) j LEFT JOIN assets a ON a.id=(j.value->>'$.id')`)
       .iterate(JSON.stringify(batch.jobs))) {
-      result.set(String(row.id), { live: row.existing != null, referenced: !!row.referenced, same: !!row.same });
+      result.set(String(row.id), {
+        live: row.existing != null,
+        referenced: !!row.referenced || pending.has(String(row.id)),
+        same: !!row.same,
+      });
     }
     return result;
   }

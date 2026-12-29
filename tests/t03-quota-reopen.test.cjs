@@ -54,7 +54,7 @@ test('只读连接可统计额度、计算被锁数量并按流式候选生成�
 
 test('待办额度重开后保留，撤销释放，满额可主动处理，04:00 重新计数', async t => {
   const root = mkdtempSync(join(tmpdir(), 'todo-quota-'));
-  const boundary = new Date(2026, 11, 16, 4).getTime();
+  const boundary = Date.UTC(2026, 11, 16, 4);
   let now = boundary - 60_000,
     db,
     study;

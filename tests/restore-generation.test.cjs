@@ -68,3 +68,60 @@ test('整库回溯后双向拦截旧库，重开、同源恢复、再次回溯�
  await restore(left);await round(right,left,true);await restore(right);await round(left,right,false);
  assert.equal((await read(left)).content,'快照正文');
 });
+
+test('整库回溯保留本机连接并关闭普通同步，缺少本机配置时也不自动开启',async t=>{
+ const root=fs.mkdtempSync(join(tmpdir(),'kn-local-rewind-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:4}));
+ const source=join(root,'source');
+ const {repository:initial}=await openLibraryV48(source,join(root,'upgrades'));
+ try{
+ initial.setSetting('syncSettings',{enabled:true,startEnabled:true,port:38901,peers:['127.0.0.1:38901']});
+ initial.setSetting('syncDeviceName','source');
+ }finally{initial.close()}
+ const snap=await writeSnapshot(source,join(root,'backup'));
+ const connection={port:38902,peers:['127.0.0.1:38902']};
+ for(const [i,saved] of [undefined,{...connection,enabled:true,startEnabled:true},{...connection,enabled:true},{...connection,startEnabled:false}].entries()){
+ const live=join(root,'target'+i),local=new Repository(live);
+ try{
+ local.setSetting('syncDeviceName','local');
+ if(saved)local.setSetting('syncSettings',saved);
+ }finally{local.close()}
+ await restoreSnapshot(snap,live,async()=>{});
+ const restored=new Repository(live);
+ try{
+ const config=restored.getSetting('syncSettings');
+ assert.equal(config?.startEnabled,false);
+ assert.ok(!config.enabled);
+ assert.deepEqual(config.peers,saved?connection.peers:[]);
+ if(saved)assert.equal(config.port,connection.port);
+ assert.equal(restored.getSetting('syncDeviceName'),'local');
+ }finally{restored.close()}
+ }
+});
+
+test('回溯保留当前设置设备标识，外来快照和操作前存档都不能替换它',async t=>{
+ const {createArchive,unpackArchive}=require('../dist/storage-test.cjs');
+ const root=fs.mkdtempSync(join(tmpdir(),'kn-device-rewind-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:4}));
+ const open=async(dir,run)=>{
+  const {repository:db}=await openLibraryV48(dir,join(root,'upgrades'));
+  try{return run(db);}finally{db.close();}
+ };
+ const source=join(root,'source'),live=join(root,'live'),fresh=join(root,'fresh');
+ const foreign=await open(source,db=>db.localSettingsDeviceId('source-device'));
+ const current=await open(live,db=>db.localSettingsDeviceId('target-device'));
+ const snap=await writeSnapshot(source,join(root,'backup'));
+ const before=await createArchive(live,'restore');
+ await restoreSnapshot(snap,live,async()=>{});
+ assert.equal(await open(live,db=>db.localSettingsDeviceId()),current);
+ await unpackArchive(live,before.id,async folder=>{
+  const copy=new (require('node:sqlite').DatabaseSync)(join(folder,'library','library.sqlite'),{readOnly:true});
+  try{assert.equal(copy.prepare("SELECT count(*) n FROM settings WHERE key='settingsLocalDeviceId'").get().n,0);}finally{copy.close();}
+  await restoreSnapshot(folder,live,async()=>{});
+ });
+ assert.equal(await open(live,db=>db.localSettingsDeviceId()),current);
+ await open(fresh,db=>db.query("DELETE FROM settings WHERE key='settingsLocalDeviceId'").run());
+ await restoreSnapshot(snap,fresh,async()=>{});
+ assert.notEqual(await open(fresh,db=>db.localSettingsDeviceId()),foreign);
+ assert.equal(await open(source,db=>db.localSettingsDeviceId()),foreign);
+});

@@ -120,3 +120,56 @@ test('局域网发现启停门禁：enabled: false 时不占用 38642 广播端�
     try{rmSync(dir,{recursive:true,force:true});}catch{}
   }
 });
+
+test('公告类别：指定类别时只接受同类 appCategory，拒绝缺失、非法与跨类',()=>{
+  const base={app:'kasaneri',v:1,deviceId:'dev-cat',name:'类别机',port:38641,addresses:['192.168.77.30']};
+  const raw=(appCategory)=>JSON.stringify(appCategory===undefined?base:{...base,appCategory});
+  for(const [category,same,other] of [['test','test','formal'],['formal','formal','test']]){
+    const ok=parseAnnounce(raw(same),category);
+    assert.ok(ok,`${category} 接受同类公告`);
+    assert.equal(ok.deviceId,'dev-cat');
+    assert.deepEqual(ok.addresses,['192.168.77.30']);
+    for(const bad of [undefined,'','other','TEST',null,1,true,other]){
+      assert.equal(parseAnnounce(raw(bad),category),null,`${category} 拒绝 appCategory=${String(bad)}`);
+    }
+  }
+  const probe=parseAnnounce(JSON.stringify({...base,appCategory:'test',probe:true}),'test');
+  assert.equal(probe?.probe,true,'同类公告仍保留 probe 标记');
+});
+
+test('公告类别：无类别参数保持原协议，不检查 appCategory',()=>{
+  const legacy=JSON.stringify({app:'kasaneri',v:1,deviceId:'dev-old',name:'旧协议',port:38641,addresses:['192.168.77.31']});
+  assert.deepEqual(parseAnnounce(legacy),{deviceId:'dev-old',name:'旧协议',port:38641,addresses:['192.168.77.31']});
+  const withCategory=JSON.stringify({app:'kasaneri',v:1,deviceId:'dev-any',name:'带类别',port:38641,addresses:['192.168.77.32'],appCategory:'formal'});
+  const parsed=parseAnnounce(withCategory);
+  assert.ok(parsed,'无类别参数时不因附加类别字段拒绝');
+  assert.equal(parsed.deviceId,'dev-any');
+  assert.equal(parseAnnounce(JSON.stringify({app:'other',v:1,deviceId:'x',port:1,addresses:[]})),null);
+  assert.equal(parseAnnounce(JSON.stringify({app:'kasaneri',v:2,deviceId:'x',port:1,addresses:[]})),null);
+});
+
+test('发现缓存类别：保存类别并按同类过滤，跨类、缺失与非法类别都不进入',()=>{
+  const now=Date.now();
+  const retention=7*24*3600_000;
+  const peers=new Map([['dev-t',{deviceId:'dev-t',name:'测试机',port:38641,addresses:['192.168.77.40'],at:now-1000}]]);
+  const testRaw=serializeDiscoveryCache(peers,'test');
+  assert.ok(testRaw.includes('"test"'),'序列化结果保存类别');
+  assert.deepEqual([...loadDiscoveryCache(testRaw,retention,now,'test').keys()],['dev-t']);
+  assert.deepEqual([...loadDiscoveryCache(testRaw,retention,now,'formal').keys()],[],'跨类别缓存被过滤');
+  assert.deepEqual([...loadDiscoveryCache(testRaw,retention,now).keys()],['dev-t'],'无类别参数仍可读取');
+  const mixed=JSON.stringify({
+    'dev-test':{name:'T',port:38641,addresses:['192.168.77.41'],at:now-2000,appCategory:'test'},
+    'dev-formal':{name:'F',port:38641,addresses:['192.168.77.42'],at:now-2000,appCategory:'formal'},
+    'dev-missing':{name:'M',port:38641,addresses:['192.168.77.43'],at:now-2000},
+    'dev-illegal':{name:'I',port:38641,addresses:['192.168.77.44'],at:now-2000,appCategory:'other'},
+    'dev-expired':{name:'E',port:38641,addresses:['192.168.77.45'],at:now-8*24*3600_000,appCategory:'test'},
+  });
+  assert.deepEqual([...loadDiscoveryCache(mixed,retention,now,'test').keys()],['dev-test']);
+  assert.deepEqual([...loadDiscoveryCache(mixed,retention,now,'formal').keys()],['dev-formal']);
+  const formalRaw=serializeDiscoveryCache(new Map([['dev-f',{deviceId:'dev-f',name:'正式机',port:38641,addresses:['192.168.77.46'],at:now-500}]]),'formal');
+  assert.deepEqual([...loadDiscoveryCache(formalRaw,retention,now,'formal').keys()],['dev-f']);
+  assert.deepEqual([...loadDiscoveryCache(formalRaw,retention,now,'test').keys()],[]);
+  const legacy=JSON.stringify({'dev-legacy':{name:'旧缓存',port:38641,addresses:['192.168.77.47'],at:now-1000}});
+  assert.deepEqual([...loadDiscoveryCache(legacy,retention,now,'test').keys()],[],'缺失类别的旧缓存不进入指定类别');
+  assert.deepEqual([...loadDiscoveryCache(legacy,retention,now).keys()],['dev-legacy'],'无类别参数仍按原格式读取');
+});

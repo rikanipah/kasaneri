@@ -9,7 +9,7 @@ const {Repository,StudyService,openLibraryV48,ContentJournal,collectSyncIds,coll
 
 async function fixture(t){
   const dir=mkdtempSync(join(tmpdir(),'burial-sync-'));
-  let now=new Date(Date.now()-100*86400000).setHours(12,0,0,0);
+  let now=new Date(Date.now()-100*86400000).setUTCHours(12,0,0,0);
   const peers=[];
   const service=async p=>{p.s=await StudyService.create(p.db,()=>now)};
   t.after(()=>{for(const p of peers)p.db.close();rmSync(dir,{recursive:true,force:true})});
@@ -30,8 +30,8 @@ async function fixture(t){
     assert.equal(result.status,'applied');b.s.register(nodeId);
   }
   await b.s.hierarchyChanged();
-  now=new Date(now+60*86400000).setHours(12,0,0,0);
-  const until=new Date(now).setHours(28,0,0,0);
+  now=new Date(now+60*86400000).setUTCHours(12,0,0,0);
+  const until=new Date(now).setUTCHours(28,0,0,0);
   const row=p=>p.db.query('SELECT enabled,due_at,interval_ms,reps,last_read_at,buried_until FROM reading_state WHERE node_id=?').get(id);
   const original={...row(a)};
   assert.deepEqual({...row(b)},original);

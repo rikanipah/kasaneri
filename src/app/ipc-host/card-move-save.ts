@@ -15,7 +15,7 @@ export function createCardMoveSave(matchingEditors: (ids: ReadonlySet<string>) =
   const waiting = new Map<string, (sender: WebContents, ok: unknown) => void>();
   const failure = () => {
     const sep = getLocale() === 'en' ? ' ' : '';
-    return Error(t('保存') + sep + t('失败') + ' · ' + t('移除导出') + sep + t('已取消'));
+    return Error(t('保存') + sep + t('失败') + ' · ' + t('剪切导出') + sep + t('已取消'));
   };
 
   function bind(ipc: IpcMain): void {

@@ -38,6 +38,31 @@ export interface ReviewSessionLifecycleHost {
   setLastGraded(id: string, at: number): void;
 }
 
+function tryApplySingleReviewDelta(
+  host: ReviewSessionLifecycleHost,
+  session: ReviewSessionState | null,
+  singleDelta: boolean,
+  preStamp: ReturnType<typeof loadBalanceStamp> | null,
+  now: number,
+  before: RawReviewCardRow | undefined,
+  after: RawReviewCardRow | undefined,
+): boolean {
+  if (!singleDelta || preStamp === null || !session) return false;
+  const settings = host.env.pool.getSettings();
+  const learnAheadMinutes = Number(settings.learnAheadMinutes ?? 20);
+  const learnAheadMs = Number.isFinite(learnAheadMinutes) && learnAheadMinutes > 0 ? learnAheadMinutes * 60000 : 0;
+  return host.env.cacheHub.counts.applyReviewDelta({
+    scopeKey: session.folderId ?? '__all__',
+    preStamp,
+    postStamp: loadBalanceStamp(host.env.store.repository),
+    now,
+    dayStart: dayStartMs(now, settings.dayStartHour),
+    learnAheadMs,
+    before,
+    after,
+  });
+}
+
 export function gradeOp(
   host: ReviewSessionLifecycleHost,
   input: ReviewSubmission & { rating?: 1 | 2 | 3 | 4; againChildren?: AgainChildSelection[] },
@@ -153,21 +178,7 @@ export function gradeOp(
   session.submitted.add(eventId);
   session.history.push(eventId);
   session.completed++;
-  const learnAheadMinutes = Number(host.env.pool.getSettings().learnAheadMinutes ?? 20);
-  const learnAheadMs = Number.isFinite(learnAheadMinutes) && learnAheadMinutes > 0 ? learnAheadMinutes * 60000 : 0;
-  const keptQueueCounts =
-    singleDelta &&
-    preStamp !== null &&
-    host.env.cacheHub.counts.applyReviewDelta({
-      scopeKey: session.folderId ?? '__all__',
-      preStamp,
-      postStamp: loadBalanceStamp(repo),
-      now,
-      dayStart: dayStartMs(now, host.env.pool.getSettings().dayStartHour),
-      learnAheadMs,
-      before,
-      after: afterRow,
-    });
+  const keptQueueCounts = tryApplySingleReviewDelta(host, session, singleDelta, preStamp, now, before, afterRow);
   if (keptQueueCounts) host.env.cacheHub.invalidateCounts(false, { queueCounts: true });
   else host.env.cacheHub.invalidateCounts();
   host.next(session);
@@ -196,6 +207,7 @@ export function recordForgottenOp(host: ReviewSessionLifecycleHost, id: string):
       eventId,
       details: { source: 'directory_forgotten' },
     });
+    host.env.store.clearBuriedOnGrade(node.id, now);
     host.env.store.insertStudyOperation({
       nodeId: id,
       eventId,
@@ -295,22 +307,7 @@ export function applyUndoOp(
   });
   const session = host.getSession();
   const afterUndo = singleDelta ? host.env.store.getRawReviewCardRow(nodeId) : undefined;
-  const learnAheadMinutes = Number(host.env.pool.getSettings().learnAheadMinutes ?? 20);
-  const learnAheadMs = Number.isFinite(learnAheadMinutes) && learnAheadMinutes > 0 ? learnAheadMinutes * 60000 : 0;
-  const keptQueueCounts =
-    singleDelta &&
-    preStamp !== null &&
-    session !== null &&
-    host.env.cacheHub.counts.applyReviewDelta({
-      scopeKey: session.folderId ?? '__all__',
-      preStamp,
-      postStamp: loadBalanceStamp(repo),
-      now,
-      dayStart: dayStartMs(now, host.env.pool.getSettings().dayStartHour),
-      learnAheadMs,
-      before: beforeUndo,
-      after: afterUndo,
-    });
+  const keptQueueCounts = tryApplySingleReviewDelta(host, session, singleDelta, preStamp, now, beforeUndo, afterUndo);
   if (keptQueueCounts) {
     host.env.cacheHub.invalidateCounts(false, { queueCounts: true });
     host.env.pool.invalidateLoadBalancer();

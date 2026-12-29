@@ -1,14 +1,26 @@
 /** 清除裁决确认：绑定已展示的评价事实、观察依据、有效状态与明确选择，复核通过后才返回重算计划。 */
 import { createHash } from 'node:crypto';
-import { planClearChoiceBatch, type ClearChoiceRequest, type ClearChoiceState } from './clear-choice-batch';
+import {
+  isFinalClearChoice,
+  isNonEmptyText,
+  isValidRatingValue,
+  isValidUniqueIds,
+  planClearChoiceBatch,
+  type ClearChoiceRequest,
+  type ClearChoiceState,
+} from './clear-choice-batch';
 import type { RatingFact } from './clear-causality';
 
-const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const positive = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
 
 function validRating(row: RatingFact): boolean {
-  return text(row?.cardId) && text(row.ratingEventId) && text(row.source) &&
-    [1, 2, 3, 4].includes(row.rating) && (row.order === undefined || positive(row.order));
+  return (
+    isNonEmptyText(row?.cardId) &&
+    isNonEmptyText(row.ratingEventId) &&
+    isNonEmptyText(row.source) &&
+    isValidRatingValue(row.rating) &&
+    (row.order === undefined || positive(row.order))
+  );
 }
 
 function ratingTuple(row: RatingFact) {
@@ -21,20 +33,45 @@ function sortedRows<T>(rows: readonly T[], tuple: (item: T) => readonly unknown[
 }
 
 function fingerprint(state: ClearChoiceState, request: ClearChoiceRequest, revision: number): string | null {
-  if (!Number.isSafeInteger(revision) || revision < 0 || !state?.evidence?.clear ||
-      !(state.settled instanceof Map) || typeof state.disputed !== 'boolean' ||
-      !Array.isArray(state.effective) || !Array.isArray(state.evidence.ratings) ||
-      !Array.isArray(state.evidence.observations) || !Array.isArray(request?.ids)) return null;
+  if (
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    !state?.evidence?.clear ||
+    !(state.settled instanceof Map) ||
+    typeof state.disputed !== 'boolean' ||
+    !Array.isArray(state.effective) ||
+    !Array.isArray(state.evidence.ratings) ||
+    !Array.isArray(state.evidence.observations) ||
+    !Array.isArray(request?.ids)
+  )
+    return null;
   const { clear, ratings, observations } = state.evidence;
   const { cardId, clearEventId, choice, ids } = request;
-  if (!text(clear.cardId) || !text(clear.clearEventId) || !text(clear.source) ||
-      !text(cardId) || !text(clearEventId) || !ids.length || Array.from(ids).some(id => !text(id)) ||
-      new Set(ids).size !== ids.length || (choice !== 'discard' && choice !== 'keep-new-facts')) return null;
-  if (Array.from(ratings).some(row => !validRating(row)) || Array.from(state.effective).some(row => !validRating(row)) ||
-      Array.from(observations).some(row => !text(row?.cardId) || !text(row.clearEventId) || !text(row.ratingEventId) ||
-        typeof row.clearSawRating !== 'boolean' || typeof row.ratingSawClear !== 'boolean')) return null;
+  if (
+    !isNonEmptyText(clear.cardId) ||
+    !isNonEmptyText(clear.clearEventId) ||
+    !isNonEmptyText(clear.source) ||
+    !isNonEmptyText(cardId) ||
+    !isNonEmptyText(clearEventId) ||
+    !isValidUniqueIds(ids) ||
+    !isFinalClearChoice(choice)
+  )
+    return null;
+  if (
+    Array.from(ratings).some(row => !validRating(row)) ||
+    Array.from(state.effective).some(row => !validRating(row)) ||
+    Array.from(observations).some(
+      row =>
+        !isNonEmptyText(row?.cardId) ||
+        !isNonEmptyText(row.clearEventId) ||
+        !isNonEmptyText(row.ratingEventId) ||
+        typeof row.clearSawRating !== 'boolean' ||
+        typeof row.ratingSawClear !== 'boolean',
+    )
+  )
+    return null;
   const settled = [...state.settled];
-  if (settled.some(([id, value]) => !text(id) || (value !== 'discard' && value !== 'keep-new-facts'))) return null;
+  if (settled.some(([id, value]) => !isNonEmptyText(id) || !isFinalClearChoice(value))) return null;
 
   const data = [
     revision,
@@ -42,7 +79,11 @@ function fingerprint(state: ClearChoiceState, request: ClearChoiceRequest, revis
     [clear.cardId, clear.clearEventId, clear.source],
     sortedRows(ratings, ratingTuple),
     sortedRows(observations, row => [
-      row.cardId, row.clearEventId, row.ratingEventId, row.clearSawRating, row.ratingSawClear,
+      row.cardId,
+      row.clearEventId,
+      row.ratingEventId,
+      row.clearSawRating,
+      row.ratingSawClear,
     ]),
     sortedRows(state.effective, ratingTuple),
     sortedRows(settled, ([id, value]) => [id, value]),
@@ -70,7 +111,6 @@ export function confirmClearChoiceBatch(
 ): ReturnType<typeof planClearChoiceBatch> {
   if (typeof confirmation !== 'string' || !/^[0-9a-f]{64}$/.test(confirmation))
     return { status: 'invalid', ids: [], replays: [] };
-  if (fingerprint(state, request, revision) !== confirmation)
-    return { status: 'stale', ids: [], replays: [] };
+  if (fingerprint(state, request, revision) !== confirmation) return { status: 'stale', ids: [], replays: [] };
   return planClearChoiceBatch(state, request);
 }

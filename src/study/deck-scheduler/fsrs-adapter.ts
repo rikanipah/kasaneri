@@ -4,10 +4,11 @@ import { fsrs6Float32NextInterval, fsrs6QuantizeDifficulty, fsrs6QuantizeStabili
 import { knownReviewAlgorithm } from '../../core/memory-gap';
 import { t } from '../../core/i18n';
 import type { Material, ScheduledReviewCard } from '../../core/model';
+import { callRustDomain } from '../../core/rust-core';
 import type { ReviewSettings, StudySettings } from '../../core/settings';
-import { nextDayStartMs, offsetStudyDayStart, scheduledIntervalDays, studyDayInterval } from '../../core/study-day';
+import { hostTimeZone, scheduledIntervalDays, studyDayInterval } from '../../core/study-day';
 import { algorithmStateFields, resolveThreeLayerInterval } from '../../core/study-interval';
-import { constrainedFuzzBounds, fuzzBounds, minimumReviewFuzzInterval, stableRandom } from './fuzz';
+import { minimumReviewFuzzInterval } from './fuzz';
 
 export type FsrsScheduler = Awaited<ReturnType<typeof DefaultScheduler>>;
 
@@ -30,13 +31,17 @@ export function reviewDrawInterval(
   minimum: number,
   maximum: number,
 ): number {
-  const raw = modelDrawDays(stability, scheduler, profile);
-  if (raw === undefined || raw < 2.5 || Math.round(raw) !== days) return days;
-  for (const interval of [raw, days]) {
-    const [low, high] = fuzzBounds(interval);
-    if (low <= minimum || high >= maximum) return days;
-  }
-  return raw;
+  if (profile.fsrsVersion !== 'FSRS-6') return days;
+  const w20 = scheduler.model.config?.weights?.[20];
+  if (!(typeof w20 === 'number' && w20 > 0)) return days;
+  return callRustDomain<number>('reviewDrawInterval', {
+    days,
+    stability,
+    w20,
+    desiredRetention: profile.desiredRetention,
+    minimum: Math.trunc(minimum),
+    maximum: Math.trunc(maximum),
+  });
 }
 
 const DAY_MS = 86400000;
@@ -59,20 +64,7 @@ interface ParsedCardJson {
 export type ExtendedSchedulerCard = DefaultSchedulerCard<'FSRS-7'>;
 
 export function stepTextToMs(step: string | undefined): number {
-  const match = String(step ?? '').match(/^([\d.]+)\s*([smhd])$/i);
-  if (!match) return 0;
-  const value = Number(match[1]);
-  if (!Number.isFinite(value)) return 0;
-  const unit = match[2].toLowerCase() as 's' | 'm' | 'h' | 'd';
-  return value * ({ s: 1000, m: 60000, h: 3600000, d: DAY_MS }[unit] ?? 0);
-}
-
-function hardFirstStepMs(steps: string[]): number {
-  const first = stepTextToMs(steps[0]);
-  if (!(first > 0)) return 0;
-  const second = stepTextToMs(steps[1]);
-  const raw = second > 0 ? Math.floor((first + second) / 2) : Math.min(Math.floor(first * 1.5), first + DAY_MS);
-  return raw > DAY_MS ? Math.round(raw / DAY_MS) * DAY_MS : raw;
+  return callRustDomain<number>('stepTextToMs', { step: String(step ?? '') });
 }
 
 export function parseReviewCardState(algorithmVersion: string, stateJson: string): ExtendedSchedulerCard {
@@ -149,44 +141,38 @@ function computeReview<T extends Pick<Material, 'id'>>(params: ComputeSchedulePa
   const result = params.repeatState ? null : params.scheduler.review({ card, grade: rating, now: new Date(now) });
   const rawCard = (result?.card ?? card) as ExtendedSchedulerCard;
 
-  let nextStage = toStage(Number(rawCard.state));
-  let nextLearningStep = Math.max(0, Math.floor(Number(rawCard.learningStep ?? 0))) || 0;
-  let dueAtMs = rawCard.dueAt.getTime();
   const stateBefore = Number(card.state);
   const stepBefore = Number(card.learningStep ?? beforeLearningStep ?? 0);
-  let repeatFinished = !!params.repeatState;
+  const stepOutcome = callRustDomain<{
+    nextStage: number;
+    nextLearningStep: number;
+    dueAtMs: number;
+    dayLearning: number;
+    repeatFinished: boolean;
+  }>('resolveLearningStep', {
+    nodeId: String(node.id),
+    stateBefore,
+    stepBefore,
+    rating,
+    rawNextStage: Number(rawCard.state),
+    rawNextStep: Math.max(0, Math.floor(Number(rawCard.learningStep ?? 0))) || 0,
+    rawDueAtMs: Math.trunc(rawCard.dueAt.getTime()),
+    rawReps: Math.trunc(Number(rawCard.reps ?? 0)),
+    nowMs: Math.trunc(now),
+    dayStartHour: Math.max(0, Math.min(23, Math.trunc(settings.dayStartHour))),
+    enableShortTerm: Boolean(profile.enableShortTerm),
+    repeatMode: Boolean(params.repeatState),
+    learningStepFuzz: settings.learningStepFuzz !== false,
+    learningSteps: Array.isArray(profile.learningSteps) ? profile.learningSteps : [],
+    relearningSteps: Array.isArray(profile.relearningSteps) ? profile.relearningSteps : [],
+    tz: hostTimeZone(),
+  });
+  const nextStage = toStage(stepOutcome.nextStage);
+  const nextLearningStep = stepOutcome.nextLearningStep;
+  let dueAtMs = stepOutcome.dueAtMs;
+  const dayLearning: 0 | 1 = stepOutcome.dayLearning === 1 ? 1 : 0;
 
-  if (profile.enableShortTerm) {
-    const steps = (stateBefore === 2 || stateBefore === 3 ? profile.relearningSteps : profile.learningSteps) || [];
-    const targetStage: 1 | 3 = stateBefore === 2 || stateBefore === 3 ? 3 : 1;
-    if (steps.length > 0 && rating !== 4) {
-      let nextStep = -1;
-      let stepMs = 0;
-      if (rating === 1) {
-        nextStep = 0;
-        stepMs = stepTextToMs(steps[0]);
-      } else if (rating === 2 && (stateBefore === 0 || stateBefore === 1 || stateBefore === 3)) {
-        nextStep = stateBefore === 0 ? 0 : Math.min(stepBefore, steps.length - 1);
-        stepMs = nextStep === 0 ? hardFirstStepMs(steps) : stepTextToMs(steps[nextStep]);
-      } else if (rating === 3 && (stateBefore === 0 || stateBefore === 1 || stateBefore === 3)) {
-        const nextIdx = stateBefore === 0 ? 1 : stepBefore + 1;
-        if (nextIdx < steps.length) {
-          nextStep = nextIdx;
-          stepMs = stepTextToMs(steps[nextIdx]);
-        }
-      }
-      if (stepMs > 0 && nextStep >= 0) {
-        repeatFinished = false;
-        if (nextStage === 2 || params.repeatState) {
-          nextStage = targetStage;
-          nextLearningStep = nextStep;
-        }
-        dueAtMs = now + stepMs;
-      }
-    }
-  }
-
-  if (repeatFinished && params.repeatState) {
+  if (stepOutcome.repeatFinished && params.repeatState) {
     const saved = parseReviewCardState(algorithmVersion, params.repeatState);
     const state = JSON.parse(params.repeatState) as { finalIntervalDays?: number; dayLearning?: number };
     return {
@@ -208,27 +194,6 @@ function computeReview<T extends Pick<Material, 'id'>>(params: ComputeSchedulePa
         },
       },
     };
-  }
-
-  let dayLearning: 0 | 1 = 0;
-  if (nextStage === 1 || nextStage === 3) {
-    const nextDayAt = nextDayStartMs(now, settings.dayStartHour);
-    const baseMs = Math.max(0, dueAtMs - now);
-    const msUntilRollover = Math.max(0, nextDayAt - now);
-    if (baseMs >= msUntilRollover) {
-      dayLearning = 1;
-      const days = Math.floor((baseMs - msUntilRollover) / DAY_MS) + 1;
-      dueAtMs = offsetStudyDayStart(now, settings.dayStartHour, days);
-    } else if (settings.learningStepFuzz !== false && baseMs > 0) {
-      const seed = String(node.id) + String(rawCard.reps ?? 0);
-      let hash = 2166136261;
-      for (let i = 0; i < seed.length; i++) {
-        hash ^= seed.charCodeAt(i);
-        hash = Math.imul(hash, 16777619) >>> 0;
-      }
-      const fuzzMs = Math.floor((hash / 4294967296) * Math.min(baseMs * 0.25, 300000));
-      dueAtMs = Math.min(nextDayAt - 1000, now + baseMs + fuzzMs);
-    }
   }
 
   let algorithm: ReturnType<typeof algorithmStateFields> | undefined;
@@ -438,9 +403,12 @@ export function defaultReviewIntervalDays(
   reps: number,
   enableFuzz: boolean,
 ): number {
-  const ideal = Math.min(maximum, Math.max(minimum, Math.round(raw)));
-  const [lower, upper] = constrainedFuzzBounds(raw, minimum, maximum);
-  if (!enableFuzz) return ideal;
-  const factor = stableRandom(String(nodeId) + '|' + String(reps));
-  return lower + Math.floor(factor * (1 + upper - lower));
+  return callRustDomain<number>('defaultReviewIntervalDays', {
+    nodeId: String(nodeId),
+    raw,
+    minimum: Math.trunc(minimum),
+    maximum: Math.trunc(maximum),
+    reps: Math.trunc(reps),
+    enableFuzz,
+  });
 }

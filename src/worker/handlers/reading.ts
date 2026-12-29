@@ -1,7 +1,6 @@
 /** Worker 渐进阅读推送、进度登记与统计动作处理器。 */
 import { buildWhere } from '../../catalog/where';
 import { isReviewDeckId } from '../../core/model';
-import { dayStartMs } from '../../core/study-day';
 import { invalidStudyRequest, validateStudyChange, validateStudySubmission, validStudyId } from '../../data/contracts';
 import type { StudyActions } from '../../study/contracts';
 import type { StudyService } from '../../study/study';
@@ -68,7 +67,8 @@ export const READING_HANDLERS: WorkerHandlers<{
           {
             blockedJson: ctx.repository.catalog.blockedJson,
             now: () => Date.now(),
-            dayStartNow: () => dayStartMs(Date.now(), ctx.study.config().settings.dayStartHour),
+            dayStartHour: actual =>
+              actual ? ctx.study.config().settings.actualDayStartHour : ctx.study.config().settings.dayStartHour,
           },
           { query, kinds: [], statuses: [], conflictIds: [] },
         )

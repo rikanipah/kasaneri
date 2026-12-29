@@ -38,7 +38,8 @@ export function summarizeReschedulePreview(
     ArrayBuffer.isView(rows) ||
     container === '[object Map]' ||
     container === '[object String]'
-  ) throw TypeError('rows');
+  )
+    throw TypeError('rows');
   if (!Number.isInteger(dayStartHour) || dayStartHour < 0 || dayStartHour > 23) throw RangeError('dayStartHour');
   function day(ms: number) {
     if (!Number.isSafeInteger(ms)) throw RangeError('timestamp');
@@ -90,6 +91,8 @@ export function summarizeReschedulePreview(
   return {
     deckCount: decks.size,
     total,
-    decks: Array.from(decks.keys()).sort().map(deckId => ({ deckId, ...decks.get(deckId)! })),
+    decks: Array.from(decks.keys())
+      .sort()
+      .map(deckId => ({ deckId, ...decks.get(deckId)! })),
   };
 }

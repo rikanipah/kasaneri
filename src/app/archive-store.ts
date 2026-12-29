@@ -3,7 +3,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, lstat, open, opendir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { defaultArchiveDayStart } from '../core/setting-access';
 import { t } from '../core/i18n';
+import { callRustDomain, getRustCore } from '../core/rust-core';
 
 const day = 86400000;
 const reasons = ['manual', 'daily', 'restore', 'upgrade', 'force'] as const;
@@ -134,6 +136,35 @@ export async function storeVersion(
     parent: prior.find(row => row.id === head)?.id ?? prior[0]?.id ?? null,
     files: [],
   };
+  const added = new Set<string>();
+  try {
+    await storeFiles(folder, objects, added, v);
+    check(v);
+    await publish(dir, name(v), JSON.stringify(v));
+    return v;
+  } catch (error) {
+    // 清单可能已改名成功。无法重读清单时保留数据，始终向调用者报告原始失败。
+    await discardUnpublished(dir, objects, added).catch(() => {});
+    throw error;
+  }
+}
+
+async function discardUnpublished(dir: string, objects: string, added: Set<string>) {
+  if (!added.size) return;
+  const live = referenced(await versions(dir));
+  if (!(await lstat(objects)).isDirectory()) return;
+  for (const key of added) {
+    if (live.has(key)) continue;
+    try {
+      await read(objects, key);
+      await rm(join(objects, key));
+    } catch {
+      // 单个对象被替换、损坏或占用时不动它，继续核对其余对象。
+    }
+  }
+}
+
+async function storeFiles(folder: string, objects: string, added: Set<string>, v: Version) {
   const buffer = Buffer.allocUnsafe(block);
   for await (const path of walk(folder)) {
     const file = await open(join(folder, path), 'r');
@@ -145,7 +176,10 @@ export async function storeVersion(
         const data = buffer.subarray(0, bytesRead);
         const key = hash(data);
         if (existsSync(join(objects, key))) await read(objects, key);
-        else await publish(objects, key, data);
+        else {
+          await publish(objects, key, data);
+          added.add(key);
+        }
         chunks.push(key);
       }
     } finally {
@@ -153,13 +187,11 @@ export async function storeVersion(
     }
     v.files.push({ path, chunks });
   }
-  check(v);
-  await publish(dir, name(v), JSON.stringify(v));
-  return v;
 }
 
-export async function materialize(dir: string, id: string, empty: string) {
-  const v = (await versions(dir)).find(row => row.id === id) ?? fail();
+type Policy = number | { start: number; days: number; count: number };
+export async function materialize(dir: string, id: string, empty: string, start: Policy) {
+  const v = retained(await versions(dir), Date.now(), start).find(row => row.id === id) ?? fail();
   const objects = join(dir, 'objects');
   await directory(objects);
   for (const entry of v.files) {
@@ -175,14 +207,52 @@ export async function materialize(dir: string, id: string, empty: string) {
   return v;
 }
 
-export function retained(rows: Version[], now: number) {
+function archiveDayKey(at: number, start: number) {
+  return String(Math.floor((at - start * 60_000) / 86_400_000));
+}
+
+let retentionOp: boolean | undefined;
+
+function rustRetainedIndices(rows: Version[], now: number, policy: { start: number; days: number; count: number }) {
+  if (!getRustCore() || retentionOp === false) return null;
+  const input = rows.map(v => ({
+    reason: v.reason,
+    at: v.at,
+    paused: v.paused,
+    ...(v.reason === 'daily' ? { dayKey: archiveDayKey(v.at, policy.start) } : {}),
+  }));
+  try {
+    const result = callRustDomain<{ keep: number[] }>('planArchiveRetention', { now, policy, rows: input });
+    retentionOp = true;
+    if (!Array.isArray(result.keep)) throw Error(t('资料库完整性校验失败。'));
+    return result.keep;
+  } catch (error) {
+    // 共享 op 尚未登记时回退旧实现；其他校验错误照常抛出。
+    if (retentionOp === undefined && String(error).includes('未知纯领域操作')) {
+      retentionOp = false;
+      return null;
+    }
+    throw error;
+  }
+}
+
+export function retained(rows: Version[], now: number, start: Policy = defaultArchiveDayStart) {
+  const policy = typeof start === 'number' ? { start, days: 7, count: 3 } : start;
+  const keep = rustRetainedIndices(rows, now, policy);
+  if (keep) {
+    const kept = new Set(keep);
+    return rows.filter((_, index) => kept.has(index));
+  }
   const days = new Set<string>();
+  // versions 按时间降序返回，操作前的三类存档共享保底份数。
+  let protectedCount = 0;
   return rows.filter(v => {
     if (v.reason === 'manual') return true;
+    if (v.reason !== 'daily' && ++protectedCount <= policy.count) return true;
     const age = now - v.at - v.paused;
-    if (age >= 7 * day) return false;
-    if (v.reason !== 'daily' || age < day) return true;
-    const date = new Date(v.at).toDateString();
+    if (age > policy.days * day) return false;
+    if (v.reason !== 'daily' || age <= day) return true;
+    const date = archiveDayKey(v.at, policy.start);
     if (days.has(date)) return false;
     days.add(date);
     return true;
@@ -193,10 +263,10 @@ function referenced(rows: Version[]) {
   for (const v of rows) for (const file of v.files) for (const key of file.chunks) keys.add(key);
   return keys;
 }
-export async function prune(dir: string, now: number, remove?: string) {
+export async function prune(dir: string, now: number, remove?: string, start: Policy = defaultArchiveDayStart) {
   const rows = await versions(dir);
   if (remove !== undefined && !rows.some(v => v.id === remove && v.reason === 'manual')) fail();
-  const keep = retained(rows, now).filter(v => v.id !== remove);
+  const keep = retained(rows, now, start).filter(v => v.id !== remove);
   if (rows.length === keep.length) return keep;
   const live = referenced(keep);
   for (const v of rows) if (!keep.includes(v)) await rm(join(dir, name(v)));
@@ -206,9 +276,16 @@ export async function prune(dir: string, now: number, remove?: string) {
   return keep;
 }
 
-export async function transferVersions(from: string, to?: string, paused = 0, expected?: string, asOf?: number) {
+export async function transferVersions(
+  from: string,
+  to?: string,
+  paused = 0,
+  expected?: string,
+  asOf?: number,
+  start: Policy = defaultArchiveDayStart,
+) {
   const versionsFound = await versions(from);
-  const rows = asOf === undefined ? versionsFound : retained(versionsFound, asOf);
+  const rows = asOf === undefined ? versionsFound : retained(versionsFound, asOf, start);
   const digest = hash(JSON.stringify(rows));
   if (expected !== undefined && digest !== expected) fail();
   if (rows.length) {

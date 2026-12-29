@@ -5,7 +5,7 @@ const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
 
-for (const kind of ['topic','material']) test('留存中改为 '+kind+'，取消留存时才使用最新初值，撤销复原',async t=>{
+for (const kind of ['topic','material']) test('留存中拒绝改为 '+kind+'，取消留存后改型才使用最新初值，撤销复原',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'held-origin-'));
   let now=+new Date(2026,11,18,8);
   const db=(await openLibraryV48(join(dir,'lib'),join(dir,'bak'),now)).repository;
@@ -26,31 +26,26 @@ for (const kind of ['topic','material']) test('留存中改为 '+kind+'，取消
   s.setHoldBatch([id,other],true);
   const held=snap(id);
   await settings(6);
-  s.changeKind(id,kind);
+  for (const op of [()=>s.changeKind(id,kind),()=>s.bury(id),()=>s.setPriority(id,9)])
+    assert.throws(op,/留存判断/);
   assert.deepEqual(snap(id),held);
   await settings(12);
   now+=1000;
   const group=s.setHoldBatch([other,id],false);
-  assert.equal(origin(id).read,12);
-  assert.equal(origin(id).pending,12);
-  assert.equal(origin(id).paused,false);
+  assert.equal(s.nodeState(id).reviewEnabled,true);
   assert.equal(origin(other).read,3);
-  assert.equal(snap(id)[1].due_at,+new Date(2026,11,30,4));
-  const expected=origin(id);
-  db.setSetting('todoOrigin:'+id,{...expected,read:7});
-  assert.throws(()=>s.setHoldBatch([other,id],true,group));
-  assert.equal(s.nodeState(other).hold,false);
-  db.setSetting('todoOrigin:'+id,expected);
-  now+=1000;
   s.setHoldBatch([other,id],true,group);
   assert.deepEqual(snap(id),held);
   assert.equal(db.reading.holdEvidence(id,true).status,'review');
   await settings(17);
   now+=1000;
   const single=s.setHold(id,false);
-  assert.equal(origin(id).read,17);
-  assert.equal(s.nodeState(id).reviewEnabled,false);
+  assert.equal(s.nodeState(id).reviewEnabled,true);
   now+=1000;
   s.setHold(id,true,single);
   assert.deepEqual(snap(id),held);
+  s.setHold(id,false);
+  s.changeKind(id,kind);
+  assert.equal(origin(id).read,17);
+  assert.equal(s.nodeState(id).reviewEnabled,false);
 });

@@ -3,32 +3,9 @@ import { t, getLocale } from '../../core/i18n';
 import { isReviewDeckId } from '../../core/model';
 import type * as M from '../../core/model';
 import { openCardInfo } from './statistics-card';
-import {
-  hideStatsTooltip,
-  renderAddedCard,
-  renderAnswerButtonsCard,
-  renderCalendarCard,
-  renderCardCountsCard,
-  renderDifficultyCard,
-  renderFutureDueCard,
-  renderHourlyCard,
-  renderIntervalDistributionCard,
-  renderReadingTodayCard,
-  renderRetrievabilityCard,
-  renderReviewsCard,
-  renderTodayCard,
-  renderTrueRetentionCard,
-} from './statistics-charts';
-/** 图表用的日键（本地时区，按 offset 天偏移）。原来两张图各写了一份。 */
-function dayKey(today: string, offset: number): string {
-  const time = new Date(today + 'T12:00:00');
-  time.setDate(time.getDate() + offset);
-  return [
-    time.getFullYear(),
-    String(time.getMonth() + 1).padStart(2, '0'),
-    String(time.getDate()).padStart(2, '0'),
-  ].join('-');
-}
+import * as charts from './statistics-charts';
+import { dayKey } from './statistics-calendar';
+import { renderSimpleChart } from './statistics-simple-chart';
 const el = (tag: string, text = '', className = '') => {
   const node = document.createElement(tag);
   node.textContent = text;
@@ -74,7 +51,7 @@ export class StatisticsDialog {
     document.body.append(this.dialog);
   }
   clear() {
-    hideStatsTooltip();
+    charts.hideStatsTooltip();
     this.activeCard = null;
     this.sequence++;
     this.historyCleanup?.();
@@ -82,7 +59,7 @@ export class StatisticsDialog {
     this.content.replaceChildren();
   }
   private begin(title: string) {
-    hideStatsTooltip();
+    charts.hideStatsTooltip();
     this.activeCard = null;
     this.historyCleanup?.();
     this.historyCleanup = null;
@@ -125,126 +102,7 @@ export class StatisticsDialog {
     threshold?: number,
     color = 'var(--text-accent)',
   ) {
-    const section = el('section', '', 'statistics-chart');
-    section.append(el('h4', title));
-    if (!points.length) {
-      const empty = el('p', t('暂无数据'), 'preference-hint');
-      section.append(empty);
-      return section;
-    }
-    const ns = 'http://www.w3.org/2000/svg',
-      svg = document.createElementNS(ns, 'svg');
-    const width = 800,
-      height = 240,
-      left = 58,
-      right = 780,
-      top = 12,
-      bottom = 206;
-    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', title);
-    const shape = (tag: string, attrs: Record<string, string | number>, text?: string) => {
-      const node = document.createElementNS(ns, tag);
-      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
-      if (text) node.textContent = text;
-      svg.append(node);
-      return node;
-    };
-    const rawMax = maxY || Math.max(1, ...points.map(p => p.y));
-
-    const magnitude = Math.pow(10, Math.floor(Math.log10(Math.max(1, rawMax)))),
-      normalized = rawMax / magnitude;
-    const step = (normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10) * magnitude;
-    const max = Math.max(step, Math.ceil(rawMax / step) * step);
-    const xMax = Math.max(1, ...points.map(p => p.x)),
-      band = (right - left) / Math.max(1, points.length);
-    const x = (index: number) => left + band * (index + 0.5),
-      y = (v: number) => bottom - (v / max) * (bottom - top);
-    for (let i = 0; i <= 4; i++) {
-      const value = (max * i) / 4;
-      shape('line', { x1: left, x2: right, y1: y(value), y2: y(value), stroke: 'var(--border)', 'stroke-width': 1 });
-      shape(
-        'text',
-        { x: left - 8, y: y(value) + 4, 'text-anchor': 'end', fill: 'var(--text-muted)', 'font-size': 11 },
-        number(value),
-      );
-    }
-    if (threshold !== undefined)
-      shape('line', {
-        x1: left,
-        x2: right,
-        y1: y(threshold),
-        y2: y(threshold),
-        stroke: '#d5b56b',
-        'stroke-dasharray': '5 4',
-      });
-    if (mode === 'line')
-      shape('path', {
-        d: points.map((point, index) => (index ? 'L' : 'M') + x(index) + ',' + y(point.y)).join(' '),
-        stroke: color,
-        'stroke-width': 2,
-        fill: 'none',
-      });
-    const barWidth = Math.max(2, Math.min(26, band * 0.62));
-    const pointElements = points.map((point, index) => {
-      const element =
-        mode === 'bars'
-          ? shape('rect', {
-              x: x(index) - barWidth / 2,
-              y: y(point.y),
-              width: barWidth,
-              height: Math.max(0, bottom - y(point.y)),
-              rx: 2,
-              fill: color,
-              'fill-opacity': 0.7,
-            })
-          : shape('circle', { cx: x(index), cy: y(point.y), r: 3.2, fill: color });
-      element.setAttribute('data-index', String(index));
-      element.setAttribute('class', 'statistics-point');
-      return element;
-    });
-
-    const overlay = shape('rect', { x: left, y: top, width: right - left, height: bottom - top, fill: 'transparent' });
-    const tooltip = el('div', '', 'statistics-tooltip');
-    tooltip.hidden = true;
-    section.append(tooltip);
-    let activeIndex = -1;
-    overlay.addEventListener('mousemove', event => {
-      const rect = svg.getBoundingClientRect(),
-        scale = width / rect.width;
-      const svgX = (event.clientX - rect.left) * scale;
-      const index = Math.max(0, Math.min(points.length - 1, Math.floor((svgX - left) / band)));
-      if (index !== activeIndex) {
-        pointElements[activeIndex]?.setAttribute('fill-opacity', mode === 'bars' ? '0.7' : '1');
-        pointElements[index].setAttribute('fill-opacity', '0.92');
-        activeIndex = index;
-        const point = points[index]!;
-        tooltip.hidden = false;
-        tooltip.textContent = point.label + '：' + number(point.y);
-      }
-      const bounds = section.getBoundingClientRect();
-      const localX = event.clientX - bounds.left,
-        localY = event.clientY - bounds.top;
-      tooltip.style.left = Math.min(Math.max(8, localX + 12), section.clientWidth - 140) + 'px';
-      tooltip.style.top = Math.max(8, localY - 34) + 'px';
-    });
-    overlay.addEventListener('mouseleave', () => {
-      pointElements[activeIndex]?.setAttribute('fill-opacity', mode === 'bars' ? '0.7' : '1');
-      activeIndex = -1;
-      tooltip.hidden = true;
-    });
-    if (points.length) {
-      shape('text', { x: left, y: 228, fill: 'var(--text-muted)', 'font-size': 11 }, points[0]!.label);
-      if (points.length > 1)
-        shape(
-          'text',
-          { x: right, y: 228, 'text-anchor': 'end', fill: 'var(--text-muted)', 'font-size': 11 },
-          points.at(-1)!.label,
-        );
-    }
-    section.append(svg);
-    void xMax;
-    return section;
+    return renderSimpleChart(title, points, mode, maxY, threshold, color);
   }
 
   private scopeBar(opts: {
@@ -257,10 +115,10 @@ export class StatisticsDialog {
   }): HTMLElement {
     const bar = el('div', '', 'stats-scope-bar');
     const row1 = el('div', '', 'stats-scope-row');
-    const singleLabel = opts.mode === 'review' ? t('牌组') : t('目录');
-    const fallbackId = opts.folderId ?? opts.items[0]?.id;
-    const scopeGroup = `stats-scope-${opts.mode}-${this.sequence}`;
+    const allLabel = opts.mode === 'review' ? t('全部牌组') : t('全部目录');
     const spanGroup = `stats-span-${opts.mode}-${this.sequence}`;
+    const selectedItem = opts.folderId ? opts.items.find(item => item.id === opts.folderId) : undefined;
+    let currentFolderId = opts.folderId;
 
     const mkRadio = (name: string, labelText: string, checked: boolean, disabled: boolean, onSelect: () => void) => {
       const wrap = el('label', '', 'stats-radio-label');
@@ -276,46 +134,107 @@ export class StatisticsDialog {
       return wrap;
     };
 
-    const select = document.createElement('select');
-    select.className = 'stats-deck-select';
-    select.append(new Option(opts.mode === 'review' ? t('全部牌组') : t('全部目录'), ''));
-    for (const item of opts.items) select.append(new Option(item.path, item.id));
-    select.value = opts.folderId ?? '';
+    const emit = (folderId: string | undefined, span: 'year' | 'all', query: string) => {
+      currentFolderId = folderId;
+      opts.onChange({ folderId, span, query });
+    };
+
+    const picker = el('div', '', 'stats-scope-picker');
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'stats-picker-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    const triggerLabel = el('span', selectedItem ? selectedItem.path : allLabel, 'stats-picker-label');
+    const caret = el('span', '▾', 'stats-picker-caret');
+    trigger.append(triggerLabel, caret);
+
+    const popover = el('div', '', 'stats-picker-popover');
+    popover.hidden = true;
+    const filterInput = document.createElement('input');
+    filterInput.type = 'search';
+    filterInput.className = 'stats-picker-filter';
+    filterInput.placeholder = opts.mode === 'review' ? t('筛选牌组…') : t('筛选目录…');
+    const list = el('div', '', 'stats-picker-list');
+    list.setAttribute('role', 'listbox');
+    popover.append(filterInput, list);
 
     const search = document.createElement('input');
     search.type = 'search';
     search.className = 'stats-search-input';
     search.value = opts.query;
-    search.placeholder = t('筛选语法，如 tag:xxx（回车应用）');
+    search.setAttribute('aria-label', t('搜索卡片'));
+    search.placeholder = t('筛选语法（回车应用）');
 
-    const emit = (folderId: string | undefined, span: 'year' | 'all', query: string) =>
-      opts.onChange({ folderId, span, query });
-    const singleRadio = mkRadio(scopeGroup, singleLabel, Boolean(opts.folderId), !fallbackId, () => {
-      if (fallbackId) emit(fallbackId, opts.span, search.value.trim());
-    });
-    const allRadio = mkRadio(scopeGroup, t('全部'), !opts.folderId, false, () => {
-      emit(undefined, opts.span, search.value.trim());
-    });
-    select.onchange = () => emit(select.value || undefined, opts.span, search.value.trim());
+    const closePopover = () => {
+      popover.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false');
+    };
+    const renderOptions = () => {
+      const kw = filterInput.value.trim().toLowerCase();
+      list.replaceChildren();
+      const addOpt = (id: string | undefined, label: string, depth = 0) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'stats-picker-item' + (id === currentFolderId ? ' is-selected' : '');
+        btn.style.paddingLeft = `${10 + Math.min(depth, 5) * 14}px`;
+        btn.textContent = label;
+        btn.onclick = () => {
+          closePopover();
+          emit(id, opts.span, search.value.trim());
+        };
+        list.append(btn);
+      };
+      if (!kw || allLabel.toLowerCase().includes(kw)) addOpt(undefined, allLabel, 0);
+      for (const item of opts.items) {
+        if (kw && !item.path.toLowerCase().includes(kw)) continue;
+        const parts = item.path.split(' / ');
+        addOpt(item.id, kw ? item.path : (parts[parts.length - 1] ?? item.path), kw ? 0 : parts.length - 1);
+      }
+      if (!list.childElementCount) list.append(el('div', t('无匹配项'), 'stats-picker-empty'));
+    };
+    trigger.onclick = ev => {
+      ev.stopPropagation();
+      const nextOpen = popover.hidden;
+      popover.hidden = !nextOpen;
+      trigger.setAttribute('aria-expanded', String(nextOpen));
+      if (nextOpen) {
+        filterInput.value = '';
+        renderOptions();
+        filterInput.focus();
+      }
+    };
+    filterInput.oninput = renderOptions;
+    popover.onclick = ev => ev.stopPropagation();
+    const onDocClick = (ev: MouseEvent) => {
+      if (!picker.isConnected) {
+        document.removeEventListener('click', onDocClick);
+        return;
+      }
+      if (!popover.hidden && !picker.contains(ev.target as Node)) closePopover();
+    };
+    document.addEventListener('click', onDocClick);
+    picker.append(trigger, popover);
+
     search.addEventListener('keydown', ev => {
       if (ev.key === 'Enter') {
         ev.preventDefault();
-        emit(select.value || undefined, opts.span, search.value.trim());
+        emit(currentFolderId, opts.span, search.value.trim());
       }
     });
     search.addEventListener('search', () => {
-      if (!search.value.trim() && opts.query) emit(select.value || undefined, opts.span, '');
+      if (!search.value.trim() && opts.query) emit(currentFolderId, opts.span, '');
     });
 
-    row1.append(singleRadio, allRadio, select, search);
+    row1.append(picker, search);
 
     const row2 = el('div', '', 'stats-scope-row');
     row2.append(
       mkRadio(spanGroup, t('近一年'), opts.span === 'year', false, () =>
-        emit(select.value || undefined, 'year', search.value.trim()),
+        emit(currentFolderId, 'year', search.value.trim()),
       ),
       mkRadio(spanGroup, t('全部'), opts.span === 'all', false, () =>
-        emit(select.value || undefined, 'all', search.value.trim()),
+        emit(currentFolderId, 'all', search.value.trim()),
       ),
     );
 
@@ -374,11 +293,42 @@ export class StatisticsDialog {
       refresh,
     );
   }
+  private showLoadingIfClosed() {
+    if (this.embedded) {
+      if (!this.content.childElementCount) {
+        this.begin(t('统计'));
+        this.content.append(el('p', t('正在加载统计…'), 'preference-hint'));
+      }
+      return;
+    }
+    if (!this.dialog.open) {
+      this.begin(t('统计'));
+      this.content.append(el('p', t('正在加载统计…'), 'preference-hint'));
+    }
+  }
+  private mountChunked(sequence: number, builders: Array<() => HTMLElement>) {
+    let idx = 0;
+    const step = () => {
+      if (sequence !== this.sequence || (!this.embedded && !this.dialog.open)) return;
+      const end = Math.min(builders.length, idx + 3);
+      const frag = document.createDocumentFragment();
+      while (idx < end) frag.append(builders[idx++]!());
+      this.content.append(frag);
+      if (idx < builders.length) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
   async openOverview(folderId?: string, days = 30, options?: { span?: 'year' | 'all'; query?: string }) {
     const span = options?.span === 'all' ? 'all' : 'year';
     const query = options?.query ?? '';
-    const sequence = ++this.sequence,
-      data = await this.request<M.AnkiStatsPayload & { title: string }>('statistics', { folderId, days, span, query });
+    const sequence = ++this.sequence;
+    this.showLoadingIfClosed();
+    const data = await this.request<M.AnkiStatsPayload & { title: string }>('statistics', {
+      folderId,
+      days,
+      span,
+      query,
+    });
     if (sequence !== this.sequence) return;
     this.begin(t('统计 · {0}', data.title));
     this.tabs(folderId, days, 'review');
@@ -391,35 +341,41 @@ export class StatisticsDialog {
         query,
         onChange: next => void this.openOverview(next.folderId, days, { span: next.span, query: next.query }),
       }),
+      charts.renderTodayCard(data.todayDetail),
+      charts.renderFutureDueCard(data.futureDue),
+      charts.renderCalendarCard(data.calendar || {}, t('次复习'), data.studyToday),
     );
-
-    this.content.append(
-      renderTodayCard(data.todayDetail),
-      renderFutureDueCard(data.futureDue),
-      renderCalendarCard(data.calendar || {}, t('次复习'), data.studyToday),
-      renderReviewsCard(data.reviews, span),
-      renderCardCountsCard(data.cardCounts),
-      renderIntervalDistributionCard(data.intervals, t('复习间隔'), t('复习卡片再次出现前的间隔。'), t('间隔中位数')),
-      renderIntervalDistributionCard(
-        data.stability,
-        t('卡片记忆稳定期'),
-        t('记忆可提取性下降至 90% 的时间间隔。'),
-        t('记忆稳定期中位数'),
-      ),
-      renderDifficultyCard(data.difficulty),
-      renderRetrievabilityCard(data.retrievability),
-      renderTrueRetentionCard(data.trueRetention, span),
-      renderHourlyCard(data.hourlyBreakdown, span),
-      renderAnswerButtonsCard(data.answerButtons, span),
-      renderAddedCard(data.addedDays, span),
-    );
+    this.mountChunked(sequence, [
+      () => charts.renderReviewsCard(data.reviews, span),
+      () => charts.renderCardCountsCard(data.cardCounts),
+      () =>
+        charts.renderIntervalDistributionCard(
+          data.intervals,
+          t('复习间隔'),
+          t('复习卡片再次出现前的间隔。'),
+          t('间隔中位数'),
+        ),
+      () =>
+        charts.renderIntervalDistributionCard(
+          data.stability,
+          t('卡片记忆稳定期'),
+          t('记忆可提取性下降至 90% 的时间间隔。'),
+          t('记忆稳定期中位数'),
+        ),
+      () => charts.renderDifficultyCard(data.difficulty),
+      () => charts.renderRetrievabilityCard(data.retrievability),
+      () => charts.renderTrueRetentionCard(data.trueRetention, span),
+      () => charts.renderHourlyCard(data.hourlyBreakdown, span),
+      () => charts.renderAnswerButtonsCard(data.answerButtons, span),
+      () => charts.renderAddedCard(data.addedDays, span),
+    ]);
   }
-
   async openReading(folderId?: string, days = 30, options?: { span?: 'year' | 'all'; query?: string }) {
     const span = options?.span === 'all' ? 'all' : 'year';
     const query = options?.query ?? '';
-    const sequence = ++this.sequence,
-      data = await this.request<M.ReadingStatsPayload>('readingStatistics', { folderId, days, span, query });
+    const sequence = ++this.sequence;
+    this.showLoadingIfClosed();
+    const data = await this.request<M.ReadingStatsPayload>('readingStatistics', { folderId, days, span, query });
     if (sequence !== this.sequence) return;
     this.begin(t('统计 · {0}', data.title));
     this.tabs(folderId, days, 'reading');
@@ -432,68 +388,49 @@ export class StatisticsDialog {
         query,
         onChange: next => void this.openReading(next.folderId, days, { span: next.span, query: next.query }),
       }),
+      charts.renderReadingTodayCard(data.todayDetail),
+      charts.renderCalendarCard(data.calendar || {}, t('次待办'), data.studyToday),
+      charts.renderTodoCountsCard(data.todoCounts),
     );
-
-    this.content.append(
-      renderReadingTodayCard(data.todayDetail),
-      renderCalendarCard(data.calendar || {}, t('次待办'), data.studyToday),
-    );
-
-    const metrics = el('div', '', 'statistics-metrics'),
-      summary = data.summary || {};
-    for (const [key, label] of [
-      ['total', t('主题与提取')],
-      ['topics', t('主题')],
-      ['materials', t('提取')],
-      ['pushing', t('待办中')],
-      ['stopped', t('已停用待办')],
-      ['completed', t('已完成')],
-      ['eligible', t('符合待办条件')],
-      ['dueToday', t('今天到期（含逾期）')],
-      ['availableToday', t('今日待办可出')],
-    ])
-      this.metric(metrics, label, summary[key]);
-    const actions = Number(data.actions?.reduce?.((sum: number, row) => sum + Number(row.count || 0), 0) || 0);
-    this.metric(metrics, t('期间阅读动作'), actions);
-    this.metric(
-      metrics,
-      t('读完 / 稍后 / 完成'),
-      (data.read ?? 0) + ' / ' + (data.later ?? 0) + ' / ' + (data.done ?? 0),
-    );
-    this.metric(metrics, t('阅读天数'), (data.studiedDays ?? 0) + ' / ' + days);
-    this.metric(
-      metrics,
-      t('平均（只计阅读天）'),
-      data.studiedDays ? t('{0} 次/天', number(actions / data.studiedDays)) : '—',
-    );
-    this.content.append(metrics);
     const forecast = (data.forecast || []) as Array<{ day: string; count: number }>;
     const dateKey = (offset: number) => dayKey(data.studyToday, offset);
     const forecastByDay = new Map(forecast.map(row => [row.day, row.count]));
     const value = (offset: number) => Number(forecastByDay.get(dateKey(offset)) || 0);
     const backlog = forecast.reduce((sum, row) => (row.day < data.studyToday ? sum + row.count : sum), 0);
     const total = forecast.reduce((sum, row) => (row.day > data.studyToday ? sum + row.count : sum), 0);
-    const forecastMetrics = el('div', '', 'statistics-metrics');
-    this.metric(forecastMetrics, t('未来到期待办'), total);
-    this.metric(forecastMetrics, t('历史积压'), backlog);
-    this.metric(forecastMetrics, t('今天到期'), value(0));
-    this.metric(forecastMetrics, t('明天到期'), value(1));
-    this.content.append(el('h4', t('到期预测')), forecastMetrics);
-    const rows = Array.from({ length: 30 }, (_, index) => ({ x: index, y: value(index), label: dateKey(index) }));
-    this.content.append(this.chart(t('将来要到期的待办（30 天）'), rows, 'bars', undefined, undefined, '#6fd3c7'));
+    const actions = Number(data.actions?.reduce?.((sum: number, row) => sum + Number(row.count || 0), 0) || 0);
+    const series = (length: number, from: number, lookup: (day: number) => number) =>
+      Array.from({ length }, (_, x) => ({ x, y: lookup(from + x), label: dateKey(from + x) }));
     const daily = (data.daily || []) as Array<{ day: string; actions: number; reads: number }>;
     const actionsByDay = new Map(daily.map(row => [row.day, row.actions]));
-    const actionValue = (offset: number) => Number(actionsByDay.get(dateKey(offset)) || 0);
-    const actionRows = Array.from({ length: days }, (_, index) => ({
-      x: index,
-      y: actionValue(index - (days - 1)),
-      label: dateKey(index - (days - 1)),
-    }));
-    this.content.append(
-      this.chart(t('每日阅读动作（{0} 天）', days), actionRows, 'bars', undefined, undefined, '#7fb2ff'),
+    const actionRows = series(days, 1 - days, offset => Number(actionsByDay.get(dateKey(offset)) || 0));
+    const forecastCard = charts.makeCard(t('到期预测'));
+    forecastCard.body.append(
+      this.chart(
+        t('将来要到期的待办（30 天）'),
+        series(30, 0, value),
+        'bars',
+        undefined,
+        undefined,
+        'var(--text-accent)',
+      ),
+      charts.renderSummaryTable([
+        [t('历史积压'), String(backlog)],
+        [t('今天到期'), String(value(0))],
+        [t('明天到期'), String(value(1))],
+        [t('未来到期待办'), String(total)],
+      ]),
     );
-    this.content.append(
-      el('p', t('待办统计只统计主题/提取的阅读动作与到期数；检测卡属于复习统计。'), 'preference-hint'),
+    const dailyCard = charts.makeCard(t('每日待办动作'));
+    dailyCard.body.append(
+      this.chart(t('每日阅读动作（{0} 天）', days), actionRows, 'bars'),
+      charts.renderSummaryTable([
+        [t('期间待办动作'), String(actions)],
+        [t('读完 / 稍后 / 完成'), `${data.read ?? 0} / ${data.later ?? 0} / ${data.done ?? 0}`],
+        [t('处理天数'), `${data.studiedDays ?? 0} / ${days}`],
+        [t('平均（只计处理天）'), data.studiedDays ? t('{0} 次/天', number(actions / data.studiedDays)) : '—'],
+      ]),
     );
+    this.content.append(forecastCard.card, dailyCard.card);
   }
 }

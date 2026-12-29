@@ -36,11 +36,25 @@ let floatingTip: HTMLDivElement | null = null;
 function ensureTooltip(host?: HTMLElement): HTMLDivElement {
   const parent = host?.closest('dialog') ?? document.body;
   if (!floatingTip || floatingTip.parentElement !== parent) {
+    const first = !floatingTip;
     floatingTip?.remove();
     floatingTip = el('div', '', 'anki-stats-tooltip');
     parent.append(floatingTip);
+    if (first && typeof document.addEventListener === 'function') {
+      document.addEventListener('pointerdown', hideStatsTooltip, true);
+      document.addEventListener('scroll', hideStatsTooltip, true);
+    }
   }
   return floatingTip;
+}
+
+// Touch taps can emit a synthetic mouseleave immediately after click.
+export function onStatsLeave(target: Element, hide = hideStatsTooltip) {
+  if (typeof PointerEvent === 'undefined') target.addEventListener('mouseleave', hide);
+  else
+    target.addEventListener('pointerleave', event => {
+      if ((event as PointerEvent).pointerType !== 'touch') hide();
+    });
 }
 
 export function hideStatsTooltip() {
@@ -356,7 +370,7 @@ export function renderHistogramSvg(
 
   const totals = columns.map(c => c.segments.reduce((s, seg) => s + seg.value, 0));
   const rawMaxY = Math.max(1, ...totals);
-  const yInfo = niceTicks(0, rawMaxY, 4);
+  const yInfo = niceTicks(0, rawMaxY, Number.isInteger(rawMaxY) ? Math.min(4, rawMaxY) : 4);
   const yScale = (v: number) => bottom - (v / yInfo.max) * (bottom - top);
 
   const cumValues: number[] = [];
@@ -365,7 +379,7 @@ export function renderHistogramSvg(
     run += v;
     cumValues.push(run);
   }
-  const cumInfo = niceTicks(0, Math.max(1, run), 4);
+  const cumInfo = niceTicks(0, Math.max(1, run), Number.isInteger(run) ? Math.min(4, Math.max(1, run)) : 4);
   const yCumScale = (v: number) => bottom - (v / cumInfo.max) * (bottom - top);
   const yPctScale = (v: number) => bottom - (Math.max(0, Math.min(100, v)) / 100) * (bottom - top);
 
@@ -406,6 +420,7 @@ export function renderHistogramSvg(
 
   const barsGroup = svgEl('g', { class: 'bars' });
   const hoverGroup = svgEl('g', { class: 'hover-columns' });
+  const delegateEvents = typeof SVGElement !== 'undefined';
 
   columns.forEach((col, idx) => {
     const xStart = xScale(col.x0);
@@ -418,11 +433,34 @@ export function renderHistogramSvg(
       yCursor -= h;
       barsGroup.append(svgEl('rect', { x: xStart, y: yCursor, width: colW, height: h, rx: 1, fill: seg.color }));
     }
-    const hoverRect = svgEl('rect', { x: xStart, y: top, width: colW, height: bottom - top });
-    hoverRect.addEventListener('mousemove', ev => showStatsTooltip(ev, col.tooltip(cumValues[idx]!), host));
-    hoverRect.addEventListener('mouseleave', hideStatsTooltip);
+    const hoverRect = svgEl('rect', {
+      x: xStart,
+      y: top,
+      width: xEnd - xStart,
+      height: bottom - top,
+      'data-col-idx': idx,
+    });
+    if (!delegateEvents) {
+      const show = (ev: MouseEvent) => showStatsTooltip(ev, col.tooltip(cumValues[idx]!), host);
+      hoverRect.addEventListener('mousemove', show);
+      hoverRect.addEventListener('click', show);
+      onStatsLeave(hoverRect);
+    }
     hoverGroup.append(hoverRect);
   });
+
+  if (delegateEvents) {
+    const showDelegated = (ev: MouseEvent) => {
+      const raw = (ev.target as Element | null)?.getAttribute?.('data-col-idx');
+      if (raw == null) return;
+      const idx = Number(raw);
+      const col = columns[idx];
+      if (col) showStatsTooltip(ev, col.tooltip(cumValues[idx]!), host);
+    };
+    hoverGroup.addEventListener('mousemove', showDelegated);
+    hoverGroup.addEventListener('click', showDelegated);
+    onStatsLeave(hoverGroup);
+  }
 
   svg.append(barsGroup, hoverGroup);
   host.append(svg);

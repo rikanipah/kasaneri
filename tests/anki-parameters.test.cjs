@@ -59,23 +59,40 @@ for (const fixture of [bundle, profile]) {
       assert.throws(() => run(true, { ...preset, fsrsParams6: [1, 2] }), /FSRS/);
       assert.equal(repo.query("SELECT count(*) n FROM review_decks WHERE title='Chemistry'").get().n, 0);
       run(false, preset);
-      const cards = () => repo.query('SELECT * FROM review_cards').all();
+      const cards = () => repo.query('SELECT * FROM review_cards ORDER BY node_id').all();
       const before = cards();
       assert.equal(before.length, 1);
       const id = before[0].review_deck_id;
-      const read = () => repo.query('SELECT * FROM deck_settings WHERE folder_id=?').get(id);
-      assert.equal(read(), undefined);
+      const read = deckId => repo.query('SELECT * FROM deck_settings WHERE folder_id=?').get(deckId);
+      assert.equal(read(id), undefined);
       const local = { desiredRetention: 0.91, maximumInterval: 1111, fsrsVersion: 'FSRS-7' };
       repo
         .query('INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,1)')
         .run(id, JSON.stringify(local));
-      const original = read();
+      const original = read(id);
       run(false, preset);
+      const afterSecond = cards();
+      assert.equal(afterSecond.length, 2);
+      assert.deepEqual(afterSecond.filter(row => row.node_id === before[0].node_id), before);
+      const secondDeck = afterSecond.find(row => row.node_id !== before[0].node_id).review_deck_id;
+      assert.notEqual(secondDeck, id);
+      assert.equal(read(secondDeck), undefined);
+      assert.deepEqual(read(id), original);
       run(true, undefined);
-      assert.deepEqual(read(), original);
+      const afterThird = cards();
+      assert.equal(afterThird.length, 3);
+      const thirdDeck = afterThird.find(row => !afterSecond.some(old => old.node_id === row.node_id)).review_deck_id;
+      assert.notEqual(thirdDeck, id);
+      assert.equal(read(thirdDeck), undefined);
+      assert.deepEqual(read(id), original);
       run(true, preset);
-      assert.deepEqual(JSON.parse(read().overrides), { ...local, desiredRetention: 0.86, learningSteps: ['2m', '8m'] });
-      assert.deepEqual(cards(), before);
+      const afterFourth = cards();
+      assert.equal(afterFourth.length, 4);
+      const fourthDeck = afterFourth.find(row => !afterThird.some(old => old.node_id === row.node_id)).review_deck_id;
+      assert.notEqual(fourthDeck, id);
+      assert.deepEqual(JSON.parse(read(fourthDeck).overrides), { desiredRetention: 0.86, learningSteps: ['2m', '8m'] });
+      assert.deepEqual(read(id), original);
+      assert.deepEqual(afterFourth.filter(row => row.node_id === before[0].node_id), before);
     } finally {
       repo.close();
       rmSync(dir, { recursive: true, force: true });

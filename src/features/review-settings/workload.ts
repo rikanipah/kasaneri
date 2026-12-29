@@ -1,3 +1,4 @@
+import { cutoffLabel } from '../../core/day-cutoff';
 /** 复习工作量只读模拟，按各牌组已生效的模型分开呈现估算和跳过原因。 */
 import { t } from '../../core/i18n';
 import { bindEstimate, type EstimateView } from './estimate-action';
@@ -66,22 +67,21 @@ function chart(group: Workload, days: number) {
 }
 
 function describe(report: WorkloadReport, preferenceHint: EstimateView['preferenceHint']): HTMLElement[] {
+  const models = report.models.filter(model => model.version === 'FSRS-6');
   const lines: HTMLElement[] = [
     preferenceHint(
       t(
-        '含今天共 {0} 个本地学习日，每日 {1} 时换日。已模拟 {2}/{3} 张卡，范围内有 {4} 条历史评价。',
+        '含今天共 {0} 个学习日，每日 {1} 换日。已模拟 {2}/{3} 张卡，范围内有 {4} 条历史评价。',
         report.days,
-        report.dayStartHour,
-        report.simulated,
+        cutoffLabel(report.dayStartHour),
+        models[0]?.simulated ?? 0,
         report.cards,
-        report.historyCount,
+        models[0]?.historyCount ?? 0,
       ),
     ),
   ];
-  if (report.models.length > 1 && report.simulated)
-    lines.push(preferenceHint(t('所有模型合计 · {0}', results(report, report.days))));
-  if (!report.models.length) lines.push(preferenceHint(t('没有可模拟的卡片，估算不可用。')));
-  for (const model of report.models) {
+  if (!models.length) lines.push(preferenceHint(t('没有可模拟的卡片，估算不可用。')));
+  for (const model of models) {
     const { version, sampling, skipped } = model;
     const heading = preferenceHint('');
     const title = document.createElement('strong');

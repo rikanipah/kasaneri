@@ -93,8 +93,6 @@ test('R04 browser tree and table distinguish mixed, normal and held groups, canc
     setEnabled: browser.actions.setEnabled,
     remove: browser.actions.remove,
     move: assert.fail,
-    exportCards: assert.fail,
-    hasExportCards: true,
     zone: 'main',
     title: el('title'),
     reload: async () => refreshes++,
@@ -128,20 +126,34 @@ test('R04 browser tree and table distinguish mixed, normal and held groups, canc
     await read(table);
     assert.equal(selected.filter(n => n.hold).length, 1);
     assert.equal(control('retention-alert').hidden, false);
-    for (const action of ['enabled', 'resume', 'retention', 'move', 'export', 'delete']) {
+    assert.equal(control('retention').disabled, false);
+    assert.equal(control('retention').textContent, '取消留存判断');
+    assert.equal(control('delete').disabled, false);
+    for (const action of ['enabled', 'resume', 'move']) {
       assert.equal(control(action).disabled, true, action);
       const prev = queued;
       control(action).onclick();
       assert.equal(queued, prev);
     }
+    // 依据 md/对齐/01-数据.md:162：桌面卡片浏览器不再提供局部导出按钮与动作。
+    assert.equal(shell.innerHTML.includes('browser-export'), false);
+    assert.equal('exportCards' in browser.actions, false);
   }
-  await assert.rejects(request('removeSelection', { ids, roots: ids }), e => e.message === mixed);
-  await assert.rejects(request('setRetentionBatch', { ids, hold: false }), e => e.message === mixed);
+  assert.deepEqual(await state(), before);
+  await click('retention');
+  assert.deepEqual(await state(), initial);
+  await undo.run(() => {});
+  assert.deepEqual(await state(), before);
+  await read();
+  await click('delete');
+  assert.equal((await read()).length, 0);
+  await undo.run(() => {});
   assert.deepEqual(await state(), before);
   await request('setCardHold', { id: ids[0], hold: false });
+  const priorRefreshes = refreshes;
   await read();
   await click('retention');
-  assert.equal(refreshes, 1);
+  assert.equal(refreshes, priorRefreshes + 1);
   assert.ok((await read()).every(n => n.hold));
   assert.equal(control('retention-alert').hidden, true);
   assert.equal(control('retention').textContent, '取消留存判断');

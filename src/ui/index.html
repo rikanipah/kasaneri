@@ -34,7 +34,7 @@
 </details>
 <div id="tree-divider" role="separator" aria-orientation="horizontal" aria-controls="directory-tree-pane card-relations" aria-valuemin="15" aria-valuemax="85" data-i18n-attrs="aria-label" aria-label="调整两棵树的高度" tabindex="0"></div>
 <details id="card-relations" open hidden>
-  <summary class="tree-heading"><span data-i18n>记忆树</span><span class="tree-heading-space" aria-hidden="true"></span><span class="tree-actions">
+  <summary class="tree-heading"><span data-i18n>关联树</span><span class="tree-heading-space" aria-hidden="true"></span><span class="tree-actions">
       <button type="button" class="tree-search-button" data-i18n-attrs="aria-label title" aria-label="搜索卡片" title="搜索卡片" popovertarget="memory-search"></button>
       <button type="button" id="memory-toggle-all" aria-controls="memory-tree"></button>
       <button type="button" class="tree-filter-button" data-i18n-attrs="aria-label title" aria-label="按卡片类型筛选" title="按卡片类型筛选" popovertarget="memory-filters"></button>
@@ -122,8 +122,19 @@
     <button data-i18n value="cancel" autofocus>取消</button><button data-i18n value="save" class="primary">生成检测卡</button>
   </div>
 </form></dialog>
+<dialog id="export-parameters" aria-labelledby="export-heading" aria-describedby="export-detail">
+  <form method="dialog">
+    <h3 id="export-heading"></h3>
+    <p id="export-detail"></p>
+    <label><input type="checkbox"><span></span></label>
+    <div class="dialog-actions">
+      <button data-i18n value="cancel">取消</button>
+      <button data-i18n value="accept" class="primary" autofocus>确认导出</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="prompt"><form method="dialog"><h3 id="prompt-title"></h3><p id="prompt-text" hidden></p><input id="prompt-input" autocomplete="off" spellcheck="false"><label id="prompt-dont-ask-row" class="prompt-dont-ask" hidden><input id="prompt-dont-ask" type="checkbox"><span data-i18n>不再提示</span></label><div class="dialog-actions"><button data-i18n value="cancel">取消</button><button data-i18n id="prompt-accept" value="accept" class="primary">确定</button></div></form></dialog>
-<dialog id="switcher"><div class="switcher-inner"><input data-i18n-attrs="placeholder" id="search-input" placeholder="查找材料（@Z 主题 / @J 检测 / @T 提取 / @B 标签）" autocomplete="off"><div id="search-results"></div></div></dialog>
+<dialog id="switcher"><div class="switcher-inner"><input data-i18n-attrs="placeholder aria-label" aria-label="搜索卡片" id="search-input" placeholder="查找材料（@Z 主题 / @J 检测 / @T 提取 / @B 标签）" autocomplete="off"><div id="search-results"></div></div></dialog>
 <script src="renderer.js"></script>
 <div id="card-state-badge" hidden></div>
 </body>

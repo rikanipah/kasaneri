@@ -104,7 +104,7 @@ function restoreLocalState(file: string) {
       : [];
     const settings = db
       .prepare(
-        "SELECT key,value FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','backupSettings')",
+        "SELECT key,value FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','settingsLocalDeviceId','backupSettings','archiveDayStartMinutes','snapshotHours','archiveDays','protectionCount')",
       )
       .all();
     const prior = db.prepare("SELECT value FROM settings WHERE key='localRestoreGeneration'").get();
@@ -115,6 +115,23 @@ function restoreLocalState(file: string) {
   } finally {
     db.close();
   }
+}
+
+// 回溯后的第一次加载也必须等用户恢复同步，旧库可能没有开关字段。
+function pausedSyncSettings(value: unknown): string {
+  if (typeof value === 'string') {
+    try {
+      const config = JSON.parse(value);
+      if (config && typeof config === 'object' && !Array.isArray(config)) {
+        config.startEnabled = false;
+        if ('enabled' in config) config.enabled = false;
+        return JSON.stringify(config);
+      }
+    } catch {
+      // 无法识别的本机设置不应触发默认启动。
+    }
+  }
+  return JSON.stringify({ startEnabled: false, enabled: false, peers: [] });
 }
 
 /** 快照恢复后轮换同步流标识并清空来源对端确认游标。 */
@@ -136,8 +153,10 @@ export function resetRestoredSyncCursors(
       'DROP TABLE IF EXISTS local_restore_counts; CREATE TABLE local_restore_counts(source TEXT PRIMARY KEY,uses INTEGER NOT NULL)',
     );
     const remember = restored.prepare('INSERT INTO local_restore_counts VALUES(?,?)');
-    // 只继承本机连接、设备名和备份位置，避免把来源电脑的配置带到接收端。
-    restored.exec("DELETE FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','backupSettings')");
+    // 只继承本机连接、设备名、设置设备标识和备份位置，避免把来源电脑的配置带到接收端。
+    restored.exec(
+      "DELETE FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','settingsLocalDeviceId','backupSettings','archiveDayStartMinutes','snapshotHours','archiveDays','protectionCount')",
+    );
     let readable = true;
     let local;
     try {
@@ -148,10 +167,12 @@ export function resetRestoredSyncCursors(
     }
     if (local) {
       for (const row of local.counts) remember.run(row.source, row.uses);
-      for (const row of local.settings) saveSetting.run(row.key, row.value);
+      for (const row of local.settings) {
+        if (row.key !== 'syncSettings') saveSetting.run(row.key, row.value);
+      }
     }
+    saveSetting.run('syncSettings', pausedSyncSettings(local?.settings.find(row => row.key === 'syncSettings')?.value));
     if (!readable || !existsSync(live)) {
-      saveSetting.run('syncSettings', JSON.stringify({ startEnabled: false, enabled: false, peers: [] }));
       saveSetting.run('backupSettings', JSON.stringify({ enabled: false }));
     }
     const parent = local?.generation ?? null;
@@ -235,8 +256,10 @@ export function rotatePackageSyncOpIndex(sqliteFile: string): void {
 export function prepareDistributedCopy(file: string) {
   const db = new DatabaseSync(file);
   try {
+    // 安卓便携包转换出的新库尚未经历桌面回溯。只在分发副本补齐空表，保留已有代次。
+    db.exec('CREATE TABLE IF NOT EXISTS local_restore_counts(source TEXT PRIMARY KEY,uses INTEGER NOT NULL)');
     db.exec(
-      "DELETE FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','backupSettings','localRestoreGeneration') OR key GLOB 'syncContentEditChoice:*'; VACUUM",
+      "DELETE FROM settings WHERE key IN ('syncSettings','syncSecret','syncDeviceName','settingsLocalDeviceId','backupSettings','archiveDayStartMinutes','snapshotHours','archiveDays','protectionCount','localRestoreGeneration') OR key GLOB 'syncContentEditChoice:*'; VACUUM",
     );
   } finally {
     db.close();

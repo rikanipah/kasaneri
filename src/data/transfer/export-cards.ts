@@ -1,4 +1,4 @@
-/** 按选中卡片/文件夹导出为独立资料库目录，并在移除导出成功后从源库清理。 */
+/** 按选中卡片/文件夹导出为独立资料库目录，并在剪切导出成功后从源库清理。 */
 import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { SQLOutputValue, StatementSync } from 'node:sqlite';
@@ -235,7 +235,7 @@ export function exportSelectedCardsToDirectory(
 ): ExportCardsStageReport {
   const { folderParents, exportedCardIds, removableFolderIds } = readSelection(repository, selectedIds);
   if (expectedScope !== undefined && !sameExportScope(expectedScope, { exportedCardIds, removableFolderIds }))
-    throw Error(t('移除导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
+    throw Error(t('剪切导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
 
   // 目录父级由插入触发器立即检查；卡片的外键在目标事务提交时才检查。
   const exportedIdSet = new Set(parentFirstFolders(folderParents, parent => parent));
@@ -283,10 +283,7 @@ export function exportSelectedCardsToDirectory(
         }
         collectAssetHashesFromNode(n, assetHashes);
         const id = String(n.id);
-        if (id === 'folder:unfiled') {
-          if (fresh) targetRepo.renameDefaultFolder(String(n.title));
-          continue;
-        }
+        if (id === 'folder:unfiled') continue;
         const isFolder = n.kind === 'folder';
         const rawParent = n.parent_id ? String(n.parent_id) : null;
         const rawFolder = n.folder_id ? String(n.folder_id) : null;

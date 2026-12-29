@@ -258,9 +258,9 @@ test('global FSRS uses each deck scheduler for preview and grading, while readin
     learningSteps:config.enableShortTerm?config.learningSteps:[],relearningSteps:config.enableShortTerm?config.relearningSteps:[],allowModelOverride:false});
    const oracle=(config.fsrsVersion||'FSRS-6')==='FSRS-6'?wrapFsrs6Scheduler(rawOracle):rawOracle;
    const raw=JSON.parse(db.query('SELECT state FROM review_cards WHERE node_id=?').get(id).state),card={...raw,stability:raw.stability??0,stabilityFast:raw.stabilityFast??raw.stability??0,difficulty:raw.difficulty??0,dueAt:new Date(raw.dueAt),lastReviewAt:null};
-   const alignDay=ms=>{const d=new Date(ms);d.setHours(4,0,0,0);if(d.getTime()>ms)d.setDate(d.getDate()-1);return d.getTime();};
+   const alignDay=ms=>{const d=new Date(ms);d.setUTCHours(4,0,0,0);if(d.getTime()>ms)d.setUTCDate(d.getUTCDate()-1);return d.getTime();};
    const reviewDue=card=>{
-    const date=new Date(alignDay(now));date.setDate(date.getDate()+Math.max(1,Math.round(card.scheduledDays)));return date.getTime();
+    const date=new Date(alignDay(now));date.setUTCDate(date.getUTCDate()+Math.max(1,Math.round(card.scheduledDays)));return date.getTime();
    };
    for(const preview of snapshot.item.preview){
     const expectedCard=oracle.review({card,grade:preview.rating,now:new Date(now)}).card;
@@ -272,7 +272,7 @@ test('global FSRS uses each deck scheduler for preview and grading, while readin
     expected.dueAt=new Date(reviewDue(expected));
     expected.algorithmIntervalDays=expected.scheduledDays;
     expected.algorithmRoundedDays=Math.min(config.maximumInterval,Math.max(1,Math.round(expected.scheduledDays)));
-    const due=new Date(alignDay(now));due.setDate(due.getDate()+expected.algorithmRoundedDays);
+    const due=new Date(alignDay(now));due.setUTCDate(due.getUTCDate()+expected.algorithmRoundedDays);
     expected.algorithmDueAt=due.toISOString();
    }
    expected.finalIntervalDays=expected.state===2

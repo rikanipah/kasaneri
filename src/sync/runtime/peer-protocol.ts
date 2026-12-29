@@ -1,9 +1,11 @@
+import { trackRequest } from '../auth-transport';
 /** 单对端同步协议：握手、内容版本拉取、事件索引差分、排程决策与设置同步。 */
 import type { SyncOpRequest } from '../../core/action-contracts';
 import { parseBuildIdentity } from '../../core/build-identity';
 import { t } from '../../core/i18n';
 import type { ShareRoute } from '../../core/model';
 import { isTodoPriorityScale } from '../../core/priority-queue';
+import { summarizePending } from '../../core/sync-conflict-counts';
 import type { SyncFailureKind } from '../auth-transport';
 import {
   libraryDeclaration,
@@ -25,6 +27,7 @@ import {
   type SyncOp,
 } from '../op-reducers';
 import { verifyDevice } from './device-pairing';
+import { readLocalContentIds, recordContentGapReceipt, type ContentGapFields, type GapProtocolStore, type GapSummary } from './gap-protocol';
 import type { ContentWait, SyncLogEntry, SyncStatus } from './state-store';
 import { streamSync, pushEvents } from './event-transfer';
 import { exchangeHistory } from './history-exchange';
@@ -41,6 +44,27 @@ type PeerIndexReply = {
   bucketRetry?: boolean;
 };
 
+/** 内容拉取后按真实可取证据组装回执并写入逐设备差距汇总；异常仅记日志。 */
+async function recordContentGap(ctx: PeerSyncContext, deviceId: string, content: ContentGapFields): Promise<void> {
+  try {
+    const { gapStore: store, sharedId } = ctx.state;
+    if (!store || !sharedId) return;
+    const localIds = await readLocalContentIds(ctx.state.call);
+    const summary = recordContentGapReceipt(
+      store,
+      sharedId,
+      ctx.identity.deviceId,
+      deviceId,
+      localIds ? { ...content, localIds } : content,
+    );
+    ctx.status.gapSummary = summary as GapSummary | undefined;
+    ctx.status.pendingApplyKnown = Boolean(summary?.totals.complete);
+    ctx.status.pendingApply = summary?.totals.pendingApply;
+  } catch (error) {
+    ctx.log.writeLog('sync:gap-receipt', error);
+  }
+}
+
 export interface PeerSyncContext {
   contentSync?: boolean;
   identity: {
@@ -54,6 +78,8 @@ export interface PeerSyncContext {
   status: SyncStatus;
   state: {
     call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
+    sharedId?: string;
+    gapStore?: GapProtocolStore;
     nudgeAddresses: Set<string>;
     reportedPeerVersions: Map<string, string>;
     contentWaitByDevice: Map<string, ContentWait>;
@@ -67,7 +93,7 @@ export interface PeerSyncContext {
   };
   sync: {
     delivery?: { received?: number; awaiting?: number };
-    writeConflicts: (conflicts: SyncConflict[], peer: string) => Promise<void>;
+    writeConflicts: (conflicts: SyncConflict[], peer: string, deviceId?: string) => Promise<void>;
     promoteLegacyDecisions: () => Promise<void>;
     saveLastOk: (at: number) => void;
     refreshPendingCounts: () => Promise<void>;
@@ -90,21 +116,21 @@ export async function runSyncWithPeer(
     settingsSummary = '',
     contentError: Error | undefined;
   const localVersion = ctx.identity.getVersion();
-  if (ctx.identity.requirePriorityScale && !ctx.identity.passphrase)
-    throw Error(t('请先启用当前库同步并设置两端相同的同步口令。'));
+  const send = syncPeerPost(base, ctx.identity.passphrase, expectedId);
+  const withDeadline = (deadline: AbortSignal) => AbortSignal.any([signal, deadline]);
+  if (expectedId) await verifyDevice(base, expectedId, ctx.identity.passphrase, signal, share);
+  else await send('/sync/health', {}, withDeadline(AbortSignal.timeout(5000)));
   const declaration = ctx.identity.requirePriorityScale ? await libraryDeclaration(ctx.state.call) : undefined;
   const priorityScale = declaration?.priorityScale;
   if (ctx.identity.requirePriorityScale && (!localVersion || !isTodoPriorityScale(priorityScale)))
     throw Error(t('已暂停') + ' · priorityScale');
   signal.throwIfAborted();
-  const send = syncPeerPost(base, ctx.identity.passphrase, expectedId);
   const post = (path: string, body: unknown, deadline = AbortSignal.timeout(path === '/sync/ping' ? 10000 : 45000)) => {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw Error(t('无效请求。'));
     const data = declaration ? { ...body, version: localVersion, ...declaration } : body;
-    return send(path, share ? { share, data } : data, AbortSignal.any([signal, deadline]));
+    const done = trackRequest(ctx.status, path);
+    return send(path, share ? { share, data } : data, withDeadline(deadline)).finally(done);
   };
-
-  if (expectedId) await verifyDevice(base, expectedId, ctx.identity.passphrase, signal, share);
   const stream: { call: SyncOpRequest } = ctx.state;
   const knownOpIndex = await stream.call('syncOpIndex', { readOnly: true });
   const ping = await post('/sync/ping', {
@@ -141,7 +167,6 @@ export async function runSyncWithPeer(
     }
     if (blocked) throw Error(t('对端版本不一致'));
   }
-  onConnect();
   if (ping.nudge === 1) ctx.state.nudgeAddresses.add(base);
   else ctx.state.nudgeAddresses.delete(base);
   const peerNow = Number(ping.now);
@@ -160,9 +185,10 @@ export async function runSyncWithPeer(
       );
     }
   }
-
+  onConnect();
+  ctx.status.syncStep = 1;
   const opIndex = knownOpIndex ?? (await stream.call('syncOpIndex'));
-  if (ctx.contentSync && ctx.identity.passphrase && ping.contentVersions === 1 && ping.contentAnchorRanges !== 1) {
+  if (ctx.contentSync && ping.contentVersions === 1 && ping.contentAnchorRanges !== 1) {
     if (ctx.state.reportedPeerVersions.get(base) !== peerVersion + '!anchorRanges') {
       ctx.state.reportedPeerVersions.set(base, peerVersion + '!anchorRanges');
       ctx.log.writeLog(
@@ -171,7 +197,7 @@ export async function runSyncWithPeer(
       );
     }
   }
-  if (ctx.contentSync && ctx.identity.passphrase && ping.contentVersions === 1 && ping.contentAnchorRanges === 1) {
+  if (ctx.contentSync && ping.contentVersions === 1 && ping.contentAnchorRanges === 1) {
     try {
       const trace: { stage: string; from?: number; to?: number; indexId?: string } = { stage: 'index' };
       const deviceId = String(ping.deviceId || base);
@@ -211,7 +237,12 @@ export async function runSyncWithPeer(
         const pointSummary =
           ping.readingPoints === 1 ? await syncReadingPoints(post, ctx.state.call, signal, content) : '';
         ctx.status.pendingItems = content.waiting ?? [];
-        ctx.status.structureConflicts = content.structureConflicts;
+        ctx.status.receivedIds = content.receivedIds;
+        await recordContentGap(ctx, deviceId, content);
+        // worker 回报的是结构条目数，只在入站折算一次为分区数；条目数另存供扣除待写回卡片。
+        const pending = summarizePending(content.structureConflicts, content.waiting);
+        ctx.status.structureConflicts = pending.structure;
+        ctx.status.structurePendingEntries = pending.entries;
         ctx.status.contentConflicts = Number(content.conflicts) || 0;
         if (
           content.received ||
@@ -291,6 +322,7 @@ export async function runSyncWithPeer(
   ctx.status.pulled += replayed.applied;
   pulled += replayed.applied;
   if (replayed.conflicts?.length) await ctx.sync.writeConflicts(replayed.conflicts, t('先前暂存的对端操作'));
+  ctx.status.syncStep = 2;
   const studyChanges = ping.studyChanges === 1 ? 1 : undefined;
   const discardReceipts = ping.discardReceipts === 1;
   const indexRequest = {
@@ -335,7 +367,11 @@ export async function runSyncWithPeer(
       ctx.status.pulled += result.applied;
       pulled += result.applied;
       if (Array.isArray(result.conflicts) && result.conflicts.length)
-        await ctx.sync.writeConflicts(result.conflicts, base);
+        await ctx.sync.writeConflicts(
+          result.conflicts,
+          base,
+          typeof ping.deviceId === 'string' && ping.deviceId ? ping.deviceId : undefined,
+        );
     }
     for (let start = 0; start < toSend.length; start += 2000) {
       const batch = toSend.slice(start, start + 2000);
@@ -369,6 +405,23 @@ export async function runSyncWithPeer(
       }
     if (errors.size) throw Error([...errors].join(' '));
   }
+  if (ping.treeExchange === 1) {
+    try {
+      const own = await ctx.state.call<unknown>('syncStructureCollect');
+      const reply = await post('/sync/structure', { peerDeviceId: ctx.identity.deviceId, trees: own });
+      const peerDeviceId = typeof ping.deviceId === 'string' && ping.deviceId ? ping.deviceId : base;
+      const result = await ctx.state.call<{ applied: number }>('syncStructureExchange', {
+        peerDeviceId,
+        trees: reply.trees,
+      });
+      pulled += result.applied;
+    } catch (error) {
+      signal.throwIfAborted();
+      ctx.log.recordFailure('settings', base, '', syncErrorMessage(error));
+      ctx.log.writeLog(t('整树同步失败 {0}', base), error);
+    }
+  }
+  ctx.status.syncStep = 3;
   if (ping.settingsSync === 1) {
     try {
       const { localApplied, remoteApplied, conflictCount } = await exchangeSettings(
@@ -378,6 +431,7 @@ export async function runSyncWithPeer(
         ctx.identity,
         signal,
         ping.deckSettings === 1 && priorityScale === 'ascending-v1',
+        ping.settingsWhole === 1,
       );
       if (localApplied || remoteApplied || conflictCount) {
         settingsSummary =
@@ -399,24 +453,26 @@ export async function runSyncWithPeer(
     await ctx.sync.refreshPendingCounts();
     throw contentError;
   }
+  if (share && ping.completionReceipt === 1) {
+    await post('/sync/complete', { deviceId: ctx.identity.deviceId, name: ctx.identity.deviceName });
+    signal.throwIfAborted();
+  }
   ctx.status.at = Date.now();
   ctx.status.lastOk = Date.now();
   ctx.sync.saveLastOk(ctx.status.lastOk);
   await ctx.sync.refreshPendingCounts();
-  if (pulled > 0 || pushed > 0 || contentSummary || settingsSummary) {
-    const signature = 'ok:' + base + ':' + pulled + ':' + pushed + contentSummary + settingsSummary;
-    if (signature !== ctx.log.getLastLogSignature()) {
-      ctx.log.setLastLogSignature(signature);
-      ctx.log.pushSyncLog({
-        at: Date.now(),
-        peer: base,
-        ok: true,
-        pulled,
-        pushed,
-        ms: Date.now() - startedAt,
-        message: t('拉取 {0} 条 / 推送 {1} 条{2}{3}', pulled, pushed, contentSummary, settingsSummary),
-      });
-    }
-  }
+  const changed = pulled > 0 || pushed > 0 || Boolean(contentSummary || settingsSummary);
+  ctx.log.pushSyncLog({
+    at: Date.now(),
+    peer: base,
+    ok: true,
+    changed,
+    pulled,
+    pushed,
+    ms: Date.now() - startedAt,
+    message: changed
+      ? t('拉取 {0} 条 / 推送 {1} 条{2}{3}', pulled, pushed, contentSummary, settingsSummary)
+      : t('检查完成，无需同步'),
+  });
   return { deviceId: String(ping.deviceId || '') };
 }

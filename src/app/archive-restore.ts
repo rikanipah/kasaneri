@@ -1,14 +1,43 @@
 /** 仅回溯本库存档中实际采集的冲突和附件回收站。数据库替换失败时按逆序还原。 */
-import { existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { createReadStream, existsSync } from 'node:fs';
+import { lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { t } from '../core/i18n';
 import { packageLocations, transferBackupExtras, type BackupLocations } from './backup-extras';
 
+async function digest(path: string) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+// 仅复用与已校验暂存树完全一致的目录。不跟随链接，也不按名称清理历史副本。
+async function sameExtras(live: string, staged: string): Promise<boolean> {
+  const names = new Set(await readdir(live));
+  const entries = await readdir(staged, { withFileTypes: true });
+  if (names.size !== entries.length) return false;
+  for (const entry of entries) {
+    if (!names.has(entry.name)) return false;
+    const current = join(live, entry.name);
+    const incoming = join(staged, entry.name);
+    const info = await lstat(current);
+    if (entry.isDirectory()) {
+      if (!info.isDirectory() || !(await sameExtras(current, incoming))) return false;
+    } else {
+      if (!entry.isFile() || !info.isFile() || info.nlink !== 1 || info.size !== (await lstat(incoming)).size)
+        return false;
+      if ((await digest(current)) !== (await digest(incoming))) return false;
+    }
+  }
+  return true;
+}
+
+export type RestoreLocations = BackupLocations & { consumeUnpackedTrash?: boolean };
+
 export async function replaceArchiveExtras(
   folder: string,
-  live: BackupLocations,
+  live: RestoreLocations,
   commit: () => Promise<void>,
   force = false,
   key: string = randomUUID(),
@@ -28,6 +57,7 @@ export async function replaceArchiveExtras(
   async function swap(dest: string, prepared: string) {
     if (existsSync(dest)) {
       if (!(await lstat(dest)).isDirectory()) throw Error(t('附件路径无效。'));
+      if (existsSync(prepared) && (await sameExtras(dest, prepared).catch(() => false))) return;
       const prior = join(dirname(dest), '.kn-previous-' + key);
       await rename(dest, prior);
       undo.push(() => rename(prior, dest));
@@ -42,7 +72,7 @@ export async function replaceArchiveExtras(
   }
   try {
     const target = { trash: await stage(live.trash), conflicts: join(await stage(live.conflicts), 'conflicts') };
-    if (!force) await transferBackupExtras(source, target);
+    if (!force) await transferBackupExtras(source, target, live.consumeUnpackedTrash);
     await mkdir(live.trash, { recursive: true });
     if (!(await lstat(live.trash)).isDirectory()) throw Error(t('附件路径无效。'));
     if (!force) await swap(join(live.trash, 'assets'), join(target.trash, 'assets'));

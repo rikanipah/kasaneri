@@ -14,7 +14,7 @@ for (const [label, cap, weight, expected] of [
     const root = mkdtempSync(join(tmpdir(), 'kn-easy-'));
     let db;
     try {
-      let now = new Date(2026, 0, 1, 12).getTime();
+      let now = new Date(Date.UTC(2026, 0, 1, 12)).getTime();
       db = (await openLibraryV48(join(root, 'library'), join(root, 'backup'), now)).repository;
       const service = await StudyService.create(db, () => now);
       const config = service.config();
@@ -49,7 +49,7 @@ for (const [label, cap, weight, expected] of [
       assert.equal(preview[3].dueAt - now, 600000);
       assert.deepEqual([preview[4].days, state.finalIntervalDays], [expected, expected]);
       assert.equal(row.stage, 2);
-      assert.equal(row.due_at, new Date(2026, 0, 1 + expected, 4).getTime());
+      assert.equal(row.due_at, new Date(Date.UTC(2026, 0, 1 + expected, 4)).getTime());
       assert.equal(state.algorithmRoundedDays, weight || 1);
       assert.equal(state.reps, 2);
     } finally {

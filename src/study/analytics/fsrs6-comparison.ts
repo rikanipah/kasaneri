@@ -1,5 +1,6 @@
-/** 用实际排程的单精度状态计算同批 FSRS-6 样本的近期加权损失和分桶误差。 */
+/** 用实际排程的单精度状态计算同批 FSRS-6 样本的近期加权损失和分桶误差（优先走共享 Rust 核心 core-rs）。 */
 import { fsrs6Float32ForgettingCurve, fsrs6Float32Step, type Fsrs6MemoryState } from '../../core/fsrs6-f32';
+import { getRustCore } from '../../core/rust-core';
 
 type Samples = import('@open-spaced-repetition/binding', { with: { 'resolution-mode': 'import' }}).FSRSItemsWithCardIds;
 type Bin = { count: number; actual: number; predicted: number; weight: number };
@@ -42,6 +43,26 @@ type History = { codes: number[]; states: [Fsrs6MemoryState | null, Fsrs6MemoryS
 export function compareFsrs6(sample: Samples, current: number[], candidate: number[], shortTerm: boolean) {
   const { items, cardIds } = sample;
   if (!items.length || items.length !== cardIds.length) throw Error('Invalid FSRS samples');
+  const core = getRustCore();
+  if (core && current.length === 21 && candidate.length === 21) {
+    try {
+      const payload = {
+        items: items.map(item => ({
+          reviews: item.reviews.map(review => ({ rating: review.rating, deltaT: review.deltaT })),
+        })),
+        cardIds,
+        currentWeights: current,
+        candidateWeights: candidate,
+        enableShortTerm: shortTerm,
+      };
+      return JSON.parse(core.fsrs6CompareJson(JSON.stringify(payload))) as {
+        current: { logLoss: number; rmseBins: number };
+        candidate: { logLoss: number; rmseBins: number };
+      };
+    } catch (error) {
+      throw error instanceof Error ? error : Error('Invalid FSRS samples');
+    }
+  }
   const weights = [current, candidate];
   const scores = [accumulator(), accumulator()];
   const histories = new Map<number, History>();

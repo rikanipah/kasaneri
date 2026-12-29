@@ -1,4 +1,5 @@
-/** 合库源端的结构读取、临时标题去重、编号映射和父目录排序。只在同一个快照连接内维护临时表。 */
+/** 合库源端的结构读取、编号映射和父目录排序。只在同一个快照连接内维护临时表。 */
+import { importCardIds } from '../card-ids';
 import { randomUUID } from 'node:crypto';
 import type { SQLOutputValue, StatementSync } from 'node:sqlite';
 import { t } from '../../core/i18n';
@@ -13,36 +14,6 @@ export function hasTable(db: TableReader, table: string): boolean {
 
 export function makeFreshId(prefix: string): string {
   return `${prefix}${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-}
-
-type TitleTable = 'merge_titles' | 'merge_roots' | 'merge_deck_titles';
-type TitleStore = {
-  exec(
-    sql: `CREATE TEMP TABLE ${TitleTable}(title TEXT PRIMARY KEY, suffix INTEGER NOT NULL DEFAULT 2) WITHOUT ROWID`,
-  ): void;
-  prepare(
-    sql:
-      | `INSERT OR IGNORE INTO temp.${TitleTable}(title) VALUES(?)`
-      | `UPDATE temp.${TitleTable} SET suffix=? WHERE title=?`,
-  ): Pick<StatementSync, 'run'>;
-  prepare(sql: `SELECT suffix FROM temp.${TitleTable} WHERE title=?`): Pick<StatementSync, 'get'>;
-};
-
-/** 临时表只属于本次合并的连接。标题冲突按原有次序解决，不把目标库的全部标题留在 JS 堆里。 */
-export function mergeTitles(source: TitleStore, titles: Iterable<Row>, table: TitleTable) {
-  source.exec(`CREATE TEMP TABLE ${table}(title TEXT PRIMARY KEY, suffix INTEGER NOT NULL DEFAULT 2) WITHOUT ROWID`);
-  const insert = source.prepare(`INSERT OR IGNORE INTO temp.${table}(title) VALUES(?)`);
-  for (const row of titles) insert.run(row.title);
-  const lookup = source.prepare(`SELECT suffix FROM temp.${table} WHERE title=?`);
-  const advance = source.prepare(`UPDATE temp.${table} SET suffix=? WHERE title=?`);
-  return (title: string) => {
-    if (insert.run(title).changes) return title;
-    // 本次合并只增加标题，已使用的后缀不会重新空出。
-    let suffix = Number(lookup.get(title)!.suffix);
-    while (!insert.run(`${title}(${suffix})`).changes) suffix++;
-    advance.run(suffix + 1, title);
-    return `${title}(${suffix})`;
-  };
 }
 
 type IdTable = 'merge_nodes' | 'merge_decks';
@@ -107,8 +78,9 @@ export function* mergeNodes(src: NodeStore, idMap: ReturnType<typeof mergeIds>):
     if (n.parent_id && !idMap.get(String(n.parent_id))) reorder = true;
     idMap.set(id, makeFreshId('mf_'));
   }
+  const nextCardId = importCardIds();
   for (const n of src.prepare(cardIds).iterate()) {
-    if (n.id !== 'folder:unfiled') idMap.set(String(n.id), makeFreshId('mc_'));
+    if (n.id !== 'folder:unfiled') idMap.set(String(n.id), nextCardId());
   }
   const node = src.prepare(nodeSql);
   if (reorder) {

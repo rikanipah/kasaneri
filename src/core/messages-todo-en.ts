@@ -25,6 +25,7 @@ export const todoEnglish = {
   '点击功能栏的「日记」，在所选文件夹打开或新建以本地日期命名的主题卡。更换文件夹不会移动已有日记。':
     'Click Diary on the toolbar to open or create today’s topic card in the selected folder. Changing folders leaves existing entries in place.',
   '日记文件夹': 'Diary folder',
+  '默认（「{0}」下的「日记」）': 'Default (Diary under “{0}”)',
   '默认（根目录下的「日记」）': 'Default (Diary at the root)',
   '日记 · 打开或新建今天的主题卡': 'Diary · Open or create today’s topic card',
   '先修与关联高亮位于不同来源，无法无损合并。请先调整高亮。':
@@ -32,6 +33,27 @@ export const todoEnglish = {
   '阅读点超过保存限制，未覆盖上次保存的记录。请缩短名称或减少阅读点后再试。':
     'Reading points exceed the storage limit. Previous records were kept. Shorten names or remove some points and try again.',
   '待办算法间隔（天）': 'To-do algorithm interval (days)',
+  '待办评价': 'To-do evaluation',
+  '主动待办评价': 'Active to-do evaluation',
+  '所选卡片当前均不可待办评价。': 'None of the selected cards can be evaluated as to-dos right now.',
+  '默认容器开关设置无效。': 'Invalid default container toggle setting.',
+  '启用待办「默认文件夹」': 'Enable to-do Default folder',
+  '启用复习「默认牌组」': 'Enable review Default deck',
+  '启用体系「默认文件夹」': 'Enable system Default folder',
+  '取消设立前须先清空对应默认容器内的卡片与子容器；关闭后需要兜底归属的操作将引导您先选择目标容器或重新开启。':
+    'Empty cards and sub-containers inside a default container before disabling it. When disabled, operations without an explicit target will ask you to pick/create one or re-enable it.',
+  '待办区已取消设立「默认文件夹」。请先新建或选择一个目标待办文件夹，或前往设置重新开启默认文件夹。':
+    'The to-do Default folder is disabled. Create or select a target to-do folder first, or re-enable it in Settings.',
+  '复习区已取消设立「默认牌组」。请先新建或选择一个目标复习牌组，或前往设置重新开启默认牌组。':
+    'The review Default deck is disabled. Create or select a target review deck first, or re-enable it in Settings.',
+  '体系区已取消设立「默认文件夹」。请先新建或选择一个目标体系文件夹，或前往设置重新开启默认文件夹。':
+    'The system Default folder is disabled. Create or select a target system folder first, or re-enable it in Settings.',
+  '待办「默认文件夹」内仍有 {0} 项内容，请先移至其他文件夹后再取消设立。':
+    'The to-do Default folder still contains {0} item(s). Move them elsewhere before disabling it.',
+  '复习「默认牌组」内仍有 {0} 项内容，请先移至其他牌组后再取消设立。':
+    'The review Default deck still contains {0} item(s). Move them elsewhere before disabling it.',
+  '体系「默认文件夹」内仍有 {0} 项内容，请先移至其他体系文件夹后再取消设立。':
+    'The system Default folder still contains {0} item(s). Move them elsewhere before disabling it.',
   '周一': 'Monday',
   '周二': 'Tuesday',
   '周三': 'Wednesday',
@@ -89,4 +111,75 @@ export const todoEnglish = {
   '处理后待评价初始间隔（天）': 'Days until rating after processing',
   '0 · 未设置': '0 · Unset',
   '待办优先度（10 最高，0 未设置）': 'To-do priority (10 highest, 0 unset)',
+  '连同子卡一起删除': 'Delete parent and children',
+  '父卡与所有子卡将一并移入垃圾桶。': 'The parent and all child cards will be moved to Trash.',
+  '确认连同删除': 'Confirm delete all',
+  '已连同子卡一并删除。': 'Parent and child cards were moved to Trash.',
+  '从本机已有资料库选择：': 'Choose from local libraries:',
+  '可直接输入已有 Kasaneri 资料库目录路径，或点击右侧在系统文件管理器中选择。':
+    'Enter an existing Kasaneri library folder path or choose one in the file explorer.',
+  '应用': 'Apply',
+  '当前正在打开的资料库请先切换后再更改路径。': 'Switch away from the currently open library before changing its path.',
+  '所选目录不存在。': 'Selected folder does not exist.',
+  '控制目录树 Ctrl+滚轮 / Ctrl+± 缩放的默认上限（默认 100%）与最小下限（默认 55%）。':
+    'Controls the default maximum (100%) and minimum (55%) zoom limits for directory trees with Ctrl+wheel / Ctrl+±.',
+  '暂无已加入同步的资料库，点击「添加资料库」选择。':
+    'No libraries added to sync yet. Click "Add library" to choose one.',
+  '本地计算机上资料库的存储目录，可直接输入或点击右侧选择。':
+    'Storage folder of this library on the local computer. Type a path or browse on the right.',
+  '若资料库已有数据，更改资料库路径也会迁移原路径数据。':
+    'Changing the path also moves existing library data from the previous location.',
+  '添加资料库': 'Add library',
+  '目录树最小缩放（%）': 'Tree minimum zoom (%)',
+  '目录树缩放': 'Tree zoom',
+  '目录树默认/最大缩放（%）': 'Tree default/max zoom (%)',
+  '目标父目录不存在。': 'Target parent folder does not exist.',
+  '移出同步': 'Remove from sync',
+  '请输入或选择资料库目录路径。': 'Enter or choose a library folder path.',
+  '输入或选择资料库目录路径': 'Enter or choose library folder path',
+  '选择目录…': 'Browse…',
+  '选择资料库目录': 'Choose library folder',
+  '默认内置目录不支持移动。': 'The built-in default folder cannot be moved.',
+  '请先启用当前库同步。': 'Enable sync for the current library first.',
+  '可留空；若填写，两端须保持一致': 'Optional (leave blank or use the same passphrase on both devices)',
+  '显示口令': 'Show passphrase',
+  '隐藏口令': 'Hide passphrase',
+  '已录入的资料库': 'Registered libraries',
+  '请选择已录入的资料库…': 'Choose a registered library…',
+  '从已录入 Kasaneri 的资料库中选择，选中后点击添加即可加入同步。':
+    'Pick a library already registered in Kasaneri and click Add to include it in sync.',
+  '已在同步中': 'Already in sync',
+  '请先选择一个未加入同步的资料库。': 'Select a library that is not yet in sync.',
+  '资料库组': 'Library group',
+  '资料库的可选分组。各设备可设置不同分组。': 'Optional group for the library. Can be different on each device.',
+  '留空则不分组，可直接输入新组名或选择已有分组': 'Leave blank for no group, or enter/select a group name',
+  '附近的局域网设备': 'Nearby LAN devices',
+  '点击直接填入': 'Click to fill',
+  '填入': 'Fill',
+  '已填入': 'Filled',
+  '请点击发现设备以发现设备': 'Click "Discover devices" to search the LAN.',
+  '发现中……': 'Discovering…',
+  '设备请求': 'Device requests',
+  '暂无设备请求。': 'No pending device requests.',
+  '同意': 'Accept',
+  '拒绝': 'Reject',
+  '设备请求已失效或已处理。': 'This device request is no longer available.',
+  '设备标识无效。': 'Invalid device ID.',
+  '清空': 'Clear',
+  '「{0}」已是空的。': '“{0}” is already empty.',
+  '清空文件夹': 'Clear folder',
+  '清空「{0}」？其中的内容会移入回收站，可整体撤销或到垃圾桶恢复。':
+    'Clear “{0}”? Its contents move to Trash and can be undone as a whole or restored from Trash.',
+  '已清空「{0}」：{1} 项移入回收站。': 'Cleared “{0}”: {1} item(s) moved to Trash.',
+  '已撤销清空：「{0}」': 'Undone clear: “{0}”',
+  '默认文件夹不能重命名。': 'The Default folder cannot be renamed.',
+  '默认文件夹不能移动。': 'The Default folder cannot be moved.',
+  '默认容器不能重命名。': 'Default containers cannot be renamed.',
+  '默认文件夹不能删除，请使用「清空」。': 'The Default folder cannot be deleted. Use Clear instead.',
+  '「日记」和「恢复」文件夹不能删除，请使用「清空」。':
+    'The Diary and Restore folders cannot be deleted. Use Clear instead.',
+  '默认文件夹和「日记」「恢复」不能删除，请使用「清空」。':
+    'The Default folder and the Diary and Restore folders cannot be deleted. Use Clear instead.',
+  '只有默认文件夹和「日记」「恢复」可以清空。':
+    'Only the Default folder and the Diary and Restore folders can be cleared.',
 };

@@ -1,4 +1,4 @@
-/** 编辑器选区拖入记忆树行时建立高亮锚点与撤销记录。 */
+/** 编辑器选区拖入关联树行时建立高亮锚点与撤销记录。 */
 import type { Anchor, MemoryBranch } from '../../core/model';
 import type { Draft } from '../primitives';
 import type { UndoEntry } from '../primitives';

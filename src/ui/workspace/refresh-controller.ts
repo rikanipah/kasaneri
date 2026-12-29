@@ -243,6 +243,7 @@ export function mountRefreshController(k: WorkspaceCore, card: CardEditorLayer, 
       ) => newNode(kind, parentId, content, anchor, options),
       rename: (node: TreeNode) => editorMount.rename(node),
       remove: nodeOps.remove,
+      clear: nodeOps.clear,
       open: editorMount.open,
     },
     actions: {

@@ -1,4 +1,4 @@
-/** 分组推进层级优化。保存结果与续训令牌由 Worker 管理，停止只截断后续请求。 */
+/** 分组推进层级优化。保存结果与续训令牌由 Worker 管理，停止时保留已完成组并中止未提交的训练。 */
 import { t } from '../../core/i18n';
 import type { ConfigPreview, StudyActionContracts } from '../../core/action-contracts-study';
 import type { OptimizationBatchState, OptimizationDraftState } from '../../core/optimization-batch';
@@ -94,7 +94,10 @@ export function renderBatch(state: BatchView, reschedule: boolean, rerender: () 
   const stop = button(t('停止优化'), () => {
     stopped = true;
     stop.disabled = true;
-    status.textContent = t('正在停止，当前组完成后保留进度。');
+    status.textContent = t('正在停止，已完成的组保留，未提交的组可继续训练。');
+    void window.reading.cancelTraining?.().catch(error => {
+      if (state.busy) status.textContent = error instanceof Error ? error.message : String(error);
+    });
   });
   stop.hidden = true;
   stop.className = 'optimization-stop';
@@ -175,7 +178,15 @@ export function renderBatch(state: BatchView, reschedule: boolean, rerender: () 
               ? t('正在保存 {0}/{1}：{2}', (batch.completed ?? 0) + 1, batch.total, batch.nextTitle)
               : t('正在优化 {0}/{1}：{2}', batch.results.length + 1, batch.total, batch.nextTitle);
           status.textContent = progress + ' · ' + summary(batch);
-          batch = await request({ action: 'step', token: batch.token });
+          const next: Batch | { cancelled: true } = await window.reading.request(
+            reschedule ? 'optimizeBatchDraft' : 'optimizeBatch',
+            { action: 'step', token: batch.token },
+          );
+          if ('cancelled' in next) {
+            state.batchError = t('已取消，已完成的组保留，可从当前组继续。');
+            break;
+          }
+          batch = next;
         }
         state.batch = batch;
       }

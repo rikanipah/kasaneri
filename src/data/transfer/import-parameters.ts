@@ -59,7 +59,11 @@ function allowedFields(stored: Partial<Pick<StudySettings, ImportedKey>>): Impor
 export function sourceFields(source: StudySource): ImportedFields {
   const row = source.prepare(readStudy).get();
   if (!row) return {};
-  const stored = JSON.parse(String(row.value));
+  return parseImportedSettings(String(row.value));
+}
+
+export function parseImportedSettings(raw: string): ImportedFields {
+  const stored = JSON.parse(raw);
   if (!stored || typeof stored !== 'object' || Array.isArray(stored)) throw Error(t('牌组复习设置无效。'));
   return allowedFields(stored);
 }

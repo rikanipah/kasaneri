@@ -42,7 +42,8 @@ test('批量重置待办按卡去重，仅整批撤销，截断、混选和后�
       WHERE session_id='sync-schedule-v1' AND json_extract(json_extract(after_state,'$.details'),'$.operation')='reset-todo'
       ORDER BY rowid`).all();
     const writes = () => db.query('SELECT total_changes() n').get().n;
-    const original = current(), originalLogs = logs(), start = writes();
+    const operations = () => db.query('SELECT COUNT(*) n FROM study_operations').get().n;
+    const original = current(), originalLogs = logs(), originalOperations = operations(), start = writes();
     assert.equal(originalLogs.length, 2);
     assert.throws(() => study.resetTodoBatch([a, held]), /请分开选择/);
     assert.throws(() => study.resetTodoBatch([held]), /取消留存判断/);
@@ -56,8 +57,51 @@ test('批量重置待办按卡去重，仅整批撤销，截断、混选和后�
     db.query('DROP TRIGGER reject_second').run();
     assert.deepEqual(current(), original);
     assert.deepEqual(entries(), []);
+    assert.equal(operations(), originalOperations);
+
+    let perCardChecks = 0;
+    assert.throws(() => study.resetTodoBatch(ids, committing => {
+      assert.notEqual(committing, true, '首卡中止后不应进入提交检查');
+      perCardChecks += 1;
+      if (perCardChecks === 1) assert.equal(entries().length, 0, '首卡写入前须检查');
+      if (perCardChecks === 2) {
+        assert.equal(entries().length, 1, '首卡写入后须再次检查');
+        assert.equal(entries()[0].node_id, ids[0]);
+        assert.notDeepEqual(current(), original, '中止时首卡已写入');
+        throw Error('reset-after-first');
+      }
+    }), /reset-after-first/);
+    assert.equal(perCardChecks, 2);
+    assert.deepEqual(current(), original);
+    assert.deepEqual(logs(), originalLogs);
+    assert.deepEqual(entries(), []);
+    assert.equal(operations(), originalOperations);
+
+    let commitChecks = 0;
+    assert.throws(() => study.resetTodoBatch(ids, committing => {
+      if (committing !== true) return;
+      commitChecks += 1;
+      assert.equal(entries().length, ids.length, '提交前检查须看到整批已写入');
+      assert.equal(new Set(entries().map(row => JSON.parse(row.after_state).batch.id)).size, 1);
+      throw Error('reset-before-commit');
+    }), /reset-before-commit/);
+    assert.equal(commitChecks, 1);
+    assert.deepEqual(current(), original);
+    assert.deepEqual(logs(), originalLogs);
+    assert.deepEqual(entries(), []);
+    assert.equal(operations(), originalOperations);
+
     now += 3600000;
-    const changes = study.resetTodoBatch([...ids, a]);
+    const checkSequence = [];
+    const changes = study.resetTodoBatch([...ids, a], committing => {
+      if (committing === true) {
+        assert.equal(entries().length, ids.length, '提交前须看到全部重置记录');
+        checkSequence.push('commit');
+      } else {
+        checkSequence.push('card');
+      }
+    });
+    assert.deepEqual(checkSequence, ['card', 'card', 'card', 'commit']);
     assert.deepEqual(changes.map(x => x.id), ids);
     assert.deepEqual(current().map(x => [x.priority, x.reading.enabled, x.reading.reps]), [[8, 1, 0], [0, 1, 0], [10, 0, 0]]);
     assert.deepEqual(current()[2].review, original[2].review);
@@ -125,11 +169,24 @@ test('Worker 重置待办兼容单张，批量请求一次还原且拒绝混合�
     for (const invalid of [{ ids: [] }, { id: ids[0], ids }, { ids: [ids[0], ''] }, { ids: 'bad' }])
       await assert.rejects(request('resetTodoMemory', invalid));
     assert.deepEqual(await priorities(), [2, 8]);
+    const snapshot = () => Promise.all(ids.map(id => request('nodeStudy', { id })));
+    const beforeCancel = await snapshot();
+    const cancelBuffer = new SharedArrayBuffer(4);
+    const cancelFlag = new Int32Array(cancelBuffer);
+    cancelFlag[0] = 1;
+    assert.deepEqual(await request('resetTodoMemory', { ids, cancelBuffer }), []);
+    assert.equal(Atomics.load(cancelFlag, 0), 1);
+    assert.deepEqual(await priorities(), [2, 8]);
+    assert.deepEqual(await snapshot(), beforeCancel, '取消后卡片状态须保持原状');
     const single = await request('resetTodoMemory', { id: ids[0] });
     assert.equal(single.id, ids[0]);
     assert.deepEqual(await priorities(), [2, 8]);
     await request('restoreStudyEnabledBatch', { changes: [single] });
-    const changes = await request('resetTodoMemory', { ids });
+    const retryBuffer = new SharedArrayBuffer(4);
+    const retryFlag = new Int32Array(retryBuffer);
+    assert.equal(Atomics.load(retryFlag, 0), 0);
+    const changes = await request('resetTodoMemory', { ids, cancelBuffer: retryBuffer });
+    assert.equal(Atomics.load(retryFlag, 0), 2, '成功后取消槽须从 0 置为 2');
     assert.deepEqual(changes.map(x => x.id), ids);
     assert.deepEqual(await priorities(), [2, 8]);
     await request('restoreStudyEnabledBatch', { changes });

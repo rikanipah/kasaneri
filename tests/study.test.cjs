@@ -208,18 +208,20 @@ test('Anki retention excludes previews and counts previous intervals stored in s
  }finally{db.close();}
 });
 
-test('retention report splits today and yesterday at local midnight',async()=>{
+test('retention report uses the configured study boundary independently of midnight',async()=>{
  const db=repo(),previousTz=process.env.TZ;
  try{
   process.env.TZ='Asia/Shanghai';
   const f=folder(db),card=db.create({kind:'cloze',parentId:f.id,title:'测试'}).node;
   const insert=db.query(`INSERT INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state)
    VALUES(?,?,?,3,'fixture',?,'{}')`);
-  for(const [id,time] of [['before','2026-11-11T23:59:00+08:00'],['after','2026-11-12T07:00:00+08:00']]){
-   insert.run(id,card.id,Date.parse(time),JSON.stringify({lastReviewAt:'2026-11-09T00:00:00+08:00'}));
+  for(const [id,time] of [['before','2026-11-12T05:59:59.999Z'],['after','2026-11-12T07:00:00Z']]){
+   insert.run(id,card.id,Date.parse(time),JSON.stringify({lastReviewAt:'2026-11-09T00:00:00Z'}));
   }
   await StudyService.create(db,()=>base);
-  const report=retentionReport(db,{now:Date.parse('2026-11-12T10:00:00+08:00')});
+  const at=Date.parse('2026-11-12T10:00:00Z');
+  assert.equal(retentionReport(db,{now:at},0).periods.find(p=>p.key==='today').total,2);
+  const report=retentionReport(db,{now:at},6);
   assert.equal(report.periods.find(period=>period.key==='today').total,1);
   assert.equal(report.periods.find(period=>period.key==='yesterday').total,1);
  }finally{
@@ -277,13 +279,13 @@ test('all four ratings match the official FSRS-7 scheduler, short steps and chan
    {const c=service.config();await service.saveConfig({settings:{...c.settings,fsrsVersion:'FSRS-7',loadBalance:false},shortcuts:c.shortcuts});}
   const oracle=await DefaultScheduler({version:'FSRS-7',desiredRetention:.9,maximumInterval:36500,enableShortTerm:true,enableFuzz:false,
    learningSteps:['1m','10m'],relearningSteps:['10m'],allowModelOverride:false});
-  const alignDay=ms=>{const d=new Date(ms);d.setHours(4,0,0,0);if(d.getTime()>ms)d.setDate(d.getDate()-1);return d.getTime();};
+  const alignDay=ms=>{const d=new Date(ms);d.setUTCHours(4,0,0,0);if(d.getTime()>ms)d.setUTCDate(d.getUTCDate()-1);return d.getTime();};
   // 只使用官方调度器的 scheduledDays 与测试自有的日切计算，独立校验持久化算法字段。
   const appendAlgorithmFields=card=>{
    if(card.state!==2)return;
    card.algorithmIntervalDays=card.scheduledDays;
    card.algorithmRoundedDays=Math.min(36500,Math.max(1,Math.round(card.scheduledDays)));
-   const due=new Date(alignDay(now));due.setDate(due.getDate()+card.algorithmRoundedDays);
+   const due=new Date(alignDay(now));due.setUTCDate(due.getUTCDate()+card.algorithmRoundedDays);
    card.algorithmDueAt=due.toISOString();
   };
   for(const rating of [1,2,3,4]){
@@ -293,7 +295,7 @@ test('all four ratings match the official FSRS-7 scheduler, short steps and chan
    const expected=oracle.review({card:hydrate,grade:rating,now:new Date(now)}).card;
    const dayLearning=(expected.state===1||expected.state===3)&&expected.dueAt.getTime()>=alignDay(now)+86400000;
    expected.dayLearning=dayLearning?1:0;
-   const reviewDue=new Date(alignDay(now));reviewDue.setDate(reviewDue.getDate()+Math.max(1,Math.round(expected.scheduledDays)));
+   const reviewDue=new Date(alignDay(now));reviewDue.setUTCDate(reviewDue.getUTCDate()+Math.max(1,Math.round(expected.scheduledDays)));
    const expectedDue=expected.state===2?reviewDue.getTime():dayLearning?alignDay(expected.dueAt.getTime()):expected.dueAt.getTime();
    expected.finalIntervalDays=expected.state===2||dayLearning
      ?Math.round((alignDay(expectedDue)-alignDay(now))/86400000):(expectedDue-now)/86400000;
@@ -315,7 +317,7 @@ test('all four ratings match the official FSRS-7 scheduler, short steps and chan
   const directDayLearning=(expected.state===1||expected.state===3)&&expected.dueAt.getTime()>=alignDay(now)+86400000;
   expected.dayLearning=directDayLearning?1:0;
   if(expected.state===2){
-   const due=new Date(alignDay(now));due.setDate(due.getDate()+Math.max(1,Math.round(expected.scheduledDays)));expected.dueAt=due;
+   const due=new Date(alignDay(now));due.setUTCDate(due.getUTCDate()+Math.max(1,Math.round(expected.scheduledDays)));expected.dueAt=due;
   }else if(directDayLearning)expected.dueAt=new Date(alignDay(expected.dueAt.getTime()));
   expected.finalIntervalDays=expected.state===2||directDayLearning
    ?Math.round((alignDay(expected.dueAt.getTime())-alignDay(now))/86400000):(expected.dueAt.getTime()-now)/86400000;
@@ -345,7 +347,7 @@ test('grading is idempotent, rejects stale revisions, and undo restores scheduli
 });
 
 test('learning steps wait until due, then graduate and return to the green review count',async()=>{
- const db=repo();let now=base;try{
+ const db=repo();let now=base+2*3600000;try{
   const service=await serviceWithSteps(db,()=>now),f=folder(db),node=ready(db,service,f.id);
   let snapshot=service.start(f.id,'cards');snapshot=grade(service,snapshot,3);
   assert.equal(snapshot.item,null);assert.equal(snapshot.nextDueAt,now+600000);
@@ -366,9 +368,9 @@ test('Legacy reading intervals, inherited priority, later, soon, dismiss and und
   // 固定稍后只改学习日到期，保留阅读增长间隔和次数。
   now=row.due_at;snapshot=service.refresh();snapshot=read(service,snapshot,'later');row=db.query('SELECT * FROM reading_state WHERE node_id=?').get(node.id);
   assert.equal(row.interval_ms,129600000);assert.equal(row.reps,2);
-  const nextDay=new Date(now);nextDay.setHours(service.config().settings.dayStartHour,0,0,0);
-  if(nextDay.getTime()>now)nextDay.setDate(nextDay.getDate()-1);
-  nextDay.setDate(nextDay.getDate()+1);assert.equal(row.due_at,nextDay.getTime());
+  const nextDay=new Date(now);nextDay.setUTCHours(service.config().settings.dayStartHour,0,0,0);
+  if(nextDay.getTime()>now)nextDay.setUTCDate(nextDay.getUTCDate()-1);
+  nextDay.setUTCDate(nextDay.getUTCDate()+1);assert.equal(row.due_at,nextDay.getTime());
   now=row.due_at;snapshot=service.refresh();assert.equal(snapshot.item.id,node.id);
   const beforeSoon={...row};snapshot=read(service,snapshot,'soon');assert.equal(snapshot.item.id,node.id);
   row=db.query('SELECT * FROM reading_state WHERE node_id=?').get(node.id);
@@ -516,7 +518,7 @@ test('burying direct prerequisite parent keeps due date and undo removes burial 
   for(const card of [parentCard,...children])service.setEnabled(card.id,true);
   const dueOf=id=>Number(db.query('SELECT due_at FROM review_cards WHERE node_id=?').get(id).due_at);
   const buriedOf=id=>Boolean(db.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='buried'").get(id));
-  const tomorrow=new Date(now);tomorrow.setHours(4,0,0,0);if(tomorrow.getTime()<=now)tomorrow.setDate(tomorrow.getDate()+1);
+  const tomorrow=new Date(now);tomorrow.setUTCHours(4,0,0,0);if(tomorrow.getTime()<=now)tomorrow.setUTCDate(tomorrow.getUTCDate()+1);
   const childDue=now+1;
   db.query('UPDATE review_cards SET due_at=? WHERE node_id IN (?,?)').run(childDue,...children.map(card=>card.id));
   // 两张子卡先各自达标（首次达标会按开关把当日待出的父卡搁置，随后解除）
@@ -594,7 +596,7 @@ async function loadBalanceHistogram(loadBalance,stability=20,count=20){
   study.invalidate();
   let snapshot=study.start(deck.id,'cards');
   while(snapshot.item)snapshot=grade(study,snapshot,3);
-  const date=new Date(now);date.setHours(4,0,0,0);if(date.getTime()>now)date.setDate(date.getDate()-1);
+  const date=new Date(now);date.setUTCHours(4,0,0,0);if(date.getTime()>now)date.setUTCDate(date.getUTCDate()-1);
   const dayStart=date.getTime();
   const histogram=new Map();
   for(const row of db.query("SELECT node_id FROM review_cards WHERE stage=2 AND enabled=1").all()){
@@ -698,7 +700,7 @@ test('复习间隔 fuzz：落在 Anki 的 fuzz 区间内，且同一张卡的输
     const parsed=JSON.parse(stored.state);
     // 到期日按天对齐到 4 点，改用「距上次复习的天数」反推间隔
     const last=now-20*86400000;
-    const alignDay=ms=>{const d=new Date(ms);d.setHours(4,0,0,0);if(d.getTime()>ms)d.setDate(d.getDate()-1);return d.getTime();};
+    const alignDay=ms=>{const d=new Date(ms);d.setUTCHours(4,0,0,0);if(d.getTime()>ms)d.setUTCDate(d.getUTCDate()-1);return d.getTime();};
     return {days:Math.round((Number(stored.due_at)-last)/86400000)-20,raw:Number(parsed.scheduledDays),
       due:Number(stored.due_at),aligned:alignDay(now+Math.round(Number(parsed.scheduledDays))*86400000)};
    });
@@ -1015,4 +1017,29 @@ test('撤销加入复习还原原有待办到期和搁置时间',async()=>{
   service.restoreEnabledBatch([change],true);
   assert.deepEqual(before(),original);
  }finally{db.close();}
+});
+
+test('直属父卡三个命令默认空，旧整组默认释放，手动重绑后可重开',async()=>{
+ const ids=['parentTopic','parentCloze','parentExtract'];
+ const keys=['Alt+Q','Alt+W','Alt+E'];
+ const prior=Object.fromEntries(ids.map((id,i)=>[id,keys[i]]));
+ const values=source=>ids.map(id=>source[id]);
+ const empty=['','',''];
+ assert.deepEqual(values(DEFAULT_SHORTCUTS),empty);
+ assert.deepEqual(values(normalizeShortcuts(null,true)),empty);
+ assert.deepEqual(values(normalizeShortcuts({parentTopic:'Ctrl+Alt+9'},true)),['Ctrl+Alt+9','','']);
+ assert.deepEqual(values(normalizeShortcuts({...prior,parentExtract:'F8'},true)),['Alt+Q','Alt+W','F8']);
+ assert.equal(normalizeShortcuts({extract:'Alt+Q'},true).extract,'Alt+Q');
+ assert.equal(DEFAULT_SHORTCUTS.relatedCard,'Alt+R');
+ const db=repo();
+ try{
+  db.setSetting('shortcuts',{...DEFAULT_SHORTCUTS,...prior,creationShortcutVersion:1});
+  const service=await StudyService.create(db);
+  const config=service.config();
+  assert.deepEqual(values(config.shortcuts),empty);
+  await service.saveConfig({settings:config.settings,shortcuts:{...config.shortcuts,...prior}});
+  assert.deepEqual(values((await StudyService.create(db)).config().shortcuts),keys);
+  await service.saveConfig({settings:config.settings,shortcuts:DEFAULT_SHORTCUTS});
+  assert.deepEqual(values(service.config().shortcuts),empty);
+ }finally{db.close()}
 });

@@ -1,4 +1,4 @@
-/** 定义卡片关联、记忆树投影及先修依赖状态的数据契约。 */
+/** 定义卡片关联、关联树投影及先修依赖状态的数据契约。 */
 import type { NodeKind } from './nodes';
 
 export type RelationRole = 'parent' | 'child' | 'sibling';

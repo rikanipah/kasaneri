@@ -9,7 +9,7 @@ const {
   ContentJournal,
   Repository,
   StudyService,
-  applySyncOps,
+  bindRepositoryOperations,
   collectSyncOps,
   createSyncHttpServer,
   createSyncRequestVerifier,
@@ -22,6 +22,10 @@ const {
   syncOpWindow,
   writeSnapshot,
   writeSyncOpCursor,
+  collectTrees,
+  exchangeTrees,
+  listTreeConflicts,
+  resolveTreeConflict,
 } = require('../dist/storage-test.cjs');
 
 const SECRET = 'chaos-stress-secret';
@@ -64,9 +68,17 @@ function makeDispatcher(db, study, journal) {
         return Number(payload.seq);
       }
       case 'syncApplyOps':
-        return applySyncOps(db, Array.isArray(payload.ops) ? payload.ops : []);
+        return bindRepositoryOperations(db).applyIncomingOps(payload.ops, payload.cursor, payload.peer);
       case 'syncReplayPending':
         return replayPendingSyncOps(db);
+      case 'syncStructureCollect':
+        return collectTrees(db);
+      case 'syncStructureExchange':
+        return exchangeTrees(db, String(payload.peerDeviceId ?? ''), payload.trees);
+      case 'syncStructureConflicts':
+        return listTreeConflicts(db);
+      case 'syncStructureResolve':
+        return resolveTreeConflict(db, String(payload.peerDeviceId ?? ''), payload.partition, payload.choice);
       case 'syncPointsReceive':
       case 'syncPointsExport':
         return READING_POINT_HANDLERS[action]({ repository: db }, payload, payload);

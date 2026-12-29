@@ -14,6 +14,7 @@ import {
   loadBalanceStamp,
   queryNextReadingBoundary,
   queryNextReviewBoundary,
+  queryStatsCacheStamp,
   type StudyStore,
 } from '../store';
 import { dailySlots, hasDailyQuota, type QuotaContext } from '../queue';
@@ -78,7 +79,26 @@ export interface AnalyticsEnv {
 }
 
 export class StudyAnalytics {
+  private readonly statsCache = new Map<string, { at: number; value: unknown }>();
   constructor(private readonly env: AnalyticsEnv) {}
+
+  private statsCacheStamp(): string {
+    const base = queryStatsCacheStamp(this.env.store.repository);
+    return base ? `${base}:${this.env.pool.getSettings().dayStartHour}` : '';
+  }
+
+  private cachedStats<T>(key: string, now: number, compute: () => T): T {
+    if (!key) return compute();
+    const hit = this.statsCache.get(key);
+    if (hit && Math.abs(now - hit.at) < 30_000) return hit.value as T;
+    const value = compute();
+    if (this.statsCache.size >= 6) {
+      const oldest = this.statsCache.keys().next().value;
+      if (oldest !== undefined) this.statsCache.delete(oldest);
+    }
+    this.statsCache.set(key, { at: now, value });
+    return value;
+  }
 
   statsContext(): StatsContext {
     const { store, pool, cacheHub, now, learnAheadMs } = this.env;
@@ -164,7 +184,13 @@ export class StudyAnalytics {
 
   statistics(input: Parameters<typeof statistics>[1] = {}) {
     if (input.query?.trim()) this.env.store.repository.flushFtsDirty();
-    return statistics(this.statsContext(), input);
+    const now = this.env.now();
+    const stamp = this.statsCacheStamp();
+    const key =
+      stamp && !input.filter?.where
+        ? `rev|${stamp}|${Math.floor(now / 60000)}|${input.folderId ?? ''}|${input.days ?? 30}|${input.span ?? 'year'}|${input.query ?? ''}`
+        : '';
+    return this.cachedStats(key, now, () => statistics(this.statsContext(), input));
   }
 
   readingStatistics(
@@ -179,7 +205,13 @@ export class StudyAnalytics {
       this.env.cacheHub.counts.getLastStats()!.direct,
     );
     if (input.query?.trim()) this.env.store.repository.flushFtsDirty();
-    const result = readingStatistics(context, input);
+    const now = this.env.now();
+    const stamp = this.statsCacheStamp();
+    const key =
+      stamp && !input.filter?.where
+        ? `read|${stamp}|${Math.floor(now / 60000)}|${input.folderId ?? ''}|${input.days ?? 30}|${input.span ?? 'year'}|${input.query ?? ''}`
+        : '';
+    const result = this.cachedStats(key, now, () => readingStatistics(context, input));
     return {
       ...result,
       summary: { ...result.summary, availableToday: available.get(input.folderId ?? null)?.reading ?? 0 },

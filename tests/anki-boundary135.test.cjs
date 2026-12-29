@@ -1,4 +1,4 @@
-/** Anki 26.11 的复习图将日切首秒记在前一天，学习日统计仍按本地日切。 */
+/** Anki 26.11 的复习图将日切首秒记在前一天，学习日统计仍按 UTC 日切。 */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { mkdtempSync, rmSync } = require('node:fs');
@@ -8,7 +8,7 @@ const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
 
 async function fixture(t, hour) {
   const root = mkdtempSync(join(tmpdir(), 'review-boundary-'));
-  const start = new Date(2026, 10, 1, hour).getTime();
+  const start = Date.UTC(2026, 10, 1, hour);
   const now = start + 7200000;
   const db = (await openLibraryV48(join(root, 'library'), join(root, 'backup'), now)).repository;
   t.after(() => {

@@ -1,9 +1,22 @@
 /** 两条事件传输路径共用回执校验。接收成功不代表所有事件已经应用。 */
+import { callRustDomain } from '../../core/rust-core';
 import { t } from '../../core/i18n';
 import type { SyncOpRequest } from '../../core/action-contracts';
 import type { SyncConflict } from '../op-reducers';
 import type { PeerSyncContext } from './peer-protocol';
 type Post = (path: string, body: unknown) => Promise<unknown>;
+
+type StreamPage = { ops?: unknown[]; nextSeq?: unknown; more?: unknown; indexId?: unknown; reset?: unknown };
+function checkedPage(reply: StreamPage, expected: string, cursor: number) {
+  const ops = reply?.ops;
+  if (!Array.isArray(ops) || ops.some(op => !op || typeof op !== 'object' || Array.isArray(op)))
+    throw Error(t('同步数据无效。'));
+  const { indexId, reset, nextSeq, more } = reply;
+  const plan = callRustDomain<{ next: number; advance: boolean; more: boolean }>('planSyncEventPage', {
+    expected, cursor, count: ops.length, indexId, reset, nextSeq, more,
+  });
+  return { ops, ...plan };
+}
 
 export async function pushEvents(
   ctx: PeerSyncContext,
@@ -18,14 +31,10 @@ export async function pushEvents(
     error?: string;
     detail?: string;
   } | null;
-  if (answer?.ok === false && answer.error === 'clock-skew')
+  if (!answer) throw Error(t('同步数据无效。'));
+  const { ok, applied, error } = answer;
+  if (!callRustDomain<boolean>('checkSyncPushAck', { ok, applied, error }))
     throw Error(String(answer.detail || t('对端时钟与推送数据不一致。')));
-  if (
-    !answer ||
-    answer.ok === false ||
-    (answer.ok !== true && (!Number.isSafeInteger(answer.applied) || answer.applied! < 0))
-  )
-    throw Error(t('同步数据无效。'));
   if (progress) {
     progress.awaiting = 0;
     progress.received = (progress.received ?? 0) + batch.ops.length;
@@ -59,26 +68,24 @@ export async function streamSync(
   });
   if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > options.peerSeq) cursor = 0;
   for (;;) {
-    const reply = await post<{ ops?: unknown[]; nextSeq?: unknown; more?: unknown }>('/sync/ops/stream', {
+    const reply = await post<StreamPage>('/sync/ops/stream', {
       ...page,
       sinceSeq: cursor,
       indexId: options.peerIndex,
     });
     signal.throwIfAborted();
-    const ops = Array.isArray(reply?.ops) ? reply.ops : [];
-    if (ops.length) {
-      const result = await ctx.state.call<{ applied: number; conflicts?: SyncConflict[] }>('syncApplyOps', { ops });
-      ctx.status.pulled += result.applied;
-      pulled += result.applied;
-      if (Array.isArray(result.conflicts) && result.conflicts.length)
-        await ctx.sync.writeConflicts(result.conflicts, base);
-    }
-    const next = Number(reply?.nextSeq ?? cursor);
-    if (!Number.isSafeInteger(next) || next < cursor) throw Error(t('同步游标异常。'));
-    if (next === cursor) break;
+    const { ops, advance, next, more } = checkedPage(reply, options.peerIndex, cursor);
+    if (!advance) break;
+    const result = await ctx.state.call<{ applied: number; savedSeq: number; conflicts?: SyncConflict[] }>(
+      'syncApplyOps', { ops, peer: base, cursor: { deviceId: options.peerDevice, indexId: options.peerIndex, seq: next } },
+    );
+    if (!Number.isSafeInteger(result.savedSeq) || result.savedSeq < next) throw Error(t('同步游标异常。'));
+    ctx.status.pulled += result.applied;
+    pulled += result.applied;
+    if (result.conflicts?.length) await ctx.sync.writeConflicts(result.conflicts, base, options.peerDevice);
+    signal.throwIfAborted();
     cursor = next;
-    await stream.call('syncOpCursor', { deviceId: options.peerDevice, indexId: options.peerIndex, seq: cursor });
-    if (reply?.more !== true) break;
+    if (!more) break;
   }
 
   let send = options.peerCursor;
@@ -89,21 +96,13 @@ export async function streamSync(
       sinceSeq: send,
       indexId: options.ownIndex,
     });
-    const ops = Array.isArray(window?.ops) ? window.ops : [];
-    const next = Number(window?.nextSeq ?? send);
-    if (!Number.isSafeInteger(next) || next < send) break;
-    if (ops.length || next > send) {
-      await pushEvents(ctx, post, {
-        ops,
-        deviceId: ctx.identity.deviceId,
-        opIndex: options.ownIndex,
-        opSeq: next,
-      });
-      pushed += ops.length;
-    }
-    if (next <= send) break;
+    signal.throwIfAborted();
+    const { ops, advance, next, more } = checkedPage(window, options.ownIndex, send);
+    if (!advance) break;
+    await pushEvents(ctx, post, { ops, deviceId: ctx.identity.deviceId, opIndex: options.ownIndex, opSeq: next });
+    pushed += ops.length;
     send = next;
-    if (window?.more !== true) break;
+    if (!more) break;
   }
   return { pulled, pushed };
 }

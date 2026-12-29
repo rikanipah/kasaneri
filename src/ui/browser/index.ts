@@ -5,3 +5,4 @@ export * from './browser-table';
 export * from './link-picker';
 export * from './move-picker';
 export * from './switcher';
+export { hasCardDraft } from './create-pins';

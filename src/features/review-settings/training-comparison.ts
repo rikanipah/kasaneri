@@ -30,7 +30,7 @@ export function resolveOptimizeAssessment(
   let healthStatus: OptimizationHealthStatus;
   let healthChecked = false;
   if (modelVersion !== 'FSRS-6') healthStatus = 'unsupported-model';
-  else if (result.trainingItemCount <= FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD) healthStatus = 'skipped-low-samples';
+  else if (result.trainingItemCount < FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD) healthStatus = 'skipped-low-samples';
   else {
     healthStatus = 'error';
     healthChecked = true;
@@ -93,7 +93,7 @@ export function optimizationStatusMessages(result: OptimizeResult): string[] {
   const assessment = resolveOptimizeAssessment(result, modelVersion);
   const lines: string[] = [];
   if (assessment.healthStatus === 'skipped-low-samples')
-    lines.push(t('样本不足，未进行健康检查（有效训练样本 {0} 不超过 300）。', assessment.trainingItemCount));
+    lines.push(t('样本不足，未进行健康检查（有效训练样本 {0} 少于 300）。', assessment.trainingItemCount));
   else if (assessment.healthStatus === 'unsupported-model')
     lines.push(t('当前模型暂不支持健康检查；同一批样本拟合改善后可手动采用。'));
   else if (assessment.healthStatus === 'passed')

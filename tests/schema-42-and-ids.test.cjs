@@ -48,6 +48,7 @@ test('节点 ID 在同毫秒与时钟回拨时严格保持单调递增', () => {
     for (let i = 0; i < 20; i++) {
       if (i === 10) fakeNow = base - 500; // 模拟系统时钟回拨
       ids.push(db.create({ kind: 'topic', parentId: folder.id, title: '卡_' + i }).node.id);
+      assert.match(ids[i], /^0000-[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     }
     for (let i = 1; i < ids.length; i++) {
       assert.ok(ids[i] > ids[i - 1], `第 ${i} 个 ID 未严格递增: ${ids[i - 1]} -> ${ids[i]}`);

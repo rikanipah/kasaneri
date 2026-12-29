@@ -1,17 +1,18 @@
 import type { ArchiveBridge } from './archives';
 /** 定义宿主窗口桥接、附件、多库注册、备份、终端与同步状态契约。 */
 import type { LibrarySyncRow } from './sync-controls';
-export type { LibraryShare, ShareRoute, ShareCommand, LibrarySyncRow } from './sync-controls';
+
+export type { LibraryShare, LibrarySyncRow, ShareCommand, ShareRoute } from './sync-controls';
+
 import type { BridgeRequest } from '../action-contracts';
 import type { CardDocuments } from '../attachment-document';
 import type { BuildIdentity } from '../build-identity';
 import type { Locale } from '../i18n';
+import type { TodoOrigin } from '../todo-cycle';
 import type { Anchor, HighlightVisibility } from './anchors';
 import type { CardPickOptions } from './catalog';
 import type { Material, NodeKind } from './nodes';
-import type { PointPage, PointPageCursor } from './point-issues';
 import type { RestoreChecks } from './restore-checks';
-import type { TodoOrigin } from '../todo-cycle';
 
 export type CardContent = {
   kind: NodeKind;
@@ -53,6 +54,8 @@ export type ContentVersion = {
   parents: string[];
   value: CardContent | null;
   createdAt?: number;
+  /** 创建该版本的原设备显示名；旧记录或删除版本可能未知，不伪造。不参与版本 ID。 */
+  originDeviceName?: string;
 };
 
 export type SettingsSnapshot = {
@@ -160,6 +163,8 @@ export type SyncConflictItem =
       nodeId: string;
       at: number;
       peer: string;
+      /** 写入冲突时已核验的对端设备标识；旧记录可能缺失，缺失时不能按需获取对端历史。 */
+      peerDeviceId?: string;
       detail?: unknown;
       selectable: boolean;
       sourceMismatch?: boolean;
@@ -197,6 +202,8 @@ export interface SyncStructurePreview {
   };
 }
 
+export type PendingCounts = { structure: number; entries: number; waiting: number; listedStructure: number };
+
 export interface SyncPendingItem {
   nodeId: string;
   reason: string;
@@ -228,18 +235,66 @@ export interface SyncConflictHistory {
 export type DeviceContact = { deviceId: string; name: string; addresses: string[] };
 /** 最近五秒的同步正文平均字节数/秒，未知长度的方向不作估计。 */
 export type SyncRates = { down: number | null; up: number | null };
+export type DeviceProbe = {
+  address: string;
+  ok: boolean;
+  at: number;
+  ms?: number;
+  message: string;
+  pendingSend?: number;
+  pendingApply?: number;
+};
+export type ForceSyncProgress = {
+  sharedId: string;
+  stage: string;
+  detail?: string;
+  done?: number;
+  total?: number;
+  percent: number;
+};
 export type PairedDevice = DeviceContact & {
   traffic?: SyncRates;
+  probing?: boolean;
+  probes?: DeviceProbe[];
   paused: boolean;
   verifiedAt: number;
   lastAddress: string;
 };
-export type DeviceOverview = { paired: PairedDevice[]; discovered: DeviceContact[]; discovering: boolean };
+export type PairRequest = DeviceContact & { receivedAt: number; requestId?: string };
+export type OutgoingPairRequest = DeviceContact & { sentAt: number; expiresAt: number };
+export type PairNotice = { deviceId: string; name: string; kind: 'rejected' | 'expired'; at: number };
+export type DeviceOverview = {
+  paired: PairedDevice[];
+  discovered: DeviceContact[];
+  discovering: boolean;
+  requests?: PairRequest[];
+  outgoing?: OutgoingPairRequest[];
+  notices?: PairNotice[];
+};
 export type DeviceCommand =
   | { action: 'list' | 'discover' }
   | { action: 'add' | 'edit'; device: DeviceContact }
-  | { action: 'pause' | 'resume' | 'remove' | 'verify'; deviceId: string };
-
+  | {
+      action:
+        | 'pause'
+        | 'resume'
+        | 'remove'
+        | 'verify'
+        | 'probe'
+        | 'accept-request'
+        | 'reject-request'
+        | 'cancel-request';
+      deviceId: string;
+    };
+/** 运行态差距摘要：未知设备计数为 null，不能折零；总数按各设备并集去重。 */
+export type SyncGapDevice = Record<'deviceId', string> &
+  Record<'comparable' | 'unknown', boolean> &
+  Record<'pendingSend' | 'pendingReceive' | 'pendingApply', number | null>;
+export type SyncGapSummary = Record<'sharedId' | 'localIndexId', string> & {
+  devices: SyncGapDevice[];
+  totals: Record<'pendingSend' | 'pendingReceive' | 'pendingApply' | 'totalUnion', number> &
+    Record<'unfinishedDevices' | 'unknownDevices', number>;
+};
 export interface SyncState {
   configuredPeers?: SyncState['config']['peers'];
   traffic?: SyncRates;
@@ -251,6 +306,7 @@ export interface SyncState {
   port?: number;
   deviceName?: string;
   hasPassphrase?: boolean;
+  passphrase?: string;
   logs?: Array<{
     library?: string;
     at: number;
@@ -260,6 +316,7 @@ export interface SyncState {
     pushed: number;
     ms: number;
     message: string;
+    changed?: boolean;
   }>;
   status: {
     version?: string;
@@ -274,15 +331,25 @@ export interface SyncState {
     running?: boolean;
     pendingPush?: boolean;
     pendingCountsKnown?: boolean;
+    pendingApplyKnown?: boolean;
+    receivedIds?: string[];
     contentPending?: number;
     dirtyContent?: number;
     stagedOps?: number;
     connected?: boolean;
     lastOk?: number;
+    lastOkPeer?: string;
+    syncStep?: number;
+    transfers?: number;
+    incomingChecks?: number;
+    pendingBytes?: number;
+    pendingCount?: number;
     lastCheck?: number;
     conflicts?: number;
     contentConflicts?: number;
     structureConflicts?: number;
+    structurePendingEntries?: number;
+    pendingCounts?: PendingCounts;
     settingsConflicts?: number;
     pendingItems?: SyncPendingItem[];
     okPeers?: number;
@@ -299,6 +366,7 @@ export interface SyncState {
       pulled?: number;
     }>;
     lastCycle?: { pulled: number; pushed: number; ms: number; failed: number };
+    gapSummary?: SyncGapSummary;
     failures?: {
       total: number;
       counts: Partial<Record<string, number>>;
@@ -313,6 +381,7 @@ export interface SyncState {
       pushed: number;
       ms: number;
       message: string;
+      changed?: boolean;
     }>;
   };
   config: {
@@ -347,8 +416,14 @@ export interface LaunchResult {
 export type ClearRatingGroup = { cardId: string; title: string; count: number; canKeep: boolean; token: string };
 export type ClearRatingChoice = { cardId: string; token: string; choice: 'keep' | 'discard' };
 
-import type { LibraryManagement, LibraryEntry, LibraryRegistry } from './library-manager';
-export interface ReadingBridge extends LibraryManagement, ArchiveBridge {
+import type { LibraryBridge, ReadingPointBridge, SyncBackupBridge } from './host-bridge';
+import type { LibraryManagement } from './library-manager';
+export interface ReadingBridge
+  extends LibraryManagement,
+    ArchiveBridge,
+    LibraryBridge,
+    ReadingPointBridge,
+    SyncBackupBridge {
   syncClearRatings(): Promise<ClearRatingGroup[]>;
   syncChooseRatings(input: ClearRatingChoice): Promise<boolean>;
   request: BridgeRequest;
@@ -361,6 +436,7 @@ export interface ReadingBridge extends LibraryManagement, ArchiveBridge {
   importWebImage(source: string): Promise<Asset[]>;
   mediaUrl(id: string): string;
   windowAction(action: 'minimize' | 'maximize' | 'close' | 'new'): void;
+  editAction(action: 'cut' | 'copy' | 'paste'): void;
   platform: NodeJS.Platform;
   openCardWindow(id: string): Promise<boolean>;
   openBrowserWindow(status?: 'conflict', cardId?: string | null, zone?: 'main' | 'review' | 'system'): Promise<boolean>;
@@ -384,6 +460,14 @@ export interface ReadingBridge extends LibraryManagement, ArchiveBridge {
   onZoneActivate(callback: (target: ZoneActivation) => void): void;
   closeCardWindow(): void;
   onCloseRequested(callback: () => void): void;
+  onExportParameters(
+    callback: (options: {
+      message: string;
+      detail: string;
+      checkboxLabel: string;
+      checkboxChecked: boolean;
+    }) => Promise<boolean | null>,
+  ): void;
   onSwitchSave(
     callback: (token: string, phase: 'save' | 'verify' | 'cancel', allowPreferences: boolean) => Promise<boolean>,
   ): void;
@@ -406,78 +490,6 @@ export interface ReadingBridge extends LibraryManagement, ArchiveBridge {
   terminalKill(id: string): void;
   onTerminalData(callback: (event: { id: string; data: string }) => void): void;
   onTerminalExit(callback: (event: { id: string }) => void): void;
-  exportSnapshot(target?: string): Promise<{ ok: boolean; cancelled?: boolean; path?: string }>;
-  importSnapshot(source?: string): Promise<{ ok: boolean; cancelled?: boolean }>;
-  librariesList(): Promise<LibraryRegistry>;
-  librariesCreate(
-    name: string,
-    customPath?: string,
-  ): Promise<{ registry: LibraryRegistry; created: LibraryEntry; cancelled?: boolean }>;
-  librariesOpenFolder(
-    folderPath?: string,
-  ): Promise<{ ok: boolean; cancelled?: boolean; registry?: LibraryRegistry; entry?: LibraryEntry }>;
-  librariesPreview(id: string, name: string): Promise<void>;
-  librariesRename(id: string, name: string): Promise<{ registry: LibraryRegistry; entry: LibraryEntry }>;
-  librariesSetSync(id: string, enabled: boolean): Promise<{ registry: LibraryRegistry; entry: LibraryEntry }>;
-  librariesRemove(id: string, mode: 'detach' | 'delete', sharedId: string, path?: string): Promise<LibraryRegistry>;
-  librariesSwitch(id: string): Promise<LibraryRegistry>;
-  librariesExport(target?: string): Promise<{ ok: boolean; cancelled?: boolean; path?: string }>;
-  librariesExportToLibrary(targetLibraryId: string): Promise<{
-    ok: boolean;
-    targetName: string;
-    report: { folderId: string; folderTitle: string; cards: number; folders: number; assets: number; reviews: number };
-  }>;
-  librariesExportCards(options: {
-    ids: string[];
-    mode: 'keep' | 'move';
-    target: 'file' | 'library';
-    targetLibraryId?: string;
-    targetPath?: string;
-  }): Promise<{
-    ok: boolean;
-    cancelled?: boolean;
-    path?: string;
-    targetName?: string;
-    cards?: number;
-    folders?: number;
-    assets?: number;
-    reviews?: number;
-    removed?: number;
-  }>;
-  librariesImportNew(
-    source?: string,
-    legacy?: boolean,
-  ): Promise<{ ok: boolean; cancelled?: boolean; registry?: LibraryRegistry; created?: LibraryEntry }>;
-  librariesImportMerge(source?: string): Promise<{
-    ok: boolean;
-    cancelled?: boolean;
-    report?: { folderId: string; folderTitle: string; cards: number; folders: number; assets: number; reviews: number };
-  }>;
-  syncConfigure(
-    config: Partial<SyncState['config']> & {
-      expectedPeers?: SyncState['config']['peers'];
-      passphrase?: string;
-      name?: string;
-    },
-  ): Promise<SyncState>;
-  syncNow(): Promise<SyncState>;
-  syncFullContent(): Promise<SyncState & { prepared?: { queued: number; captured: number } }>;
-  syncStatus(light?: boolean): Promise<SyncState>;
-  syncTestPeer(address: string): Promise<{ ok: boolean; message: string }>;
-  syncConflicts(): Promise<{ count: number; items: SyncConflictItem[] }>;
-  syncPointIssues(after: PointPageCursor | null): Promise<PointPage>;
-  syncConflictHistory(): Promise<SyncConflictHistory>;
-  syncResolveConflict(file: string, choice: SyncConflictChoice): Promise<SyncConflictResolution>;
-  syncChooseContent(nodeId: string, heads: string[], selected: string): Promise<{ status: string; reason?: string }>;
-  syncDiscardContent(nodeId: string, heads?: string[]): Promise<{ status: string; reason?: string }>;
-  syncResolveStructure(input: SyncStructureResolutionInput): Promise<{ status: string; reason?: string }>;
-  syncSettingsConflicts(): Promise<SettingsConflict[]>;
-  syncResolveSettingsConflict(key: string, choice: 'local' | 'remote'): Promise<SettingsSnapshot>;
-  backupStatus(): Promise<BackupState>;
-  backupChooseFolder(): Promise<BackupState>;
-  backupNow(): Promise<
-    BackupState & { result: { ok: boolean; cancelled?: boolean; path?: string; error?: string; pruned?: number } }
-  >;
 }
 
 declare global {

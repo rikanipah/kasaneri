@@ -37,6 +37,7 @@ export type SyncRequest = Partial<
     | 'historyDigest'
     | 'checkEditMirror'
     | 'includeReason'
+    | 'includeOrigin'
     | 'challenge'
     | 'deviceId'
     | 'name'
@@ -49,6 +50,7 @@ export type SyncRequest = Partial<
     | 'seq'
     | 'since'
     | 'after'
+    | 'deletedAt'
     | 'id'
     | 'offset'
     | 'ids'
@@ -72,3 +74,15 @@ export type SyncRequest = Partial<
     unknown
   >
 >;
+
+/** 旧协议没有流头。损坏的事件列表不能被当作已扫描的过滤空页。 */
+export function readEventPush(payload: SyncRequest) {
+  const ops = payload.ops;
+  if (!Array.isArray(ops) || ops.some(op => !op || typeof op !== 'object' || Array.isArray(op))) return null;
+  const sender = typeof payload.deviceId === 'string' ? payload.deviceId.trim() : '';
+  if (payload.opSeq === undefined && payload.opIndex === undefined) return { ops, sender };
+  const indexId = typeof payload.opIndex === 'string' ? payload.opIndex.trim() : '';
+  const seq = payload.opSeq;
+  if (!sender || !indexId || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) return null;
+  return { ops, sender, cursor: { deviceId: sender, indexId, seq } };
+}

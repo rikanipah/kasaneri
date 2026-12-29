@@ -1,6 +1,7 @@
-/** 待办连续评价的按期增长、精确进度和跨学习日换算。 */
+/** 待办连续评价的按期增长、精确进度和跨学习日换算（由共享 Rust 核心 kn-domain 统一实现）。 */
+import { callRustDomain } from './rust-core';
 import type { StudySettings } from './settings';
-import { offsetStudyDayStart, studyDayInterval } from './study-day';
+import { hostTimeZone } from './study-day';
 
 export type TodoAction = 'read' | 'later';
 export interface TodoOrigin {
@@ -29,7 +30,9 @@ export interface TodoEvaluation {
 }
 
 export function pendingDays(value: unknown): number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 3650 ? value : 1;
+  return callRustDomain<number>('todoPendingDays', {
+    value: typeof value === 'number' && Number.isFinite(value) ? value : null,
+  });
 }
 
 export function todoOrigin(
@@ -38,46 +41,28 @@ export function todoOrigin(
   >,
   paused = false,
 ): TodoOrigin {
-  const pending = pendingDays(settings.readingPendingDays);
-  return {
-    read: Math.max(1, settings.readingInitialDays),
-    later: Math.max(1, settings.readingLaterDays),
-    sort: Math.max(1, Math.round(settings.newCardSortBaseDays)),
+  return callRustDomain<TodoOrigin>('todoOrigin', {
+    readingInitialDays: settings.readingInitialDays,
+    readingLaterDays: settings.readingLaterDays,
+    newCardSortBaseDays: settings.newCardSortBaseDays,
+    readingPendingDays:
+      typeof settings.readingPendingDays === 'number' && Number.isFinite(settings.readingPendingDays)
+        ? settings.readingPendingDays
+        : null,
     paused,
-    ...(pending === 1 ? {} : { pending }),
-  };
-}
-
-function factor(priority: number, count: number) {
-  const x = count - 1,
-    u = 1 - priority / 10,
-    c = 2 ** (2 * u);
-  return {
-    read: 1 + 0.85 * x + 0.0175 * x ** 2.6 + (0.025 * u + 0.01 * u * u) * x ** 3,
-    cap: 1 + c,
-    hazard: (0.36 * x ** 1.16) / c ** 0.8,
-  };
-}
-
-// 比例运算可能让恰好半天的结果略小于半整数。用完整间隔估算消减误差，仅在落日时补偿。
-function roundDays(value: number, scale = value) {
-  return Math.round(value + 8 * Number.EPSILON * Math.max(1, scale));
-}
-function full(cycle: TodoCycle, priority = cycle.priority) {
-  return Math.max(1, roundDays(cycle.days[priority]!));
-}
-function progressAt(cycle: TodoCycle, now: number, hour: number) {
-  if (now >= cycle.due) return 1;
-  return Math.min(1, Math.max(0, cycle.progress + studyDayInterval(cycle.anchor, now, hour) / full(cycle)));
+  });
 }
 
 // 调优先度只改变尚未到期的剩余部分。保留小数进度，连续换档不反推已取整的日期。
 export function retimeTodo(cycle: TodoCycle, priority: number, now: number, hour: number): TodoCycle {
   if (cycle.priority === priority || now >= cycle.due) return cycle;
-  const progress = progressAt(cycle, now, hour);
-  const duration = full(cycle, priority);
-  const due = offsetStudyDayStart(now, hour, roundDays((1 - progress) * duration, duration));
-  return { ...cycle, anchor: now, progress, priority, due };
+  return callRustDomain<TodoCycle>('retimeTodo', {
+    cycle,
+    priority,
+    nowMs: Math.trunc(now),
+    hour: Math.max(0, Math.min(23, Math.trunc(hour))),
+    tz: hostTimeZone(),
+  });
 }
 
 // 每个档位都沿用相同的提前比例和已发生的逾期天数。换档无需扫描或重写旧事件。
@@ -89,30 +74,25 @@ export function evaluateTodo(
   now: number,
   hour: number,
 ): TodoEvaluation {
-  const baseline =
-    previous && studyDayInterval(previous.result.at, now, hour) === 0 ? previous.baseline : (previous?.result ?? null);
-  const prior = baseline?.action === action ? baseline : null;
-  const count = prior ? prior.count + 1 : 1;
-  const progress = prior ? progressAt(prior, now, hour) : 1;
-  const overdue = prior ? Math.max(0, studyDayInterval(prior.due, now, hour)) : 0;
-  const days = Array.from({ length: 11 }, (_, p) => {
-    if (!prior) return origin[action];
-    const a = factor(p, count - 1),
-      b = factor(p, count);
-    const last = prior.days[p]!;
-    const limit = origin.later * b.cap;
-    const normal =
-      action === 'read'
-        ? ((overdue ? full(prior, p) + overdue : last) * b.read) / a.read
-        : limit - (limit - last) * Math.exp(a.hazard - b.hazard);
-    return normal * progress;
-  });
-  const due = offsetStudyDayStart(now, hour, Math.max(1, roundDays(days[priority]!)));
-  if (!Number.isSafeInteger(due)) throw new RangeError('Invalid study date');
-  return {
-    version: 1,
-    origin,
-    baseline,
-    result: { action, count, at: now, due, priority, days, progress: 0, anchor: now },
-  };
+  if (!Number.isSafeInteger(now) || Math.abs(now) > 8.64e15) {
+    throw new RangeError('Invalid study date');
+  }
+  try {
+    return callRustDomain<TodoEvaluation>('evaluateTodo', {
+      // 旧快照/数据库可能把 paused 存成 0/1，Rust 侧要求严格布尔。
+      origin: { ...origin, paused: Boolean(origin.paused) },
+      previous,
+      action,
+      priority,
+      nowMs: Math.trunc(now),
+      hour: Math.max(0, Math.min(23, Math.trunc(hour))),
+      tz: hostTimeZone(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('Invalid study date') || msg.includes('日期偏移')) {
+      throw new RangeError('Invalid study date');
+    }
+    throw err;
+  }
 }

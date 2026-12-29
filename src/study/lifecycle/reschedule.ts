@@ -140,24 +140,26 @@ function calculate(
       if (last && last.to >= range.from) last.to = Math.max(last.to, range.to);
       else merged.push(range);
     }
-    for (const item of queryBatchLoadCounts(ctx.store.repository, merged))
-      adjust(item.deckId, item.dueAt, item.count);
+    for (const item of queryBatchLoadCounts(ctx.store.repository, merged)) adjust(item.deckId, item.dueAt, item.count);
     for (const { row, deckId } of list) {
       pending.add(row.id);
       if (row.eligible === 1) adjust(deckId, row.due_at, -1);
     }
     // 可调窗口窄的先排，宽度相同先排短间隔，最后沿用稳定卡号顺序。
-    list.sort(
-      (a, b) => (a.high - a.low) - (b.high - b.low) || a.algorithmIntervalDays - b.algorithmIntervalDays,
-    );
+    list.sort((a, b) => a.high - a.low - (b.high - b.low) || a.algorithmIntervalDays - b.algorithmIntervalDays);
   }
-  let index = 0, pageEnd = 0;
+  let index = 0,
+    pageEnd = 0;
   let related: ReturnType<typeof queryBatchRelated> | undefined;
-  for (const { row, state, dates, deckId, algorithmIntervalDays, drawDays, baseNow, maximumDays, low, high } of list ?? candidates()) {
+  for (const { row, state, dates, deckId, algorithmIntervalDays, drawDays, baseNow, maximumDays, low, high } of list ??
+    candidates()) {
     // 单点窗口不比较关联距离。排序后所有可调卡连续，按 128 张取一页，用完释放。
     if (list && high > low && index >= pageEnd) {
       pageEnd = index + 128;
-      related = queryBatchRelated(ctx.store.repository, list.slice(index, pageEnd).map(item => item.row.id));
+      related = queryBatchRelated(
+        ctx.store.repository,
+        list.slice(index, pageEnd).map(item => item.row.id),
+      );
     }
     index++;
     let actualDays = Math.max(1, Math.round(algorithmIntervalDays));
@@ -217,15 +219,21 @@ function applyChange(ctx: LifecycleEnv, { id, due, state }: Change, now: number)
     recordStudyChange(db, id, now, before, after, { id: 'reschedule-' + id + '-' + now, kind: 'fsrs', at: now });
 }
 
-/** 只在组提交事务内调用。不得用已提交组的新负载重算余下卡。 */
+/** 逐卡复核归属、状态与到期值后写入；单组确认与批量组提交共用，须在调用方事务内执行。 */
 export function applyBatchChanges(ctx: LifecycleEnv, changes: Change[], now: number) {
   const seen = new Set<string>();
   for (const change of changes) {
     const row = ctx.store.getRawReviewCardRow(change.id);
     if (
-      seen.has(change.id) || !row || row.review_deck_id !== change.deckId || row.stage !== 2 || !row.enabled ||
-      !Number.isFinite(change.due) || Date.parse(JSON.parse(change.state).dueAt) !== change.due
-    ) throw Error(t('预览已失效，请重新预览。'));
+      seen.has(change.id) ||
+      !row ||
+      row.review_deck_id !== change.deckId ||
+      row.stage !== 2 ||
+      !row.enabled ||
+      !Number.isFinite(change.due) ||
+      Date.parse(JSON.parse(change.state).dueAt) !== change.due
+    )
+      throw Error(t('预览已失效，请重新预览。'));
     seen.add(change.id);
     applyChange(ctx, change, now);
   }
@@ -252,7 +260,7 @@ export function planReschedule(ctx: LifecycleEnv, folderId: string | null, now: 
     summary,
     changes,
     apply(at: number) {
-      for (const change of changes) applyChange(ctx, change, at);
+      applyBatchChanges(ctx, changes, at);
     },
   };
 }

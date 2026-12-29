@@ -12,6 +12,7 @@ const {
   setActiveLibrary,
   removeLibraryEntry,
   registerLibraryAtPath,
+  inspectLibraryDestination,
   validateLibraryChoice,
   Repository,
 } = require('../dist/storage-test.cjs');
@@ -57,7 +58,14 @@ test('本地显示名独立于目录，移动、移除及重新登记保留身�
   files.forEach((name, i) => assert.deepEqual(fs.readFileSync(join(entry.path, name)), contents[i]));
   assert.throws(() => moveLibrary(state, data, created, home));
   removeLibraryEntry(state, data, entry.id, 'detach', entry);
-  const reopened = registerLibraryAtPath(state, data, entry.path, undefined, true).entry;
+  const detached = readLibraryRegistry(state);
+  assert.equal(inspectLibraryDestination(entry.path), 'existing');
+  assert.throws(() => validateLibraryChoice({mode: 'createAt', name: '新建', path: entry.path}, state));
+  assert.deepEqual(readLibraryRegistry(state), detached);
+  files.forEach((name, i) => assert.deepEqual(fs.readFileSync(join(entry.path, name)), contents[i]));
+  const choice = validateLibraryChoice({mode: 'open', path: entry.path}, state);
+  const reopened = registerLibraryAtPath(state, data, choice.dataDir, undefined, true).entry;
+  assert.equal(readLibraryRegistry(state).libraries.filter(item => item.sharedId === entry.sharedId).length, 1);
   assert.equal(reopened.sharedId, created.sharedId);
   const db = new Repository(join(reopened.path, 'library'));
   try {
@@ -86,6 +94,24 @@ test('活动库、目录冲突、嵌套目录与跨盘错误都保留原登记',
   assert.throws(move, /同盘/);
   assert.equal(current().path, created.path);
   assert.ok(fs.existsSync(created.path));
+});
+
+test('当前打开的库关闭后可连同数据和身份迁移到新路径', t => {
+  const { state, data, parent, created, current, node } = fixture(t);
+  setActiveLibrary(state, created.id);
+  assert.throws(() => moveLibrary(state, data, created, parent));
+  moveLibrary(state, data, created, parent, true);
+  const moved = current();
+  assert.equal(moved.path, join(parent, 'Notes'));
+  assert.equal(moved.sharedId, created.sharedId);
+  assert.equal(fs.existsSync(created.path), false);
+  const db = new Repository(join(moved.path, 'library'));
+  try {
+    assert.equal(db.getSetting('backupSettings').enabled, true);
+    assert.equal(db.getNode(node.id).title, '合成卡片');
+  } finally {
+    db.close();
+  }
 });
 
 test('移动中断只在身份相符且唯一时恢复注册表', t => {

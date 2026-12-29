@@ -1,45 +1,29 @@
 /**
- * 学习间隔随机抖动（fuzz）纯函数计算模块。
- * 对齐 Anki main 的 states/fuzz.rs；这里不碰仓储、不碰状态，只有数字进数字出。
+ * 学习间隔随机抖动（fuzz）与负载均衡选日纯函数计算模块（由共享 Rust 核心 kn-fsrs6 / kn-domain 统一实现）。
  */
-
-import { offsetStudyDayStart } from './study-day';
+import { callRustDomain, requireRustCore } from './rust-core';
+import { hostTimeZone } from './study-day';
 
 export function fuzzDelta(interval: number): number {
-  if (!(interval >= 2.5)) return 0;
-  return (
-    1 +
-    0.15 * Math.max(0, Math.min(interval, 7) - 2.5) +
-    0.1 * Math.max(0, Math.min(interval, 20) - 7) +
-    0.05 * Math.max(0, interval - 20)
-  );
+  return requireRustCore().fuzzDelta(interval);
 }
 
 export function fuzzBounds(interval: number): [number, number] {
-  const delta = fuzzDelta(interval);
-  return [Math.round(interval - delta), Math.round(interval + delta)];
+  if (!Number.isFinite(interval)) return [NaN, NaN];
+  const b = requireRustCore().fuzzBounds(interval);
+  return [b.lower, b.upper];
 }
 
 export function constrainedFuzzBounds(interval: number, minimum: number, maximum: number): [number, number] {
-  const min = Math.min(minimum, maximum);
-  const clamped = Math.min(Math.max(interval, min), maximum);
-  let [lower, upper] = fuzzBounds(clamped);
-  lower = Math.min(Math.max(lower, min), maximum);
-  upper = Math.min(Math.max(upper, min), maximum);
-  if (upper === lower && upper > 2 && upper < maximum) upper = lower + 1;
-  return [lower, upper];
+  if (!Number.isFinite(interval)) return [NaN, NaN];
+  const safeMin = Number.isSafeInteger(minimum) ? minimum : Math.trunc(minimum);
+  const safeMax = Number.isSafeInteger(maximum) ? maximum : Number.isFinite(maximum) ? Math.trunc(maximum) : 36500;
+  const b = requireRustCore().constrainedFuzzBounds(interval, safeMin, safeMax);
+  return [b.lower, b.upper];
 }
 
 export function stableRandom(seed: string): number {
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i++) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619) >>> 0;
-  }
-  let a = (hash + 1831565813) >>> 0;
-  let t = Math.imul(a ^ (a >>> 15), a | 1);
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  return requireRustCore().stableRandom(seed);
 }
 
 /** 以同一稳定种子按候选负载、星期容量和关联卡距离抽日。只有批量重排需要二次纠偏。 */
@@ -59,55 +43,24 @@ export function balancedReviewDay(input: {
 }): number {
   const { nodeId, easyDays, lower, upper, baseNow, hour, reps, ideal, excludedDay, relatedOffsets, batchSize, loadAt } =
     input;
-  const candidates: { offset: number; weight: number; pressure: number }[] = [];
-  let lightest = Infinity;
-  let total = 0;
+  if (upper < lower) return ideal;
+  const loads: number[] = [];
   for (let offset = lower; offset <= upper; offset++) {
-    const loaded = loadAt(offset);
-    const due = excludedDay === offset ? Math.max(0, loaded - 1) : loaded;
-    let weight = due === 0 ? 1 : Math.pow(1 / due, 2.15) * Math.pow(1 / Math.max(1, offset), 3);
-    let capacity = 1;
-    if (Array.isArray(easyDays) && easyDays.length === 7) {
-      const weekday = (new Date(offsetStudyDayStart(baseNow, hour, offset)).getDay() + 6) % 7;
-      const mult = Number(easyDays[weekday]);
-      if (Number.isFinite(mult) && mult > 0) {
-        capacity = mult;
-        weight *= mult;
-      }
-    }
-    if (relatedOffsets.length > 0) {
-      let minDiff = Infinity;
-      for (const relDay of relatedOffsets) {
-        const diff = Math.abs(offset - relDay);
-        if (diff < minDiff) minDiff = diff;
-      }
-      if (minDiff === 0) weight *= 0.15;
-      else if (minDiff <= 5) weight *= 0.45;
-    }
-    // 轻松日按相对容量衡量加入本卡后的压力，不设绝对休息日。
-    const pressure = (due + 1) / capacity;
-    lightest = Math.min(lightest, pressure);
-    candidates.push({ offset, weight, pressure });
-    total += weight;
+    loads.push(loadAt(offset));
   }
-  if (total <= 0) return ideal;
-  const seed = String(nodeId) + '|' + String(reps) + '|' + String(ideal);
-  const choose = (limit: number, sum: number, random: number) => {
-    let pick = random * sum;
-    let last = candidates[0];
-    for (const candidate of candidates) {
-      if (candidate.pressure > limit) continue;
-      last = candidate;
-      pick -= candidate.weight;
-      if (pick <= 0) break;
-    }
-    return last;
-  };
-  const regular = choose(Infinity, total, stableRandom(seed));
-  // 同批窄窗卡已先落日。仅在常规结果比最轻日多出超过一张的压力时纠偏。
-  // 最轻日并列时仍按原间隔、关联卡偏好及稳定种子抽取。单卡评价沿用常规结果。
-  if (batchSize <= 1 || regular.pressure <= lightest + 1) return regular.offset;
-  let sum = 0;
-  for (const candidate of candidates) if (candidate.pressure === lightest) sum += candidate.weight;
-  return choose(lightest, sum, stableRandom(seed + '|spread')).offset;
+  return callRustDomain<number>('balancedReviewDay', {
+    nodeId: String(nodeId),
+    easyDays: Array.isArray(easyDays) ? [...easyDays] : [],
+    lower: Math.trunc(lower),
+    upper: Math.trunc(upper),
+    baseNow: Math.trunc(baseNow),
+    hour: Math.max(0, Math.min(23, Math.trunc(hour))),
+    reps: Math.trunc(reps),
+    ideal: Math.trunc(ideal),
+    excludedDay: excludedDay !== null && Number.isFinite(excludedDay) ? Math.trunc(excludedDay) : null,
+    relatedOffsets: relatedOffsets.map(v => Math.trunc(v)),
+    batchSize: Math.max(0, Math.trunc(batchSize)),
+    loads,
+    tz: hostTimeZone(),
+  });
 }

@@ -2,8 +2,10 @@
 export type { ActionName, BridgeRequest, CoreActionContracts } from '../action-contracts';
 export * from './analytics';
 export * from './anchors';
+export type { ArchiveEvent, ArchiveDifference, FileSnapshotContracts } from './archives';
 export * from './catalog';
 export * from './host';
+export type { AnkiImportResult, MarkdownImportResult } from './host-bridge';
 export * from './ids';
 export * from './library-manager';
 export * from './nodes';

@@ -1,22 +1,15 @@
 /** 资料库生命周期宿主：管理 Worker 启停、切换、快照、备份与同步服务。 */
 
-import { checkBeforeOpen } from './read-only';
-import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { app, dialog, type IpcMain } from 'electron';
-import { parseBuildIdentity } from '../../core/build-identity';
+import { dialog, type IpcMain } from 'electron';
 import { getLocale, t } from '../../core/i18n';
-import { monitorMain, startTrashCleanup } from './maintenance';
-import { createSyncService } from '../../sync/runtime';
-import { registerBackupIpc } from './backup-ipc';
-import { backupLocations } from '../backup-extras';
+import type { createSyncService } from '../../sync/runtime';
 import { DatabaseClient } from '../database-client';
 import {
   checkedLibraryPaths,
   createLibraryEntry,
-  isLibrarySyncEnabled,
   previewLibraryMigration,
   readLibraryRegistry,
   registerLibraryAtPath,
@@ -25,17 +18,20 @@ import {
   setActiveLibrary,
 } from '../libraries';
 import { requireLibraryName } from '../library-identity';
-import { registerLibraryManager, recoverLibraryMove } from './manager';
-import { registerRecovery } from './recovery';
+import { relocateLibrary } from '../library-move';
 import { readStartupConfiguration, saveStartupConfiguration, showOnboarding } from '../onboarding';
-import { usesLibraryChooser } from '../paths';
-import { prepareLibraryStartup } from '../startup-library';
 import { prepareLibraryV48 } from '../open-library-v48';
+import { usesLibraryChooser } from '../paths';
 import { writeSnapshot } from '../snapshot';
+import { prepareLibraryStartup } from '../startup-library';
 import type { WindowHost } from '../window-host';
-import { createLibraryWindows, type WorkspaceIpcFactory } from './workspaces';
-import { createSharingHost } from './sharing';
+import { monitorMain } from './maintenance';
+import { recoverLibraryMove, registerLibraryManager } from './manager';
+import { checkBeforeOpen } from './read-only';
+import { registerRecovery } from './recovery';
+import { prepareSyncAndBackupServices, type SyncBootstrapIpc } from './sync-bootstrap';
 import { registerLibraryTransferIpc, type TransferIpcContext } from './transfer-ipc';
+import { createLibraryWindows, type WorkspaceIpcFactory } from './workspaces';
 
 export interface LibraryHostOptions {
   createIpcHost: WorkspaceIpcFactory;
@@ -55,11 +51,8 @@ export interface LibraryHost {
   bootAndStartServices: (
     ipcMain: IpcMain,
     windows: WindowHost,
-    ipc: {
-      call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
-      protectedCards: (except?: number) => Set<string>;
-      setNotifyLocalChange: (fn: (action: string) => void) => void;
-    },
+    ipc: SyncBootstrapIpc,
+    onPrimaryReady?: () => Promise<void> | void,
   ) => Promise<boolean>;
   registerIpc: (ipcMain: IpcMain, windows: WindowHost, ipc: TransferIpcContext['services']) => void;
   shutdown: () => Promise<void>;
@@ -79,6 +72,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   let switchInProgress = false;
   let workspaces: ReturnType<typeof createLibraryWindows> | undefined;
   let syncService: ReturnType<typeof createSyncService> | undefined;
+  let deferredServices: Promise<void> | undefined;
   let restoreChannel: ReturnType<typeof registerRecovery>;
   let snapshotQueue = Promise.resolve();
   let broadcastMainFn: (channel: string, ...args: unknown[]) => void = () => {};
@@ -97,7 +91,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     await client?.close();
   }
 
-  async function bootDatabase(): Promise<void> {
+  async function spawnDatabase(): Promise<DatabaseClient> {
     await mkdir(libraryDir, { recursive: true });
     await prepareLibraryV48(libraryDir, join(stateDir, 'upgrade-snapshots'), trashDir);
     const worker = new Worker(join(baseDir, 'worker.cjs'), {
@@ -115,6 +109,10 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       if (!shuttingDown) broadcastMainFn('reading:storage-error', error.message);
     });
     database = client;
+    return client;
+  }
+
+  async function finalizeDatabase(client: DatabaseClient): Promise<void> {
     try {
       await client.ready;
       flushArchives = monitorMain(stateDir, dataDir, libraryDir, trashDir, writeLog);
@@ -122,6 +120,10 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       await closeDatabase().catch(() => {});
       throw error;
     }
+  }
+
+  async function bootDatabase(): Promise<void> {
+    await finalizeDatabase(await spawnDatabase());
   }
 
   function withSnapshot<T>(run: () => Promise<T>): Promise<T> {
@@ -155,6 +157,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       }),
       {
         sync: () => syncService,
+        relocateActive: (id, parent) => changeLibrary(id, undefined, parent),
         baseDir,
         stateDir,
         dataDir: () => dataDir,
@@ -256,10 +259,10 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       await syncService?.loadSettings();
     }
 
-    async function changeLibrary(id: string, renameTo?: string) {
+    async function changeLibrary(id: string, renameTo?: string, relocateParent?: string) {
       if (shuttingDown || librarySwitching || switchInProgress) throw Error(t('资料库正在切换。'));
       const current = readLibraryRegistry(stateDir);
-      if (current.activeId === id && !renameTo && database?.available) return current;
+      if (current.activeId === id && !renameTo && !relocateParent && database?.available) return current;
       const targetEntry = current.libraries.find(entry => entry.id === id);
       if (!targetEntry) throw Error(t('资料库不存在。'));
 
@@ -268,6 +271,7 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       const previousDataDir = dataDir;
       const previousRoot = namedRoot;
       let renamed = false;
+      let relocated = false;
       const previousId = current.activeId;
       const previousLibraryDir = libraryDir;
       const previousTrashDir = trashDir;
@@ -283,6 +287,10 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
         librarySwitching = true;
         await syncService?.suspend(id);
         await closeDatabase();
+        if (relocateParent) {
+          await relocateLibrary(stateDir, dataDir, targetEntry, relocateParent, true);
+          relocated = true;
+        }
         const next = renameTo
           ? renameLibraryEntry(stateDir, id, renameTo, dataDir).registry
           : setActiveLibrary(stateDir, id);
@@ -306,6 +314,10 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
         await closeDatabase().catch(problem => writeLog(t('资料库进程'), problem));
         try {
           if (renamed) renameLibraryEntry(stateDir, id, targetEntry.name, dataDir);
+          if (relocated) {
+            const moved = readLibraryRegistry(stateDir).libraries.find(item => item.id === id);
+            if (moved) await relocateLibrary(stateDir, dataDir, moved, dirname(targetEntry.path!), true);
+          }
           if (dataDir !== previousDataDir) {
             dataDir = previousDataDir;
             saveStartupConfiguration(startupFile, { dataDir });
@@ -357,6 +369,9 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
         await syncService?.manage({ action: 'pause', libraryId });
       },
       forceTargets: shared => syncService?.forceTargets(shared) ?? [],
+      deviceName: () => syncService?.deviceName() ?? '',
+      inspectForceSync: shared => syncService!.inspectForceSync(shared),
+      adoptForceSync: (shared, confirmation) => syncService!.adoptForceSync(shared, confirmation),
       stateDir,
       dataDir: () => dataDir,
       windows,
@@ -383,11 +398,8 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
   async function bootAndStartServices(
     ipcMain: IpcMain,
     windows: WindowHost,
-    ipc: {
-      call: <T = unknown>(action: string, payload?: unknown) => Promise<T>;
-      protectedCards: (except?: number) => Set<string>;
-      setNotifyLocalChange: (fn: (action: string) => void) => void;
-    },
+    ipc: SyncBootstrapIpc,
+    onPrimaryReady?: () => Promise<void> | void,
   ): Promise<boolean> {
     const managedStartup = usesLibraryChooser(process.platform, dataDirectoryOverride);
     const saved = managedStartup ? readStartupConfiguration(startupFile) : null;
@@ -407,7 +419,33 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
     libraryDir = activePaths.libraryDir;
     trashDir = activePaths.trashDir;
     if (!(await checkBeforeOpen(libraryDir, stateDir, dataDir, true))) return false;
-    await bootDatabase();
+    const dbReady = finalizeDatabase(await spawnDatabase());
+    const bootstrap = prepareSyncAndBackupServices(
+      ipcMain,
+      windows,
+      ipc,
+      {
+        baseDir,
+        stateDir,
+        getDataDir: () => dataDir,
+        getLibraryDir: () => libraryDir,
+        getTrashDir: () => trashDir,
+        getNamedRoot: () => namedRoot,
+      },
+      {
+        isBusy: () => shuttingDown || librarySwitching || switchInProgress,
+        isDatabaseRunning: () => Boolean(database?.available) && !librarySwitching,
+        waitForDatabase: async () => activeDatabase().ready,
+        workspaces: () => workspaces,
+        restoreChannel,
+        withSnapshot,
+      },
+      writeLog,
+    );
+    syncService = bootstrap.service;
+    // 主窗口创建与 HTML/JS 解析与数据库 Worker 初始化并行推进；默认暂停态的同步服务设置加载延后至首屏后异步执行。
+    const windowReady = onPrimaryReady ? Promise.resolve(onPrimaryReady()) : Promise.resolve();
+    await Promise.all([dbReady, windowReady]);
     if (startup?.initialOptions) {
       const { sync } = startup.initialOptions;
       await ipc.call('settingSet', {
@@ -416,69 +454,18 @@ export function createLibraryHost(options: LibraryHostOptions): LibraryHost {
       });
       saveStartupConfiguration(startupFile, { dataDir });
     }
-    const buildIdentity = (() => {
-      try {
-        return parseBuildIdentity(JSON.parse(readFileSync(join(baseDir, 'manifest.json'), 'utf8')));
-      } catch {
-        return null;
-      }
-    })();
-    const createdSyncService = createSyncService({
-      restore: restoreChannel,
-      sharing: createSharingHost({
-        workspace: entry => workspaces?.background(entry),
-        stateDir,
-        dataDir: () => dataDir,
-        baseDir,
-        pick: () => windows.pickDirectory(t('选择存放新库的父文件夹'), true),
-        isBusy: () => shuttingDown || librarySwitching || switchInProgress,
-      }),
-      contentSync: true,
-      requirePriorityScale: true,
-      pauseOnOpen: true,
-      call: ipc.call,
-      waitForDatabase: async () => activeDatabase().ready,
-      dataDir,
-      stateDir,
-      writeLog,
-      getVersion: () => app.getVersion(),
-      getBuild: () => buildIdentity,
-      isDatabaseRunning: () => Boolean(database?.available) && !librarySwitching,
-      libraryRoot: () => namedRoot,
-      libraryId: () => readLibraryRegistry(stateDir).activeId,
-      isSyncWindow: windows.isSyncWindow,
-      isLibrarySyncEnabled: () => isLibrarySyncEnabled(readLibraryRegistry(stateDir)),
-      isMainWindow: sender => {
-        const owner = windows.windowOf(sender);
-        return !!owner && windows.isWorkspaceWindow(owner);
-      },
-      isOurWindow: windows.isOurWindow,
-      isEditingElsewhere: (sender, nodeId) => ipc.protectedCards(sender.id).has(nodeId),
-    });
-    syncService = createdSyncService;
-    createdSyncService.registerIpc(ipcMain);
-    ipc.setNotifyLocalChange(action => createdSyncService.notifyLocalChange(action));
-    await createdSyncService.loadSettings();
-
-    registerBackupIpc(ipcMain, {
-      windows,
-      current: () => {
-        if (shuttingDown || librarySwitching || switchInProgress) throw Error(t('资料库正在切换。'));
-        const registry = readLibraryRegistry(stateDir);
-        const entry = registry.libraries.find(item => item.id === registry.activeId);
-        if (!entry) throw Error(t('资料库不存在。'));
-        return { ...entry, library: libraryDir, locations: backupLocations(entry, stateDir, dataDir, trashDir) };
-      },
-      call: ipc.call,
-      snapshot: withSnapshot,
-      paused: createdSyncService.withPausedLibrary,
-    });
-
-    startTrashCleanup(ipc.call, action => createdSyncService.notifyLocalChange(action));
+    if (onPrimaryReady) {
+      deferredServices = bootstrap.scheduleAfterPaint(() => shuttingDown, writeLog);
+    } else {
+      await bootstrap.startDeferred().catch(error => {
+        if (!shuttingDown) writeLog(t('同步'), error);
+      });
+    }
     return true;
   }
 
   async function shutdown(): Promise<void> {
+    await deferredServices;
     await syncService?.suspend().catch(error => writeLog(t('同步'), error));
     await snapshotQueue;
     await workspaces?.shutdown();

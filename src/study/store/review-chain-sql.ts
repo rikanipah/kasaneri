@@ -11,7 +11,16 @@ type Snapshot = {
   lastReviewAt: string | number | null;
 };
 
-type Event = { algorithm: string; rating: number; id: string; at: number; prior: string; next: string };
+type Event = {
+  imported: string | null;
+  raw: string | null;
+  algorithm: string;
+  rating: number;
+  id: string;
+  at: number;
+  prior: string;
+  next: string;
+};
 
 function snapshot(raw: string): Snapshot | null {
   try {
@@ -47,8 +56,48 @@ function predecessor(expected: Snapshot, row: Event): Snapshot | null {
   return time(prior) <= row.at ? prior : null;
 }
 
-const historySql = `SELECT node_id AS id,reviewed_at AS at,before_state AS prior,after_state AS next,rating,algorithm_version AS algorithm
-    FROM review_log WHERE node_id IN (SELECT value FROM json_each(?)) AND undone_at IS NULL
+// Anki 历史没有逐次记忆快照。仅核对原始评分凭据，不构造中间稳定度和难度。
+type ImportChain = { source: string; card: number; at: number; remaining: number };
+function importedReview(expected: Snapshot, row: Event, chain?: ImportChain): ImportChain | null {
+  if (!row.imported || !row.raw || row.prior !== 'null' || row.next !== 'null' || !validLearnedMemory(expected))
+    return null;
+  try {
+    const { sourceKey, anki, shortTermRepeat } = JSON.parse(row.imported);
+    const raw = JSON.parse(row.raw);
+    if (
+      typeof sourceKey !== 'string' ||
+      !sourceKey.trim() ||
+      shortTermRepeat ||
+      !Number.isSafeInteger(anki.cid) ||
+      anki.cid <= 0 ||
+      anki.id !== row.at ||
+      anki.ease !== row.rating ||
+      ![1, 2, 3, 4].includes(row.rating) ||
+      ![0, 1, 2, 3].includes(anki.type) ||
+      (anki.type === 3 && !(Number.isFinite(anki.factor) && anki.factor > 0)) ||
+      !['cid', 'id', 'ease', 'type', 'factor', 'ivl', 'lastIvl'].every(key => raw[key] === anki[key])
+    )
+      return null;
+    if (chain) {
+      if (chain.source !== sourceKey || chain.card !== anki.cid || chain.at <= row.at) return null;
+    } else {
+      const last = time(expected);
+      if (last !== row.at && last !== Math.floor(row.at / 1000) * 1000) return null;
+    }
+    return { source: sourceKey, card: anki.cid, at: row.at, remaining: (chain?.remaining ?? expected.reps) - 1 };
+  } catch {
+    return null;
+  }
+}
+
+const historySql = `SELECT node_id AS id,reviewed_at AS at,before_state AS prior,after_state AS next,rating,algorithm_version AS algorithm,
+    CASE WHEN algorithm_version='anki:historical' THEN details END AS imported,
+    CASE WHEN algorithm_version='anki:historical' AND json_valid(details) THEN (
+      SELECT a.raw FROM anki_review_log a WHERE a.source_key=json_extract(l.details,'$.sourceKey')
+        AND a.review_id=CAST(l.reviewed_at AS TEXT) AND a.node_id=l.node_id AND a.reviewed_at=l.reviewed_at
+        AND a.card_id=CAST(json_extract(l.details,'$.anki.cid') AS TEXT)
+    ) END AS raw
+    FROM review_log l WHERE node_id IN (SELECT value FROM json_each(?)) AND undone_at IS NULL
     ORDER BY node_id DESC,reviewed_at DESC,rowid DESC`;
 export function verifiedReviewIds(
   repository: { readonly query: (sql: typeof historySql) => Pick<StatementSync, 'iterate'> },
@@ -63,9 +112,20 @@ export function verifiedReviewIds(
   if (!expected.size) return verified;
   // 同一毫秒按写入顺序回溯，事件 ID 的字典序不代表发生顺序。
   const rows = repository.query(historySql).iterate(JSON.stringify([...expected.keys()])) as Iterable<Event>;
+  const imported = new Map<string, ImportChain>();
   for (const row of rows) {
     const current = expected.get(row.id);
     if (!current) continue;
+    if (row.algorithm === 'anki:historical' || imported.has(row.id)) {
+      const chain = importedReview(current, row, imported.get(row.id));
+      if (chain?.remaining) imported.set(row.id, chain);
+      else {
+        expected.delete(row.id);
+        if (chain) verified.add(row.id);
+        if (!expected.size) break;
+      }
+      continue;
+    }
     const prior = predecessor(current, row);
     if (prior?.reps) expected.set(row.id, prior);
     else {

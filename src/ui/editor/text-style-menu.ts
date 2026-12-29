@@ -51,6 +51,32 @@ function styleRemovals(view: EditorView) {
   });
   return edits.sort((a, b) => a.from - b.from);
 }
+export function appendClipboardMenu(
+  menu: HTMLElement,
+  options: { canCut: boolean; canCopy: boolean; canPaste: boolean; onBeforeAction?: () => void },
+): void {
+  const actions: Array<readonly [string, 'cut' | 'copy' | 'paste']> = [];
+  if (options.canCut) actions.push(['剪切', 'cut']);
+  if (options.canCopy) actions.push(['复制', 'copy']);
+  if (options.canPaste) actions.push(['粘贴', 'paste']);
+  if (!actions.length) return;
+  for (const [label, action] of actions) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.action = label;
+    button.textContent = t(label);
+    button.setAttribute('role', 'menuitem');
+    button.onmousedown = e => e.preventDefault();
+    button.onclick = e => {
+      e.stopPropagation();
+      menu.hidden = true;
+      options.onBeforeAction?.();
+      window.reading?.editAction?.(action);
+    };
+    menu.append(button);
+  }
+}
+
 export function appendTextStyleMenu(menu: HTMLElement, event: MouseEvent, view: EditorView, cell?: HTMLElement) {
   const state = view.state;
   if (state.readOnly) return;

@@ -20,7 +20,8 @@ type Statement<Sql extends string, Method extends 'get' | 'all' | 'run'> = {
 
 type QueueDetailQuery =
   | `SELECT n.id,n.created_at,r.state,r.algorithm_version${string}`
-  | "SELECT prerequisite_id AS child,dependent_id AS parent FROM card_dependency_overrides WHERE mode='require'";
+  | "SELECT prerequisite_id AS child,dependent_id AS parent FROM card_dependency_overrides WHERE mode='require'"
+  | `${StudyLock['cte']}SELECT r.node_id AS id,${string}WHERE r.node_id IN(SELECT value FROM json_each(?))${string}`;
 
 // 阶段候选必须流式读取，详情只在上层截取候选之后批量查询。
 export type QueueReader = QuotaReader & {
@@ -81,6 +82,31 @@ export function iterateReviewStageCandidates(
       ...(lock.args as Array<string | number | null>),
       ...stages.flatMap(stage => [stage, now, now, ...(cardScope.args as Array<string | number | null>)]),
     ) as Iterable<QueueCandidateRow>;
+}
+
+export function queryReviewCandidatesByIds(
+  repository: QueueReader,
+  lock: StudyLock,
+  cardScope: { filter: string; args: unknown[] },
+  ids: string[],
+  now: number,
+): QueueCandidateRow[] {
+  if (!ids.length) return [];
+  return repository
+    .query(
+      `${lock.cte}SELECT r.node_id AS id,r.review_deck_id,r.stage,r.day_learning,r.due_at,r.scheduled_days,r.difficulty,r.last_review_at
+      FROM review_cards r
+      WHERE r.node_id IN(SELECT value FROM json_each(?)) AND r.enabled=1 AND r.eligible=1
+        AND r.due_at<=? AND COALESCE(r.buried_until,0)<=? AND ${lock.clause} ${cardScope.filter}
+      ORDER BY r.due_at,r.node_id`,
+    )
+    .all(
+      ...(lock.args as Array<string | number | null>),
+      JSON.stringify(ids),
+      now,
+      now,
+      ...(cardScope.args as Array<string | number | null>),
+    ) as QueueCandidateRow[];
 }
 
 export function queryReviewCandidateDetails(repository: QueueReader, ids: string[]): ReviewCandidateDetailRow[] {

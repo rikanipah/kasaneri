@@ -40,7 +40,7 @@ function inspect(dir) {
 }
 
 for (const selected of [false, true]) {
-  test('V48 ' + (selected ? '选卡' : '整库') + ' .kasaneri 导出参数选择不改变排程和历史', async t => {
+  test('V48 ' + (selected ? '选卡' : '整库') + ' .kn 导出参数选择不改变排程和历史', async t => {
     const root = mkdtempSync(join(tmpdir(), 'kn-s03-export-'));
     t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
     const source = join(root, 'source'),
@@ -117,7 +117,7 @@ for (const selected of [false, true]) {
     }
     const staged = inspect(target);
     for (const include of [true, false]) {
-      const file = join(root, String(include) + '.kasaneri');
+      const file = join(root, String(include) + '.kn');
       await exportLibraryPackage(target, '课程', file, undefined, include);
       const unpacked = await extractLibraryPackage(file);
       try {

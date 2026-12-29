@@ -9,7 +9,7 @@ import { parseGrid } from '../widgets/table-enhanced';
 import { blockParagraphPosition } from '../block-paragraph';
 import { EDITABLE_TABLE_LINES } from '../widgets/table-source';
 import { scanPipeTablesInWindow, IntervalSet } from './fast-scan';
-import { buildMathHighlight, collectPlacedAnchors } from './anchor-decorations';
+import { buildWidgetHighlight, collectPlacedAnchors } from './anchor-decorations';
 import { type EditorDecorationInput, makeEditHelpers, pushMathSourceTokens } from './decoration-input';
 
 /** 块级公式匹配模式（块级收集与块级公式高亮共用）。 */
@@ -74,7 +74,11 @@ export function collectBlockRanges(
       pushMathSourceTokens(result, formulaStart, value);
     }
     const highlight =
-      math && !showSource ? buildMathHighlight(placed, formulaStart, formulaStart + value.length) : undefined;
+      type === 'markdown'
+        ? buildWidgetHighlight(placed, from, to, 'table')
+        : math && !showSource
+          ? buildWidgetHighlight(placed, formulaStart, formulaStart + value.length)
+          : undefined;
     const widget = new RichWidget(
       type,
       value,

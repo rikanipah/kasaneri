@@ -184,13 +184,26 @@ export function queryRetentionReportRows(
 
 export type StatisticsReader = ReportReader<
   | `${StudyLock['cte']}SELECT ${string}`
+  | 'PRAGMA data_version'
   | `WITH ops AS (${string}) SELECT ${string}`
-  | `WITH facts AS (${string})
+  | `WITH facts AS${' ' | ' MATERIALIZED '}(${string})
   SELECT ${string}`
   | `WITH ${'windows(lo,hi)' | 'cards(id)'} AS MATERIALIZED (${string})
     SELECT ${string}`,
   'all' | 'get' | 'iterate'
 > & { readonly db: { readonly isTransaction: boolean } };
+
+export function queryStatsCacheStamp(repository: StatisticsReader): string {
+  try {
+    const tc = Number((repository.query('SELECT total_changes() AS c').get() as { c?: number } | undefined)?.c ?? 0);
+    const dv = Number(
+      (repository.query('PRAGMA data_version').get() as { data_version?: number } | undefined)?.data_version ?? 0,
+    );
+    return `${tc}:${dv}`;
+  } catch {
+    return '';
+  }
+}
 
 /** 必须保持 .iterate() 流式游标与 SQL 侧 finalIntervalDays / stateDueAt 提取，避免大库全表加载 state JSON。 */
 export function iterateClozeStatsRows(
@@ -199,15 +212,15 @@ export function iterateClozeStatsRows(
   args: unknown[],
 ): Iterable<ClozeStatsRow> {
   return repository
-    .query(`SELECT n.id,n.created_at AS createdAt,
+    .query(`SELECT n.id,n.created_at AS createdAt,unixepoch(n.created_at)*1000 AS createdAtMs,
       r.enabled,r.stage,r.due_at AS dueAt,r.buried_until AS buriedUntil,r.day_learning AS dayLearning,
       r.scheduled_days AS scheduledDays,r.stability,r.difficulty,r.last_review_at AS lastReviewAt,
       r.review_deck_id AS reviewDeckId,r.algorithm_version,
-      CASE WHEN r.last_review_at IS NOT NULL AND r.stability>0 AND json_valid(r.state)
+      CASE WHEN r.last_review_at IS NOT NULL AND r.stability>0 AND instr(r.state,'stabilityFast')>0 AND json_valid(r.state)
         THEN CASE WHEN json_type(r.state,'$.stabilityFast') IN ('integer','real')
           THEN json_extract(r.state,'$.stabilityFast') END END AS stabilityFast,
-      CASE WHEN r.stage>0 AND r.scheduled_days=0 AND r.state LIKE '%finalIntervalDays%' AND json_valid(r.state) THEN json_extract(r.state,'$.finalIntervalDays') END AS finalIntervalDays,
-      CASE WHEN r.stage>0 AND r.due_at IS NULL AND r.state LIKE '%dueAt%' AND json_valid(r.state) THEN json_extract(r.state,'$.dueAt') END AS stateDueAt
+      CASE WHEN r.stage>0 AND r.scheduled_days=0 AND instr(r.state,'finalIntervalDays')>0 AND json_valid(r.state) THEN json_extract(r.state,'$.finalIntervalDays') END AS finalIntervalDays,
+      CASE WHEN r.stage>0 AND r.due_at IS NULL AND instr(r.state,'dueAt')>0 AND json_valid(r.state) THEN json_extract(r.state,'$.dueAt') END AS stateDueAt
     FROM nodes n
     LEFT JOIN review_cards r ON r.node_id=n.id
     WHERE ${scope} AND n.kind='cloze'`)
@@ -309,6 +322,7 @@ export function queryCardInfoRows(
   historyRows: CardInfoHistoryRow[];
   aggregate: CardInfoAggregateRow;
   totalSeconds: number | null;
+  timedReviews: number;
   tags: string[];
   timestamps: { createdAt: unknown; updatedAt: unknown };
 } {
@@ -325,12 +339,16 @@ export function queryCardInfoRows(
       SUM(CASE WHEN undone_at IS NULL THEN 1 ELSE 0 END) AS live
     FROM review_log WHERE node_id=?`)
     .get(nodeId) as CardInfoAggregateRow;
+  let timedReviews = 0;
   let totalSeconds: number | null = null;
   try {
     const timeline = repository
-      .query(`SELECT SUM(CAST(json_extract(details,'$.durationMs') AS REAL)) AS ms
-      FROM review_log WHERE node_id=? AND undone_at IS NULL`)
+      .query(`SELECT SUM(elapsed) AS ms, COUNT(*) AS timed FROM (
+        SELECT CASE WHEN json_valid(details) THEN COALESCE(json_extract(details,'$.durationMs'),json_extract(details,'$.anki.time')) END AS elapsed
+        FROM review_log WHERE node_id=? AND undone_at IS NULL
+      ) WHERE typeof(elapsed) IN ('integer','real') AND elapsed BETWEEN 0 AND 1.7976931348623157e308`)
       .get(nodeId);
+    timedReviews = Number(timeline?.timed || 0);
     if (timeline?.ms !== null && timeline?.ms !== undefined) totalSeconds = Number(timeline.ms) / 1000;
   } catch {
     totalSeconds = null;
@@ -348,6 +366,7 @@ export function queryCardInfoRows(
     historyRows,
     aggregate,
     totalSeconds,
+    timedReviews,
     tags,
     timestamps: { createdAt, updatedAt },
   };
@@ -376,11 +395,11 @@ export function queryStatisticsSummaryAndForecast(
     FROM nodes n LEFT JOIN review_cards r ON r.node_id=n.id LEFT JOIN reading_state s ON s.node_id=n.id WHERE ${scope}`)
     .get(...args) as StatisticsSummaryRow;
   const forecast = repository
-    .query(`SELECT date(r.due_at/1000,'unixepoch','localtime',?) day,count(*) count FROM review_cards r JOIN nodes n ON n.id=r.node_id LEFT JOIN reading_state s ON s.node_id=n.id
+    .query(`SELECT date(r.due_at/1000,'unixepoch',?) day,count(*) count FROM review_cards r JOIN nodes n ON n.id=r.node_id LEFT JOIN reading_state s ON s.node_id=n.id
     WHERE ${scope} AND n.kind='cloze' AND r.enabled=1 AND r.stage=2 AND r.due_at<=? GROUP BY day ORDER BY day`)
     .all('-' + hour + ' hours', ...args, now + 3650 * 86400000) as Array<{ day: string; count: number }>;
   const addedRows = repository
-    .query(`SELECT date(n.created_at,'localtime',?) day,count(*) count
+    .query(`SELECT date(n.created_at,?) day,count(*) count
     FROM nodes n LEFT JOIN review_cards r ON r.node_id=n.id LEFT JOIN reading_state s ON s.node_id=n.id WHERE ${scope} AND unixepoch(n.created_at)*1000>=? GROUP BY day ORDER BY day`)
     .all('-' + hour + ' hours', ...args, from) as Array<{ day: string; count: number }>;
   return { summary, forecast, addedRows };
@@ -426,7 +445,7 @@ export function queryReadingStatisticsData(
     WHERE ${scope} AND l.undone_at IS NULL AND l.reviewed_at BETWEEN ? AND ? GROUP BY l.action`)
     .all(...typedArgs, Math.max(1, from), now) as Array<{ action: string; count: number }>;
   const daily = repository
-    .query(`SELECT date(l.reviewed_at/1000,'unixepoch','localtime',?) day,count(*) actions,
+    .query(`SELECT date(l.reviewed_at/1000,'unixepoch',?) day,count(*) actions,
     SUM(CASE WHEN l.action='read' THEN 1 ELSE 0 END) reads,SUM(CASE WHEN l.action='dismiss' THEN 1 ELSE 0 END) done
     ${readingHistory} WHERE ${scope} AND l.undone_at IS NULL AND l.reviewed_at BETWEEN ? AND ?
     GROUP BY day ORDER BY day`)
@@ -437,7 +456,7 @@ export function queryReadingStatisticsData(
     done: number;
   }>;
   const forecast = repository
-    .query(`SELECT date(${readingReleaseAt}/1000,'unixepoch','localtime',?) day,count(*) count
+    .query(`SELECT date(${readingReleaseAt}/1000,'unixepoch',?) day,count(*) count
     FROM reading_state s JOIN nodes n ON n.id=s.node_id LEFT JOIN review_cards r ON r.node_id=n.id
     WHERE ${scope} AND ${readingEligible} AND ${readingReleaseAt}<=?
     GROUP BY day ORDER BY day`)

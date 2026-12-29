@@ -135,17 +135,17 @@ export class WorkspaceEditor {
     return this.failedSaves;
   }
 
+  private hasUnflushedEditorInput(): boolean {
+    return Boolean(this.editors?.question.hasPendingChange || this.editors?.answer?.hasPendingChange);
+  }
+
   get hasPendingCurrentEdits(): boolean {
-    return Boolean(
-      this.editors?.question.hasPendingChange ||
-        this.editors?.answer?.hasPendingChange ||
-        (this.current && (isDirty(this.current) || this.pointSaves.pending.has(this.current))),
-    );
+    return this.hasUnflushedEditorInput() || Boolean(this.current && this.pointSaves.hasPendingWrite(this.current));
   }
 
   get hasPendingEdits() {
     if (this.saving || this.hasPendingCurrentEdits) return true;
-    for (const draft of this.drafts.values()) if (isDirty(draft) || this.pointSaves.pending.has(draft)) return true;
+    for (const draft of this.drafts.values()) if (this.pointSaves.hasPendingWrite(draft)) return true;
     return false;
   }
 
@@ -155,12 +155,11 @@ export class WorkspaceEditor {
   }
 
   acceptUndoPoints(draft: Draft, raw: unknown) {
-    this.pointSaves.pending.delete(draft);
-    this.pointSaves.baseline.set(draft, raw);
+    this.pointSaves.acceptBaseline(draft, raw);
   }
 
   beginTextUndo(id: string): () => void {
-    if (this.moving.has(id)) throw Error(t('移除导出') + ' · ' + t('正在处理…'));
+    if (this.moving.has(id)) throw Error(t('剪切导出') + ' · ' + t('正在处理…'));
     this.undoingText.add(id);
     return () => this.undoingText.delete(id);
   }
@@ -209,7 +208,7 @@ export class WorkspaceEditor {
           !(relevant() && this.hasPendingCurrentEdits) &&
           ids.every(id => {
             const draft = this.drafts.get(id);
-            return !draft || !isDirty(draft);
+            return !draft || !this.pointSaves.hasPendingWrite(draft);
           })
         );
       },
@@ -222,7 +221,7 @@ export class WorkspaceEditor {
     this.flushEditorChanges();
     clearTimeout(this.timer);
     const draft = this.current;
-    if (!draft || (!isDirty(draft) && !this.pointSaves.pending.has(draft))) return;
+    if (!draft || !this.pointSaves.hasPendingWrite(draft)) return;
     this.saving = this.pointSaves.persist(
       draft,
       () => this.activeEditors,
@@ -274,27 +273,28 @@ export class WorkspaceEditor {
   mount(opened: OpenedCard, options: MountOptions) {
     const note = opened.note;
     const { id } = note;
-    if (this.moving.has(id)) throw Error(t('移除导出') + ' · ' + t('正在处理…'));
+    if (this.moving.has(id)) throw Error(t('剪切导出') + ' · ' + t('正在处理…'));
     this.recordLeavePosition();
     const stored = this.drafts.get(id);
-    const draft: Draft =
-      stored && stored.note.revision === note.revision
-        ? { ...stored, note }
-        : {
-            note,
-            content: note.content,
-            answer: note.answer,
-            savedContent: note.content,
-            savedAnswer: note.answer,
-            documents: cardDocuments(note.content, note.answer, note.documents),
-          };
-    if (stored === this.current && stored?.note.revision === note.revision && this.editors) {
+    const sameRevision = Boolean(stored && stored.note.revision === note.revision);
+    const draft: Draft = sameRevision
+      ? { ...stored!, note }
+      : {
+          note,
+          content: note.content,
+          answer: note.answer,
+          savedContent: note.content,
+          savedAnswer: note.answer,
+          documents: cardDocuments(note.content, note.answer, note.documents),
+        };
+    const pendingPoints = sameRevision ? this.pointSaves.transferPending(stored, draft) : undefined;
+    if (stored === this.current && sameRevision && this.editors) {
       draft.questionState = this.editors.question.snapshot();
       draft.answerState = this.editors.answer?.snapshot();
     }
     const anchors = (opened.anchors ?? []).map(entry => entry.anchor);
     const nextHighlights: HighlightVisibility = normalizeHighlightVisibility(opened.highlights);
-    const storedPoints = options.readingPoints ?? [];
+    const storedPoints = pendingPoints ?? options.readingPoints ?? [];
     const splitValue = Number(opened.cardSplit) || 50;
     const presentation = options.presentation(draft);
     const stage = document.createElement('div');

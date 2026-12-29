@@ -1,4 +1,4 @@
-// F02：三入口递归范围、向上就近继承与 FSRS-6 100/300/301 健康检查状态机。
+// F02：三入口递归范围、向上就近继承与 FSRS-6 100/299/301 健康检查状态机。
 const assert = require('node:assert/strict');
 const { mkdtempSync, rmSync } = require('node:fs');
 const Module = require('node:module');
@@ -214,10 +214,10 @@ test('夹具 C：父组 FSRS-7，子组仅覆写目标记忆率时仍就近继�
   }
 });
 
-test('夹具 B：FSRS-6 有效训练样本 100/300 不调用健康检查并可采用，reviewCount>300 也不误判', async context => {
+test('夹具 B：FSRS-6 有效训练样本 100/299 不调用健康检查并可采用，reviewCount>300 也不误判', async context => {
   for (const [name, rows, items] of [
     ['100 样本', 120, 100],
-    ['300 样本', 320, 300],
+    ['299 样本', 320, 299],
   ]) {
     await context.test(name, async t => {
       const trace = mockBinding(t, {
@@ -229,7 +229,7 @@ test('夹具 B：FSRS-6 有效训练样本 100/300 不调用健康检查并可�
         const result = await optimizeParameters(db.repository, inputs(null, 'FSRS-6'));
         assert.equal(result.trainingItemCount, items);
         assert.equal(result.reviewCount, rows);
-        assert.equal(trace.health.length, 0, '不超过 300 个有效训练样本不得调用时间切分检查');
+        assert.equal(trace.health.length, 0, '少于 300 个有效训练样本不得调用时间切分检查');
         assert.equal(result.assessment.healthStatus, 'skipped-low-samples');
         assert.equal(result.assessment.healthChecked, false);
         assert.equal(result.assessment.fitImproved, true);
@@ -242,10 +242,10 @@ test('夹具 B：FSRS-6 有效训练样本 100/300 不调用健康检查并可�
   }
 });
 
-test('夹具 B：FSRS-6 301 样本必须调用健康检查，通过可采用、未过需确认、抛错禁止写入', async context => {
-  await context.test('301 通过', async t => {
+test('夹具 B：FSRS-6 300/301 样本必须调用健康检查，通过可采用、未过需确认、抛错禁止写入', async context => {
+  for (const count of [300, 301]) await context.test(count + ' 通过', async t => {
     const trace = mockBinding(t, {
-      items: 301,
+      items: count,
       train: improvedWeights,
       evalScore: () => score(0.46),
       health: () => score(0.45),
@@ -253,7 +253,7 @@ test('夹具 B：FSRS-6 301 样本必须调用健康检查，通过可采用、�
     const db = trainingRepository(320, 2);
     try {
       const result = await optimizeParameters(db.repository, inputs(null, 'FSRS-6'));
-      assert.equal(result.trainingItemCount, 301);
+      assert.equal(result.trainingItemCount, count);
       assert.equal(trace.health.length, 1);
       assert.equal(result.assessment.healthStatus, 'passed');
       assert.equal(result.assessment.healthChecked, true);

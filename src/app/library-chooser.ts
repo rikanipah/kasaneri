@@ -1,5 +1,5 @@
 /** 管理本机资料库列表。目录操作与工作区切换由主进程分别校验。 */
-import { setIcon } from '../ui/primitives';
+import { setIcon, type IconName } from '../ui/primitives';
 import { ipcRenderer } from 'electron';
 import { getLocale, t } from '../core/i18n';
 import type { LibraryEntry } from '../core/model';
@@ -45,6 +45,7 @@ export function mountChooser() {
 
   async function run(action: string, entry?: Row, label?: string) {
     if (busy) return;
+    closeMenu();
     main.inert = busy = true;
     error.textContent = '';
     try {
@@ -58,6 +59,27 @@ export function mountChooser() {
     }
   }
 
+  let current: { panel: HTMLElement; trigger: HTMLElement } | undefined;
+  function closeMenu() {
+    current?.panel.hidePopover();
+    current = undefined;
+  }
+  function placeMenu() {
+    if (!current) return;
+    const { panel, trigger } = current;
+    const rect = trigger.getBoundingClientRect();
+    panel.style.left = Math.max(8, Math.min(rect.right - 6, innerWidth - panel.offsetWidth - 8)) + 'px';
+    panel.style.top = Math.max(8, Math.min(rect.top, innerHeight - panel.offsetHeight - 8)) + 'px';
+  }
+  function withIcon<T extends HTMLElement>(element: T, icon: IconName) {
+    const label = element.textContent;
+    setIcon(element, icon);
+    element.append(label || '');
+    return element;
+  }
+  window.addEventListener('resize', placeMenu);
+  list.addEventListener('scroll', closeMenu);
+
   function card(entry: Row, active: boolean) {
     const row = node('article');
     const title = entry.displayName || entry.name;
@@ -66,23 +88,49 @@ export function mountChooser() {
     if (active) open.setAttribute('aria-current', 'true');
     const mode = entry.syncEnabled === false ? t('已停用同步') : t('已启用同步');
     const path = entry.location;
-    const split = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-    const parent = path.slice(0, split);
-    const showParent = path.slice(split + 1) === title && parent && !parent.endsWith(':');
-    open.append(node('p', showParent ? parent : path));
-    open.title = path;
-    const more = node('details');
-    const summary = node('summary', '⋮');
-    summary.setAttribute('aria-label', title + ' · ' + t('管理资料库…'));
+    open.append(node('p', path));
+    open.title = path + ' · ' + mode;
     const controls = node('div');
-    const command = (title: string, action: string) => button(title, () => void run(action, entry));
+    controls.className = 'lib-menu';
+    controls.popover = 'auto';
+    controls.id = 'actions-' + entry.id;
+    const more = button('⋮', () => {
+      if (controls.matches(':popover-open')) return closeMenu();
+      closeMenu();
+      current = { panel: controls, trigger: more };
+      rename.hidden = true;
+      name.value = title;
+      const danger = controls.querySelector('details');
+      if (danger) danger.open = false;
+      controls.showPopover();
+      more.setAttribute('aria-expanded', 'true');
+      placeMenu();
+      copy.focus({ preventScroll: true });
+    });
+    more.className = 'more';
+    more.popoverTargetElement = controls;
+    more.setAttribute('aria-label', title + ' · ' + t('管理资料库…'));
+    more.setAttribute('aria-expanded', 'false');
+    more.setAttribute('aria-controls', controls.id);
+    more.addEventListener('click', e => e.preventDefault());
+    controls.addEventListener('beforetoggle', event => {
+      if ((event as ToggleEvent).newState !== 'closed') return;
+      more.setAttribute('aria-expanded', 'false');
+      if (current?.panel === controls) current = undefined;
+    });
+    const command = (title: string, action: string, icon: IconName) =>
+      withIcon(
+        button(title, () => void run(action, entry)),
+        icon,
+      );
     const rename = node('form');
     rename.hidden = true;
     rename.className = 'location';
     const name = node('input');
     name.value = title;
+    name.required = true;
     name.maxLength = 80;
-    name.setAttribute('aria-label', t('显示名称（可选，支持中文）'));
+    name.setAttribute('aria-label', t('资料库名称'));
     const save = node('button', t('保存'));
     save.type = 'submit';
     rename.onsubmit = event => {
@@ -90,49 +138,59 @@ export function mountChooser() {
       void run('rename', entry, name.value.trim());
     };
     rename.append(name, save);
-    const copy = button(t('复制标识'), async () => {
+    const copy = button(t('复制资料库 ID'), async () => {
       try {
         await navigator.clipboard.writeText(entry.sharedId);
-        copy.textContent = t('已复制');
+        closeMenu();
+        more.focus({ preventScroll: true });
+        error.textContent = t('已复制');
       } catch {
-        copy.textContent = t('复制失败');
+        error.textContent = t('复制失败');
       }
     });
     controls.append(
-      copy,
-      button(t('重命名资料库'), () => {
-        rename.hidden = false;
-        name.select();
-      }),
-      command(t('在文件管理器中显示'), 'show'),
-      command(t('同步管理'), 'sync'),
+      withIcon(copy, 'copy'),
+      node('hr'),
+      withIcon(
+        button(t('重命名资料库'), () => {
+          rename.hidden = false;
+          placeMenu();
+          name.select();
+        }),
+        'pencil',
+      ),
+      rename,
+    );
+    if (!active && entry.layout === 'named' && entry.id !== 'default')
+      controls.append(command(t('移动资料库…'), 'move', 'panels-top-left'));
+    controls.append(
+      command(t('在文件管理器中显示'), 'show', 'folder'),
+      node('hr'),
+      command(t('同步管理'), 'sync', 'settings'),
     );
     if (active) {
       controls.append(
-        command(t('导出当前资料库…'), 'export'),
-        command(t('快照与回收站'), 'backup'),
-        command(t('直接导入到当前库…'), 'merge'),
+        command(t('导出当前资料库…'), 'export', 'chevron-right'),
+        command(t('快照与回收站'), 'backup', 'layers'),
       );
-      if (entry.layout !== 'named') controls.append(command(t('旧库迁移预览'), 'preview'));
+      if (entry.layout !== 'named') controls.append(command(t('旧库迁移预览'), 'preview', 'search'));
     } else {
-      controls.append(command(t('将当前库导出到此库…'), 'exportTo'));
-      if (entry.layout === 'named' && entry.id !== 'default') controls.append(command(t('移动资料库…'), 'move'));
-      if (entry.id !== 'default' || entry.layout === 'named') controls.append(command(t('从列表移除'), 'detach'));
+      if (entry.id !== 'default' || entry.layout === 'named') {
+        const detach = command(t('从列表移除'), 'detach', 'x');
+        detach.className = 'danger';
+        controls.append(node('hr'), detach);
+      }
+      if (entry.layout === 'named') {
+        const danger = node('details');
+        danger.append(
+          withIcon(node('summary', t('危险操作')), 'trash-2'),
+          command(t('彻底删除资料库'), 'delete', 'trash-2'),
+        );
+        danger.ontoggle = placeMenu;
+        controls.append(danger);
+      }
     }
-    more.name = 'library-options';
-    more.append(
-      summary,
-      node('p', (active ? t('当前库') + ' · ' : '') + mode),
-      node('p', entry.sharedId),
-      controls,
-      rename,
-    );
-    if (!active && entry.layout === 'named') {
-      const danger = node('details');
-      danger.append(node('summary', t('危险操作')), command(t('彻底删除资料库'), 'delete'));
-      more.append(danger);
-    }
-    row.append(open, more);
+    row.append(open, more, controls);
     return row;
   }
   async function refresh(focus?: string) {
@@ -160,12 +218,17 @@ export function mountChooser() {
   panel.append(
     option(t('新建资料库'), t('在指定文件夹中创建新资料库。'), t('创建'), 'create'),
     option(t('打开本地资料库'), t('选择已有资料库所在的文件夹。'), t('打开'), 'open'),
-    option(t('导入为独立新库'), t('从 .kasaneri 文件导入，不合并到当前库。'), t('导入'), 'import'),
+    option(t('导入为独立新库'), t('从 .kn 文件导入，不合并到当前库。'), t('导入'), 'import'),
   );
   actions.append(panel, error);
   main.replaceChildren(bar, list, actions);
   document.addEventListener('keydown', event => {
-    if (!busy && event.key === 'Escape') window.close();
+    if (busy || event.key !== 'Escape') return;
+    if (!current) return window.close();
+    event.preventDefault();
+    const { trigger } = current;
+    closeMenu();
+    trigger.focus({ preventScroll: true });
   });
   void refresh()
     .then(() => list.querySelector<HTMLButtonElement>('[data-focus]')?.focus())

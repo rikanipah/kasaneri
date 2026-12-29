@@ -1,4 +1,5 @@
 /** 跨层通用的强类型动作请求契约，避免 UI 与功能分区反向依赖后端服务。 */
+import type { ZoneNameUndo } from '../zone-name-undo';
 import type { ActionName, BridgeRequest, CoreActionContracts } from '../action-contracts';
 import type { ImageOcclusionInput, ImageOcclusionUndo } from '../image-occlusion';
 import type { Shortcuts, StudySettings } from '../settings';
@@ -145,6 +146,7 @@ export interface ImageOcclusionRequest {
 }
 
 type Move = { id: string; parentId: string | null };
+type NameChange = { nameUndo?: ZoneNameUndo };
 type OrderChange = { id: string; position: number };
 type ConvertedRelationBefore = {
   existed: boolean;
@@ -168,7 +170,7 @@ type BatchMove = {
   afterPeer?: boolean;
 };
 type BatchUndo = {
-  previous: Move[];
+  previous: (Move & NameChange)[];
   expectedParentId: string | null;
   order?: OrderChange[];
   converted?: ConvertedAnchorUndo[];
@@ -182,7 +184,7 @@ type ParentUndo = {
   converted?: ConvertedAnchorUndo[];
 };
 type DirectoryChange = { affectedParents: Array<string | null>; converted?: ConvertedAnchorUndo[] };
-type BatchResult = DirectoryChange & { moved: Move[]; order: OrderChange[] };
+type BatchResult = DirectoryChange & { moved: (Move & NameChange)[]; order: OrderChange[] };
 type DirectAnchor = { from: number; to: number; section: 'question' | 'answer'; sourceRevision: number };
 type AnchorState = { sourceId: string | null; anchor: string | null };
 type DirectUndo = {
@@ -196,9 +198,9 @@ export interface DirectoryMoveActions {
     output: DirectoryChange & { undo: DirectUndo | null };
   };
   undoDirectCards: { input: DirectUndo; output: DirectoryChange };
-  move: { input: Move; output: DirectoryChange };
+  move: { input: Move; output: DirectoryChange & NameChange };
   restoreMove: {
-    input: Move & { expectedParentId: string | null; converted?: ConvertedAnchorUndo[] };
+    input: Move & NameChange & { expectedParentId: string | null; converted?: ConvertedAnchorUndo[] };
     output: DirectoryChange;
   };
   moveCards: { input: BatchMove; output: BatchResult };
@@ -218,12 +220,13 @@ export interface TrashActions {
     input: { id: string; mode?: 'single' | 'branch' };
     output: { removed: number; parentId: string | null; destinationId: string | null; undo?: unknown };
   };
+  clearFolder: { input: { id: string }; output: { cleared: number; deletedAt: number | null } };
   undoCreation: {
     input: { id: string };
     output: { removed: number; parentId: string | null; destinationId: string | null };
   };
   trashRestore: {
-    input: { id: string };
+    input: { id: string; batchStamp?: number };
     output: { restored: number; parentId: string | null; destinationId: string | null; title?: string };
   };
   trashPurge: { input: { id: string }; output: true };

@@ -7,6 +7,7 @@ import {
   inReviewDeck,
   queryReadingStatisticsData,
   queryStatisticsSummaryAndForecast,
+  queryTodoCountsData,
   readingDue,
   readingEligible,
   readingReleaseAt,
@@ -103,6 +104,7 @@ export function readingStatistics(context: StatsContext, input: StatisticsInput 
     readingDue,
     readingReleaseAt,
   });
+  const todoCounts = queryTodoCountsData(repository, { scope, args, now });
   const calendar: Record<string, number> = {};
   const todayStart = dayStartMs(now, hour);
   const todayDetail = { actionCount: 0, readCount: 0, laterCount: 0, soonCount: 0, doneCount: 0 };
@@ -142,6 +144,7 @@ export function readingStatistics(context: StatsContext, input: StatisticsInput 
     done: countOf('dismiss'),
     studyToday: studyDayDateKey(now, hour),
     calendar,
+    todoCounts,
     todayDetail,
     folders,
   };

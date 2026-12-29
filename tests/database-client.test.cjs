@@ -300,7 +300,7 @@ test('the worker trains from eligible review snapshots with the saved cutoff and
   };
   const a=makeCard(parent),b=makeCard(child),previewCard=makeCard(previewOnly);
   const insert=db.query('INSERT INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details,undone_at) VALUES(?,?,?,?,?,?,?,?,?)');
-  const timezone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const timezone='UTC';
   const modelVersion='FSRS-6';
   let serial=0;
   const write=(card,at,state,details={},undoneAt=null)=>{
@@ -311,11 +311,11 @@ test('the worker trains from eligible review snapshots with the saved cutoff and
   const eligible=[[],[]];
   for(let day=0;day<26;day++){
    for(const [index,card] of [a,b].entries()){
-    eligible[index].push(write(card,new Date(2025,0,10+day,4,30).getTime(),day?2:0));
-    eligible[index].push(write(card,new Date(2025,0,10+day,5,30).getTime(),2));
+    eligible[index].push(write(card,Date.UTC(2025,0,10+day,4,30),day?2:0));
+    eligible[index].push(write(card,Date.UTC(2025,0,10+day,5,30),2));
    }
   }
-  const excludedAt=new Date(2025,2,1,6).getTime();
+  const excludedAt=Date.UTC(2025,2,1,6);
   for(let i=0;i<50;i++)write(previewCard,excludedAt+i,2,{anki:{type:3,factor:0}});
   write(a,excludedAt,2,{anki:{type:4}});
   write(a,excludedAt,2,{anki:{type:5}});

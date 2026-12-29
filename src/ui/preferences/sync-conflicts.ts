@@ -1,6 +1,6 @@
 /** 显示内容、结构及排程冲突，默认全屏并提供左右对比与统一窗口控制。 */
 import { t } from '../../core/i18n';
-import type { SyncConflictItem, SyncStructureResolutionInput } from '../../core/model';
+import type { SyncStructureResolutionInput } from '../../core/model';
 import { setIcon } from '../primitives';
 
 export type { ConflictGroup } from './sync-conflicts-helpers';
@@ -14,7 +14,7 @@ import {
 import { renderContentCompare, renderScheduleCompare, scheduleCategory } from './sync-conflicts-compare';
 
 export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, handlers: ConflictHandlers): void {
-  const queue = groups.slice();
+  let queue = groups.slice();
   let index = Math.max(0, Math.min(startIndex, queue.length - 1));
   let busy = false;
 
@@ -67,21 +67,10 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
     const nodeId = current()?.nodeId;
     await handlers.refresh();
     const fresh = await handlers.reload();
-    const still = nodeId ? fresh.find(group => group.nodeId === nodeId) : undefined;
-    if (still && nodeId) {
-      queue[index] = still;
-      render();
-      return;
-    }
-    if (nodeId) {
-      const at = queue.findIndex(group => group.nodeId === nodeId);
-      if (at >= 0) queue.splice(at, 1);
-    }
-    if (!queue.length) {
-      render();
-      return;
-    }
-    if (index >= queue.length) index = queue.length - 1;
+    // 重载期间其他卡片也可能新增或解决冲突。优先保留当前卡，否则沿用原位置。
+    const still = fresh.findIndex(group => group.nodeId === nodeId);
+    queue = fresh.slice();
+    index = still >= 0 ? still : Math.max(0, Math.min(index, queue.length - 1));
     render();
   };
 
@@ -103,7 +92,8 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
             current().nodeId === nodeId ? t('{0} 这张卡还有冲突待处理。', message) : t('{0} 已跳到下一张。', message);
         }
       } else if (result.status === 'conflict') {
-        status.textContent = t('还有别的冲突没处理完，请继续选择。');
+        await advance();
+        if (queue.length) status.textContent = t('还有别的冲突没处理完，请继续选择。');
       } else {
         status.textContent = pendingReason(result.reason);
         if (contentChoice && result.status === 'pending') {
@@ -300,21 +290,44 @@ export function showSyncConflicts(groups: ConflictGroup[], startIndex: number, h
         );
       } else {
         summary.textContent = t('卡片内容冲突');
-        section.append(
-          summary,
-          renderContentCompare(item, Boolean(mismatched()), (labelText, versionId) => {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.textContent = t('用{0}', labelText);
-            button.onclick = () =>
-              void run(
-                () => handlers.chooseContent(item as Extract<SyncConflictItem, { kind: 'content' }>, versionId),
-                () => t('已应用所选版本。'),
-                true,
-              );
-            return button;
-          }),
-        );
+        const local = item.versions.find(v => v.id === item.localVersionId);
+        const candidates = item.versions.filter(v => v !== local);
+        const chooser = document.createElement('div');
+        chooser.className = 'sync-version-list';
+        const showList = () => {
+          section.replaceChildren(summary, chooser);
+          status.textContent = '';
+        };
+        // 预览只渲染一对，提交仍校验打开时的完整头集合，不能丢失未选中的分支。
+        const preview = (selected: (typeof candidates)[number], baseline = local) => {
+          if (!baseline || busy) return;
+          const back = document.createElement('button');
+          back.type = 'button';
+          back.textContent = t('返回版本列表');
+          back.onclick = () => {
+            if (!busy) showList();
+          };
+          const pair = { ...item, versions: [baseline, selected] };
+          const compare = renderContentCompare(pair, Boolean(mismatched()), (label, versionId) => {
+            const text = local ? (versionId === local.id ? t('保留原本内容') : t('采用此版本')) : t('用{0}', label);
+            return makeActionButton(text, () => handlers.chooseContent(item, versionId));
+          });
+          section.replaceChildren(back, compare);
+        };
+        // 新设备可能尚未物化任一分支，不将候选冒充本机版本。
+        const base = local ?? candidates[0];
+        for (const [i, version] of candidates.entries()) {
+          if (version === base) continue;
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'sync-version-option';
+          const origin = version.originDeviceName || t('版本 {0}', i + 1);
+          const when = version.createdAt ? new Date(version.createdAt).toLocaleString() : '—';
+          button.textContent = `${origin} · ${when} · ${version.value?.title || t('该版本删除卡片')}`;
+          button.onclick = () => preview(version, base);
+          chooser.append(button);
+        }
+        showList();
       }
       if (note.textContent) section.append(note);
       body.append(section);

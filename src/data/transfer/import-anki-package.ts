@@ -1,15 +1,18 @@
+import { importCardIds } from '../card-ids';
 /** 直接导入 Anki 压缩包（.apkg/.colpkg）或本地配置目录至复习区。 */
 import type { Repository } from '../database';
 import { bindAnkiPackage } from './anki-import-target';
-import { createHash } from 'node:crypto';
+import { rollbackCopiedAssets } from './import-vault';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { offsetStudyDayStart } from '../../core/study-day';
 import { t } from '../../core/i18n';
-import { createTitleAllocator } from '../../core/card';
 import { DEFAULT_REVIEW_DECK_ID } from '../../core/model';
 import { splitTags } from '../../core/tags';
+import { uniqueName } from '../repositories';
 import { buildImportedAnkiCardState, isAnkiRating } from './import-anki-revlog';
 import {
   htmlToMarkdown,
@@ -36,19 +39,39 @@ export interface AnkiPackageImportReport {
   missingMedia: string[];
 }
 
+type CheckImport = (committing?: boolean) => void;
+
+function decodeMediaName(name: string) {
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
+// 集合的按日到期值从创建日算起。保留源日期，再按目标库本地换日点还原。
+function collectionStart(crt: number, offset: number | undefined, hour: number) {
+  // 先按来源偏移还原建库日，再将该日映射到目标库的 UTC 日切。
+  const sourceDay = new Date(crt * 1000 - (offset ?? 0) * 60000);
+  return sourceDay.setUTCHours(hour, 0, 0, 0);
+}
+
 export function importPackageSource(
   repository: Repository,
   sourcePath: string,
   adoptParameters?: boolean,
+  check?: CheckImport,
 ): AnkiPackageImportReport {
-  return importAnkiSource(bindAnkiPackage(repository), sourcePath, adoptParameters);
+  return importAnkiSource(bindAnkiPackage(repository), sourcePath, adoptParameters, check);
 }
 
 export function importAnkiSource(
   repository: ReturnType<typeof bindAnkiPackage>,
   sourcePath: string,
   adoptParameters?: boolean,
+  check?: CheckImport,
 ): AnkiPackageImportReport {
+  check?.();
   const realSource = realpathSync(sourcePath);
   const stat = statSync(realSource);
   const tempRoot = mkdtempSync(join(tmpdir(), 'kasaneri-anki-'));
@@ -57,18 +80,27 @@ export function importAnkiSource(
   try {
     let sqlitePath = '';
     let mediaResolver: (name: string) => string | null;
-    let sourceLabel = basename(realSource);
+    let mediaName = (name: string) => name;
+    const sourceLabel = basename(realSource);
 
     if (stat.isFile()) {
-      const entries = readZipEntries(realSource);
+      const entries = readZipEntries(realSource, check);
       const dbEntry = entries.get('collection.anki21b')
-        ? maybeDecompressZstd(entries.get('collection.anki21b')!)
+        ? maybeDecompressZstd(entries.get('collection.anki21b')!, check)
         : (entries.get('collection.anki21') ?? entries.get('collection.anki2'));
       if (!dbEntry) throw Error(t('Anki 压缩包中找不到 collection.anki2 / anki21 数据库。'));
       sqlitePath = join(tempRoot, 'collection.anki2');
       writeFileSync(sqlitePath, dbEntry);
 
-      const mediaIndex = entries.get('media') ? parseMediaIndex(entries.get('media')!) : new Map<string, string>();
+      const mediaIndex = entries.get('media')
+        ? parseMediaIndex(entries.get('media')!, check)
+        : new Map<string, string>();
+      // 原名优先，避免把文件名中的字面百分号误解为编码；仅在未命中时解码一次。
+      mediaName = name => {
+        if (mediaIndex.has(name)) return name;
+        const decoded = decodeMediaName(name);
+        return mediaIndex.has(decoded) ? decoded : name;
+      };
       const extractedMedia = new Map<string, string>();
       mediaResolver = (name: string) => {
         if (extractedMedia.has(name)) return extractedMedia.get(name)!;
@@ -76,9 +108,10 @@ export function importAnkiSource(
         if (!zipKey) return null;
         const rawMedia = entries.get(zipKey);
         if (!rawMedia) return null;
+        check?.();
         const safeName = basename(name).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || `media_${zipKey}`;
         const outFile = join(tempRoot, `${zipKey}_${safeName}`);
-        writeFileSync(outFile, maybeDecompressZstd(rawMedia));
+        writeFileSync(outFile, maybeDecompressZstd(rawMedia, check));
         extractedMedia.set(name, outFile);
         return outFile;
       };
@@ -91,12 +124,7 @@ export function importAnkiSource(
       const realMediaDir = hasMediaDir ? realpathSync(mediaDir) : '';
       mediaResolver = (name: string) => {
         if (!hasMediaDir) return null;
-        let decoded = name;
-        try {
-          decoded = decodeURIComponent(name);
-        } catch {
-          // 非法百分号编码保留原文件名
-        }
+        const decoded = decodeMediaName(name);
         const candidate = resolve(realMediaDir, decoded);
         const rel = relative(realMediaDir, candidate);
         if (isAbsolute(rel) || rel === '..' || rel.startsWith('..\\') || rel.startsWith('../')) return null;
@@ -106,34 +134,32 @@ export function importAnkiSource(
 
     const ankiDb = new DatabaseSync(sqlitePath, { readOnly: true });
     try {
-      const meta = readAnkiCollectionMeta(ankiDb);
-      const sourceKey = `anki-pkg:${meta.crt}:${createHash('sha256').update(sourceLabel).digest('hex').slice(0, 12)}`;
-      const notesRows = ankiDb.prepare('SELECT id, mid, tags, flds FROM notes').all() as Row[];
-      const notesById = new Map(notesRows.map(n => [String(n.id), n]));
-      const cardsRows = ankiDb
-        .prepare(
-          'SELECT id, nid, did, odid, ord, mod, type, queue, due, odue, ivl, factor, reps, lapses, left, data FROM cards ORDER BY id',
-        )
-        .all() as Row[];
+      check?.();
+      const meta = readAnkiCollectionMeta(ankiDb, check);
+      const sourceKey = `anki-pkg:${meta.crt}:${createHash('sha256').update(sourceLabel).digest('hex').slice(0, 12)}:${randomBytes(6).toString('hex')}`;
+      const findNote = ankiDb.prepare('SELECT id, mid, tags, flds FROM notes WHERE id = ?');
+      const cardsQuery = ankiDb.prepare(
+        'SELECT id, nid, did, odid, ord, mod, type, queue, due, odue, ivl, factor, reps, lapses, left, data FROM cards ORDER BY id',
+      );
       const hasRevlog = Boolean(
         ankiDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='revlog'").get(),
       );
-      const revRows = hasRevlog
-        ? (ankiDb
-            .prepare('SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog ORDER BY id')
-            .all() as Row[])
-        : [];
-
       const lastReview = new Map<string, number>();
-      for (const r of revRows) {
-        if (isAnkiRating(r)) {
-          lastReview.set(String(r.cid), Number(r.id));
+      if (hasRevlog) {
+        for (const r of ankiDb
+          .prepare('SELECT id, cid, ease, factor, type FROM revlog ORDER BY id')
+          .iterate() as Iterable<Row>) {
+          check?.();
+          if (isAnkiRating(r)) {
+            lastReview.set(String(r.cid), Number(r.id));
+          }
         }
       }
 
       const now = Date.now();
-      const dayStart = Math.floor(now / 86400000) * 86400000;
-      const todayOffset = Math.max(0, Math.floor((now / 1000 - meta.crt) / 86400));
+      const hour = repository.dayStartHour();
+      const start = collectionStart(meta.crt, meta.creationOffset, hour);
+      const configs = new Map(meta.decks.map(deck => [deck.id, meta.deckConfigs.get(deck.conf)]));
       const report: AnkiPackageImportReport = {
         sourceKey,
         cards: 0,
@@ -147,7 +173,7 @@ export function importAnkiSource(
       const mediaCache = new Map<string, string>();
       const missingSet = new Set<string>();
       const registerMedia = (rawName: string): string => {
-        const name = rawName.trim();
+        const name = mediaName(rawName.trim());
         if (!name) return '';
         const cached = mediaCache.get(name);
         if (cached) return `![[asset:${cached}]]`;
@@ -156,20 +182,16 @@ export function importAnkiSource(
           missingSet.add(name);
           return t('[缺失附件：{0}]', name);
         }
+        check?.();
         const assetId = repository.media(resolved, copiedFiles);
         mediaCache.set(name, assetId);
         return `![[asset:${assetId}]]`;
       };
 
       repository.transaction(() => {
+        check?.();
         const defaultFolderId = repository.ensureDefaultFolder();
         repository.addSource().run(sourceKey, now, JSON.stringify({ report }));
-        const existing = new Map(
-          repository
-            .links()
-            .all(sourceKey)
-            .map(row => [String(row.external_id), String(row.node_id)]),
-        );
         const deckNameToId = new Map<string, string>();
         const ankiDeckToReviewDeck = new Map<string, string>();
         const sourceTag = createHash('sha256').update(sourceKey).digest('hex').slice(0, 8);
@@ -202,22 +224,20 @@ export function importAnkiSource(
               parentReviewId = known;
               continue;
             }
-            const existingRow = repository.findDeck().get(parentReviewId, segment) as { id?: string } | undefined;
-            if (existingRow?.id) {
-              parentReviewId = String(existingRow.id);
-              deckNameToId.set(builtPath, parentReviewId);
-              continue;
-            }
             const reviewId = `review-deck:anki:${sourceTag}:${createHash('sha256').update(builtPath).digest('hex').slice(0, 12)}`;
             const pos = deckPos++;
-            repository.addDeck().run(reviewId, parentReviewId, segment, pos, now, now);
+            const title = uniqueName(
+              segment,
+              repository.deckTitles(parentReviewId).map(row => String(row.title)),
+            );
+            repository.addDeck().run(reviewId, parentReviewId, title, pos, now, now);
             repository.record(
               {
                 scope: 'review_deck',
                 a: reviewId,
                 b: '__container__',
                 state: 'on',
-                payload: { title: segment, parentId: parentReviewId, position: pos },
+                payload: { title, parentId: parentReviewId, position: pos },
               },
               now,
             );
@@ -230,6 +250,7 @@ export function importAnkiSource(
         };
 
         for (const deck of orderedDecks) {
+          check?.();
           const mapped = isAnkiDefaultDeck(deck.id, deck.name)
             ? DEFAULT_REVIEW_DECK_ID
             : ensureDeckPath(deck.name, deck.id);
@@ -247,38 +268,20 @@ export function importAnkiSource(
         const insertNode = repository.addNode();
         const insertLink = repository.addLink();
         const insertTag = repository.addTag();
-        const allocateTitle = createTitleAllocator(
-          (
-            repository.titles().all() as Array<{
-              title: string;
-            }>
-          ).map(row => row.title),
-        );
+        const nextCardId = importCardIds();
         const cardIdMap = new Map<string, string>();
 
-        for (const c of cardsRows) {
+        let cachedNoteId: string | null = null;
+        let cachedNoteRow: Row | undefined;
+        for (const c of cardsQuery.iterate() as Iterable<Row>) {
+          check?.();
           const cid = String(c.id);
-          const existingNodeId = existing.get(`card:${cid}`);
-          if (existingNodeId) {
-            cardIdMap.set(cid, existingNodeId);
-            report.skippedCards += 1;
-            const note = repository.getNode(existingNodeId);
-            if (note && note.kind !== 'folder') {
-              const repair = (text: string) =>
-                text.replace(/\[缺失附件：([^\]\r\n]+)\]/g, (marker, name: string) => {
-                  const rep = registerMedia(name);
-                  return rep.startsWith('![[asset:') ? rep : marker;
-                });
-              const content = repair(note.content),
-                answer = repair(note.answer);
-              if (content !== note.content || answer !== note.answer) {
-                repository.repairMedia(existingNodeId, note.revision, content, answer);
-              }
-            }
-            continue;
+          const nidKey = String(c.nid);
+          if (nidKey !== cachedNoteId) {
+            cachedNoteId = nidKey;
+            cachedNoteRow = findNote.get(c.nid) as Row | undefined;
           }
-
-          const noteRow = notesById.get(String(c.nid));
+          const noteRow = cachedNoteRow;
           if (!noteRow) continue;
           const model = meta.models.get(String(noteRow.mid));
           const rawFields = String(noteRow.flds || '').split('\x1f');
@@ -315,12 +318,11 @@ export function importAnkiSource(
             if (trimmed) answer = trimmed;
           }
 
-          const nodeId = `821${sourceTag}${cid}`;
+          const nodeId = nextCardId();
           cardIdMap.set(cid, nodeId);
-          const title = allocateTitle(
+          const title =
             titleFromText(content || answer, '') ||
-              (repository.ascendingTodoPriority ? repository.blankTitle() : t('未命名检测卡')),
-          );
+            (repository.ascendingTodoPriority ? repository.blankTitle() : t('未命名检测卡'));
           const createdIso = new Date(Number(c.id) > 1e11 ? Number(c.id) : now).toISOString();
           const updatedIso = new Date(Number(c.mod) > 1e8 ? Number(c.mod) * 1000 : now).toISOString();
 
@@ -344,18 +346,30 @@ export function importAnkiSource(
           const reviewDeckId = ankiDeckToReviewDeck.get(deckKey) ?? DEFAULT_REVIEW_DECK_ID;
           const stage = Math.max(0, Math.min(3, Number(c.type || 0)));
           const dueNum = Number(c.odid ? c.odue : c.due);
-          const dueAt =
-            stage === 0
-              ? now
-              : stage === 2 || Number(c.queue) === 3 || dueNum < 1_000_000_000
-                ? dayStart + (dueNum - todayOffset) * 86400000
-                : dueNum * 1000;
-
-          const state = buildImportedAnkiCardState(nodeId, c, stage, dueAt, now, lastReview.get(cid) ?? null);
-
+          const byDay = stage === 2 || Number(c.queue) === 3 || dueNum < 1_000_000_000;
+          const dueAt = stage === 0 ? now : byDay ? offsetStudyDayStart(start, hour, dueNum) : dueNum * 1000;
+          const state = buildImportedAnkiCardState(
+            nodeId,
+            c,
+            stage,
+            dueAt,
+            now,
+            lastReview.get(cid) ?? null,
+            configs.get(deckKey),
+          );
           repository
             .addReview()
-            .run(nodeId, JSON.stringify(state), dueAt, Number(c.queue) === -1 ? 0 : 1, now, stage, reviewDeckId);
+            .run(
+              nodeId,
+              JSON.stringify(state),
+              dueAt,
+              Number(c.queue) === -1 ? 0 : 1,
+              now,
+              stage,
+              reviewDeckId,
+              state.learningStep,
+              Number(byDay && (stage === 1 || stage === 3)),
+            );
 
           if (reviewDeckId !== DEFAULT_REVIEW_DECK_ID) {
             repository.record(
@@ -380,12 +394,26 @@ export function importAnkiSource(
           report.cards += 1;
         }
 
-        report.history += repository.history(sourceKey, revRows, cardIdMap, existing);
+        const revStream: Iterable<Row> = hasRevlog
+          ? (ankiDb
+              .prepare('SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog ORDER BY id')
+              .iterate() as Iterable<Row>)
+          : [];
+        const checkedRevStream: Iterable<Row> = {
+          *[Symbol.iterator]() {
+            for (const row of revStream) {
+              check?.();
+              yield row;
+            }
+          },
+        };
+        report.history += repository.history(sourceKey, checkedRevStream, cardIdMap, new Map<string, string>());
 
         report.media = mediaCache.size;
         report.missingMedia = [...missingSet];
         repository.updateSource().run(now, JSON.stringify({ report }), sourceKey);
         repository.markSeeded();
+        check?.(true);
       });
 
       return report;
@@ -393,24 +421,7 @@ export function importAnkiSource(
       ankiDb.close();
     }
   } catch (error) {
-    if (copiedFiles.size) {
-      try {
-        repository.transaction(() => {
-          const registered = repository.registeredAsset();
-          for (const rel of copiedFiles) {
-            if (registered.get(rel)) continue;
-            try {
-              rmSync(join(repository.dataDir, 'assets', rel), { force: true });
-            } catch {
-              // 导入失败回滚阶段清理临时复制的附件，忽略缺失错误
-            }
-          }
-        });
-      } catch {
-        // 附件回滚清理不掩盖原始导入异常
-      }
-    }
-    throw error;
+    rollbackCopiedAssets(repository, copiedFiles, error);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

@@ -9,7 +9,7 @@ const DAY=86400000;
 
 async function fixture(prefix,configure){
   const directory=mkdtempSync(join(tmpdir(),prefix));
-  const now=new Date(2026,11,1,10,0).getTime();
+  const now=Date.UTC(2026,11,1,10,0);
   const repository=new Repository(directory);
   const service=await StudyService.create(repository,()=>now);
   const config=service.config();
@@ -278,7 +278,7 @@ test('负载统计以当地学习日划分百日窗口，跨日重新计算', as
     const ids = [];
     for (let i = 0; i < 6; i++) ids.push((await f.card('时刻' + i)).id);
     for (const month of [2, 9]) {
-      const boundary = n => new Date(2026, month, 1 + n, 4, 0, 0, 0).getTime();
+      const boundary = n => Date.UTC(2026, month, 1 + n, 4, 0, 0, 0);
       const dates = [boundary(0) - 1, boundary(0), boundary(40) - 1, boundary(40), boundary(100) - 1, boundary(100)];
       dates.forEach((at, i) => repository.query('UPDATE review_cards SET stage=2,due_at=? WHERE node_id=?').run(at, ids[i]));
       const days = at => [...service.scheduling.counts(at).counts.values()][0];

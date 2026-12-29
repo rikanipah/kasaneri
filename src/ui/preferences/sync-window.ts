@@ -1,35 +1,41 @@
+import { mountForcePanel } from './sync-overview/force-panel';
 /** 同步管理窗口编排：合并非重入刷新，管理设备配对与按库授权。 */
-import { setIcon } from '../primitives';
-import { ShareDraft, relation, shareStatus } from './sync-overview/sharing';
+
 import { getLocale, t } from '../../core/i18n';
 import type {
   DeviceCommand,
-  DeviceContact,
   DeviceOverview,
-  LibraryRegistry,
+  ForceSyncProgress,
   LibraryConflicts,
+  LibraryRegistry,
   LibraryShare,
   LibrarySyncRow,
   ShareCommand,
   SyncState,
 } from '../../core/model';
+import { setIcon } from '../primitives';
 import {
   actionButton,
   badge,
-  bindTabs,
   createOverview,
-  type SyncWidgets,
   createRefresh,
-  deviceStatus,
+  deviceHeaderStatus,
   deviceSyncDetail,
-  deviceStats,
-  toggleText,
   el,
+  infoRow,
   item,
   type ManagerAction,
-  rates,
+  remotePendingText,
+  statRow,
+  type SyncWidgets,
   timestamp,
+  toggleText,
+  updateDevicesHeader,
 } from './sync-overview';
+import { pendingDetails } from './sync-overview/pending';
+import { trafficText } from './sync-overview/device-logs';
+import { connectionProbes } from './sync-overview/probes';
+import { createPairDialogController } from './sync-pair-dialog';
 
 declare global {
   interface Window {
@@ -38,179 +44,110 @@ declare global {
       read(): Promise<[LibraryRegistry, SyncState]>;
       manage(command: ManagerAction): Promise<LibrarySyncRow[]>;
       setEnabled(id: string, enabled: boolean): Promise<unknown>;
+      setGroup(id: string, group: string): Promise<unknown>;
+      renameLibrary(id: string, name: string): Promise<unknown>;
       libraries(): Promise<void>;
+      pickDirectory(defaultPath?: string): Promise<string | null>;
+      addLibraryPath(folderPath: string): Promise<{ id: string }>;
+      moveLibraryPath(id: string, sharedId: string, folderPath: string): Promise<{ path: string; retained?: string }>;
       inventory(id: string, sharedId: string): Promise<{ cards: number; assets: number }>;
       storage(): Promise<{ libraryId: string; path: string; files: number; bytes: number; missing: boolean }>;
       shares(command: ShareCommand): Promise<LibraryShare[]>;
       devices(command: DeviceCommand): Promise<DeviceOverview>;
+      inspectForceSync(sharedId: string): Promise<import('../../core/model').ForceInspection>;
+      executeForceSync(sharedId: string, overrideGenerations?: string[]): Promise<boolean>;
+      adoptForceSync(sharedId: string, confirmation?: unknown): Promise<boolean>;
+      onForceProgress?(listener: (progress: ForceSyncProgress) => void): () => void;
       conflicts(id?: string, sharedId?: string): Promise<void>;
       forLibrary(sharedId: string): LibraryConflicts;
     };
   }
 }
 
-export function mountSyncWindow(widgets: SyncWidgets) {
+export function mountSyncWindow(widgets: SyncWidgets, onStatus?: (state: SyncState) => void) {
   let busy = false;
   let stamp = '';
-  const dialog = document.querySelector<HTMLDialogElement>('#pair')!;
-  const activatePairTab = bindTabs(dialog);
-  const form = document.querySelector<HTMLFormElement>('#deviceForm')!;
-  const field = (key: string) => document.querySelector<HTMLInputElement>('#' + key)!;
-  form.addEventListener(
-    'invalid',
-    event => {
-      if (event.target === form.querySelector(':invalid'))
-        activatePairTab(event.target === field('addresses') ? 'advanced' : 'general');
-    },
-    true,
-  );
   let lastRegistry: LibraryRegistry | undefined;
   let lastShares: LibraryShare[] = [];
-  function renderPairExtras(action: 'add' | 'edit' | 'remove', draft: ShareDraft, device?: DeviceContact) {
-    const shareBox = el('pairShareList');
-    if (action !== 'edit' || !device || !lastRegistry) {
-      shareBox.replaceChildren(item('p', t('设备配对完成后可在此直接勾选要共享的资料库。'), 'muted'));
-    } else {
-      const paired = lastDevices.paired.find(d => d.deviceId === device.deviceId);
-      shareBox.replaceChildren(...(paired ? lastRegistry.libraries.map(lib => draft.option(lib, paired, true)) : []));
-    }
-    el('discovery').hidden = action !== 'add';
-    renderDiscovery();
-  }
-  function renderDiscovery() {
-    const lanBox = el('pairLanList');
-    const found = lastDevices.discovered;
-    if (!found.length) {
-      lanBox.replaceChildren(item('p', t('暂无已发现的局域网设备。'), 'muted'));
-    } else {
-      lanBox.replaceChildren(
-        item('p', t('局域网发现的设备可点击直接填入。'), 'muted'),
-        ...found.map(d => {
-          const btn = actionButton(`${d.name} (${d.deviceId.slice(0, 8)}…) · ${d.addresses[0] ?? ''}`, () => {
-            field('peerName').value = d.name;
-            field('peerId').value = d.deviceId;
-            field('addresses').value = d.addresses.join('\n');
-            field('confirmed').checked = false;
-            activatePairTab('general');
-          });
-          btn.type = 'button';
-          return btn;
-        }),
-      );
-    }
-  }
-  function promptDevice(action: 'add' | 'edit', device?: DeviceContact) {
-    if (busy) return;
-    const adding = action === 'add';
-    const editing = action === 'edit';
-    const title = editing ? t('编辑') : t('添加设备');
-    form.reset();
-    activatePairTab(editing ? 'advanced' : 'general');
-    el('pairTabs').hidden = false;
-    el('formTitle').textContent = title;
-    el('fields').hidden = false;
-    form.noValidate = false;
-    field('peerId').readOnly = editing;
-    field('peerId').value = device?.deviceId ?? '';
-    field('peerName').value = device?.name ?? '';
-    field('addresses').value = device?.addresses.join('\n') ?? '';
-    el('prompt').textContent = t('配对只登记设备，不会自动共享资料库。');
-    el('formError').textContent = '';
-    let draft = new ShareDraft(lastShares);
-    renderPairExtras(action, draft, device);
-    form.querySelector('nav')!.hidden = true;
-    const danger = el('pairDanger');
-    const removeBtn = el('pairRemove') as HTMLButtonElement;
-    const removeCancel = el('pairRemoveCancel') as HTMLButtonElement;
-    const removeAccept = el('pairRemoveAccept') as HTMLButtonElement;
-    danger.hidden = !editing;
-    removeBtn.textContent = t('移除');
-    removeCancel.textContent = t('取消');
-    removeAccept.textContent = t('确定');
-    const resetRemove = () => {
-      removeBtn.hidden = false;
-      removeCancel.hidden = removeAccept.hidden = true;
-    };
-    resetRemove();
-    removeBtn.onclick = () => {
-      removeBtn.hidden = true;
-      removeCancel.hidden = removeAccept.hidden = false;
-    };
-    removeCancel.onclick = resetRemove;
-    el('checkLabel').textContent = adding
-      ? t('核对设备标识无误，勾选后立即配对。')
-      : t('核对对方同步窗口显示的设备标识后再确认。');
-    field('confirmed').onchange = () => {
-      if (adding && field('confirmed').checked) form.requestSubmit();
-    };
-    if (editing) field('confirmed').checked = true;
+  let lastDevices: DeviceOverview = { paired: [], discovered: [], discovering: false };
 
-    let prior = JSON.stringify(device && [device.deviceId, device.name, device.addresses]);
-    const saveChanges = async (mode: 'add' | 'edit' | 'remove') => {
-      if (busy) return;
-      const data = {
-        deviceId: field('peerId').value.trim().toLowerCase(),
-        name: field('peerName').value.trim(),
-        addresses: field('addresses')
-          .value.split(/[\s,，]+/)
-          .filter(Boolean),
-      };
-      const values = JSON.stringify([data.deviceId, data.name, data.addresses]);
-      if (mode === 'edit' && values === prior && !el('pairShareList').querySelector('input:focus')) {
-        // Still allow share-only save below
-      }
-      busy = true;
-      form.inert = true;
-      el('formError').textContent = '';
-      try {
-        const update = async () => {
-          if (mode === 'edit' && values === prior) return;
-          await window.syncOverview.devices(
-            mode === 'remove' ? { action: 'remove', deviceId: data.deviceId } : { action: mode, device: data },
-          );
-          prior = values;
-        };
-        if (await scheduler.change(() => draft.save(window.syncOverview, update))) {
-          if (mode !== 'edit') dialog.close();
-          else {
-            lastShares = await window.syncOverview.shares({ action: 'list' });
-            draft = new ShareDraft(lastShares);
-            renderPairExtras('edit', draft, device);
-          }
-        } else el('formError').textContent = t('正在核对…');
-      } catch (error) {
-        el('formError').textContent = String(error);
-        if (mode === 'edit') {
-          draft = new ShareDraft(lastShares);
-          renderPairExtras('edit', draft, device);
-        }
-      } finally {
-        if (adding) field('confirmed').checked = false;
-        form.inert = busy = false;
-      }
-    };
-    el('pairShareList').onchange = () => {
-      if (editing) void saveChanges('edit');
-    };
-    field('peerName').onchange = () => {
-      if (editing) void saveChanges('edit');
-    };
-    field('addresses').onchange = () => {
-      if (editing) void saveChanges('edit');
-    };
-    removeAccept.onclick = () => void saveChanges('remove');
-    form.onsubmit = event => {
-      event.preventDefault();
-      void saveChanges(action);
-    };
-    dialog.showModal();
+  let deviceReqCount = 0;
+  let shareInviteCount = 0;
+  const refreshForce = mountForcePanel(updateRequestsHeader);
+  function updateRequestsHeader() {
+    const total = deviceReqCount + shareInviteCount + el('forceRequestList').childElementCount;
+    el('deviceRequestsTitle').textContent = total ? `${t('设备请求')} (${total})` : t('设备请求');
+    el('emptyDeviceRequests').textContent = t('暂无设备请求。');
+    el('emptyDeviceRequests').hidden = total > 0;
+  }
+
+  let seenNoticeAt = 0;
+  function renderDeviceRequests(
+    requests: NonNullable<DeviceOverview['requests']>,
+    outgoing: NonNullable<DeviceOverview['outgoing']>,
+    notices: NonNullable<DeviceOverview['notices']>,
+  ) {
+    deviceReqCount = requests.length + outgoing.length;
+    updateRequestsHeader();
+    const latestNotice = notices.find(n => n.at > seenNoticeAt);
+    if (latestNotice) {
+      seenNoticeAt = latestNotice.at;
+      el('deviceError').textContent =
+        latestNotice.kind === 'rejected'
+          ? `${latestNotice.name} · ${t('邀请已拒绝')}`
+          : `${latestNotice.name} · ${t('已取消或超时')}`;
+    }
+    const list = el('deviceRequestList');
+    const reqKey = JSON.stringify([requests, outgoing]);
+    if (list.dataset.key === reqKey) return;
+    list.dataset.key = reqKey;
+    const incomingCards = requests.map(req => {
+      const card = item('div', '', 'request-card');
+      const meta = item('div', '', 'request-meta');
+      const idLine = item('span', req.deviceId, 'lan-device-sub');
+      idLine.title = req.deviceId;
+      const addrText = req.addresses.join(' · ');
+      const addrLine = item('span', addrText, 'lan-device-sub');
+      addrLine.title = addrText;
+      meta.append(item('b', req.name), idLine, addrLine);
+      const actions = item('div', '', 'request-actions');
+      const acceptBtn = actionButton(
+        t('同意'),
+        () => void devices({ action: 'accept-request', deviceId: req.deviceId }),
+      );
+      acceptBtn.className = 'primary';
+      const rejectBtn = actionButton(
+        t('拒绝'),
+        () => void devices({ action: 'reject-request', deviceId: req.deviceId }),
+      );
+      actions.append(acceptBtn, rejectBtn);
+      card.append(meta, actions);
+      return card;
+    });
+    const outgoingCards = outgoing.map(req => {
+      const card = item('div', '', 'request-card');
+      const meta = item('div', '', 'request-meta');
+      const idLine = item('span', req.deviceId, 'lan-device-sub');
+      idLine.title = req.deviceId;
+      const addrText = req.addresses.join(' · ');
+      const addrLine = item('span', addrText, 'lan-device-sub');
+      addrLine.title = addrText;
+      meta.append(item('b', `${req.name} · ${t('等待对端接受')}`), idLine, addrLine);
+      const actions = item('div', '', 'request-actions');
+      actions.append(actionButton(t('取消'), () => void devices({ action: 'cancel-request', deviceId: req.deviceId })));
+      card.append(meta, actions);
+      return card;
+    });
+    list.replaceChildren(...incomingCards, ...outgoingCards);
   }
 
   function renderDevices(result: DeviceOverview, state: SyncState) {
     lastDevices = result;
     const { paired, discovered, discovering } = result;
+    updateDevicesHeader(paired, scheduler.change);
+    renderDeviceRequests(result.requests ?? [], result.outgoing ?? [], result.notices ?? []);
     const structureKey = JSON.stringify(paired.map(d => [d.deviceId, d.name, d.addresses, d.paused]));
-    const stable = paired.map(({ traffic: _, ...device }) => device);
+    const stable = paired.map(({ traffic: _, probes: __, ...device }) => device);
     const next = JSON.stringify([
       stable,
       discovered,
@@ -220,11 +157,6 @@ export function mountSyncWindow(widgets: SyncWidgets) {
       state.status.peers,
       state.config.peers,
     ]);
-    const infoRow = (label: string, value: string, cls = '') => {
-      const line = item('div', '', 'row' + (cls ? ' ' + cls : ''));
-      line.append(item('span', label), item('span', value));
-      return line;
-    };
     const refreshActivity = () => {
       const byAddress = new Map(state.status.peers?.map(peer => [peer.address, peer]));
       const now = Date.now();
@@ -232,39 +164,65 @@ export function mountSyncWindow(widgets: SyncWidgets) {
         const block = el('paired').querySelector<HTMLDetailsElement>(`details[data-id="${device.deviceId}"]`);
         if (!block) continue;
         const row = block.querySelector<HTMLElement>('.activity');
-        const s = deviceStatus(state, device, now, byAddress);
-        const detail = deviceSyncDetail(state, device, now, byAddress);
-        const sample = rates(device.traffic);
+        const probes = connectionProbes(device, state, now);
+        const current = probes === device.probes ? device : { ...device, probes };
+        const s = deviceHeaderStatus(state, current, now, byAddress);
+        const detail = deviceSyncDetail(state, current, now, byAddress);
+        const sample = trafficText(device.traffic);
         if (row && (row.dataset.state !== s.state || row.dataset.label !== s.title)) {
           row.dataset.state = s.state;
           row.dataset.label = s.title;
           row.replaceChildren(badge(s));
         }
+        const peerAts =
+          state.status.peers
+            ?.filter(r => device.addresses.includes(r.address) && r.ok && r.at >= device.verifiedAt)
+            .map(r => r.at) ?? [];
+        const probeAts = probes.filter(p => p.ok).map(p => p.at);
+        const seenAt = Math.max(device.verifiedAt, ...peerAts, ...probeAts);
+        const seenEl = block.querySelector('.device-seen span:last-child');
+        const seenText = timestamp(seenAt, t('未知'));
+        if (seenEl && seenEl.textContent !== seenText) seenEl.textContent = seenText;
         const resultEl = block.querySelector('.sync-result span:last-child');
         if (resultEl && resultEl.textContent !== detail) resultEl.textContent = detail;
+        const probeByAddr = new Map(probes.map(p => [p.address, p]));
+        block.querySelectorAll<HTMLElement>('.device-addresses .peer-line').forEach(line => {
+          const addr = line.dataset.address || '';
+          const small = line.querySelector('small');
+          if (!small) return;
+          const probe = device.paused || state.paused ? undefined : probeByAddr.get(addr);
+          if (probe) {
+            if (small.textContent !== probe.message) small.textContent = probe.message;
+            small.className = probe.ok ? '' : 'error';
+            small.hidden = false;
+          } else {
+            small.textContent = '';
+            small.className = '';
+            small.hidden = true;
+          }
+        });
+        const latency = probes.filter(p => p.ok && p.ms != null).sort((a, b) => b.at - a.at)[0];
+        const delayEl = block.querySelector('.device-delay span:last-child');
+        const delay = latency && now - latency.at < 600000 && s.state !== 'warning' ? latency.ms + ' ms' : t('未知');
+        if (delayEl && delayEl.textContent !== delay) delayEl.textContent = delay;
         const rateEl = block.querySelector('.device-rate span:last-child');
         if (rateEl && rateEl.textContent !== sample) rateEl.textContent = sample;
         const verifyEl = block.querySelector('.device-verified span:last-child');
-        const verifyText = device.paused
-          ? getLocale() === 'en'
-            ? 'Paused'
-            : t('已暂停')
-          : timestamp(device.verifiedAt) + ' · ' + device.lastAddress;
+        const verifyText =
+          [timestamp(device.verifiedAt, ''), device.lastAddress].filter(Boolean).join(' · ') || t('未知');
         if (verifyEl && verifyEl.textContent !== verifyText) verifyEl.textContent = verifyText;
-        const shareEl = block.querySelector('.device-shares span:last-child');
-        const shared = lastRegistry?.libraries.flatMap(lib => {
-          const share = relation(lastShares, lib.sharedId, device.deviceId);
-          return share ? [(lib.displayName || lib.name) + ' · ' + shareStatus(share)] : [];
-        });
-        const shareText = shared?.length ? shared.join('\n') : t('未共享');
-        if (shareEl && shareEl.textContent !== shareText) shareEl.textContent = shareText;
+        const remotePendingEl = block.querySelector('.device-remote-pending span:last-child');
+        const remotePending = remotePendingText(device, state, now);
+        if (remotePendingEl && remotePendingEl.textContent !== remotePending)
+          remotePendingEl.textContent = remotePending;
+        pendingDetails(block, device, state, lastShares, lastRegistry);
       }
     };
     if (next === stamp) {
       refreshActivity();
       return;
     }
-    if (dialog.open && !el('discovery').hidden) renderDiscovery();
+    pairDialog.refreshDiscovery();
     stamp = next;
     // 仅在设备列表增删、改名、地址或暂停态变化时重建节点；验证或状态刷新原地更新，防止闪烁。
     if (el('paired').dataset.structure === structureKey) {
@@ -281,27 +239,49 @@ export function mountSyncWindow(widgets: SyncWidgets) {
       const summary = item('summary', '');
       summary.append(item('b', device.name), item('span', '', 'activity'));
       const info = item('div', '', 'block');
-      const results =
-        state.status.peers?.filter(r => device.addresses.includes(r.address) && r.at >= device.verifiedAt) ?? [];
-      const seen = Math.max(device.verifiedAt, ...results.filter(r => r.ok).map(r => r.at));
-      const test = deviceStats(widgets.connectionTest, device.deviceId, device.addresses, seen, '', info, summary);
-      const rateRow = infoRow(t('传输速率'), rates(device.traffic), 'device-rate');
+      const seenRow = statRow(
+        t('最后可见'),
+        '',
+        'M2 12Q12 -4 22 12Q12 28 2 12ZM15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0',
+        'device-seen',
+      );
+      const syncRow = statRow(t('同步状态'), '', 'M3 8h17l-4-4m5 12H4l4 4', 'sync-result');
+      const addrRow = statRow(
+        t('地址'),
+        '',
+        'M10 14l4-4M8 11l-3 3a4 4 0 0 0 6 6l3-3M16 13l3-3a4 4 0 0 0-6-6l-3 3',
+        'device-addresses',
+      );
+      addrRow.lastElementChild!.append(
+        ...device.addresses.map(address => {
+          const line = item('div', '', 'peer-line');
+          line.dataset.address = address;
+          const small = item('small', '');
+          small.hidden = true;
+          line.append(item('span', address), small);
+          return line;
+        }),
+      );
+      if (!device.addresses.length) addrRow.lastElementChild!.textContent = t('未知');
+      const rateRow = infoRow(t('传输速率'), '', 'device-rate');
       rateRow.lastElementChild!.classList.add('rate');
       info.append(
+        seenRow,
+        syncRow,
+        addrRow,
+        infoRow(t('延迟'), '', 'device-delay'),
         rateRow,
-        infoRow(t('设备标识'), device.deviceId),
+        infoRow(t('设备标识'), device.deviceId || t('未知')),
         infoRow(t('上次验证'), '', 'device-verified'),
         infoRow(t('共享资料库'), '', 'device-shares'),
-        infoRow(t('对端剩余待发送 / 待应用'), t('未知')),
+        infoRow(t('对端剩余待发送 / 待应用'), t('未知'), 'device-remote-pending'),
+        infoRow(t('未同步的项目'), '', 'device-pending'),
       );
       const controls = item('div', '', 'actions');
-      const send = (action: 'resume' | 'verify' | 'pause') => void devices({ action, deviceId: device.deviceId });
-      controls.append(
-        actionButton(t('编辑'), () => promptDevice('edit', device)),
-        test,
-      );
-      if (!device.paused) controls.append(actionButton(t('重新验证'), () => send('verify')));
+      const send = (action: 'resume' | 'pause' | 'probe') => void devices({ action, deviceId: device.deviceId });
       controls.append(actionButton(toggleText(device.paused), () => send(device.paused ? 'resume' : 'pause')));
+      if (!device.paused) controls.append(actionButton(t('重新检测'), () => send('probe')));
+      controls.append(actionButton(t('编辑'), () => pairDialog.promptDevice('edit', device)));
       info.append(controls);
       block.append(summary, info);
       return block;
@@ -313,7 +293,7 @@ export function mountSyncWindow(widgets: SyncWidgets) {
   async function devices(command: DeviceCommand) {
     if (busy) return false;
     busy = true;
-    const output = dialog.open ? 'formError' : 'deviceError';
+    const output = pairDialog.dialog.open ? 'formError' : 'deviceError';
     el(output).textContent = '';
     try {
       return await scheduler.change(() => window.syncOverview.devices(command));
@@ -324,27 +304,18 @@ export function mountSyncWindow(widgets: SyncWidgets) {
       busy = false;
     }
   }
-  el('add').textContent = t('添加设备');
-  el('add').onclick = () => promptDevice('add');
-  el('discover').textContent = t('发现设备');
-  el('discover').onclick = () => void devices({ action: 'discover' });
-  el('nameLabel').textContent = t('设备名');
-  el('idLabel').textContent = t('设备标识');
-  el('addressLabel').textContent = t('设备地址（每行一个，支持局域网和 Tailscale）');
-  el('checkLabel').textContent = t('核对对方同步窗口显示的设备标识后再确认。');
-  el('cancel').textContent = t('取消');
-  el('cancel').onclick = () => {
-    if (!busy) dialog.close();
-  };
-  dialog.oncancel = event => {
-    if (busy) event.preventDefault();
-  };
-  for (const id of ['peerId', 'addresses'])
-    el(id).oninput = () => {
-      field('confirmed').checked = false;
-    };
-
-  let lastDevices: DeviceOverview = { paired: [], discovered: [], discovering: false };
+  const pairDialog = createPairDialogController({
+    getBusy: () => busy,
+    setBusy: value => {
+      busy = value;
+    },
+    getState: () => ({ registry: lastRegistry, shares: lastShares, devices: lastDevices }),
+    setShares: shares => {
+      lastShares = shares;
+    },
+    change: work => scheduler.change(work),
+    sendDevice: command => devices(command),
+  });
 
   let sharingBusy = false,
     sharingStamp = '';
@@ -371,38 +342,37 @@ export function mountSyncWindow(widgets: SyncWidgets) {
     if (sharingBusy || next === sharingStamp) return;
     sharingStamp = next;
     const pending = rows.filter(r => r.direction === 'in' && r.status === 'pending');
+    shareInviteCount = pending.length;
+    updateRequestsHeader();
     const pendingIds = new Set(pending.map(r => r.inviteId));
     for (const key of drafts.keys()) if (!pendingIds.has(key)) drafts.delete(key);
     const contactById = new Map(lastDevices.paired.map(d => [d.deviceId, d]));
     const libraryById = new Map(registry.libraries.map(l => [l.sharedId, l]));
     const invitations = pending.map(r => {
-      const block = item('div', '', 'block');
+      const block = item('div', '', 'request-card invite-card');
       const device = contactById.get(r.deviceId);
       const existing = libraryById.get(r.sharedId);
-      block.append(item('b', r.name + ' · ' + (device?.name ?? r.deviceId)), item('small', r.sharedId));
-      const local = document.createElement('input');
-      local.maxLength = 64;
-      local.value = drafts.get(r.inviteId) ?? r.name;
-      local.setAttribute('aria-label', t('本地库名'));
-      local.oninput = () => drafts.set(r.inviteId, local.value);
-      if (!existing) block.append(item('small', t('本地库名')), local);
-      else block.append(item('small', t('将关联现有同标识资料库：{0}', existing.displayName || existing.name)));
-      const actions = item('div', '', 'actions');
-      actions.append(
-        actionButton(
-          existing ? t('接受并关联') : t('接受并选择父文件夹…'),
-          () => void manage({ action: 'accept', inviteId: r.inviteId, name: local.value, existingId: existing?.id }),
-        ),
-        actionButton(t('拒绝邀请'), () => void manage({ action: 'reject', inviteId: r.inviteId })),
+      const meta = item('div', '', 'request-meta');
+      const devLine = item('span', `${t('设备名')}：${device?.name ?? r.deviceId}`, 'lan-device-sub');
+      const idLine = item('span', `${t('标识')}：${r.sharedId}`, 'lan-device-sub');
+      idLine.title = r.sharedId;
+      const libLine = item('span', `${t('库名')}：${r.name}`, 'lan-device-sub');
+      meta.append(item('b', t('请求共享资料库')), devLine, idLine, libLine);
+      if (existing) meta.append(item('small', t('将关联现有同标识资料库：{0}', existing.displayName || existing.name)));
+      const actions = item('div', '', 'request-actions');
+      const acceptBtn = actionButton(
+        existing ? t('接受并关联') : t('接受并选择存放路径…'),
+        () => void manage({ action: 'accept', inviteId: r.inviteId, name: r.name, existingId: existing?.id }),
       );
-      block.append(actions);
+      acceptBtn.className = 'primary';
+      const rejectBtn = actionButton(t('拒绝'), () => void manage({ action: 'reject', inviteId: r.inviteId }));
+      actions.append(acceptBtn, rejectBtn);
+      block.append(meta, actions);
       return block;
     });
     el('invites').replaceChildren(...invitations);
-    el('inbox').hidden = !invitations.length;
     el('shareRetry').hidden = !rows.some(r => r.queued);
   }
-  el('inviteTitle').textContent = t('收到的共享邀请');
   el('shareRetry').textContent = t('重试发送');
   el('shareRetry').onclick = () => void manage({ action: 'retry' });
 
@@ -421,10 +391,14 @@ export function mountSyncWindow(widgets: SyncWidgets) {
         !!state.status.running ||
         !!state.libraries?.some(row => row.running) ||
         !!state.traffic?.up ||
-        !!state.traffic?.down;
+        !!state.traffic?.down ||
+        (!state.paused && !!state.config.enabled && contacts.paired.some(d => !d.paused && !d.probes?.some(p => p.ok)));
       renderDevices(contacts, state);
       renderShares(registry, shares);
+      refreshForce(registry, state, shares);
       renderOverview(registry, state, contacts, shares);
+      renderSyncToggle(state);
+      onStatus?.(state);
       el('error').textContent = '';
     },
     () => {
@@ -476,6 +450,33 @@ export function mountSyncWindow(widgets: SyncWidgets) {
   el('settingsHeading').textContent = t('同步设置');
   el('libraries').textContent = t('资料库');
 
+  let syncToggling = false;
+  let globalPaused = true;
+  const syncToggleBtn = el('syncToggle') as HTMLButtonElement;
+  syncToggleBtn.textContent = t('恢复同步');
+  const renderSyncToggle = (state: SyncState) => {
+    globalPaused = Boolean(state.paused);
+    if (!syncToggling) {
+      syncToggleBtn.disabled = false;
+      syncToggleBtn.textContent = globalPaused ? t('恢复同步') : t('暂停同步');
+    }
+  };
+  syncToggleBtn.onclick = async () => {
+    if (syncToggling) return;
+    syncToggling = true;
+    syncToggleBtn.disabled = true;
+    el('error').textContent = '';
+    try {
+      await window.syncOverview.manage({ action: globalPaused ? 'resume' : 'pause' });
+      await refresh();
+    } catch (reason) {
+      el('error').textContent = String(reason).split('Error: ').pop() || t('同步失败');
+    } finally {
+      syncToggling = false;
+      syncToggleBtn.disabled = false;
+    }
+  };
+
   el('local').textContent = t('本机设备');
   el('settings').textContent = t('同步设置');
 
@@ -483,7 +484,7 @@ export function mountSyncWindow(widgets: SyncWidgets) {
   window.addEventListener('focus', refresh);
   async function poll() {
     await refresh();
-    window.setTimeout(poll, active && !document.hidden ? 1000 : 5000);
+    window.setTimeout(poll, document.hidden ? 5000 : active ? 1000 : 2000);
   }
   void poll();
 }

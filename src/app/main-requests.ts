@@ -1,5 +1,6 @@
 /** 主进程 IPC 业务请求转发、附件导入、外部启动与选卡器桥接。 */
 import { ClipboardItem, clipboard, dialog, ipcMain, shell, type BrowserWindow, type WebContents } from 'electron';
+import { trainingTasks } from './training-tasks';
 import { exportStudyFiles } from './study-file-export';
 import { restoreCardSnapshot } from './file-snapshot-restore';
 import { registerTableExport } from './table-file';
@@ -12,7 +13,7 @@ import sharp from 'sharp';
 import { workerErrorCounts } from '../core/action-contracts';
 import { t } from '../core/i18n';
 import { isWindowSetting } from '../core/setting-access';
-import type { Asset, CardPickOptions, CatalogPage, Material } from '../core/model';
+import type { Asset, CardPickOptions, CatalogPage, ConfigurationSnapshot, Material } from '../core/model';
 import type { HighlightMovePublication, ImageOcclusionPublication, TrashActions } from '../data/contracts';
 import { DIRECTORY_MOVE_ACTIONS, type DirectoryMoveActions } from '../data/directory-moves';
 import { importAttachments, readWebImage, WebImageError, type IncomingAttachment } from './assets';
@@ -60,31 +61,71 @@ export function registerMainRequests(groupedDeps: MainRequestDeps, routes = ipcM
     pickDirectory: groupedDeps.pickDirectory,
   };
   registerTableExport(deps, routes);
+  const batches = new Map<WebContents, Int32Array>();
+  routes.handle('reading:cancel-browser-batch', event => {
+    const flag = batches.get(event.sender);
+    return !!flag && Atomics.compareExchange(flag, 0, 0, 1) === 0;
+  });
+  const training = trainingTasks();
+  routes.handle('reading:cancel-training', event => training.cancel(event.sender));
+  let importing: { sender: WebContents; id: string; flag: Int32Array } | undefined;
+  routes.handle('reading:cancel-import', (event, id: unknown) => {
+    if (!importing || importing.sender !== event.sender || importing.id !== id) return false;
+    return Atomics.compareExchange(importing.flag, 0, 0, 1) === 0;
+  });
   routes.handle('reading:request', async (event, action, payload) => {
     if (action === 'exportStudyFiles') {
       const owner = deps.windowOf(event.sender);
       if (!owner || !deps.isWorkspaceWindow(owner)) throw Error(t('无效请求。'));
       return exportStudyFiles(owner, payload, deps.libraryDir, () => deps.windowOf(event.sender) === owner);
     }
-    if (action === 'importAnkiBundle' || action === 'importAnkiPackage' || action === 'importAnkiDirectory') {
+    if (
+      action === 'importAnkiBundle' ||
+      action === 'importAnkiPackage' ||
+      action === 'importAnkiDirectory' ||
+      action === 'importMarkdownSystem'
+    ) {
       const owner = deps.windowOf(event.sender);
-      if (!owner) throw Error(t('无效请求。'));
+      const id = payload?.taskId ?? randomUUID();
+      if (!owner || !deps.isWorkspaceWindow(owner) || typeof id !== 'string' || !id || id.length > 128)
+        throw Error(t('无效请求。'));
+      if (importing) throw Error(t('已有导入任务正在进行。'));
       const target = deps.libraryDir();
-      const selected = await selectAnkiImport(owner, action, deps.pickDirectory);
-      if (!selected) return null;
-      if (target !== deps.libraryDir() || owner !== deps.windowOf(event.sender)) throw Error(t('资料库正在切换。'));
-      const result = await deps.call(selected.action, selected.input);
-      deps.notifyLocalChange(selected.action);
-      deps.broadcastMain('reading:synced-content', true);
-      return result;
-    }
-    if (action === 'importMarkdownSystem' && deps.windowOf(event.sender)) {
-      const sourcePath = await deps.pickDirectory(t('选择 Markdown 文件夹'));
-      if (!sourcePath) return null;
-      const result = await deps.call('importMarkdownToSystem', { sourcePath });
-      deps.notifyLocalChange('importMarkdownToSystem');
-      deps.broadcastMain('reading:synced-content', true);
-      return result;
+      const flag = new Int32Array(new SharedArrayBuffer(4));
+      importing = { sender: event.sender, id, flag };
+      try {
+        const selected =
+          action === 'importMarkdownSystem'
+            ? {
+                action: 'importMarkdownToSystem',
+                input: { sourcePath: await deps.pickDirectory(t('选择 Markdown 文件夹')) },
+              }
+            : await selectAnkiImport(owner, action, deps.pickDirectory);
+        if (!selected || ('sourcePath' in selected.input && !selected.input.sourcePath)) return null;
+        if (target !== deps.libraryDir() || owner !== deps.windowOf(event.sender)) throw Error(t('资料库正在切换。'));
+        if (Atomics.load(flag, 0) === 1) return { cancelled: true };
+        // 提交通常只需几毫秒。仅在提交持续较久时通知窗口，取消本身始终由原子比较裁决。
+        const progress = setInterval(() => {
+          if (Atomics.load(flag, 0) !== 2) return;
+          clearInterval(progress);
+          if (!event.sender.isDestroyed()) event.sender.send('reading:import-commit', id);
+        }, 100);
+        try {
+          const result = await deps.call<{ cancelled?: boolean }>(selected.action, {
+            ...selected.input,
+            cancelBuffer: flag.buffer,
+          });
+          if (!result.cancelled) {
+            deps.notifyLocalChange(selected.action);
+            deps.broadcastMain('reading:synced-content', true);
+          }
+          return result;
+        } finally {
+          clearInterval(progress);
+        }
+      } finally {
+        importing = undefined;
+      }
     }
 
     if (!deps.isOurWindow(event.sender) || !deps.allowed.has(action)) throw Error(t('无效请求。'));
@@ -141,19 +182,51 @@ export function registerMainRequests(groupedDeps: MainRequestDeps, routes = ipcM
       return;
     }
 
-    const result = await deps.call(action, payload).catch(error => {
-      if (action !== 'restoreStudyEnabledBatch' || !(error instanceof Error)) throw error;
-      // IPC 只依赖消息文本。清除张数已包含在总数中，旧版仅有清除张数时才回退。
-      const { conflictCount, clearedCount } = workerErrorCounts(error);
-      const count = conflictCount ?? clearedCount;
-      if (!count) throw error;
-      throw Error(error.message + ' ' + t('冲突卡片数：{0}', count));
-    });
+    if (
+      (action === 'optimizeDeck' || action === 'optimizeBatch' || action === 'optimizeBatchDraft') &&
+      (payload?.trainingControl !== undefined || payload?.trainingTask !== undefined)
+    )
+      throw Error(t('无效请求。'));
+    if (action === 'optimizeDeck' && payload?.modelVersion === 'FSRS-6') {
+      return training.run(event.sender, task => deps.call(action, { ...payload, trainingTask: task.id }));
+    }
+    const batchStep = (action === 'optimizeBatchDraft' || action === 'optimizeBatch') && payload?.action === 'step';
+    const browserBatch =
+      action === 'removeSelection' ||
+      action === 'setStudyEnabledBatch' ||
+      action === 'setRetentionBatch' ||
+      action === 'moveCards' ||
+      (action === 'resetTodoMemory' && Array.isArray(payload?.ids));
+    if (browserBatch) {
+      if (batches.has(event.sender)) throw Error(t('批量操作正在进行。'));
+      const flag = new Int32Array(new SharedArrayBuffer(4));
+      batches.set(event.sender, flag);
+      payload = { ...payload, cancelBuffer: flag.buffer };
+    }
+    const operation = batchStep
+      ? training.run(event.sender, task => deps.call(action, { ...payload, trainingControl: task }))
+      : deps.call(action, payload);
+    const result = await operation
+      .finally(() => {
+        if (browserBatch) batches.delete(event.sender);
+      })
+      .catch(error => {
+        if (action !== 'restoreStudyEnabledBatch' || !(error instanceof Error)) throw error;
+        // IPC 只依赖消息文本。清除张数已包含在总数中，旧版仅有清除张数时才回退。
+        const { conflictCount, clearedCount } = workerErrorCounts(error);
+        const count = conflictCount ?? clearedCount;
+        if (!count) throw error;
+        throw Error(error.message + ' ' + t('冲突卡片数：{0}', count));
+      });
+    if (browserBatch && Array.isArray(result) && !result.length) return result;
     if (
       (action === 'assetTrashUnused' && Number((result as { moved: number }).moved) > 0) ||
       ((action === 'assetRestore' || action === 'assetPurge') && result === true)
     )
       deps.broadcastOthers(event.sender, 'reading:asset-trash-changed');
+
+    if (action === 'configSave' || action === 'configConfirm')
+      deps.broadcastMain('reading:theme', (result as ConfigurationSnapshot).settings.theme);
 
     if (action === 'save') {
       const input = payload as { id?: string; content?: string; answer?: string; documents?: unknown };
@@ -275,7 +348,7 @@ export function registerMainRequests(groupedDeps: MainRequestDeps, routes = ipcM
       if (restoredFromId) deps.broadcastOthers(event.sender, 'reading:directory-moved', [restoredFromId, parentId]);
       deps.broadcastOthers(event.sender, 'reading:node-removed', removedFromId, parentId);
     }
-    if (action === 'removeSelection' || action === 'trashRestore')
+    if (action === 'removeSelection' || action === 'clearFolder' || action === 'trashRestore')
       deps.broadcastOthers(event.sender, 'reading:synced-content', true);
     return result;
   });

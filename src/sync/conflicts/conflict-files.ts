@@ -4,6 +4,7 @@ import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { t } from '../../core/i18n';
 import type { SyncConflictItem, SyncConflictResolution } from '../../core/model';
+import { countScheduleConflicts } from '../../core/sync-conflict-counts';
 import { scheduleConflictFile, type StoredScheduleConflict } from './conflict-store';
 import { isConflictFile } from './resolve-conflict';
 
@@ -100,14 +101,32 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
   let countNeedsRetry = false;
   let promotion: Promise<void> | undefined;
 
-  async function writeConflicts(list: Parameters<typeof scheduleConflictFile>[0][], peer: string) {
+  async function writeConflicts(
+    list: Parameters<typeof scheduleConflictFile>[0][],
+    peer: string,
+    peerDeviceId?: string,
+  ) {
     try {
       await mkdir(conflictsDir, { recursive: true });
+      const sourceDevice = typeof peerDeviceId === 'string' && peerDeviceId ? peerDeviceId : undefined;
       for (const item of list) {
         const name = scheduleConflictFile(item);
-        await call('syncRememberConflict', { file: name, detail: item, peer });
+        await call('syncRememberConflict', {
+          file: name,
+          detail: item,
+          peer,
+          ...(sourceDevice ? { peerDeviceId: sourceDevice } : {}),
+        });
         const file = join(conflictsDir, name);
-        await writeFile(file, JSON.stringify({ at: item.opAt, peer, ...item }, null, 2), 'utf8');
+        await writeFile(
+          file,
+          JSON.stringify(
+            { at: item.opAt, peer, ...(sourceDevice ? { peerDeviceId: sourceDevice } : {}), ...item },
+            null,
+            2,
+          ),
+          'utf8',
+        );
       }
       await refreshScheduleCount();
     } catch (error) {
@@ -240,6 +259,7 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
         at?: unknown;
         nodeId?: unknown;
         peer?: unknown;
+        peerDeviceId?: unknown;
         opAt?: unknown;
         opId?: unknown;
         localAt?: unknown;
@@ -257,12 +277,14 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
         // 损坏文件保留原位，仍可读取数据库原件和其他正常记录。
         damaged.add(name);
       }
+      const peerDeviceId = typeof info.peerDeviceId === 'string' && info.peerDeviceId ? info.peerDeviceId : undefined;
       return {
         kind: 'schedule' as const,
         file: name,
         at: Number(info.at || 0),
         nodeId: String(info.nodeId || ''),
         peer: String(info.peer || ''),
+        ...(peerDeviceId ? { peerDeviceId } : {}),
         detail: info,
         selectable: isConflictFile(name) && !!info.local && !!info.incoming,
       };
@@ -280,8 +302,22 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
         byFile.delete(item.file);
         continue;
       }
-      if (canWrite() && item.nodeId && isConflictFile(item.file) && (!record || (!record.peer && item.peer))) {
-        await call('syncRememberConflict', { file: item.file, detail: item.detail, peer: item.peer });
+      if (record?.archived && record.reason === 'content-deletion') {
+        byFile.delete(item.file);
+        continue;
+      }
+      if (
+        canWrite() &&
+        item.nodeId &&
+        isConflictFile(item.file) &&
+        (!record || (!record.peer && item.peer) || (!record.peerDeviceId && item.peerDeviceId))
+      ) {
+        await call('syncRememberConflict', {
+          file: item.file,
+          detail: item.detail,
+          peer: item.peer,
+          ...(item.peerDeviceId ? { peerDeviceId: item.peerDeviceId } : {}),
+        });
       }
     }
     for (const record of persisted) {
@@ -292,6 +328,7 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
         at: record.at,
         nodeId: record.detail.nodeId,
         peer: record.peer,
+        ...(record.peerDeviceId ? { peerDeviceId: record.peerDeviceId } : {}),
         detail: record.detail,
         ...(damaged.has(record.file) ? { sourceMismatch: true } : {}),
         selectable: !damaged.has(record.file) && !!record.detail.local && !!record.detail.incoming,
@@ -347,7 +384,7 @@ export function createConflictFiles({ dataDir, call, writeLog, onConflictCount }
     }
     if (version === countVersion) {
       countNeedsRetry = !complete;
-      if (complete) onConflictCount(items.length);
+      if (complete) onConflictCount(countScheduleConflicts(items));
     }
     return items;
   }

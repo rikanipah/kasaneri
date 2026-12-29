@@ -5,6 +5,7 @@ export interface TodayDetail {
   answerCount: number;
   answerMillis: number;
   missingTime?: boolean;
+  missingCount?: number;
   filteredCount: number;
   correctCount: number;
   matureCount: number;
@@ -23,6 +24,7 @@ export interface FutureDueData {
 export interface ReviewDayBucket {
   filtered: number;
   missingTime?: boolean;
+  missingCount?: number;
   learn: number;
   relearn: number;
   young: number;
@@ -48,6 +50,21 @@ export interface CardCountSet {
 export interface CardCountsData {
   excludingInactive: CardCountSet;
   includingInactive: CardCountSet;
+}
+
+export interface TodoCountSet {
+  fresh: number;
+  regular: number;
+  pausedCloze: number;
+  completed: number;
+  hold: number;
+  buried: number;
+  total: number;
+}
+
+export interface TodoCountsData {
+  excludingInactive: TodoCountSet;
+  includingInactive: TodoCountSet;
 }
 
 export interface DistributionData {
@@ -95,6 +112,7 @@ export interface HourlyBreakdownData {
 
 export interface ButtonGroupCounts {
   filtered: [number, number, number, number];
+  missingTime?: boolean;
   durationMs: Record<'learning' | 'young' | 'mature' | 'filtered', number | null>;
   learning: [number, number, number, number];
   young: [number, number, number, number];
@@ -188,6 +206,8 @@ export type CardInfoInput = {
 };
 
 export interface CardInfoPayload extends CardCurvePage {
+  curvePreview?: Array<{ days: number; probability: number }>;
+  simulation?: CardCurvePoint[];
   forecastAt: number;
   id: string;
   title: string;
@@ -242,6 +262,7 @@ export interface ReadingStatsPayload {
   };
   studyToday: string;
   calendar: Record<string, number>;
+  todoCounts?: TodoCountsData;
   summary: Record<string, number>;
   actions: Array<{ count: number }>;
   read: number;

@@ -119,3 +119,18 @@ test('无序多来源不生成确认，用户选择舍弃时只输出决定编�
   const token = prepare(state, discard, revision);
   assert.deepEqual(confirm(state, discard, revision, token), { status: 'ready', ids: request.ids, replays: [] });
 });
+
+test('06-03 部分已处理后重新确认仅应用未处理项，同批已决项不重复重放', () => {
+  const { state, request, revision } = scenario('keep-new-facts');
+  // 模拟 one 已在先前一次确认中被保留并写入 effective，请求仍带 ['three', 'one']
+  const one = state.evidence.ratings.find(r => r.ratingEventId === 'one');
+  state.settled.set('one', 'keep-new-facts');
+  state.effective.push({ ...one });
+  const freshToken = prepare(state, request, revision + 1);
+  assert.match(freshToken, /^[0-9a-f]{64}$/);
+  const plan = confirm(state, request, revision + 1, freshToken);
+  assert.equal(plan.status, 'ready');
+  assert.deepEqual(plan.ids, ['three']);
+  assert.deepEqual(plan.replays.map(r => r.ratingEventId), ['three']);
+  assert.deepEqual(plan.fullReplay.map(r => r.ratingEventId), ['one', 'two', 'three']);
+});

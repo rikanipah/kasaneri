@@ -9,9 +9,9 @@ const parent=os.tmpdir();
 const DAY=86400000;
 function studyDayAt(ts,dayStartHour,offsetDays){
  const d=new Date(ts);
- if(d.getHours()<dayStartHour)d.setDate(d.getDate()-1);
- d.setHours(dayStartHour,0,0,0);
- d.setDate(d.getDate()+offsetDays);
+ if(d.getUTCHours()<dayStartHour)d.setUTCDate(d.getUTCDate()-1);
+ d.setUTCHours(dayStartHour,0,0,0);
+ d.setUTCDate(d.getUTCDate()+offsetDays);
  return d.getTime();
 }
 function repo(){return new Repository(mkdtempSync(join(parent,'reading-initial-')));}

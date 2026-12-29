@@ -9,24 +9,22 @@
  color-scheme:dark;
  --background-primary:#1c1c1c;--background-primary-alt:#242424;--panel-head:#282828;--stripe:#292929;
  --sync-icon:#aaa9ac;--sync-tint:#2c2c2c;
- --background-hover:#343434;--background-active:#35303e;--border:#383838;--control:#505050;
- --text-normal:#dadada;--text-muted:#b0b0b0;--text-accent:#c4abfa;
- --primary:#6f3fd8;--primary-hover:#5e31c2;--on-primary:#ffffff;--focus:#d7c4ff;--backdrop:#05040acc;
- --good:#66d19e;--bad:#ff8b99;--warn:#f0be6a;--btn-bg:#303030;--btn-hover:#393939;--shadow:0 14px 44px #0009;
+ --background-hover:#343434;--background-active:#22303e;--border:#383838;--control:#505050;
+ --text-normal:#dadada;--text-muted:#b0b0b0;--text-accent:#64b5f6;
+ --primary:#64b5f6;--primary-hover:#4ea4ec;--on-primary:#0f172a;--focus:#90caf9;--backdrop:#05040acc;
+ --good:#29b74e;--bad:#f25560;--warn:#e8a838;--st-primary:#64b5f6;--st-info:#64b5f6;--btn-bg:#303030;--btn-hover:#393939;--shadow:0 14px 44px #0009;
  --bg:var(--background-primary);--paper:var(--background-primary-alt);--ink:var(--text-normal);--dim:var(--text-muted);
  --accent:var(--text-accent);--soft:var(--background-active);
 }
-@media(prefers-color-scheme:light){
- :root{
+:root[data-theme=light]{
   color-scheme:light;
   --background-primary:#f3f3f3;--background-primary-alt:#ffffff;--panel-head:#f5f5f5;--stripe:#f8f8f8;
   --sync-icon:#606060;--sync-tint:#efefef;
-  --background-hover:#f0ebf8;--background-active:#ebe4f7;--border:#dedede;--control:#929292;
-  --text-normal:#242424;--text-muted:#565656;--text-accent:#58309e;
-  --primary:#6436ae;--primary-hover:#512894;--on-primary:#ffffff;--focus:#4f2398;--backdrop:#23153d68;
-  --good:#0a6946;--bad:#a6263c;--warn:#815000;--btn-bg:#ffffff;--btn-hover:#f0ebf8;--shadow:0 10px 36px #0002;
+  --background-hover:#e8f2fc;--background-active:#e3f0fc;--border:#dedede;--control:#929292;
+  --text-normal:#242424;--text-muted:#565656;--text-accent:#1976d2;
+  --primary:#1976d2;--primary-hover:#1565c0;--on-primary:#ffffff;--focus:#1565c0;--backdrop:#0f172a68;
+  --good:#29b74e;--bad:#e42533;--warn:#da8f0d;--st-primary:#1976d2;--st-info:#1976d2;--btn-bg:#ffffff;--btn-hover:#e8f2fc;--shadow:0 10px 36px #0002;
  }
-}
 *{box-sizing:border-box}
 body{height:100dvh;overflow:hidden;margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}
 ::-webkit-scrollbar{width:10px;height:10px}
@@ -34,10 +32,10 @@ body{height:100dvh;overflow:hidden;margin:0;background:var(--bg);color:var(--ink
 ::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--dim) 55%,transparent);background-clip:content-box}
 header,.row,h2,nav,.tabs{display:flex;align-items:center;gap:10px}
 header{
- height:36px;padding-left:12px;background:var(--panel-head);border-bottom:1px solid var(--border);
+ height:42px;padding-left:16px;background:var(--panel-head);border-bottom:1px solid var(--border);
  -webkit-app-region:drag;user-select:none
 }
-h1{font-size:14px;font-weight:600;margin:0;color:var(--dim)}
+h1{font-size:15px;font-weight:600;margin:0;color:var(--dim)}
 .window-buttons{display:flex;align-self:stretch;margin-left:auto;-webkit-app-region:no-drag}
 .window-buttons button{
  width:46px;display:grid;place-items:center;border:none;border-radius:0;padding:0;
@@ -51,10 +49,11 @@ button{font:inherit;font-weight:500;border:1px solid var(--control);border-radiu
 button:enabled:hover{border-color:var(--accent);color:var(--accent);background:var(--btn-hover)}
 #accept:enabled{background:var(--primary);color:var(--on-primary);border-color:transparent}
 #accept:enabled:hover{background:var(--primary-hover);color:var(--on-primary)}
-::selection{background:var(--primary);color:var(--on-primary)}
+::selection{background:#403164;color:inherit}
+:root[data-theme=light] ::selection{background:#cde2f7;color:inherit}
 .sync-layout{
  container:overview / inline-size;
- height:calc(100dvh - 36px);
+ height:calc(100dvh - 42px);
  overflow:auto scroll;
 }
 .sync-layout::-webkit-scrollbar-track{background:var(--bg)}
@@ -72,12 +71,10 @@ main article{box-shadow:0 1px 2px #00000009}
 section{min-width:0}
 article{border:1px solid var(--border);border-radius:6px;background:var(--paper);margin-bottom:18px;overflow:hidden}
 h2{font-size:15px;font-weight:600;margin:0;padding:11px 16px;background:var(--panel-head);border-bottom:1px solid var(--border)}
-h2 span,.tag{color:var(--accent);background:var(--soft);font-size:12px;padding:2px 8px;border-radius:4px;flex:none}
+h2 span:not(#all),.tag{color:var(--accent);background:var(--soft);font-size:12px;padding:2px 8px;border-radius:4px;flex:none}
 .row,.block{padding:11px 16px;overflow-wrap:anywhere}
 .row+.row,.block+.block{border-top:1px solid var(--border)}
 .row{justify-content:space-between}
-.point-issues-row{flex-wrap:wrap}
-#pointIssuesHint{flex:1 1 230px}
 #deviceForm nav[hidden],#fullBox[hidden]{display:none}
 #devices .device-stat>span:first-child{display:inline-flex;align-items:center;gap:7px;flex-shrink:0}
 .device-stat svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -96,36 +93,39 @@ small{display:block;margin-top:3px}
 .block .row{padding:7px 10px;border:none;border-radius:4px}
 .block .row:nth-child(odd){background:var(--stripe)}
 .row>span:last-child{text-align:right;font-variant-numeric:tabular-nums}
-#summary{font-weight:600;font-size:13px;overflow-wrap:anywhere}
-#summary,.phase{display:inline-flex;align-items:baseline;gap:6px}
-:is(#summary,.phase)::before{display:inline-grid;place-items:center;flex:none;min-width:16px;height:16px;border:1.5px solid currentColor;border-radius:50%;font:700 12px/1 system-ui}
-:is(#summary,.phase)[data-state=ok]::before{content:"✓" / ""}
-:is(#summary,.phase)[data-state=error]::before{content:"×" / ""}
-:is(#summary,.phase)[data-state=off]::before{content:"−" / ""}
-:is(#summary,.phase)[data-state=running]::before{content:"↻" / ""}
-:is(#summary,.phase)[data-state=warning]::before{content:"!" / ""}
-[data-state=ok]{color:var(--good)}
-[data-state=error],#error{color:var(--bad)}
-[data-state=off]{color:var(--dim)}
-[data-state=running],[data-state=warning]{color:var(--warn)}
+h2,summary,button,.tabs,.toolbar{user-select:none}
+.block .row,.block .row span,.row>span:last-child,.log,small{user-select:text}
+#summary,.phase{display:inline-flex;align-items:center;gap:6px;font-size:16px;font-weight:400;line-height:1.35;overflow-wrap:anywhere}
+[data-state=ok],[data-tone=success]{color:var(--good)}
+[data-state=error],[data-tone=danger],#error{color:var(--bad)}
+[data-state=off],[data-tone=default]{color:var(--ink)}
+[data-state=running],[data-tone=primary]{color:var(--st-primary)}
+[data-state=warning],[data-tone=warning]{color:var(--warn)}
+[data-tone=info]{color:var(--st-info)}
 #error:not(:empty){padding:12px 28px 0}
 h2 button:first-of-type{margin-left:auto}
 .actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
 .actions button,h2 button{font-size:13px;padding:4px 10px}
 #discover{color:var(--accent)}
-#remove,#peerRemove,#peerRemoveAccept,#pairRemove,#pairRemoveAccept{color:var(--bad)}
+#remove,#pairRemove,#pairRemoveAccept,#libRemove,#libRemoveAccept{color:var(--bad)}
 .danger-row{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:16px;padding-top:12px;border-top:1px solid var(--border)}
 .danger-row[hidden]{display:none}
 dialog{box-sizing:border-box;width:min(640px,92vw);border-radius:10px;background:var(--paper);color:var(--ink);border:1px solid var(--border);padding:0;box-shadow:var(--shadow);overflow:hidden}
+button.pending-link{color:var(--text-accent);background:transparent;border:0;padding:0;font:inherit}
+dialog>.block{overflow:auto;max-height:60vh;padding:16px 20px}
 dialog::backdrop{background:var(--backdrop)}
 dialog h2{padding:14px 20px;font-size:16px;background:var(--panel-head);border-bottom:1px solid var(--border)}
-dialog[open],#deviceForm,#peerForm{display:flex;flex-direction:column;min-height:0}
+dialog[open],#deviceForm{display:flex;flex-direction:column;min-height:0}
 dialog[open]{
  --available-height:calc(100dvh - 32px);
  max-height:var(--available-height);
 }
 dialog h2,dialog nav,.tabs{flex:none;flex-wrap:wrap;overflow-wrap:anywhere}
 dialog h2{max-height:20vh;overflow:auto}
+.kn-conflict-count-positive{color:#dc2626;font-weight:700}
+#conflictTabs,.conflict-structure-sections{display:flex;flex-wrap:wrap;gap:6px}
+.conflict-structure-sections{padding:12px 14px}
+.conflict-structure-section[aria-pressed="true"]{color:var(--accent);border-color:currentColor;background:var(--background-hover)}
 .tabs[hidden]{display:none}
 .modal-body{padding:16px 20px;min-height:0;overflow:auto}
 .input-group input{min-width:0}
@@ -140,27 +140,54 @@ dialog label:first-child{margin-top:0}
 .check-row{display:flex!important;align-items:flex-start;gap:10px;padding:8px 10px;border-radius:6px;background:var(--stripe);margin-top:8px!important}
 .check-row input[type=checkbox]{width:auto;margin:3px 0 0;flex:none}
 .input-group{display:flex;gap:8px;align-items:center;margin-top:5px}
-.input-group input{margin-top:0;flex:1}
-dialog:where(#configuration,#conflictPanel,#libraryModal,#peerEditor,#pair:has(#pairTabs:not([hidden]))){
+.input-group input,.input-group select{margin-top:0;flex:1;min-width:0}
+select{display:block;width:100%;margin-top:5px;padding:8px 10px;font:inherit;background:var(--bg);color:var(--ink);border:1px solid var(--control);border-radius:6px}
+.sync-eye-btn{display:inline-grid;place-items:center;width:36px;height:36px;padding:0;flex:none}
+.sync-eye-btn svg{width:18px;height:18px;stroke:currentColor}
+dialog:where(#configuration,#conflictPanel,#libraryModal,#pair:has(#pairTabs:not([hidden]))){
  width:min(850px,94vw);
  height:min(700px,var(--available-height));
 }
-#peerForm,#deviceForm:has(#pairTabs:not([hidden])){flex:1}
-:is(#libraryModal,#deviceForm,#peerForm) .modal-body{
+#deviceForm:has(#pairTabs:not([hidden])){flex:1}
+:is(#libraryModal,#deviceForm) .modal-body{
  flex:1 1 auto;
  scrollbar-gutter:stable;
 }
 #libModalAdvanced{border:1px solid var(--border);border-radius:8px;overflow:hidden}
 .adv-card{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;overflow-wrap:anywhere}
+.adv-card-meta{min-width:0;flex:1;display:flex;flex-direction:column;gap:3px}
+.adv-card-meta b{font-weight:600;color:var(--ink)}
+.adv-card-meta small{margin:0;color:var(--dim)}
 .adv-card+.adv-card{border-top:1px solid var(--border)}
 .adv-card button{min-width:110px;flex:none}
+#forcePanel{display:flex;flex-direction:column;gap:12px;min-width:0}
+#forcePanel[hidden]{display:none}
+#forcePanel .adv-card{border:1px solid var(--border);border-radius:8px;overflow:hidden;flex-wrap:wrap}
+#forcePanel .adv-card[hidden]{display:none}
+#forcePanel .adv-card button{min-width:0}
+.force-section-title{margin:4px 0 0;font-size:14px;font-weight:600;color:var(--dim);overflow-wrap:anywhere}
+.force-section-title:empty{display:none}
+#forceNotice,#forceHistory,#forceRequestList{display:flex;flex-direction:column;gap:8px;min-width:0;overflow-wrap:anywhere}
+#forceNotice:empty,#forceHistory:empty,#forceRequestList:empty{display:none}
+#forceConfirmModal{width:min(520px,92vw)}
+#forceConfirmModal .modal-body p{margin:0;line-height:1.6}
+#forceConfirmModal .modal-body small{margin-top:8px;color:var(--dim);line-height:1.5;white-space:pre-line}
+#forceConfirmModal nav{gap:8px}
+.force-progress{margin-top:14px;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--stripe)}
+.force-progress[hidden]{display:none}
+.force-progress-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600;color:var(--ink)}
+.force-progress progress{display:block;width:100%;height:8px;margin-top:8px;accent-color:var(--primary)}
+.force-progress small{margin-top:6px;font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums}
 .local-addresses,.device-shares{align-items:baseline}
 .local-addresses span:last-child,.device-shares span:last-child{white-space:pre-line}
-#peerAddresses{resize:none}
 input,textarea{display:block;width:100%;margin-top:5px;padding:8px 10px;font:inherit;background:var(--bg);color:var(--ink);accent-color:var(--primary);border:1px solid var(--control);border-radius:6px}
 input[readonly],input::placeholder,textarea::placeholder{color:var(--dim);opacity:1}
 textarea{resize:vertical;min-height:72px}
 dialog nav{margin:0;padding:12px 20px;justify-content:flex-end;background:var(--panel-head);border-top:1px solid var(--border)}
+dialog nav.lib-footer{justify-content:space-between}
+.lib-footer-group{display:flex;align-items:center;gap:8px}
+button.primary:enabled{background:var(--primary);color:var(--on-primary);border-color:transparent}
+button.primary:enabled:hover{background:var(--primary-hover);color:var(--on-primary)}
 #deviceError,#formError{color:var(--bad);overflow-wrap:anywhere}
 #deviceError:not(:empty){padding:10px 16px}
 #formError{margin-top:8px}
@@ -176,36 +203,50 @@ summary{cursor:pointer;padding:11px 16px;font-weight:600;overflow-wrap:anywhere}
 summary::marker{color:var(--dim)}
 summary:hover{background:var(--background-hover)}
 summary:focus-visible{outline:2px solid var(--focus);outline-offset:-3px}
-button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+input:focus,textarea:focus,input:focus-visible,textarea:focus-visible{outline:none}
 @media(forced-colors:active){:focus-visible{outline-color:Highlight!important}button:disabled{color:GrayText}}
-.entry>summary{display:flex;align-items:center;gap:9px;list-style:none;font-size:14px;min-height:44px}
+.entry>summary{display:flex;align-items:center;gap:9px;list-style:none;font-size:16px;font-weight:500;min-height:46px}
 .entry>summary::-webkit-details-marker{display:none}
 .entry>summary::before{content:"";width:7px;height:7px;border:solid var(--dim);border-width:0 2px 2px 0;transform:rotate(-45deg);flex:none;margin:0 3px 0 1px}
 .entry[open]>summary::before{transform:rotate(45deg) translateY(-2px)}
 .entry[open]>summary{background:var(--sync-tint);border-bottom:1px solid var(--border)}
-.entry>summary>b{min-width:0;flex:1;overflow-wrap:anywhere}
+.entry>summary>b{min-width:0;flex:1;font-weight:500;overflow-wrap:anywhere}
 .entry>summary>:is(.phase,.activity,#summary){margin-left:auto;max-width:55%;text-align:right}
 .entry>summary .activity{min-width:0;display:inline-flex;align-items:center}
-#device-name{font-size:15px}
-.phase{font-size:13px;font-weight:500}
+#device-name{font-size:16px;font-weight:500}
+.phase{font-size:16px;font-weight:400}
 .activity{display:inline-flex;align-items:center;text-align:right}
 .activity .phase{margin:0}
 .rate,#rates,#uptime{font-variant-numeric:tabular-nums;white-space:pre-wrap}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;padding:11px 16px;background:var(--panel-head)}
 .toolbar button{font-size:13px;padding:5px 10px}
 .toolbar #manageLibraries{margin-left:auto}
-#all:not([hidden]){display:flex;flex-wrap:wrap;gap:8px}
+#all:not([hidden]){display:inline-flex;flex-wrap:wrap;gap:8px;margin-left:auto}
+#controls>h2{flex-wrap:wrap}
+#controls>h2 #all:not([hidden])+#manageLibraries{margin-left:0}
+#controls>h2 #all[hidden]+#manageLibraries{margin-left:auto}
 #controls[aria-busy=true] button{pointer-events:none;cursor:wait;border-style:dotted}
-#manageError:not(:empty),#result:not(:empty){margin:0 16px 12px;overflow-wrap:anywhere}
-#result{color:var(--good)}
+#manageError:not(:empty){margin:6px 4px 0;overflow-wrap:anywhere}
+#result{position:absolute;width:1px;height:1px;padding:0;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 #metrics .row>span:first-child,#device .row>span:first-child{flex-shrink:0;max-width:44%}
 #metrics .row>span:nth-child(2),#device .row>span:nth-child(2){min-width:0}
 .entry[open]>.block,.log{padding-top:10px;padding-bottom:10px}
 .log{font-size:13px;color:var(--ink)}
 .log[data-state=error] b{color:var(--bad)}
 .log small{margin:0 0 5px}
-#pairLanList{display:flex;flex-direction:column;gap:8px}
-#pairLanList button{text-align:left}
+#discovery{margin-top:16px;border:1px solid var(--border);border-radius:8px;background:var(--stripe);overflow:hidden}
+.discovery-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:var(--panel-head);border-bottom:1px solid var(--border)}
+.discovery-head b{font-size:13.5px;font-weight:600;color:var(--ink)}
+.discovery-head button{font-size:12.5px;padding:4px 10px;flex:none}
+#pairLanList{display:flex;flex-direction:column}
+#pairLanList .lan-empty{margin:0;padding:12px;font-size:13px;color:var(--dim)}
+.lan-device-item{display:flex;flex-direction:column;gap:3px;width:100%;border:none;border-top:1px solid var(--border);border-radius:0;padding:10px 12px;background:transparent;text-align:left;color:var(--ink)}
+.lan-device-item:first-child{border-top:none}
+.lan-device-item:enabled:hover{background:var(--background-hover);color:var(--ink)}
+.lan-device-item.is-selected{background:var(--background-active)}
+.lan-device-item b{font-size:14px;font-weight:600;color:var(--ink)}
+.lan-device-sub{display:block;font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media(max-width:850px){.toolbar,.block,.row,summary,h2{padding-left:13px;padding-right:13px}.toolbar #manageLibraries{margin-left:0}}
 @container overview (max-width:920px){
  main{grid-template-columns:minmax(0,1fr);gap:0;padding:16px}
@@ -218,11 +259,19 @@ button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px soli
 }
 @media(max-width:520px){dialog nav,.tabs{padding:8px}.tabs button{padding:6px}}
 #configuration{overflow-wrap:anywhere}
-#configuration section{border-top:1px solid var(--border);padding:8px 0}
-#configuration :is(input,select,textarea){max-width:100%;min-width:0;background:var(--btn-bg);color:var(--ink);border:1px solid var(--control);padding:6px;border-radius:5px}
+#configuration h3{margin:0 0 12px;font-size:15px;font-weight:600;color:var(--ink)}
+#configuration section{border-top:1px solid var(--border);padding:14px 0 8px;margin-top:10px}
+#configuration .setting-row{display:flex;flex-direction:column;gap:6px;margin:0 0 14px;font-size:13px;color:var(--dim)}
+#configuration .setting-row>label,#configuration .setting-row>span:first-child{margin:0;font-size:13px;color:var(--dim);line-height:1.4}
+#configuration :is(input,select,textarea){max-width:100%;min-width:0;margin-top:0;background:var(--bg);color:var(--ink);border:1px solid var(--control);padding:8px 10px;border-radius:6px}
 #configuration input[type=checkbox]{width:auto}
-#configuration :is(.sync-status-row,.sync-key-controls){display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;align-items:center}
-#configuration .sync-addresses{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+#configuration .sync-status-row{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 8px;align-items:center}
+#configuration .sync-key-controls{display:flex;flex-wrap:wrap;gap:8px;margin:0;align-items:center}
+#configuration .sync-key-controls input{flex:1 1 220px}
+#configuration .sync-address-box{margin-top:6px}
+#configuration .preference-hint,#configuration .modal-body>p{margin:8px 0;font-size:13px;color:var(--dim);line-height:1.55}
+#configuration .sync-addresses{display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin-top:6px}
+#configuration .sync-address{font-size:13px}
 #configuration .sync-status-line:has(.sync-status-label){display:grid;grid-template-columns:6em minmax(0,1fr);gap:8px}
 #configuration .sync-status-line.error,#configuration [role=alert]{color:var(--bad)}
 #configuration .sync-status-line.ok{color:var(--good)}
@@ -273,8 +322,8 @@ dialog.expanded form,#conflictPanel .modal-body,#configuration .modal-body{flex:
 #conflictPanel .sync-setting-pane-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:7px 12px;font-size:12.5px;color:var(--dim);background:var(--stripe);border-bottom:1px solid var(--border)}
 #conflictPanel .sync-setting-pane-head small{margin:0;font-size:11.5px}
 #conflictPanel .sync-setting-value{padding:14px 12px;font-size:16px;font-weight:600;color:var(--ink);flex:1;overflow-wrap:anywhere}
-#conflictPanel .sync-setting-value.is-local-diff{background:rgba(240,190,106,.12);border-left:3px solid #e4b04a}
-#conflictPanel .sync-setting-value.is-remote-diff{background:rgba(102,209,158,.12);border-left:3px solid #66d19e}
+#conflictPanel .sync-setting-value.is-local-diff{background:rgba(220,38,38,.13);border-left:3px solid #dc2626}
+#conflictPanel .sync-setting-value.is-remote-diff{background:rgba(220,38,38,.13);border-left:3px solid #dc2626}
 #conflictPanel .sync-setting-pane-foot{display:flex;justify-content:flex-end;padding:8px 12px;border-top:1px solid var(--border);background:var(--panel-head)}
 #conflictPanel .sync-setting-pane-foot button{font-size:13px;padding:4px 12px}
 #conflictPanel .sync-setting-pane-foot button.primary:enabled{background:var(--primary);color:var(--on-primary);border-color:transparent}
@@ -285,14 +334,37 @@ dialog.expanded form,#conflictPanel .modal-body,#configuration .modal-body{flex:
 #conflictPanel details[open]>summary{border-bottom:1px solid var(--border)}
 #conflictPanel details .preference-hint{padding:6px 14px;margin:0;font-size:13px;color:var(--dim)}
 #conflictPanel details .sync-topbar{border-top:1px solid var(--border);background:transparent}
-#conflictPanel #pointIssuesHint{display:block;margin-bottom:10px}
 #conflictPanel .modal-body{overflow-wrap:anywhere}
 #conflictPanel [hidden],.sync-run[hidden]{display:none}
-#controls,#devices{border:0;background:transparent}
-:is(#controls,#devices) :is(.entry,h2,.toolbar,#emptyDevices){
+#controls,#devices,#deviceRequests{border:0;background:transparent}
+:is(#controls,#devices,#deviceRequests) :is(.entry,h2,.toolbar,#emptyDevices,#emptyLibraries,#emptyDeviceRequests,.request-card){
  border:1px solid var(--border);border-radius:6px;overflow:hidden
 }
-:is(#controls,#devices) :is(.entry,.toolbar,#emptyDevices){margin-top:6px;background:var(--paper)}
+:is(#controls,#devices,#deviceRequests) :is(.entry,.toolbar,#emptyDevices,#emptyLibraries,#emptyDeviceRequests,.request-card){margin-top:6px;background:var(--paper)}
+.request-card{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px}
+.request-card.invite-card{flex-direction:column;align-items:stretch;gap:8px}
+.request-card.invite-card .request-actions{justify-content:flex-end}
+.request-card.invite-card input{width:100%;max-width:340px;margin-top:4px}
+.request-meta{min-width:0;flex:1;display:flex;flex-direction:column;gap:3px}
+.request-meta b{font-size:15px;font-weight:600;color:var(--ink)}
+.request-actions{display:flex;gap:8px;flex:none}
+.request-actions button{font-size:13px;padding:5px 12px}
+.request-actions button.primary:enabled{background:var(--primary);color:var(--on-primary);border-color:transparent}
+.request-actions button.primary:enabled:hover{background:var(--primary-hover);color:var(--on-primary)}
+.sync-group-title{margin:14px 4px 4px;font-size:14px;font-weight:600;color:var(--dim);user-select:none}
+.sync-group-title:first-child{margin-top:10px}
+.sync-group-title span{font-weight:400;opacity:.85}
+#addLibExistingList{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+.add-lib-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--stripe)}
+.add-lib-meta{min-width:0;flex:1}
+.add-lib-meta b{display:block;font-weight:600;color:var(--ink)}
+.add-lib-meta small{margin-top:2px;color:var(--dim);overflow-wrap:anywhere}
+.add-lib-item button{flex:none}
+.address-list{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+.address-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid var(--border);border-radius:6px;background:var(--stripe)}
+.address-item span{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
+.address-item button{flex:none;font-size:12.5px;padding:3px 9px;color:var(--bad)}
+.address-empty{margin:10px 0 0;font-size:13px;color:var(--dim)}
 #devices h2{flex-wrap:wrap}
 </style>
 <script defer src="sync.js"></script>
@@ -310,26 +382,25 @@ dialog.expanded form,#conflictPanel .modal-body,#configuration .modal-body{flex:
 <div role="alert" id="error"></div>
 <main>
 <section aria-labelledby="libraries">
-<article id="controls"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 3h9v12H3z M3 11h18"/></svg><b id="libraries"></b></h2><details id="active-panel" class="entry" name="sync-libraries">
+<article id="controls"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 3h9v12H3z M3 11h18"/></svg><b id="libraries"></b><div id="all" hidden><button id="global" type="button"></button><button id="rescanAll" type="button"></button></div><button id="manageLibraries" type="button"></button></h2><div id="libraryGroups"><details id="active-panel" class="entry" name="sync-libraries">
 <summary><b id="active"></b><span id="summary" role="status"></span></summary>
 <div class="block" id="metrics"></div>
-</details>
+</details></div>
 <div id="others" hidden><div id="list"></div></div>
-<div class="toolbar"><div id="all" hidden><button id="global"></button><button id="rescanAll"></button></div><button id="manageLibraries"></button></div>
+<div id="emptyLibraries" class="block muted" hidden></div>
 <div role="alert" id="manageError"></div><div role="status" id="result"></div></article>
 <article id="history-panel"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6L3 9m0-5v5h5m4-2v5l3 2"/></svg><b id="history"></b></h2>
 <details><summary id="changesTitle"></summary><div id="changes"></div></details>
 <details><summary id="eventsTitle"></summary><div id="events"></div></details>
 </article>
-<article id="inbox" hidden><h2 id="inviteTitle"></h2><div id="invites"></div></article>
-<div id="shareError" role="alert"></div><button id="shareRetry" hidden></button>
 </section>
 <section aria-labelledby="local">
-<article id="local-panel"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H3z M12 17v4m-5 0h10"/></svg><b id="local"></b><button id="settings"></button></h2><details class="entry" id="device-panel" open>
+<article id="local-panel"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H3z M12 17v4m-5 0h10"/></svg><b id="local"></b><button id="syncToggle" type="button"></button><button id="settings" type="button"></button></h2><details class="entry" id="device-panel" open>
 <summary><b id="device-name"></b></summary>
 <div class="block" id="device"></div></details>
 </article>
-<article id="devices"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h13v10H2z M8 15v4m-4 0h8 M17 8h5v12h-5z"/></svg><b id="pairedTitle"></b><button id="devicesToggle"></button><button id="add"></button></h2><div id="deviceError" role="alert"></div><div id="paired"></div><div id="peers"></div><div id="emptyDevices" class="block muted" hidden></div></article>
+<article id="devices"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h13v10H2z M8 15v4m-4 0h8 M17 8h5v12h-5z"/></svg><b id="pairedTitle"></b><button id="devicesToggle" type="button" hidden></button><button id="add" type="button"></button></h2><div id="deviceError" role="alert"></div><div id="paired"></div><div id="emptyDevices" class="block muted" hidden></div></article>
+<article id="deviceRequests"><h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="M20 8v6M23 11h-6"/></svg><b id="deviceRequestsTitle"></b><button id="shareRetry" type="button" hidden></button></h2><div id="shareError" role="alert"></div><div id="deviceRequestList"></div><div id="forceRequestList"></div><div id="invites"></div><div id="emptyDeviceRequests" class="block muted" hidden></div></article>
 
 </section>
 </main>
@@ -347,30 +418,18 @@ dialog.expanded form,#conflictPanel .modal-body,#configuration .modal-body{flex:
   <div id="fields">
    <label><span id="nameLabel"></span><input id="peerName" maxlength="80" required></label>
    <label><span id="idLabel"></span><input id="peerId" required maxlength="36" spellcheck="false"></label>
-
-   <label class="check-row"><input type="checkbox" id="confirmed" required> <span id="checkLabel"></span></label>
   </div>
   <p id="prompt" class="muted"></p>
-  <div id="discovery"><button id="discover" type="button"></button><div id="pairLanList"></div></div>
+  <div id="discovery"><div class="discovery-head"><b id="discoveryTitle"></b><button id="discover" type="button"></button></div><div id="pairLanList"></div></div>
   <div id="pairDanger" class="danger-row" hidden><button id="pairRemove" type="button"></button><button id="pairRemoveCancel" type="button" hidden></button><button id="pairRemoveAccept" type="button" hidden></button></div>
  </div>
  <div role="tabpanel" data-panel="sharing" hidden><div id="pairShareList"></div></div>
  <div role="tabpanel" data-panel="advanced" hidden>
-  <label><span id="addressLabel"></span><textarea id="addresses" required spellcheck="false" rows="3" placeholder="192.168.1.20:38641&#10;100.64.0.20:38641"></textarea></label>
+  <label><span id="addressLabel"></span><div class="input-group"><input id="addressInput" spellcheck="false"><button type="button" id="addressAdd"></button></div></label>
+  <div id="addressList" class="address-list"></div>
  </div>
 </div>
-<div id="formError" role="alert"></div><nav hidden><button id="cancel" type="button"></button><button id="accept" type="submit"></button></nav>
-</form>
-</dialog>
-<dialog id="peerEditor" aria-labelledby="peerHeading">
-<form id="peerForm">
-<h2 id="peerHeading"></h2>
-<div class="modal-body">
- <label><span id="peerLabel"></span><input id="connectionName" required maxlength="80"></label>
- <label><span id="peerAddressesLabel"></span><textarea id="peerAddresses" rows="5" required spellcheck="false"></textarea></label>
- <div id="peerDanger" class="danger-row"><button id="peerRemove" type="button"></button><button id="peerRemoveCancel" type="button" hidden></button><button id="peerRemoveAccept" type="button" hidden></button></div>
-</div>
-<div role="alert" id="peerError"></div>
+<div id="formError" role="alert"></div><nav><button id="accept" type="submit"></button><button id="cancel" type="button"></button></nav>
 </form>
 </dialog>
 <dialog id="libraryModal">
@@ -379,12 +438,14 @@ dialog.expanded form,#conflictPanel .modal-body,#configuration .modal-body{flex:
  <button type="button" role="tab" id="libTabGeneral" data-tab="general" aria-selected="true"></button>
  <button type="button" role="tab" id="libTabSharing" data-tab="sharing" aria-selected="false"></button>
  <button type="button" role="tab" id="libTabAdvanced" data-tab="advanced" aria-selected="false"></button>
+ <button type="button" role="tab" id="libTabForce" data-tab="force" aria-selected="false"></button>
 </div>
 <div class="modal-body">
  <div role="tabpanel" data-panel="general">
-  <label><span id="libNameLabel"></span><input id="libNameInput" readonly><small id="libNameHint"></small></label>
+  <label><span id="libNameLabel"></span><input id="libNameInput" maxlength="80"><small id="libNameHint"></small></label>
+  <label><span id="libGroupLabel"></span><input id="libGroupInput" list="libGroupList" maxlength="80"><small id="libGroupHint"></small></label>
   <label><span id="libIdLabel"></span><div class="input-group"><input id="libIdInput" readonly><button type="button" id="libCopyId"></button></div><small id="libIdHint"></small></label>
-  <label><span id="libPathLabel"></span><input id="libPathInput" readonly><small id="libPathHint"></small></label>
+  <label><span id="libPathLabel"></span><div class="input-group"><input id="libPathInput" spellcheck="false"><button type="button" id="libBrowsePath"></button></div><small id="libPathHint"></small></label>
  </div>
  <div role="tabpanel" data-panel="sharing" hidden><div id="libModalShares"></div></div>
  <div role="tabpanel" data-panel="advanced" hidden><div id="libModalAdvanced">
@@ -393,26 +454,66 @@ dialog.expanded form,#conflictPanel .modal-body,#configuration .modal-body{flex:
   <div id="fullConfirm" class="row sync-run" hidden>
   <button id="fullCancel"></button><button id="fullAccept"></button>
 </div>
-
   </div></div>
+ <div role="tabpanel" data-panel="force" id="forcePanel" hidden>
+  <div id="forceBox" class="adv-card">
+   <div class="adv-card-meta"><b id="forceTitle"></b><small id="forceHint"></small></div>
+   <button type="button" id="runForce"></button>
+  </div>
+  <div id="forceNotice"></div>
+  <h3 id="forceHistoryTitle" class="force-section-title"></h3>
+  <div id="forceHistory"></div>
+ </div>
 </div>
 <div id="libError" role="alert"></div>
+<nav class="lib-footer">
+ <div id="libDanger" class="lib-footer-group"><button id="libRemove" type="button"></button><button id="libRemoveCancel" type="button" hidden></button><button id="libRemoveAccept" type="button" hidden></button></div>
+ <div class="lib-footer-group"><button id="libSave" type="button" class="primary"></button><button id="libCancel" type="button"></button></div>
+</nav>
 </dialog>
+<dialog id="forceConfirmModal">
+<h2 id="forceModalTitle"></h2>
+<div class="modal-body">
+ <p id="forceModalMessage"></p>
+ <small id="forceModalDetail"></small>
+ <div id="forceModalProgressBox" class="force-progress" hidden>
+  <div class="force-progress-head"><span id="forceModalStage"></span><span id="forceModalPct"></span></div>
+  <progress id="forceModalProgress" max="100" value="0"></progress>
+  <small id="forceModalSub"></small>
+ </div>
+</div>
+<div id="forceModalError" role="alert"></div>
+<nav>
+ <button type="button" id="forceModalAdopt" hidden></button>
+ <button type="button" id="forceModalConfirm" class="primary"></button>
+ <button type="button" id="forceModalCancel"></button>
+</nav>
+</dialog>
+<dialog id="addLibraryModal">
+<h2 id="addLibTitle"></h2>
+<div class="modal-body">
+ <label><span id="addLibExistingLabel"></span><div class="input-group"><select id="addLibSelect"></select><button type="button" id="addLibPickExisting"></button></div><small id="addLibExistingHint"></small></label>
+ <label><span id="addLibGroupLabel"></span><input id="addLibGroupInput" list="libGroupList" maxlength="80"><small id="addLibGroupHint"></small></label>
+ <label><span id="addLibPathLabel"></span><div class="input-group"><input id="addLibPathInput" spellcheck="false"><button type="button" id="addLibBrowse"></button></div><small id="addLibPathHint"></small></label>
+</div>
+<div id="addLibError" role="alert"></div>
+<nav class="lib-footer">
+ <div class="lib-footer-group"><button type="button" id="addLibSubmit" class="primary"></button></div>
+</nav>
+</dialog>
+<datalist id="libGroupList"></datalist>
 <dialog id="conflictPanel">
 <h2 id="conflictHeading"></h2>
 <div class="tabs" id="conflictTabs" role="tablist">
  <button type="button" role="tab" id="conflictTabContent" data-tab="content" aria-selected="true"></button>
+ <button type="button" role="tab" id="conflictTabStructure" data-tab="structure" aria-selected="false"></button>
  <button type="button" role="tab" id="conflictTabSchedule" data-tab="schedule" aria-selected="false"></button>
- <button type="button" role="tab" id="pointIssues" data-tab="points" aria-selected="false" aria-describedby="pointIssuesHint"></button>
  <button type="button" role="tab" id="conflictTabSettings" data-tab="settings" aria-selected="false"></button>
 </div>
 <div class="modal-body">
  <div role="tabpanel" data-panel="content" id="conflictPanelContent"></div>
+ <div role="tabpanel" data-panel="structure" id="conflictPanelStructure" hidden></div>
  <div role="tabpanel" data-panel="schedule" id="conflictPanelSchedule" hidden></div>
- <div role="tabpanel" data-panel="points" id="conflictPanelPoints" hidden>
-  <small id="pointIssuesHint" class="muted"></small>
-  <div id="conflictPointsHost"></div>
- </div>
  <div role="tabpanel" data-panel="settings" id="conflictPanelSettings" hidden></div>
 </div>
 <div role="alert" id="conflictError"></div>

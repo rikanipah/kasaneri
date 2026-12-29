@@ -1,11 +1,12 @@
 /** 收集 FSRS 复习候选卡，应用额度、分组、排序与队列混排。 */
 import { assembleReviewPriorityQueue } from '../../core/priority-queue';
+import { callRustDomain } from '../../core/rust-core';
 import { isReviewDeckId } from '../../core/model';
 import type { ExtendedSchedulerCard } from '../deck-scheduler';
 import { dailySlots, type QuotaContext, quotaChain } from './quota';
 import type { ReviewSettings, StudySettings } from '../../core/settings';
 import type { DailySlots, FolderInfo } from '../../core/model';
-import { scheduledIntervalDays } from '../../core/study-day';
+import { scheduledIntervalDays, studyDayIndex, studyDayInterval } from '../../core/study-day';
 import {
   relativeOverdueRate,
   reviewStateInterval,
@@ -15,7 +16,6 @@ import {
 import {
   deckScopeOn,
   iterateReviewStageCandidates,
-  listRequiredPrerequisitePairs,
   queryQueueCountsByDeck,
   queryReviewCandidateDetails,
   type QueueCandidateRow,
@@ -23,6 +23,7 @@ import {
   reviewDeckScope,
   unlockedFilter,
 } from '../store';
+import { prioritizePrerequisites, queryMissingPrerequisiteCandidates } from './prerequisite-order';
 
 export {
   cardStudyScope,
@@ -51,47 +52,10 @@ export {
 
 type Row = QueueCandidateRow;
 
-/** 同日先修子卡优先于直接先修父卡：在保持原有排序稳定的前提下把 prerequisite 调到 dependent 之前。 */
-function prioritizePrerequisites(repository: QueueContext['repository'], ids: string[]): string[] {
-  if (ids.length < 2) return ids;
-  const present = new Set(ids);
-  const edges = listRequiredPrerequisitePairs(repository);
-  const indegree = new Map<string, number>(ids.map(id => [id, 0]));
-  const dependents = new Map<string, string[]>();
-  let constrained = false;
-  for (const edge of edges) {
-    const { child, parent } = edge;
-    if (child === parent || !present.has(child) || !present.has(parent)) continue;
-    const list = dependents.get(child) ?? [];
-    list.push(parent);
-    dependents.set(child, list);
-    indegree.set(parent, (indegree.get(parent) ?? 0) + 1);
-    constrained = true;
-  }
-  if (!constrained) return ids;
-  const remaining = new Set(ids);
-  const ordered: string[] = [];
-  while (remaining.size) {
-    let chosen: string | null = null;
-    for (const id of ids)
-      if (remaining.has(id) && indegree.get(id) === 0) {
-        chosen = id;
-        break;
-      }
-    if (chosen === null) {
-      for (const id of ids) if (remaining.has(id)) ordered.push(id);
-      break;
-    }
-    remaining.delete(chosen);
-    ordered.push(chosen);
-    for (const parent of dependents.get(chosen) ?? []) indegree.set(parent, (indegree.get(parent) ?? 1) - 1);
-  }
-  return ordered;
-}
-
 interface CandidateContext extends QuotaContext {
   readonly repository: QueueReader;
   readonly blockedJson: () => string;
+  readonly settings: QuotaContext['settings'] & Readonly<Pick<StudySettings, 'reviewOrder'>>;
 }
 
 interface QueueOrderContext {
@@ -160,24 +124,15 @@ export function reviewQueueCounts(
   return { direct, intradayLearning, intradayLearningByDeck, dayLearningByDeck };
 }
 
+/** 均匀交织：只把两列表长度传给共享 Rust `reviewInterleave` 取回布尔掩码，再本地按掩码取卡（无逐卡跨桥）。 */
 export function interleave<T>(review: T[], fresh: T[]): T[] {
+  const mask = callRustDomain<boolean[]>('reviewInterleave', { first: review.length, second: fresh.length });
   const result: T[] = [];
-  if (!fresh.length) return [...review];
-  if (!review.length) return [...fresh];
-  const ratio = (review.length + 1) / (fresh.length + 1);
   let i = 0,
     j = 0;
-  while (i < review.length || j < fresh.length) {
-    if (j >= fresh.length) {
-      result.push(review[i++]);
-      continue;
-    }
-    if (i >= review.length) {
-      result.push(fresh[j++]);
-      continue;
-    }
-    if ((j + 1) * ratio < i + 1) result.push(fresh[j++]);
-    else result.push(review[i++]);
+  for (const takeFirst of mask) {
+    if (takeFirst) result.push(review[i++]);
+    else result.push(fresh[j++]);
   }
   return result;
 }
@@ -196,28 +151,40 @@ function collectCandidates(context: CandidateContext, folderId: string | null, n
   const blocked = context.blockedJson();
   const slots = dailySlots(context);
   const limited: Row[] = [];
+  const present = new Set<string>();
   const lock = unlockedFilter(blocked, 'r.node_id');
   const cardScope =
     !folderId || isReviewDeckId(folderId) ? reviewDeckScope(folderId) : deckScopeOn('r.folder_id', folderId);
-  const stageStreams = [[1, 3], [2], [0]] as const;
-  outer: for (const stages of stageStreams) {
-    const iter = iterateReviewStageCandidates(repository, lock, cardScope, stages, now);
-    for (const row of iter) {
-      if (row.stage === 0 || row.stage === 2 || Number(row.day_learning) === 1) {
-        const kind = row.stage === 0 ? 'new' : 'review';
-        const chain = quotaChain(context, String(row.review_deck_id), slots);
-        if (chain.some(remaining => remaining[kind] <= 0)) continue;
-        for (const remaining of chain) {
-          remaining[kind]--;
-          if (kind === 'review' && !settings.newCardsIgnoreReviewLimit) {
-            remaining.new = Math.min(remaining.new, remaining.review);
-          }
+  const accept = (row: Row): boolean => {
+    if (present.has(String(row.id))) return false;
+    if (row.stage === 0 || row.stage === 2 || Number(row.day_learning) === 1) {
+      const kind = row.stage === 0 ? 'new' : 'review';
+      const chain = quotaChain(context, String(row.review_deck_id), slots);
+      if (chain.some(remaining => remaining[kind] <= 0)) return false;
+      for (const remaining of chain) {
+        remaining[kind]--;
+        if (kind === 'review' && !settings.newCardsIgnoreReviewLimit) {
+          remaining.new = Math.min(remaining.new, remaining.review);
         }
       }
-      limited.push({ ...row });
-      if (limited.length === 500) break outer;
+    }
+    present.add(String(row.id));
+    limited.push({ ...row });
+    return true;
+  };
+  const reviewCap = settings.reviewOrder === 'due' || settings.reviewOrder === 'dueThenDeck' ? 500 : 2000;
+  const stageStreams: ReadonlyArray<{ stages: readonly [1, 3] | readonly [2] | readonly [0]; cap: number }> = [
+    { stages: [1, 3], cap: 500 },
+    { stages: [2], cap: reviewCap },
+    { stages: [0], cap: 500 },
+  ];
+  for (const { stages, cap } of stageStreams) {
+    let taken = 0;
+    for (const row of iterateReviewStageCandidates(repository, lock, cardScope, stages, now)) {
+      if (accept(row) && ++taken >= cap) break;
     }
   }
+  for (const row of queryMissingPrerequisiteCandidates(repository, present, lock, cardScope, now)) accept(row);
   return limited;
 }
 
@@ -296,7 +263,7 @@ function orderCandidates(
   }
 
   const folders = new Map(limited.map(row => [String(row.id), String(row.review_deck_id ?? '')]));
-  const dayIndex = Math.floor((now - Date.UTC(2020, 0, 1)) / 86400000);
+  const dayIndex = studyDayIndex(now, settings.dayStartHour);
   const stableHash = (value: string) => {
     let hash = 2166136261 ^ dayIndex;
     for (let i = 0; i < value.length; i++) {
@@ -390,7 +357,9 @@ function orderCandidates(
     if (days <= 0) return Number.POSITIVE_INFINITY;
     const last = lastReviewOf.get(id);
     const elapsed =
-      last !== undefined ? Math.max(0, (now - last) / 86400000) : (now - (dueAt.get(id) || 0)) / 86400000 + days;
+      last !== undefined
+        ? Math.max(0, studyDayInterval(last, now, settings.dayStartHour))
+        : studyDayInterval(dueAt.get(id) || now, now, settings.dayStartHour) + days;
     return elapsed / days;
   };
   const easeOf = new Map(limited.map(row => [String(row.id), Number(row.difficulty ?? 0)]));

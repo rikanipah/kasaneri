@@ -42,7 +42,12 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps) {
     } catch {}
   };
 
-  const addItem = (label: string, onClick: () => void, options?: { active?: boolean; danger?: boolean }) => {
+  const addItem = (
+    parent: HTMLElement,
+    label: string,
+    onClick: () => void,
+    options?: { active?: boolean; danger?: boolean },
+  ) => {
     const item = document.createElement('button');
     item.type = 'button';
     item.setAttribute('role', 'menuitem');
@@ -55,7 +60,7 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps) {
       button.setAttribute('aria-expanded', 'false');
       onClick();
     };
-    menu.append(item);
+    parent.append(item);
   };
 
   const openManager = async () => {
@@ -118,24 +123,6 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps) {
           if (result.ok && result.path) message(t('已导出资料库至：{0}', result.path));
           break;
         }
-        case 'exportTo': {
-          await save();
-          const result = await window.reading.librariesExportToLibrary(intent.id);
-          if (result.ok) {
-            const { folderTitle, cards, folders, assets } = result.report;
-            message(
-              t(
-                '已将当前资料库导出至「{0}」的文件夹「{1}」（{2} 张卡片、{3} 个文件夹、{4} 个附件）。',
-                result.targetName,
-                folderTitle,
-                cards,
-                folders,
-                assets,
-              ),
-            );
-          }
-          break;
-        }
         case 'import': {
           const result = await window.reading.librariesImportNew();
           if (!result.ok || !result.created) return;
@@ -143,16 +130,6 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps) {
           await save();
           await window.reading.librariesSwitch(result.created.id);
           break;
-        }
-        case 'merge': {
-          await save();
-          const result = await window.reading.librariesImportMerge();
-          if (result.ok && result.report) {
-            const { folderTitle, cards, folders, assets } = result.report;
-            message(
-              t('已导入至文件夹「{0}」（{1} 张卡片、{2} 个文件夹、{3} 个附件）。', folderTitle, cards, folders, assets),
-            );
-          }
         }
       }
     } catch (error) {
@@ -168,11 +145,16 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps) {
     const current = registry;
     menu.replaceChildren();
     menu.classList.remove('has-tones');
+    menu.classList.add('library-switcher-menu');
 
     const title = document.createElement('div');
     title.className = 'context-menu-title';
     title.textContent = t('资料库');
     menu.append(title);
+
+    const scroll = document.createElement('div');
+    scroll.className = 'library-switcher-scroll';
+    menu.append(scroll);
 
     const names = new Map<string, number>();
     for (const entry of current.libraries) {
@@ -183,6 +165,7 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps) {
       const title = entry.displayName || entry.name;
       const isCurrent = entry.id === current.activeId;
       addItem(
+        scroll,
         names.get(title)! > 1 ? title + ' · ' + (entry.path || entry.id) : title,
         () => {
           if (isCurrent) return;
@@ -199,9 +182,12 @@ export function mountLibrarySwitcher(deps: LibrarySwitcherDeps) {
       );
     }
 
-    menu.append(document.createElement('hr'));
+    const foot = document.createElement('div');
+    foot.className = 'library-switcher-foot';
+    foot.append(document.createElement('hr'));
+    addItem(foot, t('管理资料库…'), () => void openManager());
+    menu.append(foot);
 
-    addItem(t('管理资料库…'), () => void openManager());
     const rect = button.getBoundingClientRect();
     button.setAttribute('aria-expanded', 'true');
     positionMenu(menu, new MouseEvent('click', { clientX: rect.left, clientY: rect.bottom + 2 }));

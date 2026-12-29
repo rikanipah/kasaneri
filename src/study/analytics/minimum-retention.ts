@@ -15,7 +15,7 @@ function draw(sample: number, step: number) {
   return (slot + 0.5) / samples;
 }
 
-function cost(scheduler: FsrsScheduler, version: ReviewSettings['fsrsVersion']) {
+function cost(scheduler: FsrsScheduler) {
   let stored = 0;
   let reviews = 0;
   // 合成时间轴上的一天是一格，按 UTC 构造虚拟时刻，与真实日期和时区无关。
@@ -29,8 +29,6 @@ function cost(scheduler: FsrsScheduler, version: ReviewSettings['fsrsVersion']) 
     }).card;
     reviews++;
     for (let day = 0, step = 0; day < horizonDays; step++) {
-      if (version === 'FSRS-7' && (!('stabilityFast' in card) || !Number.isFinite(card.stabilityFast)))
-        throw Error(t('FSRS 参数无效。'));
       const length = Math.min(horizonDays - day, Math.max(1, Math.round(card.scheduledDays)));
       if (!Number.isFinite(length)) throw Error(t('FSRS 参数无效。'));
       let recall = 0;
@@ -54,7 +52,7 @@ export async function estimateMinimumRetention(profile: ReviewSettings) {
   const weights = profile.fsrsWeights;
   const base = { version, horizonDays, samples, source: weights?.length ? ('custom' as const) : ('default' as const) };
   const unavailable = (reason: string) => ({ ...base, recommendedRetention: null, minWorkloadIndex: null, reason });
-  if (!['FSRS-6', 'FSRS-7'].includes(version)) return unavailable(t('FSRS 模型无效。'));
+  if (version !== 'FSRS-6') return unavailable(t('FSRS 模型无效。'));
   if (!Array.isArray(weights) || !isCompatibleFsrsPair(version, weights) || !weights.every(Number.isFinite))
     return unavailable(t('FSRS 参数无效。'));
   let minWorkloadIndex = Infinity;
@@ -67,7 +65,7 @@ export async function estimateMinimumRetention(profile: ReviewSettings) {
         desiredRetention,
         enableShortTerm: false,
       });
-      const index = cost(scheduler, version);
+      const index = cost(scheduler);
       if (!Number.isFinite(index) || index <= 0) return unavailable(t('FSRS 参数无效。'));
       if (index < minWorkloadIndex) {
         recommendedRetention = desiredRetention;

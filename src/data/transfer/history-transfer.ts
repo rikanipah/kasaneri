@@ -53,8 +53,9 @@ const readingFields =
   'node_id,due_at,interval_ms,reps,last_read_at,enabled,revision,reading_position,postponed_at,buried_until,folder_id,eligible';
 const addState = `INSERT INTO reading_state(${readingFields}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)` as const;
 const addSetting = 'INSERT INTO settings(key,value) VALUES(?,?)';
-const readingWithOrigin = `SELECT s.*, o.value AS origin, p.value AS pending FROM reading_state s
+const readingWithOrigin = `SELECT s.*, o.value AS origin, p.value AS pending, h.value AS imported_hold FROM reading_state s
         LEFT JOIN settings o ON o.key='todoOrigin:'||s.node_id
+        LEFT JOIN settings h ON h.key='importedHold:'||s.node_id
         LEFT JOIN settings p ON p.key='readingPendingGrade:'||s.node_id`;
 const selectedState = ' WHERE node_id IN (SELECT value FROM json_each(?))';
 function readingQuery(settings: boolean, selected: boolean) {
@@ -78,6 +79,7 @@ export function transferReadingState(target: ReadingTarget, source: ReadingSourc
     if (!id || (!selected && id === scope.containerId)) continue;
     // 逐卡起点和待评价状态属于既有排程，不能随全局参数选择丢失。
     if (r.origin != null) save.run('todoOrigin:' + id, r.origin);
+    if (r.imported_hold != null) save.run('importedHold:' + id, r.imported_hold);
     if (r.pending != null) {
       const pending = JSON.parse(String(r.pending));
       if (typeof pending?.childId === 'string') pending.childId = mappedNode(scope, pending.childId) ?? null;
@@ -245,11 +247,14 @@ function historyQueries(selected: boolean, review: boolean, reading: boolean, st
   // 驱动读取文本遇空字符可能截断，标识必须在投影时拒绝而不是合并到另一条记录。
   const common =
     'CASE WHEN instr(event_id,char(0))=0 THEN event_id END AS event_id,node_id,reviewed_at,before_state,after_state,undone_at';
-  const ratings = `SELECT ${common},'review' AS fact,rating,algorithm_version,details,NULL AS action,NULL AS session_id,NULL AS kind,
+  const ratings =
+    `SELECT ${common},'review' AS fact,rating,algorithm_version,details,NULL AS action,NULL AS session_id,NULL AS kind,
     1 AS priority,rowid AS sequence FROM ${schema}review_log WHERE 1${filter}` as const;
-  const reads = `SELECT ${common},'reading' AS fact,NULL AS rating,NULL AS algorithm_version,NULL AS details,action,NULL AS session_id,NULL AS kind,
+  const reads =
+    `SELECT ${common},'reading' AS fact,NULL AS rating,NULL AS algorithm_version,NULL AS details,action,NULL AS session_id,NULL AS kind,
     1 AS priority,rowid AS sequence FROM ${schema}reading_log WHERE 1${filter}` as const;
-  const changes = `SELECT ${common},'study' AS fact,NULL AS rating,NULL AS algorithm_version,NULL AS details,NULL AS action,session_id,kind,
+  const changes =
+    `SELECT ${common},'study' AS fact,NULL AS rating,NULL AS algorithm_version,NULL AS details,NULL AS action,session_id,kind,
     CASE WHEN json_valid(after_state) THEN CASE WHEN json_valid(json_extract(after_state,'$.details')) THEN
       CASE WHEN json_extract(json_extract(after_state,'$.details'),'$.action')='queue' THEN 0 ELSE 2 END ELSE 2 END ELSE 2 END AS priority,
     rowid AS sequence FROM ${schema}study_operations WHERE session_id='${studyChangeSession}'${filter}` as const;

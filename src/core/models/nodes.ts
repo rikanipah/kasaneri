@@ -1,4 +1,5 @@
 /** 定义目录树节点、卡片实体、四态判别联合模型及创建/保存入参。 */
+import type { ZoneNameUndo } from '../zone-name-undo';
 import type { CardDocuments } from '../attachment-document';
 import type { Anchor, AnchorRangeUpdate } from './anchors';
 import {
@@ -44,6 +45,8 @@ export interface NodeMetadata {
 }
 
 export interface ZoneContainerRemoval {
+  promoted?: string[];
+  promotedNames?: Record<string, ZoneNameUndo>;
   containers: Array<{ id: string; parentId: string | null; title: string; position: number }>;
   cards: Array<{ id: string; containerId: string; position: number | null; parentCardId?: string | null }>;
   deckSettings: Array<{ folderId: string; overrides: string; updatedAt: number }>;
@@ -156,6 +159,8 @@ export interface SaveInput {
 }
 
 export interface CreateInput {
+  systemFolderId?: string;
+  reviewDeckId?: string;
   parentId: string | null;
   kind: NodeKind;
   title?: string;

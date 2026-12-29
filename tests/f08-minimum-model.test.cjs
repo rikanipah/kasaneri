@@ -12,9 +12,10 @@ const mod={exports:{}};
 new Function('module','exports','require',outputFiles[0].text)(mod,mod.exports,require);
 const {estimateMinimumRetention:estimate}=mod.exports;
 
-for(const version of ['FSRS-6','FSRS-7']){
+for(const version of ['FSRS-6']){
  test('F08 新卡目标率模拟 '+version+' 默认权重、原生同值、调整参数和模型错配',async()=>{
    const input={...structuredClone(DEFAULT_SETTINGS),fsrsVersion:version,fsrsWeights:[]};
+   assert.equal((await estimate({...input,fsrsVersion:'unsupported'})).recommendedRetention,null);
    const saved=structuredClone(input);
    const result=await estimate(input);
    assert.deepEqual(input,saved);
@@ -23,7 +24,7 @@ for(const version of ['FSRS-6','FSRS-7']){
    assert.equal(result.samples,64);
    assert.equal(result.horizonDays,365);
    assert.ok(result.recommendedRetention>=0.70&&result.recommendedRetention<=0.97);
-   const reference=version==='FSRS-6'?5.438111499789487:3.8971001026472374;
+   const reference=5.438111499789487;
    assert.ok(Math.abs(result.minWorkloadIndex-reference)<0.00001,JSON.stringify(result));
    const weights=[...(await DefaultScheduler({version})).model.config.weights];
    const same=await estimate({...input,fsrsWeights:weights});
@@ -32,7 +33,7 @@ for(const version of ['FSRS-6','FSRS-7']){
    const different=await estimate({...input,fsrsWeights:changed});
    assert.ok(Number.isFinite(different.minWorkloadIndex));
    assert.notEqual(different.minWorkloadIndex,result.minWorkloadIndex);
-   for(const invalid of [null,undefined,weights.map(()=>NaN),Array(version==='FSRS-6'?34:21).fill(.5)]) {
+   for(const invalid of [null,undefined,weights.map(()=>NaN),Array(34).fill(.5)]) {
      const bad=await estimate({...input,fsrsWeights:invalid});
      assert.equal(bad.recommendedRetention,null);assert.equal(bad.minWorkloadIndex,null);assert.ok(bad.reason);
    }

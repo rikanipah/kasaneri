@@ -20,6 +20,7 @@ export class ForceGraphEngine {
   private rafId = 0;
   private dirty = false;
   private resizeObserver: ResizeObserver;
+  private readonly themeObserver = new MutationObserver(() => this.requestFrame());
 
   constructor(canvas: HTMLCanvasElement, callbacks: GraphEngineCallbacks = {}) {
     const ctx = canvas.getContext('2d');
@@ -93,6 +94,7 @@ export class ForceGraphEngine {
     };
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas);
+    this.themeObserver.observe(document.documentElement, { attributeFilter: ['data-theme'] });
     this.resize();
     bindGraphEvents(this.state);
   }
@@ -351,5 +353,6 @@ export class ForceGraphEngine {
     this.state.physics.stopWorker();
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
+    this.themeObserver.disconnect();
   }
 }

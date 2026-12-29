@@ -43,12 +43,7 @@ export interface EditorOptions {
   audioAutoplay?: boolean;
   onNavigate: (id: string) => void;
   onNavigateChoice?: (ids: string[], at: { x: number; y: number }, types: Record<string, string>) => void;
-  onInsertMenu: (
-    event: MouseEvent,
-    attachment: () => void,
-    fileLink: () => void,
-    addReadingPoint?: () => void,
-  ) => void;
+  onInsertMenu: (event: MouseEvent, attachment: () => void, fileLink: () => void, addReadingPoint?: () => void) => void;
   onAnchorContext?: (
     event: MouseEvent,
     ids: Array<{ id: string; prerequisite: boolean }>,

@@ -1,6 +1,7 @@
 /** 从本机写入事务记录最后变动时间，持久化未归档标记，避免重启和后台轮询制造空版本。 */
+import { defaultArchiveDayStart, retentionValue, validArchiveDayStart } from '../core/setting-access';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 export function installArchiveRevision(db: DatabaseSync) {
@@ -51,12 +52,38 @@ export function archiveRevision(library: string) {
   }
 }
 
+/** 供确认入口绑定所见本机版本；跨连接写入另由接收窗口的 data_version 守护。 */
+export function localRevisionToken(library: string) {
+  const files = ['library.sqlite', 'library.sqlite-wal', 'history.sqlite', 'history.sqlite-wal'].map(name => {
+    const info = statSync(join(library, name), { throwIfNoEntry: false, bigint: true });
+    return info ? `${info.size}:${info.mtimeNs}` : '-';
+  });
+  const revision = archiveRevision(library);
+  return `${revision?.revision ?? ''}:${revision?.changed ?? 0}:${files.join(',')}`;
+}
+
 export function setArchiveHead(file: string, id: string, revision: string) {
   const db = new DatabaseSync(file, { timeout: 3000 });
   try {
     db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('localArchiveHead',?)").run(
       JSON.stringify({ id, revision }),
     );
+  } finally {
+    db.close();
+  }
+}
+
+export function archivePolicy(library: string) {
+  const db = new DatabaseSync(join(library, 'library.sqlite'), { readOnly: true, timeout: 3000 });
+  try {
+    const row = db.prepare("SELECT value FROM settings WHERE key='archiveDayStartMinutes'").get();
+    const value = row && JSON.parse(String(row.value));
+    const setting = db.prepare('SELECT value FROM settings WHERE key=?');
+    return {
+      start: validArchiveDayStart(value) ? value : defaultArchiveDayStart,
+      days: retentionValue('archiveDays', Number(setting.get('archiveDays')?.value)),
+      count: retentionValue('protectionCount', Number(setting.get('protectionCount')?.value)),
+    };
   } finally {
     db.close();
   }

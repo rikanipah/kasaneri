@@ -29,21 +29,32 @@ export function connectionTest(id: string, addresses: string[], lastSeen: number
   });
   function render() {
     const ok = state.results.some(r => r.ok);
-    status.hidden = !state.running && !state.results.length;
-    status.dataset.state = state.running ? 'running' : ok ? 'ok' : 'error';
-    status.textContent = state.running ? t('测试中…') : ok ? t('已连接') : t('未连接');
+    const hasResults = state.results.length > 0;
+    status.hidden = !state.running && !hasResults;
+    if (hasResults) {
+      status.dataset.state = ok ? 'ok' : 'error';
+      status.textContent = ok ? t('已连接') : t('未连接');
+    } else if (state.running) {
+      status.dataset.state = 'running';
+      status.textContent = t('测试中…');
+    }
     seen.textContent = format(Math.max(lastSeen, state.seen));
-    test.disabled = !!state.running;
+    test.setAttribute('aria-busy', String(!!state.running));
     lines.forEach(({ result }, i) => {
       const reply = state.results[i];
-      result.textContent = reply?.message ?? '';
-      result.className = reply && !reply.ok ? 'error' : '';
-      result.hidden = !reply;
+      if (reply) {
+        result.textContent = reply.message;
+        result.className = !reply.ok ? 'error' : '';
+        result.hidden = false;
+      } else if (!state.running) {
+        result.textContent = '';
+        result.className = '';
+        result.hidden = true;
+      }
     });
   }
   test.onclick = () => {
     if (state.running) return;
-    state.results = [];
     state.running = Promise.all(
       addresses.map(async address => {
         try {

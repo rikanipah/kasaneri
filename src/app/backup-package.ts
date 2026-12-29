@@ -1,4 +1,6 @@
 /** 快照和压缩包都在目标磁盘暂存，重新解包校验通过后一次发布。 */
+import { rustSync } from '../sync/rust-sync-client';
+import { archivePolicy } from '../data/archive-revision';
 import { archiveRoot, transferVersions } from './archive-store';
 import { serializeArchive } from './archives';
 import { randomUUID } from 'node:crypto';
@@ -75,6 +77,7 @@ export async function writeBackupPackage(
   destination: string,
   check: () => void,
   locations: BackupLocations = packageLocations(dirname(library)),
+  phase?: (stage: 'pack' | 'publish') => void,
 ) {
   const folder = await backupDestination(library, destination, locations);
   if (locations.journal) await sweepInterrupted(folder, locations.journal);
@@ -83,6 +86,7 @@ export async function writeBackupPackage(
   const stage = join(folder, dir);
   const record = locations.journal && join(locations.journal, dir);
   let recorded = false;
+  let published = false;
   check();
   await mkdir(stage);
   try {
@@ -98,46 +102,68 @@ export async function writeBackupPackage(
         check();
         const at = Date.now();
         const exportedAt = new Date(at).toISOString();
-        const snapshot = await writeSnapshot(library, stage, (db, history) => prepareBackupCopy(db, at, history));
-        const archiveHash = await transferVersions(archiveRoot(library), join(snapshot, 'archives'), 0, undefined, at);
-        const retainedCount = await exportRetainedSnapshots(library, snapshot);
-        const extraFiles = await transferBackupExtras(locations, packageLocations(snapshot));
-        const file = join(snapshot, 'manifest.json');
-        const manifest = {
-          ...JSON.parse(await readFile(file, 'utf8')),
-          format: 'library-backup',
-          libraryName: name,
-          exportedAt,
-          archiveHash,
-          retainedCount,
-          extraFiles,
-        };
-        await writeFile(file, JSON.stringify(manifest), 'utf8');
-        const archive = join(stage, 'library.kasaneri');
-        check();
-        await packDirectoryToZipStream(snapshot, archive);
-        await rm(snapshot, { recursive: true });
-        const verify = join(stage, 'verify');
-        await mkdir(verify);
-        await unpackZipToDirectoryStream(archive, verify);
-        if ((await readFile(join(verify, 'manifest.json'), 'utf8')) !== JSON.stringify(manifest))
-          throw Error(t('资料库完整性校验失败。'));
-        await validateSnapshot(verify);
-        await transferVersions(join(verify, 'archives'), undefined, 0, archiveHash);
-        await importRetainedSnapshots({ rootDir: verify, retainedCount });
-        if ((await transferBackupExtras(packageLocations(verify))) !== extraFiles)
-          throw Error(t('资料库完整性校验失败。'));
-        const output = join(
-          folder,
-          name.replace(/[\\/:*?"<>|]/g, '_') +
-            '-' +
-            exportedAt.replace(/[:.]/g, '-') +
-            '-' +
-            id.slice(0, 8) +
-            '.kasaneri',
+        const snapshot = await writeSnapshot(
+          library,
+          stage,
+          (db, history) => prepareBackupCopy(db, at, history),
+          check,
         );
         check();
+        const archiveHash = await transferVersions(
+          archiveRoot(library),
+          join(snapshot, 'archives'),
+          0,
+          undefined,
+          at,
+          archivePolicy(join(snapshot, 'library')),
+        );
+        check();
+        const retainedCount = await exportRetainedSnapshots(library, snapshot);
+        check();
+        const extraFiles = await transferBackupExtras(locations, packageLocations(snapshot));
+        const file = join(snapshot, 'manifest.json');
+        const snapshotManifest = JSON.parse(await readFile(file, 'utf8'));
+        const archive = join(stage, 'library.kn');
+        // 旧版资料库沿用原格式导出；v48 打包失败时禁止降级重试。
+        if (snapshotManifest.schemaVersion === 48) {
+          check();
+          phase?.('pack');
+          rustSync.packKnBackup(snapshot, archive, name);
+          await rm(snapshot, { recursive: true });
+        } else {
+          const manifest = {
+            ...snapshotManifest,
+            format: 'library-backup',
+            libraryName: name,
+            exportedAt,
+            archiveHash,
+            retainedCount,
+            extraFiles,
+          };
+          await writeFile(file, JSON.stringify(manifest), 'utf8');
+          check();
+          phase?.('pack');
+          await packDirectoryToZipStream(snapshot, archive);
+          await rm(snapshot, { recursive: true });
+          const verify = join(stage, 'verify');
+          await mkdir(verify);
+          await unpackZipToDirectoryStream(archive, verify);
+          if ((await readFile(join(verify, 'manifest.json'), 'utf8')) !== JSON.stringify(manifest))
+            throw Error(t('资料库完整性校验失败。'));
+          await validateSnapshot(verify);
+          await transferVersions(join(verify, 'archives'), undefined, 0, archiveHash);
+          await importRetainedSnapshots({ rootDir: verify, retainedCount });
+          if ((await transferBackupExtras(packageLocations(verify))) !== extraFiles)
+            throw Error(t('资料库完整性校验失败。'));
+        }
+        const output = join(
+          folder,
+          name.replace(/[\\/:*?"<>|]/g, '_') + '-' + exportedAt.replace(/[:.]/g, '-') + '-' + id.slice(0, 8) + '.kn',
+        );
+        check();
+        phase?.('publish');
         await rename(archive, output);
+        published = true;
         return output;
       }),
     );
@@ -147,6 +173,7 @@ export async function writeBackupPackage(
       if (recorded && record) await rm(record, { force: true });
     } catch {
       // 保留本机记录，下一次向同一目录备份时复核暂存目录归属。
+      if (!published && phase) throw Error(t('备份已停止，临时文件清理结果待核实。'));
     }
   }
 }

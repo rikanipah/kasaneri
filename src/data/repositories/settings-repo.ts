@@ -1,15 +1,14 @@
 /** 管理设置元数据、版本链和跨设备设置冲突。 */
+import { callRustDomain } from '../../core/rust-core';
 import { t } from '../../core/i18n';
 import { randomBytes } from 'node:crypto';
 import { isRetiredSetting } from '../../settings/legacy';
 import { DEFAULT_SETTINGS, normalizeSettings, type StudySettings } from '../../settings';
 import {
+  GLOBAL_SETTINGS_KEY,
   SETTINGS_CONFLICT_PREFIX,
-  appendSettingBranch,
   presentSettingsGroup,
-  pendingSettingAction,
   remainingSettingGroup,
-  selectedSettingBranch,
   settingBranches,
   type SettingGroup,
   SYNC_SETTING_KEYS,
@@ -27,6 +26,25 @@ import {
 } from '../../settings/sync';
 import type { SqlCore } from '../connection';
 import type { DeckSettingsSync } from './deck-settings-sync';
+import {
+  wholeSnapshotCandidate,
+  type WholeExportSnapshot,
+  type WholeMetaEntry,
+  type WholeReceivePlan,
+} from '../../settings/sync';
+
+type VersionRow = {
+  missingMeta: boolean;
+  prior: ReturnType<typeof settingBranches>;
+  local: SettingsSnapshot;
+  remote: SettingsSnapshot;
+};
+
+type VersionDecision = { baseline?: SettingsSnapshot } & (
+  | { action: 'skip' | 'identical' | 'fastForward' }
+  | { action: 'meta'; snapshot: SettingsSnapshot; remaining: SettingGroup | null }
+  | { action: 'conflict'; group: SettingGroup }
+);
 
 type SettingsMetaRow = {
   key: string;
@@ -40,6 +58,36 @@ type SettingsValueRow = {
   key: string;
   value: string;
 };
+
+type SettingsExportPlan = {
+  snapshots: SettingsSnapshot[];
+  metaWrites: SettingsSnapshot[];
+  deviceIdToPersist: string | null;
+};
+
+type SettingsResolvePlan = {
+  resolved: SettingsSnapshot;
+  settings: StudySettings;
+  deviceIdToPersist: string | null;
+  weightsMeta: SettingsSnapshot | null;
+  assertCompatibleWeights: boolean;
+  metaWrites?: SettingsSnapshot[] | null;
+};
+
+const SETTINGS_SYNC_ERROR_KEYS = [
+  '设置冲突已变化，请核对新值后再选择。',
+  '无效的设置冲突选择。',
+  '设置冲突不存在或已解决。',
+  'FSRS 参数长度与当前 FSRS 模型不匹配，请先处理 FSRS 模型冲突。',
+] as const;
+
+function settingSyncError(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  const key = SETTINGS_SYNC_ERROR_KEYS.find(entry => message.includes(entry));
+  if (key) return Error(t(key));
+  if (message.includes('Invalid setting selection')) return Error('Invalid setting selection');
+  return error instanceof Error ? error : Error(message);
+}
 
 export class SettingsRepository {
   constructor(
@@ -99,6 +147,26 @@ export class SettingsRepository {
         snapshot.valueHash,
         JSON.stringify(mergeAncestors(snapshot.ancestors)),
       );
+  }
+
+  private settingsMetaList(): WholeMetaEntry[] {
+    return [...this.readSettingsMetaMap()].map(([key, meta]) => ({ key, ...meta }));
+  }
+
+  private syncedSettingValues(current: StudySettings): StudySettings {
+    return current;
+  }
+
+  private conflictRows(): Array<{ key: string; value: string }> {
+    const rows = this.sql
+      .query("SELECT key,value FROM settings WHERE key GLOB 'settingsSyncConflict:*' ORDER BY key")
+      .all() as SettingsValueRow[];
+    return rows.map(row => ({ key: String(row.key), value: String(row.value) }));
+  }
+
+  private storedDeviceId(): string {
+    const existing = this.sql.getSetting('settingsLocalDeviceId');
+    return existing === null || existing === undefined ? '' : String(existing);
   }
 
   private readCurrentStudySettings(): StudySettings {
@@ -164,49 +232,75 @@ export class SettingsRepository {
         }
         this.writeSettingsMeta(nextSnap);
       }
+      reconcileWholeConflict(this.sql, nextNorm, this.settingsMetaList());
     };
     if (this.sql.db.isTransaction) write();
     else this.sql.transaction(write);
     return changedKeys;
   }
 
+  /** 仅作整套候选预览，不补写身份或版本，不把旧增量包当成完整设置。 */
+  readGlobalSnapshot(deviceId: string) {
+    return this.sql.transaction(() =>
+      callRustDomain<WholeExportSnapshot>('planSettingExport', {
+        complete: true,
+        preferredDeviceId: deviceId,
+        settings: this.readCurrentStudySettings(),
+        meta: this.settingsMetaList(),
+      }),
+    );
+  }
+
   exportSyncedSettings(deviceId?: string): SettingsSnapshot[] {
     const current = this.readCurrentStudySettings();
-    const metaMap = this.readSettingsMetaMap();
-    const snapshots: SettingsSnapshot[] = [];
-    let dev = '';
-    const getDev = () => dev || (dev = this.localSettingsDeviceId(deviceId));
-    const toPersist: SettingsSnapshot[] = [];
-    for (const key of SYNC_SETTING_KEYS) {
-      const value = readStudySetting(current, key);
-      const valueHash = settingsHash(value);
-      const meta = metaMap.get(key);
-      if (meta) {
-        const snap: SettingsSnapshot = {
-          key,
-          value,
-          updatedAt: meta.updatedAt,
-          deviceId: meta.deviceId || getDev(),
-          valueHash,
-          ancestors: meta.ancestors,
-        };
-        if (meta.valueHash !== valueHash || !meta.deviceId) toPersist.push(snap);
-        snapshots.push(snap);
-      } else if (valueHash !== settingsHash(readStudySetting(DEFAULT_SETTINGS, key))) {
-        const snap: SettingsSnapshot = { key, value, updatedAt: 1, deviceId: getDev(), valueHash, ancestors: [] };
-        toPersist.push(snap);
-        snapshots.push(snap);
-      }
-    }
-    if (toPersist.length) {
+    const plan = callRustDomain<SettingsExportPlan>('planSettingExport', {
+      preferredDeviceId: deviceId ?? null,
+      existingDeviceId: this.storedDeviceId(),
+      settings: this.syncedSettingValues(current),
+      meta: this.settingsMetaList(),
+    });
+    if (plan.deviceIdToPersist) this.sql.setSetting('settingsLocalDeviceId', plan.deviceIdToPersist);
+    if (plan.metaWrites.length) {
       this.sql.transaction(() => {
-        for (const snap of toPersist) this.writeSettingsMeta(snap);
+        for (const snap of plan.metaWrites) this.writeSettingsMeta(snap);
       });
     }
-    return snapshots;
+    return plan.snapshots;
+  }
+
+  /** 整套 43 键快照交换；兼容传入单个快照对象或仅含该对象的数组。 */
+  receiveGlobalSnapshot(snapshot: unknown, peer = '', deviceId?: string): SettingsReceiveResult {
+    return this.sql.transaction(() => {
+      const current = this.readCurrentStudySettings();
+      const conflictKey = SETTINGS_CONFLICT_PREFIX + GLOBAL_SETTINGS_KEY;
+      const plan = callRustDomain<WholeReceivePlan>('planSettingVersions', {
+        whole: snapshot,
+        peer,
+        now: Date.now(),
+        preferredDeviceId: deviceId ?? null,
+        existingDeviceId: this.storedDeviceId(),
+        settings: current,
+        meta: this.settingsMetaList(),
+        wholeConflict: this.sql.getSetting(conflictKey) ?? null,
+      });
+      if (plan.deviceIdToPersist) this.sql.setSetting('settingsLocalDeviceId', plan.deviceIdToPersist);
+      if (plan.settings) this.sql.setSetting('studySettings', plan.settings);
+      if (plan.assertCompatibleWeights) this.decks.assertCompatibleWeights();
+      for (const snap of plan.metaWrites ?? []) this.writeSettingsMeta(snap);
+      if (plan.conflictAction === 'write' && plan.conflictGroup) this.sql.setSetting(conflictKey, plan.conflictGroup);
+      else if (plan.conflictAction === 'delete') this.sql.query('DELETE FROM settings WHERE key=?').run(conflictKey);
+      return {
+        applied: plan.applied ?? [],
+        conflicts: plan.conflicts ?? [],
+        skipped: plan.skipped ?? 0,
+        rejected: plan.rejected ?? 0,
+      };
+    });
   }
 
   receiveSyncedSettings(incoming: unknown[], peer = '', deviceId?: string): SettingsReceiveResult {
+    const candidate = wholeSnapshotCandidate(incoming);
+    if (candidate) return this.receiveGlobalSnapshot(candidate, peer, deviceId);
     if (!Array.isArray(incoming) || incoming.length > SYNC_SETTING_KEYS.length * 2)
       throw Error(t('同步设置批次无效。'));
     const validByKey = new Map<string, SettingsSnapshot>();
@@ -235,91 +329,56 @@ export class SettingsRepository {
       const baselineToPersist: SettingsSnapshot[] = [];
       const now = Date.now();
 
+      const rows: VersionRow[] = [];
       for (const remote of validByKey.values()) {
         const key = remote.key;
         if (!isSyncSettingKey(key)) continue;
         const localValue = readStudySetting(current, key);
         const localHash = settingsHash(localValue);
         const prior = settingBranches(this.sql.getSetting(SETTINGS_CONFLICT_PREFIX + key) as SettingGroup | null);
-        let meta = metaMap.get(key);
-        if (!meta) {
-          if (!prior.length && localHash === remote.valueHash) {
-            metaOnly.set(key, remote);
-            clearConflicts.add(key);
-            skipped++;
-            continue;
-          }
-          if (!prior.length && localHash === settingsHash(readStudySetting(DEFAULT_SETTINGS, key))) {
-            fastForward.set(key, remote);
-            clearConflicts.add(key);
-            continue;
-          }
-
-          const baseline: SettingsSnapshot = {
-            key,
-            value: localValue,
-            updatedAt: 1,
-            deviceId: dev,
-            valueHash: localHash,
-            ancestors: [],
-          };
-          baselineToPersist.push(baseline);
-          meta = {
-            updatedAt: baseline.updatedAt,
-            deviceId: baseline.deviceId,
-            valueHash: baseline.valueHash,
-            ancestors: baseline.ancestors,
-          };
-        }
+        const meta = metaMap.get(key);
         const localSnap: SettingsSnapshot = {
           key,
           value: localValue,
-          updatedAt: meta.updatedAt,
-          deviceId: meta.deviceId || dev,
+          updatedAt: meta?.updatedAt ?? 1,
+          deviceId: meta?.deviceId || dev,
           valueHash: localHash,
-          ancestors: meta.ancestors,
+          ancestors: meta?.ancestors ?? [],
         };
-        const localId = settingVersionId(localSnap),
-          remoteId = settingVersionId(remote);
-        const pending = pendingSettingAction(prior, localSnap, remote, peer, now);
-        if (pending !== 'normal') {
-          if (pending === 'skip') skipped++;
-          else if ('meta' in pending) {
-            metaOnly.set(key, pending.meta);
-            const remaining = remainingSettingGroup(prior, pending.meta);
-            if (remaining) this.sql.setSetting(SETTINGS_CONFLICT_PREFIX + key, remaining);
+        rows.push({ missingMeta: !meta, prior, local: localSnap, remote });
+      }
+
+      const plans = rows.length ? callRustDomain<VersionDecision[]>('planSettingVersions', { rows, peer, now }) : [];
+      if (plans.length !== rows.length) throw Error(t('同步设置批次无效。'));
+      for (const [index, plan] of plans.entries()) {
+        const { remote } = rows[index];
+        const key = remote.key;
+        if (!isSyncSettingKey(key)) throw Error(t('同步设置批次无效。'));
+        if (plan.baseline) baselineToPersist.push(plan.baseline);
+        switch (plan.action) {
+          case 'skip':
+            skipped++;
+            break;
+          case 'identical':
+            clearConflicts.add(key);
+            skipped++;
+            break;
+          case 'fastForward':
+            fastForward.set(key, remote);
+            clearConflicts.add(key);
+            break;
+          case 'meta':
+            metaOnly.set(key, plan.snapshot);
+            if (plan.remaining) this.sql.setSetting(SETTINGS_CONFLICT_PREFIX + key, plan.remaining);
             else clearConflicts.add(key);
             skipped++;
-          } else newConflicts.set(key, pending.conflict);
-          continue;
+            break;
+          case 'conflict':
+            newConflicts.set(key, plan.group);
+            break;
+          default:
+            throw Error(t('同步设置批次无效。'));
         }
-        if (localId === remoteId) {
-          clearConflicts.add(key);
-          skipped++;
-          continue;
-        }
-        if (remote.ancestors.includes(localId)) {
-          fastForward.set(key, remote);
-          clearConflicts.add(key);
-          continue;
-        }
-        if (localSnap.ancestors.includes(remoteId)) {
-          skipped++;
-          continue;
-        }
-        if (localSnap.valueHash === remote.valueHash) {
-          const winner = shouldTakeRemote(localSnap, remote) ? remote : localSnap;
-          const loserId = winner === remote ? localId : remoteId;
-          const merged: SettingsSnapshot = {
-            ...winner,
-            ancestors: mergeAncestors(winner.ancestors, [loserId], localSnap.ancestors, remote.ancestors),
-          };
-          metaOnly.set(key, merged);
-          clearConflicts.add(key);
-          skipped++;
-          continue;
-        }
-        newConflicts.set(key, appendSettingBranch(prior, localSnap, remote, peer, now));
       }
 
       const candidateRaw = new Map<string, unknown>(Object.entries(current));
@@ -382,32 +441,12 @@ export class SettingsRepository {
   }
 
   listSettingsConflicts(): SettingsConflict[] {
-    const rows = this.sql
-      .query("SELECT key,value FROM settings WHERE key GLOB 'settingsSyncConflict:*' ORDER BY key")
-      .all() as SettingsValueRow[];
     const current = this.readCurrentStudySettings();
-    const metaMap = this.readSettingsMetaMap();
-    const list: SettingsConflict[] = [];
-    for (const row of rows) {
-      try {
-        const item = JSON.parse(String(row.value)) as SettingGroup;
-        if (!item || !isSyncSettingKey(item.key) || !item.remote) continue;
-        const localValue = readStudySetting(current, item.key),
-          localHash = settingsHash(localValue);
-        const meta = metaMap.get(item.key);
-        const local: SettingsSnapshot = {
-          key: item.key,
-          value: localValue,
-          updatedAt: meta?.updatedAt ?? item.local?.updatedAt ?? 0,
-          deviceId: meta?.deviceId || item.local?.deviceId || '',
-          valueHash: localHash,
-          ancestors: meta?.ancestors ?? item.local?.ancestors ?? [],
-        };
-        list.push(...presentSettingsGroup(item, local));
-      } catch {
-        // 单条损坏冲突设置跳过，保留其余冲突列表
-      }
-    }
+    const list = callRustDomain<SettingsConflict[]>('planSettingConflicts', {
+      rows: this.conflictRows(),
+      settings: this.syncedSettingValues(current),
+      meta: this.settingsMetaList(),
+    });
     return [...list, ...this.decks.list()];
   }
 
@@ -416,78 +455,45 @@ export class SettingsRepository {
     choice: 'local' | 'remote',
     now = Date.now(),
     deviceId?: string,
-    selected?: SettingsSnapshot,
   ): SettingsSnapshot {
     if (key.startsWith('deckChoice:')) return this.decks.resolve(key, choice, now, deviceId);
-    if (key.startsWith('settingChoice:')) {
-      return this.sql.transaction(() => {
-        const item = this.listSettingsConflicts().find(entry => entry.choiceKey === key);
-        if (!item) throw Error(t('设置冲突已变化，请核对新值后再选择。'));
-        return this.resolveSettingsConflict(item.key, choice, now, deviceId, item.remote);
-      });
-    }
-    if (!isSyncSettingKey(key) || (choice !== 'local' && choice !== 'remote')) throw Error(t('无效的设置冲突选择。'));
     return this.sql.transaction(() => {
-      const conflictKey = SETTINGS_CONFLICT_PREFIX + key;
-      const stored = this.sql.getSetting(conflictKey) as SettingGroup | null;
-      if (!stored || !stored.remote) throw Error(t('设置冲突不存在或已解决。'));
-      const { remote, versions } = selectedSettingBranch(stored, selected);
       const current = this.readCurrentStudySettings();
-      const metaMap = this.readSettingsMetaMap();
-      const dev = this.localSettingsDeviceId(deviceId);
-      const localValue = readStudySetting(current, key),
-        localHash = settingsHash(localValue);
-      const meta = metaMap.get(key);
-      const localSnap: SettingsSnapshot = {
-        key,
-        value: localValue,
-        updatedAt: meta?.updatedAt ?? stored.local?.updatedAt ?? 0,
-        deviceId: meta?.deviceId || stored.local?.deviceId || dev,
-        valueHash: localHash,
-        ancestors: meta?.ancestors ?? stored.local?.ancestors ?? [],
-      };
-      const chosenValue = choice === 'local' ? localValue : remote.value;
-      const next: StudySettings = normalizeSettings({ ...current, [key]: chosenValue });
-      let clearedWeights = false;
-      if (!isCompatibleFsrsPair(next.fsrsVersion, next.fsrsWeights)) {
-        if (key === 'fsrsVersion') {
-          next.fsrsWeights = [];
-          clearedWeights = true;
-        } else {
-          throw Error(t('FSRS 参数长度与当前 FSRS 模型不匹配，请先处理 FSRS 模型冲突。'));
-        }
-      }
-      const validated = normalizeSettings(next);
-      const finalValue = readStudySetting(validated, key);
-      const resolvedAt = Math.max(Math.floor(now), localSnap.updatedAt + 1, ...versions.map(v => v.updatedAt + 1));
-      const resolved: SettingsSnapshot = {
-        key,
-        value: finalValue,
-        updatedAt: resolvedAt,
-        deviceId: dev,
-        valueHash: settingsHash(finalValue),
-        ancestors: mergeAncestors(
-          [settingVersionId(localSnap), ...versions.map(settingVersionId)],
-          localSnap.ancestors,
-          ...versions.map(v => v.ancestors),
-        ),
-      };
-      this.sql.setSetting('studySettings', validated);
-      if (key === 'fsrsVersion') this.decks.assertCompatibleWeights();
-      this.writeSettingsMeta(resolved);
-      this.sql.query('DELETE FROM settings WHERE key=?').run(conflictKey);
-      if (clearedWeights) {
-        const wMeta = metaMap.get('fsrsWeights');
-        const wAncestors = wMeta ? mergeAncestors([settingVersionId(wMeta)], wMeta.ancestors) : [];
-        this.writeSettingsMeta({
-          key: 'fsrsWeights',
-          updatedAt: Math.max(resolvedAt, (wMeta?.updatedAt ?? 0) + 1),
-          deviceId: dev,
-          valueHash: settingsHash([]),
-          ancestors: wAncestors,
+      let plan: SettingsResolvePlan;
+      try {
+        plan = callRustDomain<SettingsResolvePlan>('planSettingResolve', {
+          key,
+          choice,
+          now: Math.floor(now),
+          preferredDeviceId: deviceId ?? null,
+          existingDeviceId: this.storedDeviceId(),
+          settings: current,
+          meta: this.settingsMetaList(),
+          rows: this.conflictRows(),
         });
+      } catch (error) {
+        throw settingSyncError(error);
       }
-      return resolved;
+      if (plan.deviceIdToPersist) this.sql.setSetting('settingsLocalDeviceId', plan.deviceIdToPersist);
+      this.sql.setSetting('studySettings', plan.settings);
+      if (plan.assertCompatibleWeights) this.decks.assertCompatibleWeights();
+      if (Array.isArray(plan.metaWrites)) {
+        for (const snap of plan.metaWrites) this.writeSettingsMeta(snap);
+      } else this.writeSettingsMeta(plan.resolved);
+      this.sql.query('DELETE FROM settings WHERE key=?').run(SETTINGS_CONFLICT_PREFIX + plan.resolved.key);
+      if (plan.weightsMeta) this.writeSettingsMeta(plan.weightsMeta);
+      return plan.resolved;
     });
   }
+}
+
+function reconcileWholeConflict(sql: SqlCore, settings: StudySettings, meta: WholeMetaEntry[]): void {
+  const key = SETTINGS_CONFLICT_PREFIX + GLOBAL_SETTINGS_KEY;
+  const conflict = sql.getSetting(key);
+  if (!conflict) return;
+  const reconciled = callRustDomain<{ group: SettingGroup | null }>('planSettingVersions', {
+    wholeReconcile: { group: conflict, settings, meta },
+  });
+  if (reconciled.group) sql.setSetting(key, reconciled.group);
+  else sql.query('DELETE FROM settings WHERE key=?').run(key);
 }

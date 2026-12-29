@@ -2,8 +2,7 @@
 import type { StatementSync } from 'node:sqlite';
 import type { EventRowsReader, SelectReader, ReviewLogRow, ReadingLogRow } from './ops-sql';
 
-const sharedReviewFilter =
-  `event_id NOT IN (SELECT substr(key,length('clearRatingResolved:')+1) FROM settings WHERE key GLOB 'clearRatingResolved:*')`;
+const sharedReviewFilter = `event_id NOT IN (SELECT substr(key,length('clearRatingResolved:')+1) FROM settings WHERE key GLOB 'clearRatingResolved:*')`;
 export const shareReview = (prefix = '') =>
   prefix
     ? `NOT EXISTS (SELECT 1 FROM settings WHERE key='clearRatingResolved:'||${prefix}event_id)`

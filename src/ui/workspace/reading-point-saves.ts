@@ -18,13 +18,39 @@ type PointChange = {
 };
 
 export interface PointSaveRequest {
-  (action: 'save', payload: SaveInput & { readingPointChange: PointChange }): Promise<{ revision: number }>;
+  (
+    action: 'save',
+    payload: SaveInput & { readingPointChange: PointChange },
+  ): Promise<{ revision: number; pointNames?: string[] }>;
   (action: 'settingSet', payload: PointChange & { key: ReturnType<typeof readingPointsSettingKey> }): Promise<unknown>;
 }
 
 export class ReadingPointSaves {
   readonly pending = new WeakMap<Draft, StoredReadingPoint[]>();
   readonly baseline = new WeakMap<Draft, unknown>();
+
+  /** 判定草稿是否存在尚未落盘的正文或阅读点变更（统一「需要写入」口径）。 */
+  hasPendingWrite(draft: Draft): boolean {
+    return isDirty(draft) || this.pending.has(draft);
+  }
+
+  /** 同修订号重挂草稿时保留尚未提交的阅读点，避免对象浅拷贝导致 WeakMap 丢失。 */
+  transferPending(from: Draft | undefined, to: Draft): StoredReadingPoint[] | undefined {
+    if (!from || from === to) return this.pending.get(to);
+    const points = this.pending.get(from);
+    if (points) {
+      this.pending.set(to, points);
+      this.pending.delete(from);
+    }
+    return points;
+  }
+
+  /** 以已确认的服务端基线覆盖点位状态（如撤销完成后）。 */
+  acceptBaseline(draft: Draft, raw: unknown): void {
+    this.pending.delete(draft);
+    this.baseline.set(draft, raw);
+  }
+
   async persist(
     draft: Draft,
     editors: () => { question: ReadingEditor; answer?: ReadingEditor } | null,
@@ -33,7 +59,7 @@ export class ReadingPointSaves {
     onSaved: () => void,
   ): Promise<void> {
     let saved = false;
-    while (isDirty(draft) || this.pending.has(draft)) {
+    while (this.hasPendingWrite(draft)) {
       const { content, answer, documents } = draft;
       const points = this.pending.get(draft);
       const before = this.baseline.get(draft) ?? null;
@@ -49,17 +75,39 @@ export class ReadingPointSaves {
       )
         throw Error(t('阅读点超过保存限制，未覆盖上次保存的记录。请缩短名称或减少阅读点后再试。'));
       const change = { before, value, revision: draft.note.revision, ...(!points ? { preserve: true } : {}) };
-      const commitPoints = () => {
-        if (points)
-          this.baseline.set(
-            draft,
-            before && typeof before === 'object' && !Array.isArray(before) ? { ...before, points: value } : value,
-          );
-        if (this.pending.get(draft) === points) this.pending.delete(draft);
+      const commitPoints = (reply: unknown) => {
+        if (!points) return;
+        const names = reply && typeof reply === 'object' && 'pointNames' in reply ? reply.pointNames : null;
+        const changed = new Map<string, { id: string; before: string; name: string }>();
+        if (Array.isArray(names) && names.length === value.length) {
+          for (const [index, point] of value.entries()) {
+            const name = names[index];
+            if (typeof name === 'string' && name !== point.name)
+              changed.set(point.id, { id: point.id, before: point.name, name });
+          }
+        }
+        const apply = (point: StoredReadingPoint) => {
+          const change = changed.get(point.id);
+          return change && point.name === change.before ? { ...point, name: change.name } : point;
+        };
+        const stored = changed.size ? value.map(apply) : value;
+        this.baseline.set(
+          draft,
+          before && typeof before === 'object' && !Array.isArray(before) ? { ...before, points: stored } : stored,
+        );
+        const pending = this.pending.get(draft);
+        if (pending === points) this.pending.delete(draft);
+        else if (pending && changed.size) this.pending.set(draft, pending.map(apply));
+        if (changed.size) {
+          const updates = [...changed.values()];
+          const currentEditors = editors();
+          currentEditors?.question.acceptReadingPointNames?.(updates);
+          currentEditors?.answer?.acceptReadingPointNames?.(updates);
+        }
       };
       if (!isDirty(draft)) {
-        await request('settingSet', { key: readingPointsSettingKey(draft.note.id), ...change });
-        commitPoints();
+        const reply = await request('settingSet', { key: readingPointsSettingKey(draft.note.id), ...change });
+        commitPoints(reply);
         flush();
         continue;
       }
@@ -77,7 +125,7 @@ export class ReadingPointSaves {
         readingPointChange: change,
         ...(anchors.length ? { anchors } : {}),
       });
-      if (points || before !== null) commitPoints();
+      commitPoints(result);
       draft.note.revision = result.revision;
       draft.note.content = content;
       draft.note.answer = answer;

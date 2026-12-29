@@ -1,4 +1,4 @@
-/** 提供待办树和记忆树共享的筛选、排序及选择控件。 */
+/** 提供待办树和关联树共享的筛选、排序及选择控件。 */
 import { t } from '../../core/i18n';
 import type { TreeNode } from '../../core/model';
 import { renderFormula } from '../editor';

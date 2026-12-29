@@ -82,6 +82,13 @@ export class RichWidget extends WidgetType {
       renderMathContent(wrapper, view, this.math!, this.value, this.highlight);
     } else if (this.type === 'markdown') {
       renderMarkdownContent(wrapper, view, this.value, this.tableFrom);
+      const table = this.highlight && wrapper.querySelector('table');
+      if (table && this.highlight) {
+        const { types, ids, prerequisiteIds } = this.highlight;
+        table.classList.add('irtree-extracted', 'irtree-extracted-' + types[types.length - 1]);
+        if (ids) table.dataset.anchorNodes = ids;
+        if (prerequisiteIds) table.dataset.prerequisiteNodes = prerequisiteIds;
+      }
     } else if (this.type === 'link') {
       const match = this.value.match(/^\[\[([^|\]]+)(?:\|([^\]]*))?\]\]$/);
       const link = document.createElement('a');

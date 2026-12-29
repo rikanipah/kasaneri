@@ -504,7 +504,7 @@ test('choosing a remote review conflict restores final intervals and prerequisit
 
 test('a queue snapshot preserves a known interday classification on a legacy review state',async()=>{
  const a=repo(),b=repo();
- const early=new Date();early.setDate(early.getDate()-10);early.setHours(3,55,0,0);
+ const early=new Date();early.setUTCDate(early.getUTCDate()-10);early.setUTCHours(3,55,0,0);
  let now=early.getTime();
  try{
   const source=a.create({kind:'folder',title:'Legacy learning'}).node;
@@ -733,4 +733,24 @@ test('回收站里的卡片直接落地对端复习操作，不滞留 syncPendin
       '恢复后两端记忆状态完全一致',
     );
   }finally{a.close();b.close();}
+});
+
+test('安卓留存后态只多同值 stage 时不重复写排程，错误阶段仍冲突',async()=>{
+ const db=repo();let now=Date.now()-10000;
+ try {
+  const service=await StudyService.create(db,()=>now),folder=db.create({kind:'folder',title:'组'}).node;
+  const card=create(db,service,folder.id),p=service.start();
+  service.grade({sessionId:p.sessionId,token:p.item.token,revision:p.item.revision,rating:4});
+  now+=1000;service.setHold(card.id,true);
+  const op=collectSyncOps(db,collectSyncIds(db,true)).find(x=>x.kind==='schedule'&&JSON.parse(x.afterState).hold);
+  const read=()=>db.query('SELECT * FROM review_cards WHERE node_id=?').get(card.id);
+  const original=read();assert.ok(original.stage>0);
+  function replay(stage){
+   const after=JSON.parse(op.afterState);
+   after.review.state=JSON.stringify({...JSON.parse(after.review.state),stage});
+   return applySyncOps(db,[{...op,id:'schedule:'+require('node:crypto').randomUUID(),afterState:JSON.stringify(after),reviewedAt:++now}]);
+  }
+  const ack=replay(original.stage);assert.equal(ack.conflicts.length,0);assert.equal(ack.applied,1);
+  assert.deepEqual(read(),original);assert.equal(replay(original.stage+1).conflicts.length,1);
+ }finally{db.close();}
 });

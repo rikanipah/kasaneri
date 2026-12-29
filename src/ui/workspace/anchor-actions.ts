@@ -1,5 +1,5 @@
 /** 锚点与高亮相关的右键菜单、重选范围及派生卡片交互逻辑。 */
-import { appendTextStyleMenu } from '../editor';
+import { appendClipboardMenu, appendTextStyleMenu } from '../editor';
 import { t } from '../../core/i18n';
 import { anchorSpans } from '../../content/anchors';
 import { readLegacyDocument } from '../../core/attachment-document';
@@ -140,6 +140,14 @@ export function createAnchorActions(groupedDeps: AnchorActionsDeps): AnchorActio
     cancelReselection();
     const menu = menuElement();
     menu.replaceChildren();
+    const view = deps.editorFor(section)?.view;
+    appendClipboardMenu(menu, {
+      canCut: Boolean(view && !view.state.readOnly),
+      canCopy: true,
+      canPaste: Boolean(view && !view.state.readOnly),
+      onBeforeAction: () => view?.focus(),
+    });
+    menu.append(document.createElement('hr'));
     const systemOnly = Boolean(deps.systemZone?.());
     menuItem(
       t('添加阅读点'),
@@ -156,7 +164,6 @@ export function createAnchorActions(groupedDeps: AnchorActionsDeps): AnchorActio
       }
       menuStep('定向直属卡片', () => showDirectTargetMenu(draft, section, from, to, event));
     }
-    const view = deps.editorFor(section)?.view;
     if (view) appendTextStyleMenu(menu, event, view);
     showMenu(menu, event);
   }
@@ -320,8 +327,6 @@ export function createAnchorActions(groupedDeps: AnchorActionsDeps): AnchorActio
     if (!spans.length) throw Error(t('来源正文已改变，请重新选择。'));
     const content = spans.map(span => source.slice(span.start, span.end)).join('');
     if (content === child.content) return;
-    if (deps.browser.hasUnsavedEdit(id, child.content, child.answer))
-      throw Error(t('请先保存并关闭这张卡片的独立编辑窗口。'));
 
     const documents = {
       content: readLegacyDocument(content),

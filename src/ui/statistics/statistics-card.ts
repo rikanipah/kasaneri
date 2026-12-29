@@ -108,7 +108,7 @@ export async function openCardInfo(host: CardInfoHost, id: string, horizon = 180
     for (const [label, value] of rows) host.metric(grid, label, value);
     body.append(grid);
   };
-  if (memory) section('memory-tree', t('记忆树')).append(memory);
+  if (memory) section('memory-tree', t('关联树')).append(memory);
   group('reading', t('待办'), [
     [t('当前状态'), status],
     [t('待办优先级'), data.priority === null || data.priority === undefined ? t('继承') : String(data.priority)],
@@ -148,7 +148,7 @@ export async function openCardInfo(host: CardInfoHost, id: string, horizon = 180
 
   renderCardCurve(curveSection, host, data, sequence);
   const missingFast = data.memoryGap === 'missing-fast';
-  const fastWarning = t('已学卡缺少 FSRS-7 快轨，记忆预测不可用。');
+  const fastWarning = t('已学卡缺少记忆状态，记忆预测不可用。');
   const forecastSection = section('forecast', t('未来预测'));
   const toolbar = host.el('div', '', 'statistics-toolbar'),
     label = host.el('label', t('预测时间范围：')),

@@ -92,7 +92,7 @@ for (const deck of [false, true]) {
     const { dialog, cancel } = await current();
     assert.match(dialog.text(), /涉及 2 个牌组.*\n参与重排 10 张\n提前 5 张 · 延后 3 张 · 不变 2 张/);
     assert.match(dialog.text(), /从未来移至本学习日或更早：4 张\n跳过 7 张/);
-    assert.match(dialog.text(), /复习历史不完整：1 张\n缺少 FSRS-7 快轨：2 张\n记忆状态无效：3 张\n复习间隔无效：1 张/);
+    assert.match(dialog.text(), /复习历史不完整：1 张\n缺少记忆状态：2 张\n记忆状态无效：3 张\n复习间隔无效：1 张/);
     assert.match(dialog.text(), /先修未解锁、搁置/);
     if (deck) dialog.close();
     else cancel.onclick();

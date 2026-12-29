@@ -15,6 +15,7 @@ export interface WorkerRuntimeOps extends ReturnType<typeof bindRepositoryOperat
   readonly runOptimizationBatch: (
     input: import('../core/optimization-batch').OptimizationDraftInput,
     draft: boolean,
+    control?: import('../core/optimization-batch').TrainingControl,
   ) => ReturnType<typeof import('../study/optimization-batch').runOptimizationBatch>;
   readonly contentJournal: () => ContentJournal;
   readonly contentAssets: () => ContentAssets;

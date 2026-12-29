@@ -18,7 +18,7 @@ import { buildWhere, stateExpr, from, SORT_KEYS, STATUS_VALUES } from './where';
 
 interface CatalogAccess
   extends CatalogReader<
-    'blockedJson' | 'treeRows' | 'materializedCount' | 'boundedCount' | 'listIds' | 'listRowsByIds'
+    'blockedJson' | 'allTags' | 'treeRows' | 'materializedCount' | 'boundedCount' | 'listIds' | 'listRowsByIds'
   > {
   getSetting(key: 'studySettings'): unknown;
   getNode(id: string): Pick<Material, 'id' | 'parentId'> | null;
@@ -31,20 +31,17 @@ export class CardCatalog {
     private now: () => number = Date.now,
   ) {}
 
-  private dayStartNow(): number {
-    let hour = 4;
+  private dayStartHour(actual = false): number {
+    let hour = actual ? 0 : 4;
     try {
       const stored = this.repository.getSetting('studySettings') as {
         dayStartHour?: unknown;
+        actualDayStartHour?: unknown;
       } | null;
-      const value = Number(stored?.dayStartHour);
+      const value = Number(actual ? stored?.actualDayStartHour : stored?.dayStartHour);
       if (Number.isFinite(value) && value >= 0 && value <= 23) hour = Math.round(value);
     } catch {}
-    const at = this.now(),
-      date = new Date(at);
-    date.setHours(hour, 0, 0, 0);
-    if (date.getTime() > at) date.setDate(date.getDate() - 1);
-    return date.getTime();
+    return hour;
   }
   private selection(input: CatalogQuery) {
     const query = String(input.query || '').trim();
@@ -64,6 +61,10 @@ export class CardCatalog {
         ...(input.status && input.status !== 'all' ? [input.status] : []),
       ]),
     ];
+    const tags = Array.isArray(input.tags)
+      ? [...new Set(input.tags.filter((tag): tag is string => typeof tag === 'string' && tag.trim().length > 0))]
+      : [];
+    const tagMode: 'and' | 'or' = input.tagMode === 'or' ? 'or' : 'and';
     if (
       kinds.some(kind => !['topic', 'material', 'cloze'].includes(kind)) ||
       statuses.some(status => !STATUS_VALUES.includes(status))
@@ -78,8 +79,8 @@ export class CardCatalog {
     const now = this.now(),
       blocked = this.repository.catalog.blockedJson?.() ?? '[]';
     let { where, args } = buildWhere(
-      { now: () => now, blockedJson: () => blocked, dayStartNow: () => this.dayStartNow() },
-      { query, kinds, statuses, folderId: input.folderId, conflictIds },
+      { now: () => now, blockedJson: () => blocked, dayStartHour: actual => this.dayStartHour(actual) },
+      { query, kinds, statuses, tags, tagMode, folderId: input.folderId, conflictIds },
     );
     if (input.nodeIds !== undefined) {
       if (
@@ -131,8 +132,12 @@ export class CardCatalog {
       limit,
       offset,
       cursor: this.cursor(input.cursor),
-      countPlan: this.countPlan(input, query, statuses, kinds),
+      countPlan: this.countPlan(input, query, statuses, kinds, tags),
     };
+  }
+
+  allTags(): Array<{ tag: string; count: number }> {
+    return this.repository.catalog.allTags();
   }
 
   /** 只有「全部卡片 / 按文件夹子树 / 按卡种」三种朴素过滤能直接读物化汇总表。 */
@@ -141,8 +146,9 @@ export class CardCatalog {
     query: string,
     statuses: CatalogStatus[],
     kinds: NodeKind[],
+    tags: string[],
   ): CountPlan | null {
-    if (query || statuses.length || input.nodeIds !== undefined || input.pick) return null;
+    if (query || statuses.length || tags.length || input.nodeIds !== undefined || input.pick) return null;
     const folderId = input.folderId ? String(input.folderId) : null;
     if (folderId && (isReviewDeckId(folderId) || isSystemFolderId(folderId))) return null;
     return { kinds, folderId };

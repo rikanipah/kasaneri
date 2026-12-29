@@ -40,7 +40,7 @@ export const EXCEPTIONS = [
     to: 'ui',
     match: /^src\/features\/memory\/.*$/,
     target: /^src\/ui\/trees(\/index\.ts)?$/,
-    reason: '记忆树与目录树共用收展/筛选/多选控件',
+    reason: '关联树与目录树共用收展/筛选/多选控件',
   },
   {
     from: 'core',

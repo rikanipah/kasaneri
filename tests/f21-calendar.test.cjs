@@ -10,7 +10,7 @@ test('跨年四点日切，双日历排除撤销，预测分开保留昨日、�
   const root = mkdtempSync(join(tmpdir(), 'study-cal-'));
   const db = new Repository(root);
   try {
-    const cut = +new Date(2026, 0, 1, 4);
+    const cut = +Date.UTC(2026, 0, 1, 4);
     let now = cut - 1;
     const service = await StudyService.create(db, () => now);
     const cfg = service.config();
@@ -29,7 +29,7 @@ test('跨年四点日切，双日历排除撤销，预测分开保留昨日、�
       service.register(id);
       return id;
     };
-    for (const [i, at] of [cut - 1, cut, +new Date(2026, 0, 2, 4)].entries()) {
+    for (const [i, at] of [cut - 1, cut, +Date.UTC(2026, 0, 2, 4)].entries()) {
       const topic = create('topic', '待办' + i), card = create('cloze', '复习' + i);
       db.query('UPDATE reading_state SET enabled=1,due_at=?,buried_until=0 WHERE node_id=?').run(at, topic);
       db.query('UPDATE review_cards SET enabled=1,stage=2,due_at=?,buried_until=0 WHERE node_id=?').run(at, card);
@@ -53,5 +53,85 @@ test('跨年四点日切，双日历排除撤销，预测分开保留昨日、�
   } finally {
     db.close();
     rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test('07-03 空牌组与全库统计、评价与撤销前后日历/分布核对及单趟共享查询次数', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'study-cal-0703-'));
+  const db = new Repository(root);
+  try {
+    const cut = +Date.UTC(2026, 0, 1, 4);
+    let now = cut + 120000;
+    const service = await StudyService.create(db, () => now);
+    const cfg = service.config();
+    await service.saveConfig({ settings: { ...cfg.settings, dayStartHour: 4 }, shortcuts: cfg.shortcuts });
+
+    const rootFolder = db.ensureDefaultFolder();
+    const emptyDeck = db.zones.createContainer('review', '空牌组', null);
+    const workDeck = db.zones.createContainer('review', '有效牌组', null);
+    await service.hierarchyChanged();
+
+    // 1) 空牌组统计：全部桶为空、均值为 null，且零多余扫描
+    const emptyStats = service.statistics({ folderId: emptyDeck, span: 'all' });
+    assert.equal(emptyStats.studyToday, '2026-01-01');
+    assert.deepEqual(emptyStats.calendar, {});
+    assert.equal(emptyStats.cardCounts.excludingInactive.total, 0);
+    assert.equal(emptyStats.todayDetail.answerCount, 0);
+    assert.equal(emptyStats.retrievability.average, null);
+
+    // 2) 真实评价与撤销前后对照日历、今日详情、真实保留率与复习次数
+    const cardId = db.create({ kind: 'cloze', parentId: rootFolder, title: 'C1', content: 'Q', answer: 'A' }).node.id;
+    service.register(cardId);
+    service.setEnabled(cardId, true);
+    db.zones.moveCards('review', [cardId], workDeck);
+    await service.hierarchyChanged();
+
+    const started = service.startDeck(workDeck, 'review');
+    assert.equal(started.item.id, cardId);
+    service.grade({
+      sessionId: started.sessionId,
+      token: started.item.token,
+      revision: started.item.revision,
+      rating: 3,
+    });
+    const afterGrade = service.statistics({ folderId: null, span: 'all' });
+    assert.equal(afterGrade.calendar['2026-01-01'], 1);
+    assert.equal(afterGrade.todayDetail.answerCount, 1);
+    assert.equal(afterGrade.todayDetail.correctCount, 1);
+    assert.equal(afterGrade.studiedDays, 1);
+
+    service.undo(undefined, started.sessionId);
+    const afterUndo = service.statistics({ folderId: null, span: 'all' });
+    assert.deepEqual(afterUndo.calendar, {});
+    assert.equal(afterUndo.todayDetail.answerCount, 0);
+    assert.equal(afterUndo.reviews.count['0'], undefined);
+    assert.equal(afterUndo.studiedDays, 0);
+
+    // 3) 校验共享单趟扫描 SQL 次数：首次冷统计卡片快照与历史分桶各扫描 1 次，无改动热重开命中缓存 0 次扫描
+    const sqlLog = [];
+    const origQuery = db.query.bind(db);
+    db.query = (sql, ...rest) => {
+      sqlLog.push(String(sql));
+      return origQuery(sql, ...rest);
+    };
+    try {
+      service.statistics({ folderId: null, span: 'year' });
+      const cardScanCount = sqlLog.filter(s => s.includes('AS finalIntervalDays') && s.includes("n.kind='cloze'")).length;
+      const revBucketCount = sqlLog.filter(s => s.includes('FROM review_log l') && s.includes('GROUP BY bucket')).length;
+      assert.equal(cardScanCount, 1, '冷统计卡片快照只允许扫描一次 SQL');
+      assert.equal(revBucketCount, 1, '冷统计历史复习桶只允许扫描一次 SQL');
+
+      sqlLog.length = 0;
+      service.statistics({ folderId: null, span: 'year' });
+      const warmCardScanCount = sqlLog.filter(s => s.includes('AS finalIntervalDays') && s.includes("n.kind='cloze'")).length;
+      const warmRevBucketCount = sqlLog.filter(s => s.includes('FROM review_log l') && s.includes('GROUP BY bucket')).length;
+      assert.equal(warmCardScanCount, 0, '无改动热重开统计应命中缓存（卡片快照 0 次 SQL）');
+      assert.equal(warmRevBucketCount, 0, '无改动热重开统计应命中缓存（历史复习桶 0 次 SQL）');
+    } finally {
+      db.query = origQuery;
+    }
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

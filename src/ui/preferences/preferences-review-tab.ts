@@ -206,7 +206,34 @@ export function renderAppearanceTab(
   field: ReturnType<typeof createPreferenceField>,
 ): void {
   section(t('主题'));
-  hint(t('界面固定深色主题（浅色主题已归档）。'));
+  field(t('界面主题'), 'theme', 'select', [
+    ['dark', t('深色')],
+    ['light', t('浅色')],
+    ['system', t('跟随系统')],
+  ]);
+  const row = document.createElement('label');
+  row.className = 'setting-row';
+  const style = document.createElement('select');
+  const label = t('深色评分按钮亮度');
+  style.setAttribute('aria-label', label);
+  for (const id of ['s1', 's2', 's3', 's4']) style.add(new Option(id.toUpperCase(), id));
+  style.value = document.documentElement.dataset.darkGradeStyle || 's3';
+  const status = document.createElement('small');
+  status.setAttribute('role', 'alert');
+  style.onchange = async () => {
+    style.disabled = true;
+    try {
+      await window.reading.uiStateSet('darkGradeStyle', style.value);
+      status.textContent = '';
+    } catch (error) {
+      style.value = document.documentElement.dataset.darkGradeStyle || 's3';
+      status.textContent = String(error);
+    } finally {
+      style.disabled = false;
+    }
+  };
+  row.append(label, style, status);
+  host.container().append(row);
   section(t('文字'));
   const current = host.draftSettings.fontFamily;
   const fonts: Array<[string, string]> = [['', t('默认字体')]];
@@ -218,11 +245,65 @@ export function renderAppearanceTab(
   hint(t('工作区正文与卡片内容的字号（10–48px）。Ctrl+滚轮也能临时缩放。'));
   field(t('字间距（px）'), 'letterSpacing', 'number', undefined, [-1, 10, 0.5]);
   hint(t('字间距可设为 −1 至 10 像素，设为 0 恢复默认。'));
+  const treeSec = section(t('目录树缩放'));
+  const BOUNDS_KEY = 'kn.dirTreeZoomBounds.v1';
+  const loadBounds = () => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(BOUNDS_KEY) || 'null');
+      const maxPct = Math.max(60, Math.min(120, Math.round((Number(raw?.max) || 1) * 100)));
+      const minPct = Math.max(35, Math.min(maxPct, Math.round((Number(raw?.min) || 0.55) * 100)));
+      return { minPct, maxPct };
+    } catch {
+      return { minPct: 55, maxPct: 100 };
+    }
+  };
+  const bounds = loadBounds();
+  const makeZoomRow = (labelText: string, value: number, min: number, max: number, onChange: (pct: number) => void) => {
+    const row = document.createElement('label');
+    row.className = 'preference-row';
+    const span = document.createElement('span');
+    span.textContent = labelText;
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = String(min);
+    input.max = String(max);
+    input.step = '5';
+    input.value = String(value);
+    input.onchange = () => {
+      const v = Math.max(min, Math.min(max, Math.round(Number(input.value) || value)));
+      input.value = String(v);
+      onChange(v);
+    };
+    row.append(span, input);
+    treeSec.append(row);
+    return input;
+  };
+  const saveBounds = (minPct: number, maxPct: number) => {
+    const clampedMax = Math.max(60, Math.min(120, maxPct));
+    const clampedMin = Math.max(35, Math.min(clampedMax, minPct));
+    try {
+      localStorage.setItem(BOUNDS_KEY, JSON.stringify({ min: clampedMin / 100, max: clampedMax / 100 }));
+    } catch {}
+    window.dispatchEvent(new CustomEvent('kn-tree-zoom-bounds'));
+  };
+  let minInput: HTMLInputElement;
+  let maxInput: HTMLInputElement;
+  maxInput = makeZoomRow(t('目录树默认/最大缩放（%）'), bounds.maxPct, 60, 120, v => {
+    const curMin = Math.min(v, Number(minInput.value) || 55);
+    minInput.value = String(curMin);
+    saveBounds(curMin, v);
+  });
+  minInput = makeZoomRow(t('目录树最小缩放（%）'), bounds.minPct, 35, 100, v => {
+    const curMax = Math.max(v, Number(maxInput.value) || 100);
+    maxInput.value = String(curMax);
+    saveBounds(v, curMax);
+  });
+  hint(t('控制目录树 Ctrl+滚轮 / Ctrl+± 缩放的默认上限（默认 100%）与最小下限（默认 55%）。'));
   const custom = section(t('自定义样式'));
   const cssArea = document.createElement('textarea');
   cssArea.className = 'preference-css';
   cssArea.spellcheck = false;
-  cssArea.placeholder = ':root { --accent:#e07a5f; --background-primary:#fffdf8; }';
+  cssArea.setAttribute('aria-label', t('自定义样式'));
   cssArea.value = host.draftSettings.customCss || '';
   cssArea.oninput = () => {
     host.draftSettings.customCss = cssArea.value;
@@ -261,8 +342,6 @@ export function renderGlobalReadingTab(
     undefined,
     [1, 36500, 1],
   );
-  if (host.ascendingTodoPriority)
-    field(t('处理后待评价初始间隔（天）'), 'readingPendingDays', 'number', undefined, [1, 3650, 1]);
   if (!host.ascendingTodoPriority) hint(t('填 0 时沿用间隔增长。填正数时按固定天数延期，保留原阅读间隔和次数。'));
   field(t('新卡片首次推送等待时间（天）'), 'newCardWaitDays', 'number', undefined, [0, 3650, 1]);
   field(t('新卡片排序基准间隔（天）'), 'newCardSortBaseDays', 'number', undefined, [1, 36500, 1]);

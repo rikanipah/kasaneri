@@ -21,6 +21,7 @@ export type ClozeStatsRow = {
   stabilityFast: number | null;
   id: string;
   createdAt: string;
+  createdAtMs?: number | null;
   enabled: number | null;
   stage: number | null;
   dueAt: number | null;

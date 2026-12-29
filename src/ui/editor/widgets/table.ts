@@ -1,5 +1,5 @@
 /** 表格挂件组装：渲染定位辅助 + 单元格打开入口 + 键盘导航。 */
-import { appendTextStyleMenu } from '../text-style-menu';
+import { appendClipboardMenu, appendTextStyleMenu } from '../text-style-menu';
 import { positionMenu } from '../../primitives';
 import type { EditorView } from '@codemirror/view';
 import { activeEditors, commitActiveCell, liveTableFrom, openCells, renderTable, type CellPoint } from './table-dom';
@@ -196,6 +196,13 @@ export function editRenderedTable(
       const menu = document.getElementById('context-menu')!;
       menu.replaceChildren();
       menu.classList.remove('has-tones');
+      appendClipboardMenu(menu, {
+        canCut: true,
+        canCopy: true,
+        canPaste: true,
+        onBeforeAction: () => cell.focus(),
+      });
+      menu.append(document.createElement('hr'));
       appendTextStyleMenu(menu, event, view, cell);
       positionMenu(menu, event);
       return;

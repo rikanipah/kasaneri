@@ -1,8 +1,10 @@
 /** 主库操作在装配端绑定，处理器只获得各自需要的函数。 */
+import { callRustDomain } from '../core/rust-core';
 import { t } from '../core/i18n';
 import { applySyncDecisions, resolveSyncConflict } from '../sync/conflicts';
 import {
   applySyncOps,
+  isValidIncomingSyncOp,
   includeEnrollmentFollowers,
   pendingDecisionOps,
   replayPendingSyncOps,
@@ -28,12 +30,35 @@ import { savedOcclusionCards, validateOcclusionUndo } from '../data/contracts';
 // 这些业务函数接收完整主库。仅在 Worker 初始化时绑定一次，动作处理器不接触其仓储。
 export function bindRepositoryOperations(repository: Repository) {
   // 保持调度器绑定的仓储身份和既有事务边界，处理器不能替换重放器或跳过补偿。
-  function applyWithAdjustments(ops: Parameters<typeof applySyncOps>[1]) {
-    return reconcileAdjustments(repository, () => applySyncOps(repository, ops), ops);
+  function applyWithAdjustments(ops: Parameters<typeof applySyncOps>[1], source?: { peer: string; deviceId: string }) {
+    return reconcileAdjustments(repository, () => applySyncOps(repository, ops, { source }), ops);
   }
   return {
-    applyIncomingOps: (ops: Parameters<typeof applySyncOps>[1]) =>
-      applyWithAdjustments(includeEnrollmentFollowers(repository, ops)),
+    applyIncomingOps(ops: Parameters<typeof applySyncOps>[1], cursor?: unknown, peer = '') {
+      const apply = (source?: { peer: string; deviceId: string }) =>
+        applyWithAdjustments(includeEnrollmentFollowers(repository, ops), source);
+      if (cursor === undefined) return apply();
+      if (!cursor || typeof cursor !== 'object' || !('deviceId' in cursor) || !('indexId' in cursor) || !('seq' in cursor))
+        throw Error(t('同步游标异常。'));
+      const { deviceId, indexId, seq } = cursor;
+      if (typeof deviceId !== 'string' || !deviceId.trim() || typeof indexId !== 'string' || !indexId.trim() ||
+          typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) throw Error(t('同步游标异常。'));
+      if (!Array.isArray(ops) || ops.some(op => !isValidIncomingSyncOp(op, 'schedule:', 'memory:')))
+        throw Error(t('同步数据无效。'));
+      // 调整补偿、冲突来源和游标跟随本页提交。文件副本在提交后生成。
+      return repository.transaction(() => {
+        const sync = repository.sync;
+        const result = apply({ peer, deviceId });
+        const plan = callRustDomain<{ storedSeq: number; now: number; write: boolean }>('planSyncCursor', {
+          deviceId, indexId, seq, hasSeq: true, currentSeq: sync.readSyncOpCursor(deviceId, indexId), now: Date.now(),
+        });
+        if (!plan.write) throw Error(t('同步游标异常。'));
+        sync.writeSyncOpCursor(deviceId, indexId, plan.storedSeq, plan.now);
+        const savedSeq = sync.readSyncOpCursor(deviceId, indexId);
+        if (!Number.isSafeInteger(savedSeq) || savedSeq < seq) throw Error(t('同步游标异常。'));
+        return { ...result, savedSeq };
+      });
+    },
     replayPending: () => reconcileAdjustments(repository, () => replayPendingSyncOps(repository)),
     exchangeHistory: clearExchange.bind(null, repository),
     chooseRatings: (choice: Parameters<typeof resolveClearRatings>[1]) =>

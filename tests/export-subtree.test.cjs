@@ -73,7 +73,7 @@ function equalIds(actual, expected) {
   assert.deepEqual([...actual].sort(), [...expected].sort());
 }
 
-test('文件夹保留导出包含卡片的完整后代与原目录，包内附件可读，未选兄弟不混入', async t => {
+test('文件夹复制导出包含卡片的完整后代与原目录，包内附件可读，未选兄弟不混入', async t => {
   const { db, add, folder, stageDir, root, open } = fixture(t);
   const g = folder('G'),
     f = folder('F', g),
@@ -90,7 +90,7 @@ test('文件夹保留导出包含卡片的完整后代与原目录，包内附�
   equalIds(report.removableFolderIds, [f]);
   assert.equal(report.assets, 1);
   assert.equal(report.folders, 2);
-  const output = join(root, 'nested.kasaneri');
+  const output = join(root, 'nested.kn');
   await exportLibraryPackage(stageDir, 'nested', output);
   const extracted = await extractLibraryPackage(output);
   try {
@@ -462,4 +462,67 @@ test('整支跨库移动在目标已提交、源清理回滚后，重启重试�
   assert.ok(!sourceAfter.getNode(f, true) && !sourceAfter.getNode(c, true));
   assert.equal(sourceAfter.getNode(g).kind, 'folder');
   check(sourceAfter);
+});
+
+test('08-03 选取子树导出再合库：未选内容不带出，关系、高亮锚点与撤销历史均可追溯', async t => {
+  const { CardRelations, StudyService } = require('../dist/storage-test.cjs');
+  const { db, add, folder, stageDir, root, open } = fixture(t);
+  const picked = folder('Picked');
+  const outside = folder('Outside');
+  const parentCard = add(picked, 'ParentMat', 'material', 'Alpha beta gamma delta');
+  const childCard = db.create({
+    parentId: parentCard,
+    kind: 'cloze',
+    title: 'ChildCloze',
+    content: 'What is beta?',
+    answer: 'beta',
+  }).node.id;
+  db.query('UPDATE nodes SET source_id=?, anchor=? WHERE id=?').run(
+    parentCard,
+    JSON.stringify({ quote: 'beta', prefix: 'Alpha ', suffix: ' gamma', start: 6 }),
+    childCard,
+  );
+  const outsideCard = add(outside, 'OutsideCloze', 'cloze', 'Secret outside');
+
+  // 建立关系、高亮锚点与可撤销的复习记录
+  new CardRelations(db).addPrerequisite(parentCard, childCard);
+  const srcStudy = await StudyService.create(db);
+  for (const id of [childCard, outsideCard]) {
+    srcStudy.register(id);
+    srcStudy.setEnabled(id, true);
+  }
+  const s1 = srcStudy.start(picked, 'cards');
+  assert.equal(s1.item.id, childCard);
+  srcStudy.grade({ sessionId: s1.sessionId, token: s1.item.token, revision: s1.item.revision, rating: 3 });
+  const s2 = srcStudy.start(outside, 'cards');
+  assert.equal(s2.item.id, outsideCard);
+  srcStudy.grade({ sessionId: s2.sessionId, token: s2.item.token, revision: s2.item.revision, rating: 3 });
+
+  const report = stage(db, [picked], stageDir);
+  equalIds(report.exportedCardIds, [parentCard, childCard]);
+  const targetDir = join(root, 'target-0803');
+  const target = open(targetDir);
+  target.ensureDefaultFolder();
+  merge(target, stageDir, 'PickedExport');
+
+  const titles = target.query("SELECT id,title FROM nodes WHERE deleted_at IS NULL AND kind!='folder'").all();
+  assert.deepEqual(
+    titles.map(r => r.title).sort(),
+    ['ChildCloze', 'ParentMat'],
+    '未选子树卡片不得带出',
+  );
+  const mappedParent = titles.find(r => r.title === 'ParentMat').id;
+  const mappedChild = titles.find(r => r.title === 'ChildCloze').id;
+  const mappedChildNode = target.getNode(mappedChild);
+  assert.equal(mappedChildNode.sourceId, mappedParent, '高亮摘录来源必须正确映射到目标父卡');
+  assert.equal(mappedChildNode.anchor?.quote, 'beta', '高亮锚点内容必须保留');
+  const deps = target.query("SELECT prerequisite_id,dependent_id,mode FROM card_dependency_overrides WHERE mode='require'").all();
+  assert.equal(deps.length, 1);
+  assert.equal(deps[0].dependent_id, mappedChild);
+  assert.equal(deps[0].prerequisite_id, mappedParent);
+  const revLogs = target.query('SELECT node_id FROM hist.review_log WHERE undone_at IS NULL').all();
+  assert.deepEqual(revLogs.map(r => r.node_id), [mappedChild]);
+  const ops = target.query("SELECT node_id,kind FROM hist.study_operations WHERE kind='fsrs'").all();
+  assert.deepEqual(ops.map(r => r.node_id), [mappedChild]);
+  check(target);
 });

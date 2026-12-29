@@ -29,11 +29,17 @@ export const states = {
   push: '待办中',
   unscheduled: '未排程',
   completed: '已完成',
-  leech: '难记',
+  leech: 'leech',
 };
+export function browserRowClass(card?: Pick<CatalogRow, 'kind' | 'state' | 'hold'>): string {
+  if (!card || card.kind === 'folder') return '';
+  if (card.hold || card.state === 'hold') return 'is-hold';
+  if (card.state === 'suspended') return 'is-paused';
+  return '';
+}
 export function browserStateLabel(card?: Pick<CatalogRow, 'kind' | 'state' | 'hold'>): string {
   if (!card || card.kind === 'folder') return '';
-  if (card.hold) return t('留存判断');
+  if (card.hold || card.state === 'hold' || card.state === 'suspended') return '';
   return card.state ? t(states[card.state]) : '';
 }
 export const rowHeight = 30;

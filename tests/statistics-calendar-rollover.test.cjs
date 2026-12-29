@@ -52,11 +52,12 @@ test('复习日历跨年往返，悬浮提示按当前日期格显示日期和�
     assert.equal(document.body.children.length, 1);
     const tip = document.body.children[0];
     assert.equal(tip['is-visible'], true);
-    assert.deepEqual(tip.children.map(line => line.textContent), [day, count + ' 次复习']);
+    assert.deepEqual(tip.children.map(line => line.textContent), [day + ' · ' + new Date(day+'T12:00:00').toLocaleDateString('zh-CN',{weekday:'long'}), count + ' 次复习', ...(day > '2026-01-01' ? ['尚未到来'] : [])]);
     cell.mouseleave();
     assert.equal(tip['is-visible'], false);
   }
   check('2026-01-01', 8);
+  check('2026-12-31', 0);
   prev.onclick();
   check('2025-12-31', 2);
   check('2025-12-30', 0);

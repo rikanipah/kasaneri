@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { t } from '../core/i18n';
-import { archiveRevision, setArchiveHead } from '../data/archive-revision';
+import { archivePolicy, archiveRevision, setArchiveHead } from '../data/archive-revision';
 import { withBackupLock } from '../data/backup-state';
 import { prepareArchiveCopy } from '../data/backup-state';
 import { archiveRoot, materialize, prune, storeVersion, type Version, type Reason } from './archive-store';
@@ -48,7 +48,7 @@ export async function createArchive(
       check();
       const v = await storeVersion(dir, folder, reason, revision, at, !!locations, head);
       setArchiveHead(join(library, 'library.sqlite'), v.id, revision);
-      await prune(dir, at);
+      await prune(dir, at, undefined, archivePolicy(library));
       return v;
     } finally {
       await rm(stage, { recursive: true, force: true });
@@ -65,8 +65,7 @@ export async function unpackArchive<T>(
   try {
     const version = await serializeArchive(library, async () => {
       const dir = archiveRoot(library);
-      await prune(dir, Date.now());
-      return materialize(dir, id, folder);
+      return materialize(dir, id, folder, archivePolicy(library));
     });
     await validateSnapshot(folder);
     return await use(folder, version.extras === true, version);
@@ -93,7 +92,7 @@ export function watchArchives(
     const dir = archiveRoot(library);
     const state = archiveRevision(library);
     if (now - lastCheck >= 3600000) {
-      await serializeArchive(library, () => prune(dir, now));
+      await serializeArchive(library, () => prune(dir, now, undefined, archivePolicy(library)));
       lastCheck = now;
     }
     if (!state) return;

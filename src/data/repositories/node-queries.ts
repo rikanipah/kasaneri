@@ -13,16 +13,16 @@ type ReadQuery<Sql extends string, Method extends 'all' | 'get'> = {
   readonly query: (sql: Sql) => Pick<ReturnType<SqlCore['query']>, Method>;
 };
 
-// 日记仅匹配指定目录的直属主题，忽略回收站、子目录及其他卡片类型。
+// 目录按名称查找，日记须有专用编码，普通同名主题卡不参与。
 const DIARY_CHILD = `SELECT id FROM nodes WHERE parent_id IS ? AND kind=? AND title=? AND deleted_at IS NULL
-    ORDER BY position,id LIMIT 1`;
+    AND (kind='folder' OR id GLOB '0001-*') ORDER BY position,id LIMIT 1`;
 
 export function diaryChildId(
   sql: ReadQuery<typeof DIARY_CHILD, 'get'>,
   parentId: string | null,
   title: string,
+  kind: 'folder' | 'topic' = parentId === null ? 'folder' : 'topic',
 ): string | null {
-  const kind = parentId === null ? 'folder' : 'topic';
   const row = sql.query(DIARY_CHILD).get(parentId, kind, title);
   return typeof row?.id === 'string' ? row.id : null;
 }
@@ -61,36 +61,28 @@ export function material(row: RawMaterialRow | undefined): Material | null {
   };
 }
 
+// 相同值的 UPDATE 也会触发存档修订，重开时只在文件夹需要修复时写入。
+const needsFolderTitle = "(trim(nodes.title)='' OR nodes.title='未归类')";
 const ensureFolderSql = `INSERT INTO nodes(id,parent_id,source_id,kind,title,position,created_at,updated_at)
       VALUES(?,NULL,NULL,'folder',?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET deleted_at=NULL,parent_id=NULL,position=excluded.position,
-        title=CASE WHEN trim(nodes.title)='' OR nodes.title='未归类' THEN excluded.title ELSE nodes.title END`;
+        title=CASE WHEN ${needsFolderTitle} THEN excluded.title ELSE nodes.title END
+      WHERE nodes.deleted_at IS NOT NULL OR nodes.parent_id IS NOT NULL
+        OR nodes.position IS NOT excluded.position
+        OR (${needsFolderTitle} AND nodes.title IS NOT excluded.title)`;
 type NodeWrite<Sql extends string> = {
   readonly query: (text: Sql) => Pick<ReturnType<SqlCore['query']>, 'run'>;
 };
 type FolderIndex = Parameters<typeof ftsIndexSync>[0];
-type EnsureFolder = FolderIndex &
-  NodeWrite<typeof ensureFolderSql> & {
-    getSetting(key: 'studySettings'): unknown;
-  };
+type EnsureFolder = FolderIndex & NodeWrite<typeof ensureFolderSql>;
 
 export function ensureDefaultFolderOp(sql: EnsureFolder, exclude?: string): string {
   const id = exclude === 'folder:unfiled' ? 'folder:recovered' : 'folder:unfiled';
-  const stored = sql.getSetting('studySettings') as { defaultFolderName?: string } | null;
-  const title =
-    id === 'folder:unfiled' ? String(stored?.defaultFolderName || t('默认')).trim() || t('默认') : t('保留的卡片');
+  const title = id === 'folder:unfiled' ? t('默认') : t('保留的卡片');
   const position = id === 'folder:unfiled' ? -999999 : 0;
   sql.query(ensureFolderSql).run(id, title, position, new Date().toISOString(), new Date().toISOString());
   ftsIndexSync(sql, id);
   return id;
-}
-
-type RenameFolder = FolderIndex & NodeWrite<"UPDATE nodes SET title=?,updated_at=? WHERE id='folder:unfiled'">;
-
-export function renameDefaultFolderOp(sql: RenameFolder, name: string): void {
-  const title = String(name || '').trim() || t('默认');
-  sql.query("UPDATE nodes SET title=?,updated_at=? WHERE id='folder:unfiled'").run(title, new Date().toISOString());
-  ftsIndexSync(sql, 'folder:unfiled');
 }
 
 type NodeImport = EnsureFolder &

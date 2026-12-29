@@ -106,9 +106,11 @@ test('强制同步先存档，接收失败可重试，旧单文件快照和其�
  },distributeRestore(shared,received),locations(right));
  done.resolve();
  },done.reject);
- const result=fail?assert.rejects(done.promise,/存档失败/):done.promise;
- assert.equal(await channel.receive(shared,null,read,()=>{}),true);
- await result;
+ // 无代次的非空库必须明确选择接收，确认后仍验证存档失败回滚及重试。
+ await assert.rejects(channel.receive(shared,null,read,()=>{}),/无法确认本机/);
+ const install=channel.receive(shared,null,read,()=>{},{adopt:true});
+ if(fail) await assert.rejects(install,/存档失败/);
+ else { assert.equal(await install,true); await done.promise; }
  assert.equal(fs.readFileSync(localTrash,'utf8'),'本机回收站');
  if(fail)inspect(right,db=>assert.ok(db.query("SELECT 1 FROM nodes WHERE title='接收'").get()));
  }
@@ -120,5 +122,86 @@ test('强制同步先存档，接收失败可重试，旧单文件快照和其�
  });
  await unpackArchive(right,prior.id,async folder=>{
  inspect(join(folder,'library'),db=>assert.ok(db.query("SELECT 1 FROM nodes WHERE title='接收'").get()));
+ });
+});
+
+test('回溯前自动存档开始时已释放分发临时快照，换库仍保留原库和可校验的分发包',async t=>{
+ const root=fs.mkdtempSync(join(tmpdir(),'kn-distribution-stage-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:4}));
+ const dir=join(root,'library');
+ const {repository:db}=await openLibraryV48(dir,join(root,'upgrade'));
+ const bytes=require('node:crypto').randomBytes(512*1024);
+ const hash=createHash('sha256').update(bytes).digest('hex');
+ try{
+  fs.mkdirSync(join(dir,'assets'),{recursive:true});
+  fs.writeFileSync(join(dir,'assets',hash),bytes);
+  db.registerAsset({id:hash,filename:'test.bin',relativePath:hash,mime:'application/octet-stream',size:bytes.length});
+  db.create({parentId:db.ensureDefaultFolder(),kind:'cloze',title:'回溯',content:'![[asset:'+hash+']]',answer:'答案'});
+ }finally{db.close();}
+ fs.writeFileSync(join(dir,'personal.txt'),'保留');
+ const prior=await createArchive(dir,'manual');
+ const distribution=distributeRestore(randomUUID());
+ let stage;
+ const previous=await unpackArchive(dir,prior.id,folder=>restoreSnapshot(folder,dir,async()=>{
+  const copies=fs.readdirSync(stage).filter(name=>name!=='library'&&fs.existsSync(join(stage,name,'library','assets',hash)));
+  assert.deepEqual(copies,[]);
+  await createArchive(dir,'restore');
+ },{...distribution,async publish(prepared,...args){
+  stage=require('node:path').dirname(prepared);
+  await distribution.publish(prepared,...args);
+ }}));
+ assert.equal(fs.readFileSync(join(previous,'personal.txt'),'utf8'),'保留');
+ assert.deepEqual(fs.readFileSync(join(previous,'assets',hash)),bytes);
+ assert.deepEqual(fs.readFileSync(join(dir,'assets',hash)),bytes);
+ const offer=JSON.parse(fs.readFileSync(join(dir,'recovery.json'),'utf8'));
+ assert.equal(createHash('sha256').update(fs.readFileSync(join(dir,'recovery.zip'))).digest('hex'),offer.digest);
+ assert.equal(fs.existsSync(stage),false);
+});
+
+test('连续回溯后重开旧库，离线端仍能取得旧代基线，操作前存档独立保留后续编辑',async t=>{
+ const root=fs.mkdtempSync(join(tmpdir(),'kn-reopen-generation-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:4}));
+ const left=join(root,'A','library'),right=join(root,'B','library'),shared=randomUUID();
+ const open=async(dir,run)=>{
+  const {repository:db}=await openLibraryV48(dir,join(root,'upgrades'));
+  try{return run(db);}finally{db.close();}
+ };
+ const id=await open(left,db=>db.create({parentId:db.ensureDefaultFolder(),kind:'topic',title:'测试',content:'第一代基线'}).node.id);
+ await open(right,db=>db.setSetting('syncDeviceName','离线端'));
+ const baseline=await createArchive(left,'manual');
+ let edited;
+ const restore=()=>unpackArchive(left,baseline.id,folder=>restoreSnapshot(folder,left,async()=>{
+  edited=await createArchive(left,'restore');
+ },distributeRestore(shared)));
+ await restore();
+ const first=await open(left,db=>{
+  db.save({id,revision:db.getNode(id).revision,content:'第一代后续编辑',answer:''});
+  return db.getSetting('localRestoreGeneration');
+ });
+ const old=await restore();
+ const second=await open(left,db=>db.getSetting('localRestoreGeneration'));
+ assert.notEqual(first,second);
+ await open(old,db=>{
+  assert.equal(db.getSetting('localRestoreGeneration'),first);
+  assert.equal(db.getNode(id).content,'第一代后续编辑');
+ });
+ const sender=dir=>createRestoreChannel(()=>dir,async()=>assert.fail(),assert.fail);
+ assert.equal(await sender(left).read(shared,first,null,0),null);
+ const previousSender=sender(old);
+ const done=Promise.withResolvers();
+ const receive=createRestoreChannel(()=>right,async(key,received)=>{
+  await restoreSnapshot(received.folder,right,async()=>{await createArchive(right,'restore');},distributeRestore(key,received));
+  done.resolve();
+ },done.reject);
+ assert.equal(await receive.receive(shared,null,offset=>previousSender.read(shared,first,null,offset),()=>{}),true);
+ await done.promise;
+ await open(right,db=>{
+  assert.equal(db.getSetting('localRestoreGeneration'),first);
+  assert.equal(db.getSetting('syncDeviceName'),'离线端');
+  assert.equal(db.getNode(id).content,'第一代基线');
+ });
+ await unpackArchive(left,edited.id,async folder=>{
+  const db=new Repository(join(folder,'library'));
+  try{assert.equal(db.getNode(id).content,'第一代后续编辑');}finally{db.close();}
  });
 });

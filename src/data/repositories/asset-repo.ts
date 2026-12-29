@@ -1,5 +1,6 @@
 /** 管理资料库附件的登记、使用统计与回收站中的文件状态。 */
-import { excludeCacheReferences } from './cache-references';
+import { excludeCacheReferences, extractNodeAssetIds, pendingAssetIds } from './cache-references';
+import { isValidAssetRelativePath } from '../../core/asset-path';
 import { t } from '../../core/i18n';
 import {
   constants,
@@ -12,6 +13,7 @@ import {
   readFileSync,
   readSync,
   renameSync,
+  rmdirSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -35,11 +37,19 @@ type AssetTransition =
 function absent(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 }
-function removeFile(path: string): void {
+function removeFile(path: string, stopAt?: string): void {
   try {
     unlinkSync(path);
   } catch (error) {
     if (!absent(error)) throw error;
+  }
+  if (!stopAt) return;
+  for (let parent = dirname(path); parent !== stopAt && parent !== dirname(parent); parent = dirname(parent)) {
+    try {
+      rmdirSync(parent);
+    } catch {
+      break;
+    }
   }
 }
 function fileSize(path: string): number | null {
@@ -75,39 +85,7 @@ function segments(path: unknown): string[] {
   return parts;
 }
 
-const legacyAssetRef = /\[\[asset:([^|\]]+)/g;
-
-export function extractNodeAssetIds(
-  content: string,
-  answer: string,
-  contentObjects: string,
-  answerObjects: string,
-): string[] {
-  const ids = new Set<string>();
-  for (const encoded of [contentObjects, answerObjects]) {
-    if (!encoded || encoded === '[]') continue;
-    try {
-      const parsed = JSON.parse(encoded) as Array<{ embed?: { assetId?: string } }>;
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          const id = item?.embed?.assetId;
-          if (typeof id === 'string' && id) ids.add(id);
-        }
-      }
-    } catch {
-      // 历史损坏对象数组跳过，不阻塞其余附件引用提取
-    }
-  }
-  for (const text of [content, answer]) {
-    if (!text || !text.includes('[[asset:')) continue;
-    legacyAssetRef.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = legacyAssetRef.exec(text)) !== null) {
-      if (match[1]) ids.add(match[1]);
-    }
-  }
-  return [...ids];
-}
+export { extractNodeAssetIds };
 
 type NodeAssetWrite =
   | 'DELETE FROM node_assets WHERE node_id=?'
@@ -156,8 +134,7 @@ export class AssetRepository {
         const asset = this.getAsset(id);
         if (
           !asset ||
-          !/^([a-f0-9]{64})(\.[a-z0-9.]{1,11})?$/i.test(asset.relativePath) ||
-          !asset.relativePath.startsWith(id) ||
+          !isValidAssetRelativePath(id, asset.relativePath) ||
           this.sql
             .query(
               'SELECT 1 FROM node_assets WHERE asset_id=? UNION ALL SELECT 1 FROM local_snapshot_assets WHERE asset_id=? LIMIT 1',
@@ -281,7 +258,7 @@ export class AssetRepository {
         const archive = this.archiveFile(entry),
           source = this.assetFile(sourcePath);
         if (committed.has(entry.trashName)) {
-          if (sameFile(source, archive)) removeFile(source);
+          if (sameFile(source, archive)) removeFile(source, join(this.dataDir, 'assets'));
         } else if (!reuse) removeFile(archive);
       }
     } else if (pending.kind === 'restore') {
@@ -325,30 +302,31 @@ export class AssetRepository {
   }
 
   private usage(limit: number) {
-    const snapshots = hasSnapshotAssets(this.sql);
-    // 汇总表已计入卡片引用，只补算仅由本机快照持有的不同附件。
+    // 汇总表只计卡片。按附件 ID 合并快照和待处理版本，避免重复扣减。
+    const pending = JSON.stringify([...pendingAssetIds(this.sql)]);
+    const heldIds = hasSnapshotAssets(this.sql)
+      ? 'SELECT asset_id FROM local_snapshot_assets UNION SELECT value FROM json_each(?)'
+      : 'SELECT value FROM json_each(?)';
     const summary = this.sql
       .query(`SELECT total_count,total_bytes,total_count-ref_count AS unused_count,total_bytes-ref_bytes AS unused_bytes
       FROM asset_totals WHERE id=1`)
       .get()!;
-    const held = snapshots
-      ? this.sql
-          .query(`SELECT count(*) AS n,coalesce(sum(size),0) AS bytes FROM assets a
-          WHERE a.id IN (SELECT asset_id FROM local_snapshot_assets)
+    const held = this.sql
+      .query(`SELECT count(*) AS n,coalesce(sum(size),0) AS bytes FROM assets a
+          WHERE a.id IN (${heldIds})
           AND NOT EXISTS(SELECT 1 FROM node_assets WHERE asset_id=a.id)`)
-          .get()
-      : undefined;
+      .get(pending)!;
     const rows = this.sql
       .query(`SELECT a.id,a.filename,a.mime,a.size,a.relative_path AS relativePath FROM assets a
       WHERE NOT EXISTS(SELECT 1 FROM node_assets na WHERE na.asset_id=a.id)
-      ${snapshots ? 'AND NOT EXISTS(SELECT 1 FROM local_snapshot_assets WHERE asset_id=a.id)' : ''}
+      AND a.id NOT IN (${heldIds})
       ORDER BY a.size DESC,a.filename LIMIT ?`)
-      .all(limit) as Asset[];
+      .all(pending, limit) as Asset[];
     return {
       count: Number(summary.total_count),
       bytes: Number(summary.total_bytes),
-      unused: Number(summary.unused_count) - Number(held?.n ?? 0),
-      unusedBytes: Number(summary.unused_bytes) - Number(held?.bytes ?? 0),
+      unused: Number(summary.unused_count) - Number(held.n),
+      unusedBytes: Number(summary.unused_bytes) - Number(held.bytes),
       items: rows,
     };
   }
@@ -379,10 +357,14 @@ export class AssetRepository {
             continue;
           }
           if (prior && !sameFile(source, this.archiveFile(prior))) throw Error(t('附件回收站已有不同内容的附件。'));
+          const suffix = extname(asset.relativePath)
+            .toLowerCase()
+            .replace(/[^a-z0-9.]/g, '')
+            .slice(0, 12);
           const entry = prior ?? {
             ...asset,
             trashedAt: Date.now(),
-            trashName: randomUUID() + extname(asset.relativePath),
+            trashName: randomUUID() + (suffix && !suffix.endsWith('.') ? suffix : ''),
           };
           moves.push({ entry, sourcePath: asset.relativePath, reuse: !!prior });
           bytes += asset.size;
@@ -461,7 +443,8 @@ export class AssetRepository {
     const referenced =
       this.sql.query('SELECT 1 FROM node_assets WHERE asset_id=? LIMIT 1').get(id) ||
       (hasSnapshotAssets(this.sql) &&
-        this.sql.query('SELECT 1 FROM local_snapshot_assets WHERE asset_id=? LIMIT 1').get(id));
+        this.sql.query('SELECT 1 FROM local_snapshot_assets WHERE asset_id=? LIMIT 1').get(id)) ||
+      pendingAssetIds(this.sql).has(id);
     const active = this.getAsset(id);
     if (referenced && (!active || !sameFile(this.assetFile(active.relativePath), this.archiveFile(entry))))
       throw Error(t('附件仍被卡片引用，请先恢复。'));

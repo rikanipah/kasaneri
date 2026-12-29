@@ -84,7 +84,7 @@ const comparison = {
   candidate: { logLoss: 0.3712, rmseBins: 0.1099 },
 };
 
-function host(t, lang, response, deck = null, inherit = false) {
+function host(t, lang, response, deck = null, inherit = false, cancelTraining = () => Promise.resolve(true)) {
   const oldDocument = globalThis.document, oldWindow = globalThis.window;
   t.after(() => {
     globalThis.document = oldDocument;
@@ -96,6 +96,7 @@ function host(t, lang, response, deck = null, inherit = false) {
   let broke = 0;
   const state = { result: null, note: '', pendingWeights: null, busy: false };
   const events = [];
+  const cancelCalls = [];
   const profile = { ...DEFAULT_SETTINGS, fsrsWeights: [0.21, 0.55] };
   const currentNodes = () => [...nodes(screen)];
   const cls = elem => (elem.className ?? '').split(/\s+/);
@@ -112,6 +113,10 @@ function host(t, lang, response, deck = null, inherit = false) {
       request(action, payload) {
         events.push({ action, payload });
         return Promise.resolve(response(action, payload));
+      },
+      cancelTraining() {
+        cancelCalls.push(1);
+        return Promise.resolve(cancelTraining());
       },
     },
   };
@@ -132,7 +137,7 @@ function host(t, lang, response, deck = null, inherit = false) {
   };
   rerender();
   return {
-    state, events, profile, labels: headline[lang],
+    state, events, profile, labels: headline[lang], cancelCalls,
     get broke() { return broke; },
     get text() { return screen.textContent; },
     get textarea() { return currentNodes().find(e => e.tag === 'textarea'); },
@@ -259,4 +264,50 @@ test('勾着只读预览也不接原批量优化，取消勾选后下一次恢�
   assert.equal(h.events[3].action, 'optimizeDeck');
   assert.equal(Object.hasOwn(h.events[3].payload, 'compareTrainingSamples'), false);
   assert.doesNotMatch(h.text, /same 288 training samples/);
+});
+
+test('全局与单牌组训练可取消：受理后等 optimizeDeck 返回 cancelled 才解除忙并显示已取消', async t => {
+  const cases = [
+    ['全局', null, '优化全局默认参数'],
+    ['单牌组', { folderId: 'review-test' }, '一键优化本牌组参数'],
+  ];
+  for (const [name, deck, label] of cases) {
+    await t.test(name, async sub => {
+      let finish;
+      const h = host(
+        sub,
+        'zh',
+        action => {
+          assert.equal(action, 'optimizeDeck');
+          return new Promise(resolve => { finish = resolve; });
+        },
+        deck,
+        false,
+        () => Promise.resolve(true),
+      );
+      h.button(label).onclick();
+      assert.equal(h.state.busy, true);
+      assert.equal(h.events.length, 1);
+      assert.equal(h.events[0].action, 'optimizeDeck');
+      assert.equal(h.events[0].payload.folderId, deck ? deck.folderId : null);
+      assert.equal(h.events[0].payload.modelVersion, 'FSRS-6');
+      const cancel = h.button('取消训练');
+      assert.ok(cancel, '开始训练后出现「取消训练」按钮');
+      assert.equal(cancel.hidden, false);
+      cancel.onclick();
+      await new Promise(resolveTick => setImmediate(resolveTick));
+      assert.equal(h.cancelCalls.length, 1, '点击取消调用一次 cancelTraining');
+      assert.equal(h.state.busy, true, '受理后仍等待 optimizeDeck 返回');
+      assert.doesNotMatch(h.text, /已取消/, '训练请求尚未返回时不得显示已取消');
+      assert.equal(h.state.result, null);
+      assert.deepEqual(h.profile.fsrsWeights, [0.21, 0.55]);
+      finish({ cancelled: true });
+      await h.settled();
+      assert.equal(h.state.busy, false);
+      assert.equal(h.state.result, null, '取消结果不写入 state.result');
+      assert.deepEqual(h.profile.fsrsWeights, [0.21, 0.55], '权重不变');
+      assert.equal(h.textarea.value, '0.21, 0.55');
+      assert.match(h.text, /已取消/);
+    });
+  }
 });

@@ -5,7 +5,13 @@ import { Worker } from 'node:worker_threads';
 import { getLocale, t } from '../../core/i18n';
 import type { LibraryEntry } from '../../core/model';
 import { DatabaseClient } from '../database-client';
-import { checkedLibraryPaths, createLibraryEntry, readLibraryRegistry, setLibrarySyncEnabled } from '../libraries';
+import {
+  checkedLibraryLocation,
+  checkedLibraryPaths,
+  createLibraryAtPath,
+  readLibraryRegistry,
+  setLibrarySyncEnabled,
+} from '../libraries';
 
 type Options = {
   workspace?: (entry: LibraryEntry) =>
@@ -27,7 +33,7 @@ export function createSharingHost({ stateDir, dataDir: data, baseDir, pick, isBu
     const current = registry();
     if (isBusy() || !current.libraries.some(e => e.id === id && e.sharedId === sharedId && e.syncEnabled !== false))
       throw Error(t('共享状态已改变，请刷新。'));
-    checkedLibraryPaths(dataDir(), current, id);
+    checkedLibraryLocation(dataDir(), current, id);
   }
   async function create(
     name: string,
@@ -36,7 +42,7 @@ export function createSharingHost({ stateDir, dataDir: data, baseDir, pick, isBu
     settings: { passphrase: string; port: number; deviceName: string },
   ) {
     if (isBusy()) throw Error(t('资料库正在切换。'));
-    const { created, registry: next } = createLibraryEntry(stateDir, dataDir(), name, parent, sharedId);
+    const { created, registry: next } = createLibraryAtPath(stateDir, dataDir(), name, parent, sharedId);
     const paths = checkedLibraryPaths(dataDir(), next, created.id);
     const worker = new Worker(join(baseDir, 'worker.cjs'), {
       workerData: { ...paths, contentSync: true, locale: getLocale() },
@@ -66,7 +72,7 @@ export function createSharingHost({ stateDir, dataDir: data, baseDir, pick, isBu
       row.layout !== entry.layout
     )
       throw Error(t('共享状态已改变，请刷新。'));
-    const paths = checkedLibraryPaths(dataDir(), current, row.id);
+    const paths = checkedLibraryLocation(dataDir(), current, row.id);
     if (!existsSync(join(paths.libraryDir, 'library.sqlite')))
       throw Error(t('所选文件夹中找不到 Kasaneri 资料库（library.sqlite）。'));
     return (
@@ -84,7 +90,7 @@ export function createSharingHost({ stateDir, dataDir: data, baseDir, pick, isBu
     const current = registry();
     const row = current.libraries.find(e => e.id === entry.id && e.sharedId === entry.sharedId);
     if (!row || row.syncEnabled !== false) throw Error(t('共享状态已改变，请刷新。'));
-    checkedLibraryPaths(dataDir(), current, entry.id);
+    checkedLibraryLocation(dataDir(), current, entry.id);
     // 先写入待确认的授权，阻止旧地址在开关打开的瞬间获得访问权。
     invite();
     setLibrarySyncEnabled(stateDir, entry.id, true);

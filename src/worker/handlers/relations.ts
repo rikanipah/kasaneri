@@ -1,4 +1,4 @@
-/** Worker 关系与先修动作处理器：记忆树查询、先修批量更新与关系撤销恢复。 */
+/** Worker 关系与先修动作处理器：关联树查询、先修批量更新与关系撤销恢复。 */
 import { t } from '../../core/i18n';
 import {
   invalidStudyRequest,

@@ -122,7 +122,13 @@ test('库名对应整库文件夹，支持多语言，拒绝系统名、路径�
 test('首次引导以所选中文目录为整库，其他托管库不嵌入其中', t => {
   const {root,state}=setup(t);
   const data=join(root,'学习笔记');
-  assert.throws(() => initializeNamedDefault(state, join(root, '中文:')));
+  // Windows 禁止冒号，POSIX 允许冒号；两端都必须在登记前拒绝非法目录名。
+  assert.throws(() => initializeNamedDefault(state, join(root, '中文\0')));
+  if (process.platform === 'win32') assert.throws(() => initializeNamedDefault(state, join(root, '中文:')));
+  else {
+    const sample = setup(t);
+    assert.equal(initializeNamedDefault(sample.state, join(sample.root, '中文:')).entry.name, '中文:');
+  }
   const initial=initializeNamedDefault(state,data).entry;
   assert.equal(initial.name,'学习笔记');
   assert.equal(initial.path,data);
@@ -193,4 +199,62 @@ test('多个关闭的共享身份分别生效，损坏的关闭清单不被覆�
   const second = createLibraryEntry(state,data,'Reinvited',root,entries[1].sharedId);
   assert.equal(second.created.syncEnabled,true);
   assert.equal(second.registry.libraries.find(item=>item.id===second.created.id).syncEnabled,true);
+});
+
+test('命名库仅允许本库首次建库，主文件丢失后不能恢复建库资格', async t => {
+  const { root, data, state } = setup(t);
+  const { prepareLibraryV48 } = require('../dist/storage-test.cjs');
+  const fs = require('node:fs');
+  const create = name => createLibraryEntry(state, data, name, root).created;
+  const first = create('First'), second = create('Second');
+  const check = entry => checkedLibraryPaths(data, readLibraryRegistry(state), entry.id);
+  const dir = check(first).libraryDir;
+  const other = check(second).libraryDir;
+  const saved = join(root, 'saved');
+  renameSync(dir, saved);
+  mkdirSync(dir);
+  assert.throws(() => check(first), /library\.sqlite/);
+  cpSync(other, dir, { recursive: true });
+  assert.throws(() => check(first), /library\.sqlite/);
+  renameSync(dir, join(root, 'foreign'));
+  renameSync(saved, dir);
+  const { trashDir } = check(first);
+  await prepareLibraryV48(dir, join(root, 'upgrade'), trashDir);
+  assert.equal(check(first).libraryDir, dir);
+  for (const name of ['library.sqlite', 'history.sqlite', 'fts.sqlite']) {
+    renameSync(join(dir, name), join(root, name));
+  }
+  const before = fs.readdirSync(dir);
+  assert.throws(() => check(first), /library\.sqlite/);
+  assert.deepEqual(fs.readdirSync(dir), before);
+  assert.equal(check(second).libraryDir, other);
+});
+
+test('首次建库标记损坏或移除失败时不创建数据库，排除故障后可重试', async t => {
+  const { root, data, state } = setup(t);
+  const fs = require('node:fs');
+  const { prepareLibraryV48 } = require('../dist/storage-test.cjs');
+  const { created } = createLibraryEntry(state, data, 'Retry', root);
+  const check = () => checkedLibraryPaths(data, readLibraryRegistry(state), created.id);
+  const { libraryDir, trashDir } = check();
+  const pending = join(libraryDir, '.kasaneri-pending');
+  const original = readFileSync(pending);
+  const open = () => prepareLibraryV48(libraryDir, join(root, 'upgrade'), trashDir);
+  writeFileSync(pending, '保留原件');
+  assert.throws(check, /身份不一致/);
+  await assert.rejects(open(), /身份不一致/);
+  assert.equal(readFileSync(pending, 'utf8'), '保留原件');
+  writeFileSync(pending, original);
+  const unlink = fs.unlinkSync;
+  const locked = t.mock.method(fs, 'unlinkSync', file => {
+    if (file === pending) throw Error('pending locked');
+    return unlink(file);
+  });
+  await assert.rejects(open(), /pending locked/);
+  assert.deepEqual(readFileSync(pending), original);
+  assert.equal(fs.existsSync(join(libraryDir, 'library.sqlite')), false);
+  locked.mock.restore();
+  await open();
+  assert.equal(fs.existsSync(pending), false);
+  assert.equal(check().libraryDir, libraryDir);
 });

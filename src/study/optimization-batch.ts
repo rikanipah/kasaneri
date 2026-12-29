@@ -1,7 +1,7 @@
 /** 一键层级优化的逐组训练、断点复核和提交。开启改参重排时先整批预览。 */
 import { DeckProfiles } from '../folders/decks';
 import { createHash, randomUUID } from 'node:crypto';
-import type { OptimizationDraftInput, OptimizationBatchState } from '../core/optimization-batch';
+import type { OptimizationDraftInput, OptimizationBatchState, TrainingControl } from '../core/optimization-batch';
 import { t } from '../core/i18n';
 import type { OptimizeResult } from '../core/model';
 import type { ReviewSettings, StudySettings } from '../core/settings';
@@ -119,7 +119,7 @@ function inputFor(
     modelVersion: profile.fsrsVersion,
     ignoreRevlogsBefore: profile.ignoreRevlogsBefore,
     nextDayStartsAt: settings.dayStartHour,
-    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    timezone: 'UTC',
     enableShortTerm: profile.enableShortTerm,
     currentWeights: profile.fsrsWeights,
     comparisonProfile: profile,
@@ -140,25 +140,37 @@ function reasonFor(result: OptimizeResult): string {
 function baseline(study: BaselineReader, job: Job, index: number, draft: boolean) {
   const id = job.items[index].folderId;
   if (!draft || !id) return inputFor(study, id);
-  let settings = study.config().settings;
-  const changes = [];
+  const profiles = new DeckProfiles(study.repository, study.config().settings);
   for (let i = 0; i < index; i++) {
     const { folderId, prior } = job.items[i];
-    if (!prior?.candidate) continue;
-    if (!folderId) settings = { ...settings, ...prior.candidate };
-    else changes.push({ folderId, overrides: { ...study.deckConfig(folderId).overrides, ...prior.candidate } });
+    if (prior?.candidate) profiles.stageOverrides(folderId, prior.candidate);
   }
-  const profiles = new DeckProfiles(study.repository, settings, changes);
   return inputFor(study, id, profiles.resolve(id));
 }
 
-function matches(study: MatchReader, job: Job, index: number, draft: boolean) {
-  const item = job.items[index];
-  return (
+function matchesItem(study: MatchReader, item: Item, effective?: ReviewSettings) {
+  return Boolean(
     item.prior &&
-    item.prior.result.status !== 'failed' &&
-    item.prior.fingerprint === optimizationFingerprint(study.repository, baseline(study, job, index, draft))
+      item.prior.result.status !== 'failed' &&
+      item.prior.fingerprint === optimizationFingerprint(study.repository, inputFor(study, item.folderId, effective)),
   );
+}
+
+/** 按顺序累积前缀候选并逐组核对指纹，将批量恢复与作用域校验由平方级降至线性。 */
+function createPrefixMatcher(study: MatchReader, draft: boolean) {
+  const profiles = draft ? new DeckProfiles(study.repository, study.config().settings) : null;
+  const advance = (item: Item) => {
+    if (profiles && item.prior?.candidate) profiles.stageOverrides(item.folderId, item.prior.candidate);
+  };
+  return {
+    advance,
+    matchAndAdvance(item: Item): boolean {
+      const effective = profiles && item.folderId ? profiles.resolve(item.folderId) : undefined;
+      if (!matchesItem(study, item, effective)) return false;
+      advance(item);
+      return true;
+    },
+  };
 }
 
 // 只复用连续前缀。其余旧结果等上级参数正式提交后，按当时的继承关系逐组复核。
@@ -172,7 +184,8 @@ function rebuild(study: ScopeReader & MatchReader, job: Job, resume: boolean, dr
     item.prior = previous.get(item.folderId);
     if (item.prior) item.prior.result.title = item.title;
   }
-  while (job.cursor < job.items.length && matches(study, job, job.cursor, draft)) job.cursor++;
+  const matcher = createPrefixMatcher(study, draft);
+  while (job.cursor < job.items.length && matcher.matchAndAdvance(job.items[job.cursor])) job.cursor++;
 }
 
 export type OptimizationReaders = {
@@ -181,11 +194,16 @@ export type OptimizationReaders = {
   view: Parameters<typeof view>[0];
   input: Parameters<typeof inputFor>[0];
   baseline: Parameters<typeof baseline>[0];
-  match: Parameters<typeof matches>[0];
+  match: Parameters<typeof matchesItem>[0];
   rebuild: Parameters<typeof rebuild>[0];
 };
 
-export async function runOptimizationBatch(study: StudyService, input: OptimizationDraftInput, draft: boolean) {
+export async function runOptimizationBatch(
+  study: StudyService,
+  input: OptimizationDraftInput,
+  draft: boolean,
+  control?: TrainingControl,
+) {
   const db = study.repository;
   const job = read(study, draft);
   const state = view(study, job, draft);
@@ -217,8 +235,13 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
       scope.some((entry, i) => entry.folderId !== job.items[i].folderId || entry.count !== job.items[i].count)
     )
       throw stale();
-    for (const [index, prior] of job.items.slice(0, job.cursor).entries()) {
-      if (prior.prior?.result.status !== 'failed' && !matches(study, job, index, draft)) throw stale();
+    const matcher = createPrefixMatcher(study, draft);
+    for (const item of job.items.slice(0, job.cursor)) {
+      if (item.prior?.result.status === 'failed') {
+        matcher.advance(item);
+        continue;
+      }
+      if (!matcher.matchAndAdvance(item)) throw stale();
     }
   };
   if (draft && input.action === 'preview') {
@@ -288,6 +311,7 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
       return view(study, job, draft);
     }
     if (input.action === 'step' && plan.phase === 'saving') {
+      if (control && Atomics.compareExchange(control.flag, 0, 0, 2) === 1) return state;
       if (!valid() || !schedule) throw expired();
       const item = job.items[plan.completed];
       const prior = item?.prior;
@@ -376,7 +400,11 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
     reason = t('可用复习记录太少（至少 {0} 条），暂不优化。', MIN_OPTIMIZATION_REVIEWS);
   } else {
     try {
-      const trained = await optimizeParameters(db, options);
+      const trained = await optimizeParameters(
+        db,
+        options,
+        options.modelVersion === 'FSRS-6' ? control?.id : undefined,
+      );
       reason = reasonFor(trained);
       if (trained.assessment?.eligibility === 'adoptable') {
         if (draft) candidate = { fsrsWeights: trained.weights, fsrsVersion: options.modelVersion };
@@ -388,6 +416,8 @@ export async function runOptimizationBatch(study: StudyService, input: Optimizat
       reason = error instanceof Error ? error.message : String(error);
     }
   }
+  // 未提交的组保留原游标，续训时重新计算。已提交组绝不因迟到的停止请求回滚。
+  if (control && Atomics.compareExchange(control.flag, 0, 0, 2) === 1) return state;
   const checkpoint = (effective?: ReviewSettings) => {
     item.prior = {
       fingerprint: effective ? optimizationFingerprint(db, inputFor(study, folderId, effective)) : fingerprint,

@@ -252,7 +252,7 @@ export function reduceIncomingSyncOp(snapshot: LocalCardSyncSnapshot, op: SyncOp
       afterState: op.afterState,
       after,
       dueAt,
-      algorithmVersion: op.algorithmVersion || 'ts-fsrs/6.0.0:FSRS-7',
+      algorithmVersion: op.algorithmVersion || 'ts-fsrs/6.0.0:FSRS-6',
       reviewedAt: op.reviewedAt,
     });
     effects.push({ type: 'apply_leech_effect', op });

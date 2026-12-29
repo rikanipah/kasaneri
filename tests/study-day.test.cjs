@@ -32,11 +32,11 @@ function seasonalBoundary(now,step,expectedDue,expectedInterday,expectedCutoff,h
       assert.equal(persisted.finalIntervalDays,expectedInterday?1:(row.due_at-time)/86400000);
       service.setEnabled(card.id,false);
       const reading=service.startDeck(deck.id,'reading');
-      assert.equal(reading.item.pushPreview.later,Date.parse(expectedCutoff),'later follows the next local cutoff');
+      assert.equal(reading.item.pushPreview.later,Date.parse(expectedCutoff),'later follows the next UTC cutoff');
       service.bury(card.id,'reading');
       for(const table of ['reading_state','review_cards']){
         assert.equal(repository.query('SELECT buried_until FROM '+table+' WHERE node_id=?').get(card.id).buried_until,
-          Date.parse(expectedCutoff),'bury follows the local calendar cutoff');
+          Date.parse(expectedCutoff),'bury follows the UTC cutoff');
       }
     }finally{
       repository.close();
@@ -46,17 +46,17 @@ function seasonalBoundary(now,step,expectedDue,expectedInterday,expectedCutoff,h
   };
 }
 
-test('spring DST uses the next local cutoff for interday learning, later and bury',
-  seasonalBoundary('2026-03-07T12:00:00-05:00','15.5h','2026-03-08T04:00:00-04:00',1,'2026-03-08T04:00:00-04:00'));
-test('fall DST keeps same-day learning in the future and buries until the local cutoff',
-  seasonalBoundary('2026-10-31T12:00:00-04:00','16.5h','2026-11-01T03:30:00-05:00',0,'2026-11-01T04:00:00-05:00'));
+test('spring DST uses the next UTC cutoff for interday learning, later and bury',
+  seasonalBoundary('2026-03-07T12:00:00Z','16.5h','2026-03-08T04:00:00Z',1,'2026-03-08T04:00:00Z'));
+test('fall DST keeps same-day learning in the future and buries until the UTC cutoff',
+  seasonalBoundary('2026-10-31T12:00:00Z','14.5h','2026-11-01T02:30:00Z',0,'2026-11-01T04:00:00Z'));
 
-test('spring DST restores a skipped cutoff hour on the following day',
-  seasonalBoundary('2026-03-08T03:10:00-04:00','23h','2026-03-09T02:00:00-04:00',1,'2026-03-09T02:00:00-04:00',2));
+test('spring DST keeps the UTC cutoff hour on the following day',
+  seasonalBoundary('2026-03-08T03:10:00Z','23h','2026-03-09T02:00:00Z',1,'2026-03-09T02:00:00Z',2));
 
 test('learn ahead respects persisted interday classification and daily limits',async()=>{
   const directory=mkdtempSync(join(tmpdir(),'kasaneri-learning-quota-')),repository=new Repository(directory);
-  const now=new Date(2026,11,1,3,55).getTime(),due=now+15*60000;
+  const now=Date.UTC(2026,11,1,3,55),due=now+15*60000;
   try{
     const service=await StudyService.create(repository,()=>now),config=service.config();
     await service.saveConfig({settings:{...config.settings,dayStartHour:4,learnAheadMinutes:20,reviewPerDay:0},shortcuts:config.shortcuts});
@@ -76,7 +76,7 @@ test('learn ahead respects persisted interday classification and daily limits',a
     service.invalidate();
     const snapshot=service.startDeck(deck.id,'cards');
     assert.equal(snapshot.item.id,card.id);
-    assert.equal(service.refresh().item.id,card.id,'persisted same-day learning remains eligible across a local cutoff');
+    assert.equal(service.refresh().item.id,card.id,'persisted same-day learning remains eligible across a UTC cutoff');
   }finally{
     repository.close();
     rmSync(directory,{recursive:true,force:true});
@@ -146,10 +146,10 @@ test('rescheduling uses calendar days near cutoff across both DST transitions',a
  const oldTimezone=process.env.TZ;process.env.TZ='America/New_York';
  const directory=mkdtempSync(join(tmpdir(),'kasaneri-reschedule-cutoff-')),repository=new Repository(directory);
  try{
-  const now=Date.parse('2026-12-01T12:00:00-05:00'),service=await StudyService.create(repository,()=>now),cfg=service.config();
+  const now=Date.parse('2026-12-01T12:00:00Z'),service=await StudyService.create(repository,()=>now),cfg=service.config();
   await service.saveConfig({settings:{...cfg.settings,dayStartHour:4},shortcuts:cfg.shortcuts});
   const deck=repository.create({kind:'folder',title:'Reschedule'}).node;await service.hierarchyChanged();
-  for(const [midday,late] of [['2026-03-06T12:00:00-05:00','2026-03-07T03:30:00-05:00'],['2026-10-30T12:00:00-04:00','2026-10-31T03:30:00-04:00']]){
+  for(const [midday,late] of [['2026-03-06T12:00:00Z','2026-03-07T03:30:00Z'],['2026-10-30T12:00:00Z','2026-10-31T03:30:00Z']]){
    const cards=[];
    for(const last of [midday,late]){
     const card=repository.create({kind:'cloze',parentId:deck.id,title:last}).node;
@@ -171,7 +171,7 @@ test('rescheduling uses calendar days near cutoff across both DST transitions',a
 test('fuzzed intervals cross the memory threshold in either direction and survive reopening',async()=>{
   const oldTimezone=process.env.TZ;process.env.TZ='America/New_York';
   const directory=mkdtempSync(join(tmpdir(),'kasaneri-final-interval-'));
-  let repository=new Repository(directory),now=Date.parse('2026-03-07T03:59:00-05:00');
+  let repository=new Repository(directory),now=Date.parse('2026-03-07T03:59:00Z');
   try{
     const deck=repository.create({kind:'folder',title:'Reviews'}).node;
     const firstParentDeck=repository.create({kind:'folder',title:'Four-day dependency'}).node;
@@ -198,7 +198,7 @@ test('fuzzed intervals cross the memory threshold in either direction and surviv
       service.startDeck(deck.id,'cards');
       const snapshot=service.focus(id),preview=snapshot.item.preview.find(entry=>entry.rating===rating);
       assert.equal(preview.days,final);
-      assert.equal(preview.dueAt,Date.parse('2026-03-10T04:00:00-04:00'));
+      assert.equal(preview.dueAt,Date.parse('2026-03-10T04:00:00Z'));
       const {token,revision}=snapshot.item;
       service.grade({sessionId:snapshot.sessionId,token,revision,rating});
       const stored=row(id),state=JSON.parse(stored.state);
@@ -209,7 +209,7 @@ test('fuzzed intervals cross the memory threshold in either direction and surviv
       return token;
     };
     const firstToken=grade(first,3,3,4);
-    now=Date.parse('2026-03-07T04:01:00-05:00');
+    now=Date.parse('2026-03-07T04:01:00Z');
     const secondToken=grade(second,4,4,3);
     const load=Array.from(service.scheduling.counts(now).counts.values());
     assert.equal(load.reduce((sum,days)=>sum+(days.get(3)||0),0),2,'spring DST must not move cards into the preceding load bucket');
@@ -238,4 +238,55 @@ test('fuzzed intervals cross the memory threshold in either direction and surviv
     rmSync(directory,{recursive:true,force:true});
     if(oldTimezone===undefined)delete process.env.TZ;else process.env.TZ=oldTimezone;
   }
+});
+
+test('学习日按本地切点，保留期按实时时长，半小时时区正确区分日切首秒',t=>{
+ const {dayStartMs,offsetStudyDayStart,studyDayInterval,studyDayIndex,createStudyDayLocator,retained}=require('../dist/storage-test.cjs');
+ const original=process.env.TZ;
+ t.after(()=>{if(original===undefined)delete process.env.TZ;else process.env.TZ=original});
+ process.env.TZ='America/New_York';
+ for(const [month,date,hours] of [[2,8,24],[10,1,24]]){
+   const start=Date.UTC(2026,month,date-1,4), end=offsetStudyDayStart(start,4,1);
+   assert.equal(end-start,hours*3600000);
+   assert.equal(studyDayInterval(start,end,4),1);
+   assert.equal(studyDayIndex(start,4),studyDayIndex(end-1,4));
+   assert.equal(studyDayIndex(end,4)-studyDayIndex(start,4),1);
+   const rows=[{at:start,paused:0,reason:'daily'}];
+   assert.equal(retained(rows,end,{start:4,days:1,count:3}).length,1);
+ }
+ for(const tz of ['Asia/Kolkata','Asia/Kathmandu','Asia/Shanghai']){
+   process.env.TZ=tz;
+   const midnight=Date.UTC(2026,4,2,0),cut=midnight+6*3600000;
+   assert.equal(dayStartMs(midnight,6),dayStartMs(midnight-1,6));
+   assert.equal(studyDayIndex(cut,6)-studyDayIndex(cut-1,6),1);
+   const bucket=createStudyDayLocator(cut,6).getBucket(cut/900000);
+   assert.equal(bucket.prevSecondDayOffset,-1);
+   assert.equal(bucket.dayOffset,0);
+ }
+});
+
+
+test('UTC 日切不随宿主变化，界面换算保留半小时和四十五分钟偏移', () => {
+  const { dayStartMs, offsetStudyDayStart } = require('../dist/storage-test.cjs');
+  const { buildSync } = require('esbuild');
+  const module = {exports:{}};
+  const bundle = buildSync({entryPoints:['src/core/day-cutoff.ts'],format:'cjs',write:false});
+  new Function('module', bundle.outputFiles[0].text)(module);
+  const {cutoffOptions} = module.exports;
+  const original = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  try {
+    for (const [zone,label] of [['Asia/Shanghai','12:00'],['Asia/Kolkata','09:30'],['Asia/Kathmandu','09:45']]) {
+      process.env.TZ=zone;
+      const options=cutoffOptions();
+      assert.equal(options.length,24);
+      assert.equal(new Map(options).get('4'),label);
+      assert.equal(options.find(([,text])=>text===label)[0],'4');
+      for (const hour of [0,4,23]) {
+        const cut=Date.UTC(2026,2,8,hour);
+        assert.equal(dayStartMs(cut-1,hour),cut-86400000);
+        assert.equal(dayStartMs(cut,hour),cut);
+        assert.equal(offsetStudyDayStart(cut,hour,1),cut+86400000);
+      }
+    }
+  } finally {process.env.TZ=original;}
 });

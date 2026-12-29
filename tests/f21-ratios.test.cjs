@@ -6,7 +6,7 @@ const {Repository,StudyService}=require('../dist/storage-test.cjs');
 async function fixture(t){
  const root=mkdtempSync(join(tmpdir(),'ratio-')),db=new Repository(root);
  t.after(()=>{db.close();rmSync(root,{recursive:true,force:true})});
- const start=+new Date(2026,0,5,4),now=start+10000;
+ const start=+Date.UTC(2026,0,5,4),now=start+10000;
  const s=await StudyService.create(db,()=>now);
  const parentId=db.create({kind:'folder',title:'组'}).node.id;
  await s.hierarchyChanged();
@@ -17,7 +17,7 @@ async function fixture(t){
  function add(rating,state,ivl,details,at=start,undone=null){
  insert.run('evt'+(++n),id,at,rating,details.anki?'anki:historical':'ts-fsrs/6.0.0:FSRS-6',JSON.stringify({state,scheduledDays:ivl}),JSON.stringify(details),undone);
  }
- return {start,add,read:scoped=>s.statistics({span:'all',folderId:scoped?parentId:undefined})};
+ return {start,add,info:()=>s.cardInfo({id}),stage:()=>db.query("SELECT before_stage FROM review_log ORDER BY event_id").all().map(r=>r.before_stage),read:scoped=>s.statistics({span:'all',folderId:scoped?parentId:undefined})};
 }
 test('筛选评价独立分组，与总量和耗时守恒，排除撤销与非评价',async t=>{
  const {start,add,read}=await fixture(t);
@@ -47,7 +47,7 @@ test('筛选评价独立分组，与总量和耗时守恒，排除撤销与非�
 });
 test('缺时不伪造零，零耗时保留，跨年近七日与近三十日按四点日切',async t=>{
  const {start,add,read}=await fixture(t);
- const daysAgo=n=>+new Date(2026,0,5-n,4);
+ const daysAgo=n=>+Date.UTC(2026,0,5-n,4);
  add(1,2,2,{durationMs:0});
  add(3,2,24,{});
  add(2,2,1,{durationMs:0},start-1);
@@ -74,4 +74,21 @@ test('布尔值不是耗时，合法长耗时不截断',async t=>{
  const stats=read(true);
  assert.deepEqual(stats.answerButtons.allTime.durationMs,{learning:3700001,young:null,mature:null,filtered:null});
  assert.equal(stats.todayDetail.answerMillis,3700001);
+});
+
+test('Anki 卡片耗时回退，缺时不冲掉同桶有效记录，零毫秒参与平均',async t=>{
+ const {add,read,info,stage}=await fixture(t);
+ add(3,null,0,{anki:{type:1,lastIvl:2,time:1500},durationMs:null});
+ add(3,2,2,{});
+ add(3,2,2,{durationMs:0});
+ assert.deepEqual(stage(),[2,2,2]);
+ assert.equal(info().totalSeconds,1.5);
+ assert.equal(info().averageSeconds,0.75);
+ for(const scoped of [true,false]){
+  const stats=read(scoped);
+  assert.equal(stats.todayDetail.missingCount,1);
+  assert.equal(stats.todayDetail.answerMillis,1500);
+  assert.equal(stats.answerButtons.allTime.durationMs.young,1500);
+  assert.equal(stats.reviews.time[-1].missingCount,1);
+ }
 });

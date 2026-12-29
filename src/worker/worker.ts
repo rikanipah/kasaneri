@@ -85,7 +85,7 @@ function getContext(): WorkerRuntimeContext {
     relations,
     ops: {
       ...bindRepositoryOperations(repository),
-      runOptimizationBatch: (input, draft) => runOptimizationBatch(study, input, draft),
+      runOptimizationBatch: (input, draft, control) => runOptimizationBatch(study, input, draft, control),
       contentJournal,
       contentAssets,
       getEventIndex: () => (eventIndex ??= createEventIndexReader(repository)),

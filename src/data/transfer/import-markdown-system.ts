@@ -1,16 +1,17 @@
+import { importCardIds } from '../card-ids';
 /** 将含文件夹层级的 Markdown 文件库直接导入至体系区（保留原文件夹结构，不处理双链）。 */
-import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { StatementSync } from 'node:sqlite';
 import { parse } from 'yaml';
 import { t } from '../../core/i18n';
-import { createTitleAllocator } from '../../core/card';
 import { splitTags } from '../../core/tags';
 import { recordMemoryEvent } from '../../sync/op-reducers';
 import type { Repository } from '../database';
 import { ftsIndexSync } from '../fts-sync';
-import { importAsset } from './import-vault';
+import { uniqueName } from '../repositories';
+import { importAsset, rollbackCopiedAssets } from './import-vault';
 
 export interface MarkdownSystemImportReport {
   sourceKey: string;
@@ -23,13 +24,17 @@ export interface MarkdownSystemImportReport {
 
 const SKIP_DIRS = new Set(['node_modules', '__pycache__']);
 
-function walkFiles(dir: string, out: string[] = []): string[] {
+type CheckImport = (committing?: boolean) => void;
+
+function walkFiles(dir: string, check: CheckImport, out: string[] = []): string[] {
+  check();
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    check();
     if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue;
-      walkFiles(full, out);
+      walkFiles(full, check, out);
     } else if (entry.isFile()) {
       out.push(full);
     }
@@ -76,12 +81,14 @@ function bindMarkdownTarget(repository: Repository) {
     asset: (source: string, copied: Set<string>) => importAsset(repository, source, copied),
     index: (nodeId: string) => ftsIndexSync(repository, nodeId, { deferBody: true }),
     record: (edge: MarkdownEdge, at: number) => recordMemoryEvent(repository, edge, at),
-    existingLinks: (): Pick<StatementSync, 'all'> =>
-      repository.query('SELECT external_id, node_id FROM external_links WHERE system=?'),
     lastFolder: (): Pick<StatementSync, 'get'> =>
       repository.query('SELECT COALESCE(MAX(position), 0) AS p FROM system_folders'),
     folder: (): Pick<StatementSync, 'get'> =>
       repository.query('SELECT id FROM system_folders WHERE parent_id IS ? AND title=? AND deleted_at IS NULL LIMIT 1'),
+    folderTitles: (parentId: string | null): Array<{ title: unknown }> =>
+      repository
+        .query('SELECT title FROM system_folders WHERE parent_id IS ? AND deleted_at IS NULL')
+        .all(parentId) as Array<{ title: unknown }>,
     addFolder: (): Pick<StatementSync, 'run'> =>
       repository.query(
         'INSERT OR IGNORE INTO system_folders(id,parent_id,title,position,created_at,updated_at) VALUES(?,?,?,?,?,?)',
@@ -101,8 +108,6 @@ function bindMarkdownTarget(repository: Repository) {
       repository.query('INSERT OR IGNORE INTO external_links(node_id,system,external_id,details) VALUES(?,?,?,?)'),
     addTag: (): Pick<StatementSync, 'run'> =>
       repository.query('INSERT OR IGNORE INTO node_tags(node_id,tag) VALUES(?,?)'),
-    titles: (): Pick<StatementSync, 'all'> =>
-      repository.query("SELECT title FROM nodes WHERE deleted_at IS NULL AND kind<>'folder'"),
     addReading: (): Pick<StatementSync, 'run'> =>
       repository.query('INSERT OR IGNORE INTO reading_state(node_id,due_at,enabled) VALUES(?,?,0)'),
     registeredAsset: (): Pick<StatementSync, 'get'> => repository.query('SELECT 1 FROM assets WHERE relative_path=?'),
@@ -110,19 +115,29 @@ function bindMarkdownTarget(repository: Repository) {
 }
 type MarkdownTarget = ReturnType<typeof bindMarkdownTarget>;
 
-export function importMarkdownDirectory(repository: Repository, rootPath: string): MarkdownSystemImportReport {
-  return importMarkdownToSystem(bindMarkdownTarget(repository), rootPath);
+export function importMarkdownDirectory(
+  repository: Repository,
+  rootPath: string,
+  check?: CheckImport,
+): MarkdownSystemImportReport {
+  return importMarkdownToSystem(bindMarkdownTarget(repository), rootPath, check);
 }
 
 /** 递归导入本地 Markdown 文件夹至体系区：文件夹映射 system_folders，.md 导入为提取卡（待办区归入「默认」且不开启推送）。 */
-export function importMarkdownToSystem(repository: MarkdownTarget, rootPath: string): MarkdownSystemImportReport {
+export function importMarkdownToSystem(
+  repository: MarkdownTarget,
+  rootPath: string,
+  check: CheckImport = () => {},
+): MarkdownSystemImportReport {
+  check();
   const root = realpathSync(rootPath);
   if (!statSync(root).isDirectory()) throw Error(t('请选择一个有效的文件夹。'));
 
-  const allFiles = walkFiles(root);
+  const allFiles = walkFiles(root, check);
   const mdFiles = allFiles.filter(f => extname(f).toLowerCase() === '.md').sort((a, b) => a.localeCompare(b));
   const byName = new Map<string, string[]>();
   for (const file of allFiles) {
+    check();
     const name = basename(file);
     const list = byName.get(name) || [];
     list.push(file);
@@ -130,7 +145,9 @@ export function importMarkdownToSystem(repository: MarkdownTarget, rootPath: str
   }
 
   const rootHash = createHash('sha256').update(root).digest('hex').slice(0, 12);
-  const sourceKey = `md-system:${rootHash}`;
+  const batchToken = randomBytes(6).toString('hex');
+  const sourceKey = `md-system:${rootHash}:${batchToken}`;
+  const folderScope = createHash('sha256').update(`${rootHash}:${batchToken}`).digest('hex').slice(0, 12);
   const copiedFiles = new Set<string>();
   const mediaCache = new Map<string, string>();
   const missingSet = new Set<string>();
@@ -178,6 +195,7 @@ export function importMarkdownToSystem(repository: MarkdownTarget, rootPath: str
       }
       let assetId = mediaCache.get(resolved);
       if (!assetId) {
+        check();
         assetId = repository.asset(resolved, copiedFiles).id;
         mediaCache.set(resolved, assetId);
       }
@@ -196,15 +214,11 @@ export function importMarkdownToSystem(repository: MarkdownTarget, rootPath: str
 
   try {
     repository.transaction(() => {
+      check();
       const defaultFolderId = repository.ensureDefaultFolder();
       const now = Date.now();
       const iso = new Date(now).toISOString();
-      const existing = new Map(
-        repository
-          .existingLinks()
-          .all(sourceKey)
-          .map(row => [String(row.external_id), String(row.node_id)]),
-      );
+      const nextCardId = importCardIds();
 
       let folderPos = Number(repository.lastFolder().get()!.p) + 1;
       const folderCache = new Map<string, string>();
@@ -220,22 +234,20 @@ export function importMarkdownToSystem(repository: MarkdownTarget, rootPath: str
             parentId = cached;
             continue;
           }
-          const existingRow: ReturnType<StatementSync['get']> = repository.folder().get(parentId, seg);
-          if (existingRow?.id) {
-            parentId = String(existingRow.id);
-            folderCache.set(key, parentId);
-            continue;
-          }
-          const id = `system-folder:md:${rootHash}:${createHash('sha256').update(key).digest('hex').slice(0, 12)}`;
+          const id = `system-folder:md:${folderScope}:${createHash('sha256').update(key).digest('hex').slice(0, 12)}`;
           const pos = folderPos++;
-          repository.addFolder().run(id, parentId, seg, pos, now, now);
+          const title = uniqueName(
+            seg,
+            repository.folderTitles(parentId).map(row => String(row.title)),
+          );
+          repository.addFolder().run(id, parentId, title, pos, now, now);
           repository.record(
             {
               scope: 'system_folder',
               a: id,
               b: '__container__',
               state: 'on',
-              payload: { title: seg, parentId, position: pos },
+              payload: { title, parentId, position: pos },
             },
             now,
           );
@@ -252,31 +264,20 @@ export function importMarkdownToSystem(repository: MarkdownTarget, rootPath: str
       const insertSysCard = repository.addCard();
       const insertLink = repository.addLink();
       const insertTag = repository.addTag();
-      const allocateTitle = createTitleAllocator(
-        (
-          repository.titles().all() as Array<{
-            title: string;
-          }>
-        ).map(row => row.title),
-      );
-
       for (const file of mdFiles) {
+        check();
         const relFile = relative(root, file).split(sep).join('/');
         const extKey = `file:${relFile}`;
-        if (existing.has(extKey)) {
-          report.skippedCards += 1;
-          continue;
-        }
         const relDir = dirname(relFile) === '.' ? '' : dirname(relFile).split(sep).join('/');
         const systemFolderId = ensureSystemFolder(relDir);
         const parsed = parseMarkdownFile(readFileSync(file, 'utf8'), basename(file, extname(file)));
         const content = rewriteMedia(parsed.body, file);
-        const nodeId = `830${rootHash}${createHash('sha256').update(relFile).digest('hex').slice(0, 12)}`;
+        const nodeId = nextCardId();
 
         insertNode.run(
           nodeId,
           defaultFolderId,
-          allocateTitle(parsed.title),
+          parsed.title,
           content,
           nodePos++,
           JSON.stringify({ markdownImport: { sourceKey, relativePath: relFile } }),
@@ -302,29 +303,13 @@ export function importMarkdownToSystem(repository: MarkdownTarget, rootPath: str
         insertLink.run(nodeId, sourceKey, extKey, JSON.stringify({ relativePath: relFile }));
         report.cards += 1;
       }
+      check(true);
     });
 
     report.media = mediaCache.size;
     report.missingMedia = [...missingSet];
     return report;
   } catch (error) {
-    if (copiedFiles.size) {
-      try {
-        repository.transaction(() => {
-          const registered = repository.registeredAsset();
-          for (const rel of copiedFiles) {
-            if (registered.get(rel)) continue;
-            try {
-              rmSync(join(repository.dataDir, 'assets', rel), { force: true });
-            } catch {
-              // 导入失败回滚阶段清理临时复制的附件，忽略缺失错误
-            }
-          }
-        });
-      } catch {
-        // 附件回滚清理不掩盖原始导入异常
-      }
-    }
-    throw error;
+    rollbackCopiedAssets(repository, copiedFiles, error);
   }
 }

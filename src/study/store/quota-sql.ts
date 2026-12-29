@@ -34,7 +34,9 @@ export function queryDailyQuotaUsage(repository: QuotaReader, start: number): Qu
       THEN 1 ELSE 0 END) AS reviewCount,
     0 AS readingCount
     FROM review_log l JOIN review_cards r ON r.node_id=l.node_id
-    WHERE l.reviewed_at>=? AND l.undone_at IS NULL GROUP BY r.review_deck_id`)
+    WHERE l.reviewed_at>=? AND l.undone_at IS NULL
+      AND CASE WHEN json_valid(l.details) THEN COALESCE(json_extract(l.details,'$.shortTermRepeat'),0)=0 ELSE 1 END
+    GROUP BY r.review_deck_id`)
     .all(start) as QuotaUsageRow[];
 }
 

@@ -1,37 +1,45 @@
-import { mobileCacheCheck } from './mobile-attachment';
+import { acceptCategory, syncCategory, type AppCategory } from './app-category';
+import { isTransferPath, trackRequest } from './traffic';
+import { createServer } from 'node:http';
 import type { SyncOpRequest } from '../../core/action-contracts';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { syncTraffic } from './traffic';
-import { gzipSync } from 'node:zlib';
 import type { BuildIdentity } from '../../core/build-identity';
 /** 验证同步 HTTP 请求，分派内容、操作和设置通道。 */
 import { t } from '../../core/i18n';
+import type { LibraryShare, RestoreChannel, ShareRoute } from '../../core/model';
 import { ASCENDING_TODO_PRIORITY_SCALE, isTodoPriorityScale } from '../../core/priority-queue';
-import { serveRestore, restorePath } from './restore-transfer';
-import type { RestoreChannel, LibraryShare, ShareRoute } from '../../core/model';
 import { isStudyDecision } from '../conflicts';
-import { CONTENT_ASSET_PATH, CONTENT_BATCH_SIZE, isVersionId } from '../content-sync';
+import { isVersionId } from '../content-sync';
 import { type EventIndexListing, eventBucketReply, eventIndexDigestReply, type SyncConflict } from '../op-reducers';
-import { POINTS_PATH, POINTS_PUSH_PATH, pointRequest } from './point-transport';
 import {
-  contentListRequest,
-  receiveContentChange,
-  contentCapabilities,
+  BRANCH_PATH,
   CONTENT_IDS_PATH,
-  isContentChange,
+  contentCapabilities,
   contentRequestLimit,
+  DELETE_BRANCH_PATH,
+  isContentChange,
   isContentPath,
+  readContentRequest,
+  receiveContentChange,
 } from './content-transport';
+import { CARD_HISTORY_PATH, readCardHistoryRequest } from './card-history-transport';
 import { RESTORE_BLOCKED, SYNC_PRIORITY_BLOCKED } from './error-message';
+import { POINTS_PATH, POINTS_PUSH_PATH, pointRequest } from './point-transport';
 import {
   type createSyncRequestVerifier,
   deviceProof,
+  type PairMessagePayload,
+  type PairResponse,
   SYNC_CLOCK_TOLERANCE_MS,
   SYNC_PROTOCOL_HEADER,
 } from './request-auth';
-import { libraryDeclaration, readPeer, type SyncRequest } from './sync-request';
+import { restorePath, serveRestore } from './restore-transfer';
+import { completedBytes, opStreamCapability, syncJson } from './server-helpers';
+import { serveSettingsRoute } from './whole-settings';
+import { handleStructureRoute } from './structure-transport';
+import { libraryDeclaration, readEventPush, readPeer, type SyncRequest } from './sync-request';
 
 export type ServerDependencies = {
+  appCategory?: AppCategory;
   readRestore?: RestoreChannel['read'];
   sharing?: {
     allow: (route?: ShareRoute) => boolean;
@@ -47,52 +55,18 @@ export type ServerDependencies = {
   getBuild?: () => BuildIdentity | null;
   deviceId: string;
   promoteLegacyDecisions: () => Promise<void>;
-  writeConflicts: (items: SyncConflict[], peer: string) => Promise<void>;
+  writeConflicts: (items: SyncConflict[], peer: string, deviceId?: string) => Promise<void>;
   requestSync?: () => void;
+  activity?: { transfers?: number; incomingChecks?: number };
   peerSeen?: (peer: { remoteIp: string; deviceId?: string; name?: string; port?: number; nudge: boolean }) => void;
+  peerContacted?: (deviceId: string | undefined, remoteIp: string) => void;
+  pendingSummary?: () => { pendingSend: number; pendingApply: number } | undefined;
+  pairRequest?: (payload: PairMessagePayload, remoteIp: string) => Promise<PairResponse> | PairResponse;
   settingsChanged?: () => void;
   stateChanged?: () => void;
   restoreChecked?: (route: ShareRoute, matched: boolean) => void;
   onError: (error: unknown) => void;
 };
-
-const completedBytes = new WeakMap<ServerResponse, { size: number; peerId?: string }>();
-function syncJson(req: IncomingMessage, res: ServerResponse, payload: unknown) {
-  const body = Buffer.from(JSON.stringify(payload), 'utf8');
-  const gzip = body.length >= 1024 && /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
-  const sent = gzip ? gzipSync(body) : body;
-  res.writeHead(200, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(sent.length),
-    vary: 'accept-encoding',
-    ...(gzip ? { 'content-encoding': 'gzip' } : {}),
-  });
-  const transfer = completedBytes.get(res);
-  if (transfer) {
-    const length = sent.length;
-    res.once('finish', () => syncTraffic.record(transfer.size, length, transfer.peerId));
-  }
-  res.end(sent);
-}
-
-/** 能力探测失败时按旧索引协议应答，保证与未升级的对端和测试替身都能互通。 */
-async function opStreamCapability(call: SyncOpRequest, peerDeviceId: string, peerOpIndex: string) {
-  try {
-    const indexId = await call('syncOpIndex', { readOnly: true });
-    if (typeof indexId !== 'string' || !indexId) return null;
-    return {
-      opStream: 1,
-      opIndex: indexId,
-      opSeq: Number(await call('syncOpsStreamMax')) || 0,
-      opCursor:
-        peerDeviceId && peerOpIndex
-          ? Number(await call('syncOpCursor', { deviceId: peerDeviceId, indexId: peerOpIndex })) || 0
-          : 0,
-    };
-  } catch {
-    return null;
-  }
-}
 
 /** 路由提示只用于选择签名上下文，验签成功后才允许取得对应库的数据库租约。 */
 export type SyncTarget = {
@@ -102,19 +76,21 @@ export type SyncTarget = {
 
 type RoutedServer = Pick<
   ServerDependencies,
-  'contentSync' | 'requirePriorityScale' | 'getVersion' | 'verify' | 'onError'
+  'appCategory' | 'contentSync' | 'requirePriorityScale' | 'getVersion' | 'verify' | 'onError'
 > & {
   select: (route?: ShareRoute) => SyncTarget | undefined;
 };
 
 export function createSyncHttpServer(initial: ServerDependencies | RoutedServer) {
+  const category = initial.appCategory ?? syncCategory();
   const select = 'select' in initial ? initial.select : undefined;
   const server = createServer(async (req, res) => {
     res.setHeader(SYNC_PROTOCOL_HEADER, '2');
+    if (!acceptCategory(req, res, category)) return;
     let release: (() => void) | undefined;
     let onError = initial.onError;
     try {
-      const controlPath = req.url === '/sync/share';
+      const controlPath = req.url === '/sync/share' || req.url === '/sync/pair-request';
       const settingsPath = req.url === '/sync/settings' || req.url === '/sync/clear-history';
       const dataPath = !controlPath && req.url !== '/sync/health' && req.url !== '/sync/notify';
       const contentPath = isContentPath(req.url);
@@ -152,9 +128,9 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         return;
       }
       const secret = target?.secret ?? ('passphrase' in initial ? initial.passphrase() : '');
-      const allowContent = Boolean(initial.contentSync && secret && req.headers[SYNC_PROTOCOL_HEADER] === '2');
+      const allowContent = Boolean(initial.contentSync && req.headers[SYNC_PROTOCOL_HEADER] === '2');
       if (contentPath && !allowContent) {
-        res.writeHead(initial.contentSync && secret ? 401 : 404).end();
+        res.writeHead(initial.contentSync ? 401 : 404).end();
         return;
       }
       const denied = initial.verify(req.headers, secret, req.method || '', req.url || '', body);
@@ -165,8 +141,7 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
       const declared = route ? envelope?.data : payload;
       // 独立旧协议传输层只接收无刻度请求。桌面资料库强制声明并逐库核实。
       const validDeclaration = initial.requirePriorityScale
-        ? !!secret &&
-          req.headers[SYNC_PROTOCOL_HEADER] === '2' &&
+        ? req.headers[SYNC_PROTOCOL_HEADER] === '2' &&
           typeof declared?.version === 'string' &&
           !!declared.version &&
           declared.version === initial.getVersion() &&
@@ -198,6 +173,8 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         writeConflicts,
         requestSync,
         peerSeen,
+        peerContacted,
+        pairRequest,
         settingsChanged,
         stateChanged,
       } = lease.deps;
@@ -205,7 +182,6 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
       if (req.url === '/sync/health' && payload?.challenge !== undefined) {
         const challenge = payload.challenge;
         if (
-          !secret ||
           req.headers[SYNC_PROTOCOL_HEADER] !== '2' ||
           typeof challenge !== 'string' ||
           !/^[a-f0-9-]{36}$/.test(challenge)
@@ -213,11 +189,33 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
           res.writeHead(400).end();
           return;
         }
-        syncJson(req, res, { deviceId, proof: deviceProof(secret, challenge, deviceId) });
+        const remoteIp = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+        const healthPayload = payload as { fromDeviceId?: unknown };
+        const callerId = typeof healthPayload.fromDeviceId === 'string' ? healthPayload.fromDeviceId : undefined;
+        peerContacted?.(callerId, remoteIp);
+        const pending = lease.deps.pendingSummary?.();
+        syncJson(req, res, { deviceId, proof: deviceProof(secret, challenge, deviceId), ...(pending ?? {}) });
+        return;
+      }
+      if (req.url === '/sync/pair-request') {
+        if (!pairRequest || req.headers[SYNC_PROTOCOL_HEADER] !== '2') {
+          res.writeHead(403).end();
+          return;
+        }
+        try {
+          const remoteIp = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+          const pairPayload = payload as PairMessagePayload;
+          const reply = await pairRequest(pairPayload, remoteIp);
+          const callerId = typeof pairPayload.deviceId === 'string' ? pairPayload.deviceId : undefined;
+          peerContacted?.(callerId, remoteIp);
+          syncJson(req, res, reply);
+        } catch {
+          res.writeHead(400).end();
+        }
         return;
       }
       if (controlPath) {
-        if (!sharing || !secret || req.headers[SYNC_PROTOCOL_HEADER] !== '2') {
+        if (!sharing || req.headers[SYNC_PROTOCOL_HEADER] !== '2') {
           res.writeHead(403).end();
           return;
         }
@@ -230,9 +228,7 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
       }
       const permitted = () =>
         (!route && req.url === '/sync/health') ||
-        (route
-          ? !!secret && req.headers[SYNC_PROTOCOL_HEADER] === '2' && !!sharing?.allow(route)
-          : !sharing || sharing.allow());
+        (route ? req.headers[SYNC_PROTOCOL_HEADER] === '2' && !!sharing?.allow(route) : !sharing || sharing.allow());
       if (!permitted()) {
         res.writeHead(403).end();
         return;
@@ -244,7 +240,7 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         }
         payload = envelope.data;
       }
-      if (req.url !== '/sync/health') completedBytes.set(res, { size, peerId: route?.deviceId });
+      if (isTransferPath(req.url ?? '')) completedBytes.set(res, { size, peerId: route?.deviceId });
       const call = async <T = unknown>(action: string, input?: unknown) => {
         if (!permitted()) throw Error(t('共享状态已改变，请刷新。'));
         const result = await execute<T>(action, input);
@@ -262,7 +258,7 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         if (local.priorityScale !== declared?.priorityScale) return void res.writeHead(SYNC_PRIORITY_BLOCKED).end();
         if (req.url === restorePath) {
           if (!route || req.method !== 'POST' || !lease.deps.readRestore) return void res.writeHead(403).end();
-          const reply = await serveRestore(lease.deps.readRestore, route, secret, local.restoreGeneration, payload);
+          const reply = await serveRestore(lease.deps.readRestore, route, secret, local, payload, permitted);
           if (!permitted()) return void res.writeHead(403).end();
           return syncJson(req, res, reply);
         }
@@ -271,12 +267,34 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
           lease.deps.restoreChecked?.(route, matched);
         if (!matched) return void res.writeHead(RESTORE_BLOCKED).end();
       }
+      if (route && dataPath && lease.deps.activity && req.url && !res.destroyed) {
+        const done = trackRequest(lease.deps.activity, req.url, true);
+        if (done) res.once('close', done);
+      }
       if (contentPath) {
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
           res.writeHead(400).end();
           return;
         }
-        if (isContentChange(req.url)) {
+        if (req.url === BRANCH_PATH || req.url === DELETE_BRANCH_PATH) {
+          if (
+            !route ||
+            !initial.requirePriorityScale ||
+            !isVersionId(payload.restoreGeneration) ||
+            route.deviceId !== payload.deviceId ||
+            payload.priorityScale !== ASCENDING_TODO_PRIORITY_SCALE
+          ) {
+            res.writeHead(403).end();
+            return;
+          }
+          const { node, items, deletedAt } = payload;
+          syncJson(
+            req,
+            res,
+            await call(req.url === BRANCH_PATH ? 'syncRestoreBranch' : 'syncDeleteBranch', { node, items, deletedAt }),
+          );
+          stateChanged?.();
+        } else if (isContentChange(req.url)) {
           const reply = await receiveContentChange(req.url, payload, call);
           if (!reply) {
             res.writeHead(400).end();
@@ -300,35 +318,25 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
           }
           syncJson(req, res, await call(request.action, request.input));
           if (req.url === POINTS_PUSH_PATH) stateChanged?.();
-        } else if (req.url === CONTENT_IDS_PATH) {
-          const request = contentListRequest(payload);
-          if (!request) {
-            res.writeHead(400).end();
-            return;
-          }
-          syncJson(req, res, await call('syncContentList', request));
-          stateChanged?.();
-        } else if (req.url === CONTENT_ASSET_PATH) {
-          const { id, offset } = payload;
-          const result =
-            payload.ids !== undefined
-              ? await mobileCacheCheck(payload, secret, call)
-              : isVersionId(id) && typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0
-                ? { chunk: await call('syncContentAssetRead', { id, offset }) }
-                : null;
-          if (!result) res.writeHead(400).end();
-          else syncJson(req, res, result);
+        } else if (req.url === CARD_HISTORY_PATH) {
+          // 单卡当前历史只允许经已接受的共享路由按库读取，旧地址模式与无路由请求一律拒绝。
+          if (!route || req.headers[SYNC_PROTOCOL_HEADER] !== '2') return void res.writeHead(403).end();
+          const reply = await readCardHistoryRequest(payload, call);
+          if (reply) syncJson(req, res, reply);
+          else res.writeHead(400).end();
         } else {
-          const ids = payload.ids;
-          if (!Array.isArray(ids) || ids.length > CONTENT_BATCH_SIZE || !ids.every(isVersionId)) {
-            res.writeHead(400).end();
-            return;
-          }
-          syncJson(req, res, { versions: await call('syncContentRead', { ids }) });
+          const reply = await readContentRequest(req.url, payload, secret, call);
+          if (!reply) return void res.writeHead(400).end();
+          syncJson(req, res, reply);
+          if (req.url === CONTENT_IDS_PATH) stateChanged?.();
         }
         return;
       }
 
+      if (await handleStructureRoute(req, res, payload, call, route?.deviceId)) {
+        stateChanged?.();
+        return;
+      }
       if (req.url === '/sync/health') {
         syncJson(req, res, { app: 'leafloop', now: Date.now() });
       } else if (req.url === '/sync/ping') {
@@ -347,6 +355,9 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
           clearHistory: declared?.priorityScale === ASCENDING_TODO_PRIORITY_SCALE ? 1 : undefined,
           studyChanges: 1,
           settingsSync: 1,
+          settingsWhole: 1,
+          scheduleChoices: 2,
+          treeExchange: 1,
           deckSettings: declared?.priorityScale === ASCENDING_TODO_PRIORITY_SCALE ? 1 : undefined,
           nudge: 1,
           eventBuckets: 1,
@@ -361,29 +372,15 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         requestSync?.();
         syncJson(req, res, { ok: true });
       } else if (req.url === '/sync/settings') {
-        if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Array.isArray(payload.snapshots)) {
-          res.writeHead(400).end();
-          return;
-        }
-        const peerLabel =
-          typeof payload.peer === 'string' && payload.peer.trim()
-            ? payload.peer.trim().slice(0, 80)
-            : req.socket.remoteAddress || t('未知对端');
-        const deckSettings = payload.deckSettings === 1 ? 1 : undefined;
-        if (deckSettings && declared?.priorityScale !== ASCENDING_TODO_PRIORITY_SCALE) {
-          res.writeHead(SYNC_PRIORITY_BLOCKED).end();
-          return;
-        }
-        const received = await call<{ applied?: unknown[]; conflicts?: unknown[] }>('syncSettingsReceive', {
-          deckSettings,
-          snapshots: payload.snapshots,
-          peer: peerLabel,
+        await serveSettingsRoute({
+          call,
+          req,
+          res,
+          payload,
           deviceId,
+          priorityScale: declared?.priorityScale,
+          settingsChanged,
         });
-        const snapshots =
-          deckSettings && payload.pushOnly ? [] : await call('syncSettingsExport', { deviceId, deckSettings });
-        if (received?.applied?.length || received?.conflicts?.length) settingsChanged?.();
-        syncJson(req, res, { snapshots, received });
       } else if (req.url === '/sync/ids') {
         const request = {
           studyChanges: payload.studyChanges,
@@ -456,7 +453,10 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
         );
       } else if (req.url === '/sync/fetch') syncJson(req, res, { ops: await call('syncOps', { ids: payload.ids }) });
       else if (req.url === '/sync/push') {
-        const ops = Array.isArray(payload.ops) ? payload.ops : [];
+        const page = readEventPush(payload);
+        if (!page) return void res.writeHead(400).end();
+        const { ops, sender, cursor } = page;
+        if (cursor && route && route.deviceId !== sender) return void res.writeHead(403).end();
         const limit = Date.now() + SYNC_CLOCK_TOLERANCE_MS;
         const future = ops.find((op: unknown) => Number((op as { reviewedAt?: unknown } | null)?.reviewedAt) > limit);
         if (future) {
@@ -469,17 +469,15 @@ export function createSyncHttpServer(initial: ServerDependencies | RoutedServer)
           });
           return;
         }
-        const result = await call<{ conflicts?: SyncConflict[] }>('syncApplyOps', { ops });
-        if (result.conflicts?.length) await writeConflicts(result.conflicts, req.socket.remoteAddress || t('未知对端'));
-        const sender = typeof payload.deviceId === 'string' ? payload.deviceId.trim() : '';
-        const senderIndex = typeof payload.opIndex === 'string' ? payload.opIndex.trim() : '';
-        const senderSeq = Number(payload.opSeq);
-        if (sender && senderIndex && Number.isSafeInteger(senderSeq) && senderSeq > 0)
-          await opsCall('syncOpCursor', {
-            deviceId: sender,
-            indexId: senderIndex,
-            seq: senderSeq,
-          });
+        const from = route?.deviceId || sender || undefined;
+        const peer = req.socket.remoteAddress || t('未知对端');
+        const result = await call<{ conflicts?: SyncConflict[]; savedSeq?: number }>(
+          'syncApplyOps',
+          cursor ? { ops, cursor, peer } : { ops },
+        );
+        if (cursor && (!Number.isSafeInteger(result.savedSeq) || result.savedSeq! < cursor.seq))
+          throw Error(t('同步游标异常。'));
+        if (result.conflicts?.length) await writeConflicts(result.conflicts, peer, from);
         syncJson(req, res, result);
         stateChanged?.();
       } else {

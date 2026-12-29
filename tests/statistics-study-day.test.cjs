@@ -6,9 +6,9 @@ const { join } = require('node:path');
 const { openLibraryV48, StudyService } = require('../dist/storage-test.cjs');
 
 for (const hour of [0, 4, 7]) {
-  test(`本地学习日 ${hour} 点整切换，训练截断不删除统计`, async () => {
+  test(`UTC 学习日 ${hour} 点整切换，训练截断不删除统计`, async () => {
     const root = mkdtempSync(join(tmpdir(), 'study-day-'));
-    const boundary = new Date(2026, 10, 1, hour).getTime();
+    const boundary = Date.UTC(2026, 10, 1, hour);
     const now = boundary + 7200000;
     let db;
     try {

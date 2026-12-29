@@ -12,11 +12,27 @@ export function libraryLabel(value: unknown): string | undefined {
   return value.trim();
 }
 
+/** 目录由路径决定，独立于旧版建库名的 64 字符上限。 */
+export function validDirectoryLeaf(name: string) {
+  if (!name || name === '.' || name === '..') return false;
+  if (process.platform !== 'win32') return !name.includes('/') && !name.includes('\0');
+  return (
+    !/[ .]$/u.test(name) &&
+    !/[<>:"/\\|?*\x00-\x1f]/u.test(name) &&
+    !/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/i.test(name.split('.', 1)[0]!.trimEnd())
+  );
+}
+
+export function requireDirectoryLeaf(path: string) {
+  const name = basename(path);
+  if (!validDirectoryLeaf(name)) throw Error(t('请输入完整的资料库文件夹路径。'));
+  return name;
+}
+
 function libraryNameError(name: string) {
   if (typeof name !== 'string' || !name || Array.from(name).length > 64) return t('库名需要 1 至 64 个字符。');
   if (name !== name.trim() || name.endsWith('.')) return t('库名首尾不能有空格，末尾不能有句点。');
-  if (/[<>:"/\\|?*\x00-\x1f\p{Cs}]/u.test(name))
-    return t('库名不能包含控制字符或下列符号 < > : " / \\ | ? *');
+  if (/[<>:"/\\|?*\x00-\x1f\p{Cs}]/u.test(name)) return t('库名不能包含控制字符或下列符号 < > : " / \\ | ? *');
   // Windows 设备名加扩展名后仍然保留。
   const stem = name.split('.', 1)[0].trimEnd();
   if (/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/i.test(stem))
@@ -31,11 +47,6 @@ export function requireLibraryName(name: string): string {
   const error = libraryNameError(name);
   if (error) throw Error(error);
   return name;
-}
-
-export function numberedLibraryName(base: string, index: number): string {
-  const suffix = '-' + index;
-  return Array.from(base).slice(0, 64 - suffix.length).join('') + suffix;
 }
 
 export function validSharedId(value: unknown): value is string {

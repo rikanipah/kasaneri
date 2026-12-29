@@ -3,6 +3,7 @@ import type { CardCurvePoint } from '../../core/model';
 import { learnedDates, missingFastTrack, validLearnedMemory, memoryTime } from '../../core/memory-gap';
 import { studyDayInterval, studyHistoryCutoff } from '../../core/study-day';
 import { cardReplayRows, isSingleAnkiHistory, type ReplayRow } from '../store';
+import { sampleDecay } from './stats-simulation';
 import type { StatsContext } from './stats';
 
 type Evaluation = Pick<CardCurvePoint, 'id' | 'at' | 'rating'>;
@@ -50,6 +51,7 @@ export function replayCardHistory(
     }),
   );
   if (!points.length || !deckId) return points;
+  const windowMs = context.now() - points[points.length - 1].at;
   const wanted = new Map(points.map(point => [point.id, point]));
   const { pool } = context;
   const scheduler = pool.schedulerForDeck(deckId);
@@ -57,7 +59,7 @@ export function replayCardHistory(
   const hour = pool.getSettings().dayStartHour;
   const cutoff = studyHistoryCutoff(profile.ignoreRevlogsBefore, hour);
   const version = profile.fsrsVersion;
-  // FSRS-7 使用连续时间；FSRS-6 的整数天按本地学习日计算。
+  // FSRS-7 使用连续时间；FSRS-6 的整数天按 UTC 学习日计算。
   const elapsed = (from: number, to: number) =>
     version === 'FSRS-7' ? scheduler.chrono.difference(new Date(from), new Date(to)) : studyDayInterval(from, to, hour);
   let memory: Memory | null = null;
@@ -73,17 +75,8 @@ export function replayCardHistory(
     pending = undefined;
     point.until = Math.max(at, point.at);
     const span = point.until - point.at;
-    const steps = Math.max(1, Math.min(16, Math.ceil(span / 86400000)));
-    for (let i = 0; i <= steps; i++) {
-      const days = elapsed(point.at, point.at + (span * i) / steps);
-      const probability = scheduler.model.forgettingCurve(state, days);
-      if (!Number.isFinite(probability)) {
-        point.source = 'gap';
-        point.probabilities = [];
-        return;
-      }
-      point.probabilities.push(Math.min(1, Math.max(0, probability)));
-    }
+    point.probabilities = sampleDecay(span, windowMs, days => scheduler.model.forgettingCurve(state, days));
+    if (!point.probabilities.length) point.source = 'gap';
   }
 
   for (const row of cardReplayRows(context.store.repository, nodeId, cutoff)) {

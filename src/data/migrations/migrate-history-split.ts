@@ -129,7 +129,8 @@ const HISTORY_INDEXES = `
 const REVIEW_LOG_METRIC_ASSIGN = `
   before_stage=COALESCE(
     CASE WHEN json_valid(before_state) THEN CAST(json_extract(before_state,'$.state') AS INTEGER) END,
-    CASE WHEN json_valid(details) THEN CAST(json_extract(details,'$.anki.type') AS INTEGER) END,
+    CASE WHEN json_valid(details) THEN CASE CAST(json_extract(details,'$.anki.type') AS INTEGER)
+      WHEN 0 THEN 1 WHEN 1 THEN 2 WHEN 2 THEN 3 WHEN 3 THEN 4 WHEN 4 THEN 4 WHEN 5 THEN 5 END END,
     0
   ),
   last_interval=CASE
@@ -145,7 +146,6 @@ const REVIEW_LOG_METRIC_ASSIGN = `
     ELSE 0 END`;
 
 const HISTORY_TRIGGERS = `
-  DROP TRIGGER IF EXISTS hist.review_log_metrics_insert;
   DROP TRIGGER IF EXISTS hist.review_log_metrics_insert;
   CREATE TRIGGER hist.review_log_metrics_insert AFTER INSERT ON review_log BEGIN
     UPDATE review_log SET ${REVIEW_LOG_METRIC_ASSIGN} WHERE event_id=NEW.event_id;
@@ -165,7 +165,6 @@ const HISTORY_TRIGGERS = `
         cnt=cnt+excluded.cnt,dur_ms=dur_ms+excluded.dur_ms;
   END;
 
-  DROP TRIGGER IF EXISTS hist.review_log_rollup_undo;
   DROP TRIGGER IF EXISTS hist.review_log_rollup_undo;
   CREATE TRIGGER hist.review_log_rollup_undo AFTER UPDATE OF undone_at ON review_log
   WHEN (OLD.undone_at IS NULL)<>(NEW.undone_at IS NULL) BEGIN
@@ -189,7 +188,6 @@ const HISTORY_TRIGGERS = `
         cnt=cnt+excluded.cnt,dur_ms=dur_ms+excluded.dur_ms;
   END;
 
-  DROP TRIGGER IF EXISTS hist.review_log_rollup_delete;
   DROP TRIGGER IF EXISTS hist.review_log_rollup_delete;
   CREATE TRIGGER hist.review_log_rollup_delete AFTER DELETE ON review_log
   WHEN OLD.undone_at IS NULL BEGIN
@@ -253,7 +251,47 @@ export function migrateHistorySplit(repository: Repository, version: number): vo
       repository.db.exec(`DROP TABLE main.${table.name}`);
     }
     repository.db.exec(HISTORY_INDEXES);
+    backfillAnkiMetrics(repository);
     repository.db.exec(HISTORY_TRIGGERS);
     repository.db.exec('PRAGMA user_version=45');
   });
+}
+
+// 已分库的旧资料库不再执行 v45 迁移。只识别本程序旧版映射，避免反复扫描历史。
+export function repairAnkiMetrics(repository: Repository) {
+  const legacy = () => {
+    const sql = repository
+      .query("SELECT sql FROM hist.sqlite_schema WHERE type='trigger' AND name='review_log_metrics_insert'")
+      .get()?.sql;
+    return typeof sql === 'string' && sql.includes("THEN CAST(json_extract(details,'$.anki.type') AS INTEGER) END");
+  };
+  if (!legacy()) return;
+  repository.transaction(() => {
+    if (!legacy()) return;
+    backfillAnkiMetrics(repository);
+    repository.db.exec(HISTORY_TRIGGERS);
+  });
+}
+
+function backfillAnkiMetrics(repository: Repository) {
+  const changed = repository
+    .query(`UPDATE hist.review_log SET ${REVIEW_LOG_METRIC_ASSIGN}
+    WHERE CASE WHEN json_valid(details) THEN json_type(details,'$.anki.type') IS NOT NULL ELSE 0 END`)
+    .run().changes;
+  if (!changed) return;
+  repository.db.exec(`DELETE FROM hist.review_log_node_rollup;
+      DELETE FROM hist.review_log_global_rollup;
+
+      INSERT INTO hist.review_log_node_rollup(node_id,bucket,rating,stage,ivl_band,cnt,dur_ms)
+        SELECT node_id,CAST(reviewed_at/900000 AS INTEGER),rating,COALESCE(before_stage,0),
+          CASE WHEN COALESCE(last_interval,0)>=21 THEN 2 WHEN COALESCE(last_interval,0)>=1 THEN 1 ELSE 0 END,
+          COUNT(*),SUM(MIN(MAX(COALESCE(duration_ms,0),0),3600000))
+        FROM hist.review_log WHERE undone_at IS NULL
+        GROUP BY node_id,CAST(reviewed_at/900000 AS INTEGER),rating,COALESCE(before_stage,0),
+          CASE WHEN COALESCE(last_interval,0)>=21 THEN 2 WHEN COALESCE(last_interval,0)>=1 THEN 1 ELSE 0 END;
+
+      INSERT INTO hist.review_log_global_rollup(bucket,rating,stage,ivl_band,cnt,dur_ms)
+        SELECT bucket,rating,stage,ivl_band,SUM(cnt),SUM(dur_ms)
+        FROM hist.review_log_node_rollup
+        GROUP BY bucket,rating,stage,ivl_band;`);
 }

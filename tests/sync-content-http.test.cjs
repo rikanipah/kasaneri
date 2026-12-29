@@ -56,7 +56,8 @@ const summary = async (...args) => {
 if(process.argv[2]==='--peer'){
   startPeer(process.argv[3],process.argv[4]).catch(error=>{console.error(error);process.exit(1);});
 }else{
-  test('内容增量分页拒绝异常续页并保留已确认水位',async()=>{
+  const coreSummary=r=>({received:r.received,applied:r.applied,merged:r.merged,attachments:r.attachments,conflicts:r.conflicts,structureConflicts:r.structureConflicts,pending:r.pending});
+test('内容增量分页拒绝异常续页并保留已确认水位',async()=>{
     const id='a'.repeat(64),indexId='generation';
     const valid={indexId,entries:[{id,seq:9}],lastSeq:9,more:true};
     const invalidPages=[
@@ -144,14 +145,14 @@ if(process.argv[2]==='--peer'){
           };
           const result=await summary(resumedPost,resumed.call,true,deviceId,receiver);
           assert.equal(firstSince===0,phase==='syncContentReceive',phase);
-          assert.deepEqual(result,phase==='/sync/content/ack'
+          assert.deepEqual(coreSummary(result),phase==='/sync/content/ack'
             ?{received:0,applied:0,merged:0,attachments:0,conflicts:0,structureConflicts:0,pending:0}
             :{received:0,applied:2,merged:0,attachments:1,conflicts:0,structureConflicts:0,pending:0},phase);
           assert.equal((await resumed.call('get',{id:'20'})).title,'对端更新');
           assert.equal((await resumed.call('get',{id:'30'})).title,'对端冲突版本');
           const saved=await resumed.call('asset',{id:asset.id});
           assert.deepEqual(readFileSync(join(localDir,'assets',saved.relativePath)),assetBytes);
-          assert.deepEqual(await summary(post,resumed.call,true,deviceId,receiver),
+          assert.deepEqual(coreSummary(await summary(post,resumed.call,true,deviceId,receiver)),
             {received:0,applied:0,merged:0,attachments:0,conflicts:0,structureConflicts:0,pending:0},phase);
         }finally{await resumed.worker.terminate();}
       }
@@ -162,7 +163,7 @@ if(process.argv[2]==='--peer'){
   });
 
 
-  test('双库签名同步对账内容、记忆树、三区归属和复习记录',{timeout:15000},async(t)=>{
+  test('双库签名同步对账内容、关联树、三区归属和复习记录',{timeout:15000},async(t)=>{
     const directory=mkdtempSync(join(os.tmpdir(),'dual-content-sync-'));
     const peers=[];
     t.after(async()=>{
@@ -298,7 +299,7 @@ if(process.argv[2]==='--peer'){
       const denied=await legacy('/sync/content/ids');
       assert.equal(denied.status,401);
       await denied.arrayBuffer();
-      assert.deepEqual(await summary(post,call),{received:2,applied:0,merged:0,attachments:0,conflicts:1,structureConflicts:0,pending:1});
+      { const r=await summary(post,call); assert.deepEqual(coreSummary(r),{received:2,applied:0,merged:0,attachments:0,conflicts:1,structureConflicts:0,pending:1}); }
       assert.equal((await call('get',{id:'20'})).title,'原卡');
       const corrupted=async(path,payload)=>{
         const reply=await post(path,payload);
@@ -310,14 +311,14 @@ if(process.argv[2]==='--peer'){
       await assert.rejects(pullContentVersions(corrupted,call,true),/SHA-256 校验失败/);
       assert.equal(await call('asset',{id:asset.id}),undefined);
       assert.deepEqual(readdirSync(join(localDir,'assets')),[]);
-      assert.deepEqual(await summary(post,call,true),{received:0,applied:1,merged:0,attachments:1,conflicts:1,structureConflicts:0,pending:0});
+      assert.deepEqual(coreSummary(await summary(post,call,true)),{received:0,applied:1,merged:0,attachments:1,conflicts:1,structureConflicts:0,pending:0});
       assert.equal((await call('get',{id:'20'})).title,'对端更新');
       assert.equal((await call('get',{id:'30'})).title,'本机冲突版本');
       const saved=await call('asset',{id:asset.id});
       assert.equal(saved.filename,asset.filename);
       assert.equal(saved.mime,'audio/mpeg');
       assert.deepEqual(readFileSync(join(localDir,'assets',saved.relativePath)),originalBytes);
-      assert.deepEqual(await summary(post,call,true),{received:0,applied:0,merged:0,attachments:0,conflicts:1,structureConflicts:0,pending:0});
+      assert.deepEqual(coreSummary(await summary(post,call,true)),{received:0,applied:0,merged:0,attachments:0,conflicts:1,structureConflicts:0,pending:0});
       const [conflict]=await call('syncContentConflicts');
       assert.equal(conflict.nodeId,'30');
       assert.equal(conflict.versions.length,2);

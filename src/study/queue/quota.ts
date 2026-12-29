@@ -1,7 +1,8 @@
-/** 计算牌组每日复习、新卡与渐进阅读配额。 */
+/** 计算牌组每日复习、新卡与渐进阅读配额（配额扣减与继承逻辑由共享 Rust 核心 kn-domain 统一实现）。 */
 import type { DailySlots, FolderInfo } from '../../core/model';
+import { callRustDomain } from '../../core/rust-core';
 import type { StudySettings, ReviewSettings } from '../../core/settings';
-import { dayStartMs, nextDayStartMs, scheduledIntervalDays } from '../../core/study-day';
+import { dayStartMs, hostTimeZone, nextDayStartMs, scheduledIntervalDays } from '../../core/study-day';
 import type { DeckProfiles } from '../../folders/decks';
 import { queryDailyQuotaUsage, queryDailyReadingPushNodes, type QuotaReader } from '../store';
 
@@ -32,78 +33,89 @@ export function deckChain(profiles: Pick<QuotaContext['profiles'], 'folders'>, f
   return ids;
 }
 
+function optInt(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : null;
+}
+
 export function dailySlots(
   context: QuotaContext,
   mode: 'cards' | 'reading' | 'all' = context.active().mode,
 ): Map<string | null, DailySlots> {
   const { repository, settings, profiles } = context;
-  const start = dayStartMs(context.now(), settings.dayStartHour);
+  const now = context.now();
+  const start = dayStartMs(now, settings.dayStartHour);
+  const globalProfile = profiles.resolve(null);
+  const decks = [...profiles.folders.entries()].map(([id, info]) => {
+    const p = profiles.resolve(id);
+    return {
+      id,
+      parentId: info.parentId ?? null,
+      newPerDay: optInt(p.newPerDay),
+      reviewPerDay: optInt(p.reviewPerDay),
+      readingPerDay: optInt(p.readingPerDay),
+      hasReadingOverride: profiles.hasReadingLimitOverride(id),
+    };
+  });
 
-  const extraToday = Number(settings.todayExtraDay || 0) === start;
-  const extraNew = extraToday ? Number(settings.todayExtraNew || 0) : 0;
-  const extraReview = extraToday ? Number(settings.todayExtraReview || 0) : 0;
+  const anyLimited = (p: { newPerDay: number | null; reviewPerDay: number | null; readingPerDay: number | null }) =>
+    (mode !== 'cards' && p.readingPerDay !== null) ||
+    (mode !== 'reading' && (p.newPerDay !== null || p.reviewPerDay !== null));
+  const needUsage =
+    anyLimited({
+      newPerDay: optInt(globalProfile.newPerDay),
+      reviewPerDay: optInt(globalProfile.reviewPerDay),
+      readingPerDay: optInt(globalProfile.readingPerDay),
+    }) || decks.some(anyLimited);
+
+  const cardUsage =
+    needUsage && mode !== 'reading'
+      ? queryDailyQuotaUsage(repository, start).map(row => ({
+          deckId: row.folder_id ? String(row.folder_id) : null,
+          newCount: Math.trunc(Number(row.newCount) || 0),
+          reviewCount: Math.trunc(Number(row.reviewCount) || 0),
+        }))
+      : [];
+
+  const readingPushes =
+    needUsage && mode !== 'cards'
+      ? queryDailyReadingPushNodes(repository, start, nextDayStartMs(start, settings.dayStartHour)).map(row => ({
+          nodeId: String(row.node_id),
+          folderId: row.folder_id ? String(row.folder_id) : null,
+        }))
+      : [];
+
+  const entries = callRustDomain<
+    Array<{
+      id: string | null;
+      newRemaining: number | null;
+      reviewRemaining: number | null;
+      readingRemaining: number | null;
+    }>
+  >('computeDailySlots', {
+    nowMs: Math.trunc(now),
+    dayStartHour: Math.max(0, Math.min(23, Math.trunc(settings.dayStartHour))),
+    tz: hostTimeZone(),
+    todayExtraDay: Math.trunc(Number(settings.todayExtraDay || 0)),
+    todayExtraNew: Math.trunc(Number(settings.todayExtraNew || 0)),
+    todayExtraReview: Math.trunc(Number(settings.todayExtraReview || 0)),
+    ignoreReviewLimit: Boolean(settings.newCardsIgnoreReviewLimit),
+    mode,
+    globalNewPerDay: optInt(globalProfile.newPerDay),
+    globalReviewPerDay: optInt(globalProfile.reviewPerDay),
+    globalReadingPerDay: optInt(globalProfile.readingPerDay),
+    decks,
+    cardUsage,
+    readingPushes,
+  });
+
   const slots = new Map<string | null, DailySlots>();
-  for (const id of [null, ...profiles.folders.keys()]) {
-    const profile = profiles.resolve(id);
-    const baseNew = profile.newPerDay ?? Infinity,
-      baseReview = profile.reviewPerDay ?? Infinity;
-    slots.set(id, {
-      new: baseNew === Infinity ? baseNew : baseNew + extraNew,
-      review: baseReview === Infinity ? baseReview : baseReview + extraReview,
-      reading: profile.readingPerDay ?? Infinity,
+  for (const e of entries) {
+    slots.set(e.id, {
+      new: e.newRemaining ?? Infinity,
+      review: e.reviewRemaining ?? Infinity,
+      reading: e.readingRemaining ?? Infinity,
     });
   }
-
-  if (
-    [...slots.values()].every(
-      slot =>
-        (mode === 'cards' || slot.reading === Infinity) &&
-        (mode === 'reading' || (slot.new === Infinity && slot.review === Infinity)),
-    )
-  )
-    return slots;
-
-  if (mode !== 'reading') {
-    const usage = queryDailyQuotaUsage(repository, start);
-    for (const row of usage) {
-      for (const id of [null, ...deckChain(profiles, row.folder_id ? String(row.folder_id) : null)]) {
-        const remaining = slots.get(id)!;
-        remaining.new = Math.max(0, remaining.new - Number(row.newCount));
-        const newUsesReview = settings.newCardsIgnoreReviewLimit ? 0 : Number(row.newCount);
-        remaining.review = Math.max(0, remaining.review - Number(row.reviewCount) - newUsesReview);
-      }
-    }
-  }
-
-  if (mode !== 'cards') {
-    const pushedGlobal = new Set<string>();
-    const pushedByFolder = new Map<string, Set<string>>();
-    for (const row of queryDailyReadingPushNodes(repository, start, nextDayStartMs(start, settings.dayStartHour))) {
-      const nodeId = String(row.node_id);
-      pushedGlobal.add(nodeId);
-      const folderId = row.folder_id ? String(row.folder_id) : null;
-      for (const id of deckChain(profiles, folderId)) {
-        let bucket = pushedByFolder.get(id);
-        if (!bucket) {
-          bucket = new Set<string>();
-          pushedByFolder.set(id, bucket);
-        }
-        bucket.add(nodeId);
-      }
-    }
-    const globalSlot = slots.get(null)!;
-    globalSlot.reading = Math.max(0, globalSlot.reading - pushedGlobal.size);
-    for (const id of profiles.folders.keys()) {
-      const remaining = slots.get(id)!;
-      remaining.reading = Math.max(0, remaining.reading - (pushedByFolder.get(id)?.size ?? 0));
-      if (!profiles.hasReadingLimitOverride(id)) {
-        remaining.reading = Math.min(remaining.reading, globalSlot.reading);
-      }
-    }
-  }
-
-  if (!settings.newCardsIgnoreReviewLimit)
-    for (const remaining of slots.values()) remaining.new = Math.min(remaining.new, remaining.review);
   return slots;
 }
 

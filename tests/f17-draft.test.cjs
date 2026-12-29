@@ -223,4 +223,156 @@ if (!isMainThread) {
       assert.deepEqual(after.active.schedule,before.active.schedule);
     });
   });
+
+  test('07-01 批量草稿恢复按序线性累积继承：无变化/父组改参/移组/失败组均与全量重算一致且配置读取线性有界', async t => {
+    const { buildSync } = require('esbuild');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kn-0701-linear-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+    const bundle = path.join(root, 'opt.cjs');
+    buildSync({
+      stdin: {
+        contents: [
+          "export { runOptimizationBatch, optimizationScope } from './src/study/optimization-batch';",
+          "export { optimizationFingerprint } from './src/study/analytics';",
+          "export { DeckProfiles } from './src/folders/decks';",
+        ].join('\n'),
+        resolveDir: path.resolve(__dirname, '..'),
+      },
+      platform: 'node',
+      format: 'cjs',
+      bundle: true,
+      external: ['electron', 'sharp', '@open-spaced-repetition/binding'],
+      outfile: bundle,
+    });
+    const { runOptimizationBatch, optimizationScope, optimizationFingerprint, DeckProfiles } = require(bundle);
+
+    const dir = path.join(root, 'lib');
+    const db = new Repository(dir);
+    try {
+      const parentId = db.ensureDefaultFolder();
+      const s = await StudyService.create(db);
+      const { settings, shortcuts } = s.config();
+      await s.saveConfig({
+        settings: { ...settings, rescheduleOnChange: true, fsrsVersion: 'FSRS-6', fsrsWeights: [] },
+        shortcuts,
+      });
+
+      const deckIds = [];
+      let prev = null;
+      for (let i = 0; i < 30; i++) {
+        const parent = i % 4 === 0 ? null : prev;
+        const did = db.zones.createContainer('review', 'D' + i, parent);
+        deckIds.push(did);
+        prev = did;
+      }
+      const log = db.query(`INSERT INTO review_log
+        (event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details)
+        VALUES(?,?,?,?,'fixture',?,'{}','{}')`);
+      db.transaction(() => {
+        for (let i = 0; i < deckIds.length; i++) {
+          const cid = db.create({ parentId, kind: 'cloze', title: 'C' + i, content: 'q', answer: 'a' }).node.id;
+          s.register(cid);
+          s.setEnabled(cid, true);
+          db.zones.moveCards('review', [cid], deckIds[i]);
+          for (let j = 0; j < 50; j++)
+            log.run(`e-${i}-${j}`, cid, Date.UTC(2025, 0, 2 + j, 12, i % 60), 3, JSON.stringify({ state: j ? 2 : 1 }));
+        }
+      });
+      await s.hierarchyChanged();
+
+      const scope = optimizationScope(s);
+      const sampleWeights = [
+        0.2, 1.2, 3.1, 15.6, 7.1, 0.5, 1.4, 0.001, 1.5, 0.1, 1.0, 1.9, 0.1, 0.2, 2.2, 0.2, 2.9, 0.5, 0.6, 0.1, 0.2,
+      ];
+
+      // 逐组比对增量 stageOverrides 与全量新建 DeckProfiles 的有效配置完全一致
+      const incProfiles = new DeckProfiles(db, s.config().settings);
+      let fullSettings = s.config().settings;
+      const fullChanges = [];
+      const items = scope.map(x => ({ ...x }));
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const freshProfiles = new DeckProfiles(db, fullSettings, fullChanges);
+        const effFresh = item.folderId ? freshProfiles.resolve(item.folderId) : fullSettings;
+        const effInc = item.folderId ? incProfiles.resolve(item.folderId) : incProfiles.global;
+        assert.deepEqual(effInc.fsrsWeights, effFresh.fsrsWeights);
+        assert.equal(effInc.fsrsVersion, effFresh.fsrsVersion);
+        if (i < items.length - 1) {
+          const fp = optimizationFingerprint(db, {
+            folderId: item.folderId,
+            modelVersion: effFresh.fsrsVersion,
+            ignoreRevlogsBefore: effFresh.ignoreRevlogsBefore,
+            nextDayStartsAt: s.config().settings.dayStartHour,
+            timezone: 'UTC',
+            enableShortTerm: effFresh.enableShortTerm,
+            currentWeights: effFresh.fsrsWeights,
+            comparisonProfile: effFresh,
+          });
+          const candidate = {
+            fsrsVersion: 'FSRS-6',
+            fsrsWeights: sampleWeights.map(w => +(w + (i % 7) * 0.001).toFixed(4)),
+          };
+          item.prior = {
+            fingerprint: fp,
+            result: { folderId: item.folderId, title: item.title, status: 'staged', count: item.count, reason: 'ok' },
+            candidate,
+          };
+          incProfiles.stageOverrides(item.folderId, candidate);
+          if (!item.folderId) fullSettings = { ...fullSettings, ...candidate };
+          else fullChanges.push({ folderId: item.folderId, overrides: candidate });
+        }
+      }
+
+      // 1) 无变化恢复：复用全部 30 项，且 listDeckOverrides 只读 1 次、deckConfig 只在 scope 读 30 次（零平方放大）
+      db.setSetting('optimizationDraftV1', { token: 'tok-ok', items, cursor: items.length - 1 });
+      let deckConfigReads = 0;
+      let overrideListReads = 0;
+      const origDeckConfig = s.deckConfig.bind(s);
+      s.deckConfig = id => {
+        deckConfigReads++;
+        return origDeckConfig(id);
+      };
+      const origListOverrides = db.directory.listDeckOverrides.bind(db.directory);
+      db.directory.listDeckOverrides = () => {
+        overrideListReads++;
+        return origListOverrides();
+      };
+      const resumed = await runOptimizationBatch(s, { action: 'resume', token: 'tok-ok' }, true);
+      assert.equal(resumed.results.length, 30);
+      assert.equal(overrideListReads, 1, '增量前缀仅应读取 1 次牌组覆盖表');
+      assert.equal(deckConfigReads, db.reviewDecks().length, '除 optimizationScope 逐组扫描一次外不再平方级调用 deckConfig');
+      s.deckConfig = origDeckConfig;
+      db.directory.listDeckOverrides = origListOverrides;
+
+      // 2) 中途训练失败组：在首个失败处停止复用
+      const withFailure = structuredClone(items);
+      withFailure[5].prior.result.status = 'failed';
+      db.setSetting('optimizationDraftV1', { token: 'tok-fail', items: withFailure, cursor: 10 });
+      const failRes = await runOptimizationBatch(s, { action: 'resume', token: 'tok-fail' }, true);
+      assert.equal(failRes.results.length, 5);
+
+      // 3) 修改父组参数：父组及其后继在首个变化处停止复用，且旧草稿不能直接 preview 提交
+      const fullItems = structuredClone(items);
+      const lastItem = fullItems.at(-1);
+      lastItem.prior = {
+        fingerprint: 'dummy-last',
+        result: { folderId: lastItem.folderId, title: lastItem.title, status: 'staged', count: lastItem.count, reason: 'ok' },
+        candidate: { fsrsVersion: 'FSRS-6', fsrsWeights: sampleWeights },
+      };
+      await s.saveDeckConfig({ folderId: deckIds[4], overrides: { enableShortTerm: false } });
+      db.setSetting('optimizationDraftV1', { token: 'tok-mod', items: fullItems, cursor: fullItems.length });
+      await assert.rejects(() => runOptimizationBatch(s, { action: 'preview', token: 'tok-mod' }, true));
+      const modRes = await runOptimizationBatch(s, { action: 'resume', token: 'tok-mod' }, true);
+      assert.equal(modRes.results.length, 5, '索引 0..4 未受影响，索引 5 (deckIds[4]) 处停止复用');
+
+      // 4) 移动子组位置：将 deckIds[2] 移出 deckIds[0] 子树，索引 0（全局）仍复用，索引 1（deckIds[0]）处立即停止复用
+      db.zones.moveContainer('review', deckIds[2], deckIds[8]);
+      await s.hierarchyChanged();
+      db.setSetting('optimizationDraftV1', { token: 'tok-move', items: structuredClone(items), cursor: items.length - 1 });
+      const moveRes = await runOptimizationBatch(s, { action: 'resume', token: 'tok-move' }, true);
+      assert.equal(moveRes.results.length, 1, '移动 deckIds[2] 后其原祖先 deckIds[0] 指纹变化，仅保留索引 0 全局复用');
+    } finally {
+      db.close();
+    }
+  });
 }

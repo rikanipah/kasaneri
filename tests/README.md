@@ -1,6 +1,6 @@
 # 测试索引
 
-共 298 个单测文件，8 个辅助文件。文件数不代表测试覆盖率。
+共 391 个单测文件，8 个辅助文件。文件数不代表测试覆盖率。
 
 在仓库根目录安装依赖并构建后，运行 `npm test`。单独检查冲突恢复可运行 `node --test tests/recovery.test.cjs`。
 
@@ -21,7 +21,7 @@
 - [设置与启动](#设置与启动)（12）
 - [工程约束与综合流程](#工程约束与综合流程)（5）
 - [辅助文件](#辅助文件)（7）
-- [资料库管理与学习操作](#资料库管理与学习操作)（12）
+- [其他回归](#其他回归)（105）
 
 ## 同步冲突与恢复
 
@@ -392,19 +392,112 @@
 | 复习接口编译期检查 | [`study-contracts.typecheck.ts`](./study-contracts.typecheck.ts) |
 | 同步操作接口编译期检查 | [`sync-op-contracts.typecheck.ts`](./sync-op-contracts.typecheck.ts) |
 
-## 资料库管理与学习操作
+## 其他回归
 
 | 内容 | 文件 |
 | --- | --- |
-| 存档和回溯 | [`archives.test.cjs`](./archives.test.cjs) |
-| 强制同步前存档 | [`force-archive.test.cjs`](./force-archive.test.cjs) |
-| 主库与历史库匹配 | [`history-pair.test.cjs`](./history-pair.test.cjs) |
-| 分批导入 | [`import-batches.test.cjs`](./import-batches.test.cjs) |
-| 稍后累计阈值 | [`later-threshold.test.cjs`](./later-threshold.test.cjs) |
-| 资料库管理 | [`library-management.test.cjs`](./library-management.test.cjs) |
-| 切库失败恢复 | [`library-switch-recovery.test.cjs`](./library-switch-recovery.test.cjs) |
-| 恢复中断保护 | [`restore-journal.test.cjs`](./restore-journal.test.cjs) |
-| 学习资料导出 | [`study-files.test.cjs`](./study-files.test.cjs) |
-| 同步事件传递 | [`sync-event-delivery.test.cjs`](./sync-event-delivery.test.cjs) |
-| 树排序 | [`tree-order.test.cjs`](./tree-order.test.cjs) |
-| 整库备份 | [`whole-backup.test.cjs`](./whole-backup.test.cjs) |
+| align quota relations | [`align-quota-relations.test.cjs`](./align-quota-relations.test.cjs) |
+| android force receive | [`android-force-receive.test.cjs`](./android-force-receive.test.cjs) |
+| android library | [`android-library.test.cjs`](./android-library.test.cjs) |
+| anki fsrs6 conformance | [`anki-fsrs6-conformance.test.cjs`](./anki-fsrs6-conformance.test.cjs) |
+| anki import continuity | [`anki-import-continuity.test.cjs`](./anki-import-continuity.test.cjs) |
+| archives | [`archives.test.cjs`](./archives.test.cjs) |
+| asset sharded layout | [`asset-sharded-layout.test.cjs`](./asset-sharded-layout.test.cjs) |
+| attached default protection | [`attached-default-protection.test.cjs`](./attached-default-protection.test.cjs) |
+| backup cancel ui | [`backup-cancel-ui.test.cjs`](./backup-cancel-ui.test.cjs) |
+| backup rust package | [`backup-rust-package.test.cjs`](./backup-rust-package.test.cjs) |
+| browser batch cancel | [`browser-batch-cancel.test.cjs`](./browser-batch-cancel.test.cjs) |
+| browser desktop align | [`browser-desktop-align.test.cjs`](./browser-desktop-align.test.cjs) |
+| card tree operations | [`card-tree-operations.test.cjs`](./card-tree-operations.test.cjs) |
+| container name scope | [`container-name-scope.test.cjs`](./container-name-scope.test.cjs) |
+| content version core | [`content-version-core.test.cjs`](./content-version-core.test.cjs) |
+| core rs domain | [`core-rs-domain.test.cjs`](./core-rs-domain.test.cjs) |
+| core rs fsrs6 | [`core-rs-fsrs6.test.cjs`](./core-rs-fsrs6.test.cjs) |
+| core rs storage v48 | [`core-rs-storage-v48.test.cjs`](./core-rs-storage-v48.test.cjs) |
+| core rs sync | [`core-rs-sync.test.cjs`](./core-rs-sync.test.cjs) |
+| deck sync object choice | [`deck-sync-object-choice.test.cjs`](./deck-sync-object-choice.test.cjs) |
+| default containers | [`default-containers.test.cjs`](./default-containers.test.cjs) |
+| device name dedupe | [`device-name-dedupe.test.cjs`](./device-name-dedupe.test.cjs) |
+| device profile store | [`device-profile-store.test.cjs`](./device-profile-store.test.cjs) |
+| directory move names | [`directory-move-names.test.cjs`](./directory-move-names.test.cjs) |
+| e02 workspace save queue | [`e02-workspace-save-queue.test.cjs`](./e02-workspace-save-queue.test.cjs) |
+| engineering index | [`engineering-index.test.cjs`](./engineering-index.test.cjs) |
+| enrollment batch cancel | [`enrollment-batch-cancel.test.cjs`](./enrollment-batch-cancel.test.cjs) |
+| enrollment rust | [`enrollment-rust.test.cjs`](./enrollment-rust.test.cjs) |
+| force archive | [`force-archive.test.cjs`](./force-archive.test.cjs) |
+| force first contact | [`force-first-contact.test.cjs`](./force-first-contact.test.cjs) |
+| force history | [`force-history.test.cjs`](./force-history.test.cjs) |
+| force offline index | [`force-offline-index.test.cjs`](./force-offline-index.test.cjs) |
+| fsrs6 training control | [`fsrs6-training-control.test.cjs`](./fsrs6-training-control.test.cjs) |
+| history pair | [`history-pair.test.cjs`](./history-pair.test.cjs) |
+| hold todo tree | [`hold-todo-tree.test.cjs`](./hold-todo-tree.test.cjs) |
+| import batches | [`import-batches.test.cjs`](./import-batches.test.cjs) |
+| l45 readonly header | [`l45-readonly-header.test.cjs`](./l45-readonly-header.test.cjs) |
+| later rust | [`later-rust.test.cjs`](./later-rust.test.cjs) |
+| later threshold | [`later-threshold.test.cjs`](./later-threshold.test.cjs) |
+| library label scope | [`library-label-scope.test.cjs`](./library-label-scope.test.cjs) |
+| library management | [`library-management.test.cjs`](./library-management.test.cjs) |
+| library switch recovery | [`library-switch-recovery.test.cjs`](./library-switch-recovery.test.cjs) |
+| local write guard | [`local-write-guard.test.cjs`](./local-write-guard.test.cjs) |
+| markdown cancel ipc | [`markdown-cancel-ipc.test.cjs`](./markdown-cancel-ipc.test.cjs) |
+| markdown cancel ui | [`markdown-cancel-ui.test.cjs`](./markdown-cancel-ui.test.cjs) |
+| markdown cancel worker | [`markdown-cancel-worker.test.cjs`](./markdown-cancel-worker.test.cjs) |
+| move batch cancel | [`move-batch-cancel.test.cjs`](./move-batch-cancel.test.cjs) |
+| naming imports | [`naming-imports.test.cjs`](./naming-imports.test.cjs) |
+| naming unified | [`naming-unified.test.cjs`](./naming-unified.test.cjs) |
+| platform guard | [`platform-guard.test.cjs`](./platform-guard.test.cjs) |
+| reading point naming | [`reading-point-naming.test.cjs`](./reading-point-naming.test.cjs) |
+| restore journal | [`restore-journal.test.cjs`](./restore-journal.test.cjs) |
+| retention batch cancel | [`retention-batch-cancel.test.cjs`](./retention-batch-cancel.test.cjs) |
+| review interleave rust | [`review-interleave-rust.test.cjs`](./review-interleave-rust.test.cjs) |
+| scheduling audit fixes | [`scheduling-audit-fixes.test.cjs`](./scheduling-audit-fixes.test.cjs) |
+| settings first receive | [`settings-first-receive.test.cjs`](./settings-first-receive.test.cjs) |
+| settings snapshot worker | [`settings-snapshot-worker.test.cjs`](./settings-snapshot-worker.test.cjs) |
+| settings whole snapshot | [`settings-whole-snapshot.test.cjs`](./settings-whole-snapshot.test.cjs) |
+| snapshot cancel | [`snapshot-cancel.test.cjs`](./snapshot-cancel.test.cjs) |
+| structure sections | [`structure-sections.test.cjs`](./structure-sections.test.cjs) |
+| study files | [`study-files.test.cjs`](./study-files.test.cjs) |
+| study sync parity | [`study-sync-parity.test.cjs`](./study-sync-parity.test.cjs) |
+| sync adopt errors | [`sync-adopt-errors.test.cjs`](./sync-adopt-errors.test.cjs) |
+| sync alignment 12 | [`sync-alignment-12.test.cjs`](./sync-alignment-12.test.cjs) |
+| sync app category | [`sync-app-category.test.cjs`](./sync-app-category.test.cjs) |
+| sync bootstrap paused | [`sync-bootstrap-paused.test.cjs`](./sync-bootstrap-paused.test.cjs) |
+| sync branch delete | [`sync-branch-delete.test.cjs`](./sync-branch-delete.test.cjs) |
+| sync conflict batch | [`sync-conflict-batch.test.cjs`](./sync-conflict-batch.test.cjs) |
+| sync conflict paragraphs | [`sync-conflict-paragraphs.test.cjs`](./sync-conflict-paragraphs.test.cjs) |
+| sync conflicts history | [`sync-conflicts-history.test.cjs`](./sync-conflicts-history.test.cjs) |
+| sync content origin | [`sync-content-origin.test.cjs`](./sync-content-origin.test.cjs) |
+| sync device profile | [`sync-device-profile.test.cjs`](./sync-device-profile.test.cjs) |
+| sync event delivery | [`sync-event-delivery.test.cjs`](./sync-event-delivery.test.cjs) |
+| sync exchange settings count | [`sync-exchange-settings-count.test.cjs`](./sync-exchange-settings-count.test.cjs) |
+| sync force and pause | [`sync-force-and-pause.test.cjs`](./sync-force-and-pause.test.cjs) |
+| sync gap protocol | [`sync-gap-protocol.test.cjs`](./sync-gap-protocol.test.cjs) |
+| sync gap runtime | [`sync-gap-runtime.test.cjs`](./sync-gap-runtime.test.cjs) |
+| sync gap summary ui | [`sync-gap-summary-ui.test.cjs`](./sync-gap-summary-ui.test.cjs) |
+| sync large bidirectional | [`sync-large-bidirectional.test.cjs`](./sync-large-bidirectional.test.cjs) |
+| sync library gap status | [`sync-library-gap-status.test.cjs`](./sync-library-gap-status.test.cjs) |
+| sync object counts | [`sync-object-counts.test.cjs`](./sync-object-counts.test.cjs) |
+| sync peer card history | [`sync-peer-card-history.test.cjs`](./sync-peer-card-history.test.cjs) |
+| sync received ids | [`sync-received-ids.test.cjs`](./sync-received-ids.test.cjs) |
+| sync renderer counts | [`sync-renderer-counts.test.cjs`](./sync-renderer-counts.test.cjs) |
+| sync rust force gap | [`sync-rust-force-gap.test.cjs`](./sync-rust-force-gap.test.cjs) |
+| sync settings whole | [`sync-settings-whole.test.cjs`](./sync-settings-whole.test.cjs) |
+| sync stream page | [`sync-stream-page.test.cjs`](./sync-stream-page.test.cjs) |
+| sync traffic connection | [`sync-traffic-connection.test.cjs`](./sync-traffic-connection.test.cjs) |
+| sync tree exchange | [`sync-tree-exchange.test.cjs`](./sync-tree-exchange.test.cjs) |
+| sync uncertain delivery | [`sync-uncertain-delivery.test.cjs`](./sync-uncertain-delivery.test.cjs) |
+| sync worker atomic | [`sync-worker-atomic.test.cjs`](./sync-worker-atomic.test.cjs) |
+| t03 active todo selection | [`t03-active-todo-selection.test.cjs`](./t03-active-todo-selection.test.cjs) |
+| theme | [`theme.test.cjs`](./theme.test.cjs) |
+| todo actual due | [`todo-actual-due.test.cjs`](./todo-actual-due.test.cjs) |
+| todo load buckets | [`todo-load-buckets.test.cjs`](./todo-load-buckets.test.cjs) |
+| trash batch cancel | [`trash-batch-cancel.test.cjs`](./trash-batch-cancel.test.cjs) |
+| trash promotion rust | [`trash-promotion-rust.test.cjs`](./trash-promotion-rust.test.cjs) |
+| tree exchange contract | [`tree-exchange-contract.test.cjs`](./tree-exchange-contract.test.cjs) |
+| tree exchange | [`tree-exchange.test.cjs`](./tree-exchange.test.cjs) |
+| tree judge | [`tree-judge.test.cjs`](./tree-judge.test.cjs) |
+| tree lifecycle | [`tree-lifecycle.test.cjs`](./tree-lifecycle.test.cjs) |
+| tree order contract | [`tree-order-contract.test.cjs`](./tree-order-contract.test.cjs) |
+| tree order | [`tree-order.test.cjs`](./tree-order.test.cjs) |
+| whole backup | [`whole-backup.test.cjs`](./whole-backup.test.cjs) |
+| zone name undo | [`zone-name-undo.test.cjs`](./zone-name-undo.test.cjs) |

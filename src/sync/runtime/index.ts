@@ -1,121 +1,50 @@
 /** 同步服务装配入口：拼装共享状态、对端协议、回合调度与 IPC 通道。 */
 
 import type { IpcMain } from 'electron';
-import type { LibraryEntry } from '../../core/model';
 import { t } from '../../core/i18n';
-import { createSessionState, readSyncSettings, syncPaths } from './session-data';
-import type { createConflictFiles } from '../conflicts';
+import type { ForceAdoptConfirmation, LibraryEntry } from '../../core/model';
+import { inspectRestore, libraryDeclaration, pullRestore } from '../auth-transport';
 import { createBackgroundSync, type ManageCommand } from './background';
-import { registerDeviceIpc } from './device-pairing';
-import { type ContentHistoryEntry, registerSyncIpc, type SyncIpcContext } from './ipc-bridge';
-import { registerShareIpc, sharedPeers } from './library-sharing';
-import {
-  createRuntimeChangePush,
-  notifyLocalChange,
-  nudgePeersToPull,
-  runSyncCycle,
-  scheduleAutomaticSync,
-  scheduleSync,
-} from './round-scheduler';
-import { startSyncServer, syncDiscoveryLifecycle } from './server-discovery';
-import {
-  failureState,
-  librarySyncAllowed,
-  type RuntimeState,
-  refreshPendingCounts,
-  refreshSettingsConflicts,
-  runtimeIdentity,
-  type SyncDependencies,
-} from './state-store';
+import { registerSyncIpc } from './ipc-bridge';
+import { createLibrarySession, toIpcContext } from './library-session';
+import { shareRoute, validGrant } from './library-sharing';
+import { groupForceConflicts, validateForceConfirmation, type ForceSource } from './force-inspection';
+import { isTransientSyncError } from './peer-protocol';
+import { requestPeerCardHistory } from './peer-card-history';
+import { syncPaths } from './session-data';
+import { runtimeIdentity, type SyncDependencies } from './state-store';
 
 export type { PeerSyncContext } from './peer-protocol';
 export { isTransientSyncError, runSyncWithPeer } from './peer-protocol';
 export { backoffDelay } from './round-scheduler';
 export type { SyncConfigState, SyncStatus } from './state-store';
 
-function toIpcContext(state: RuntimeState, conflicts: ReturnType<typeof createConflictFiles>): SyncIpcContext {
-  const deps = state.deps;
-  return {
-    contentSync: deps.contentSync,
-    config: {
-      getConfig: () => state.config,
-      effectivePeers: () => sharedPeers(state),
-      pairedId: address => state.devices.list().find(device => device.addresses.includes(address))?.deviceId,
-      setConfig: next => {
-        state.config = next;
-      },
-      getPassphrase: () => state.passphrase,
-      setPassphrase: next => {
-        state.passphrase = next;
-      },
-      getDeviceName: () => state.deviceName,
-      setDeviceName: next => {
-        state.deviceName = next;
-      },
-      isServerListening: () => Boolean(state.server?.listening),
-      listeningAddress: () => {
-        const socket = state.server?.address();
-        return socket && typeof socket === 'object'
-          ? { port: socket.port, local: socket.address === '127.0.0.1' || socket.address === '::1' }
-          : undefined;
-      },
-    },
-    database: {
-      call: deps.call,
-      waitForDatabase: deps.waitForDatabase,
-      isDatabaseRunning: deps.isDatabaseRunning,
-      isLibrarySyncEnabled: deps.isLibrarySyncEnabled,
-    },
-    windows: {
-      isMainWindow: deps.isMainWindow,
-      isSyncWindow: deps.isSyncWindow,
-      canHandleConflicts: sender => deps.isMainWindow(sender) || Boolean(deps.isOurWindow?.(sender)),
-      isEditingElsewhere: deps.isEditingElsewhere,
-    },
-    lifecycle: {
-      abortAndWaitCycle: async () => {
-        state.cycleController?.abort();
-        await state.activeSyncCycle;
-      },
-      startSyncServer: () => startSyncServer(state),
-      syncDiscoveryLifecycle: () => syncDiscoveryLifecycle(state),
-      scheduleSync: nudgeAfter => scheduleSync(state, nudgeAfter),
-      runSyncCycle: async () => {
-        // 手动请求到达时，正在执行的回合可能已经读完对端。等它结束，再拉取点击前的改动。
-        const pending = state.activeSyncCycle;
-        if (pending) {
-          const signal = state.cycleController?.signal;
-          await pending;
-          signal?.throwIfAborted();
-          state.peerBackoff.clear();
-        }
-        await runSyncCycle(state);
-      },
-      nudgePeersToPull: () => nudgePeersToPull(state),
-      clearPeerBackoff: () => state.peerBackoff.clear(),
-      refreshPendingCounts: () => refreshPendingCounts(state),
-    },
-    records: {
-      conflictsDir: conflicts.conflictsDir,
-      syncDeviceId: state.deviceId,
-      syncStatus: state.status,
-      listScheduleConflicts: () => conflicts.listScheduleConflicts(),
-      readScheduleConflict: file => conflicts.readScheduleConflict(file),
-      archiveConflict: async (file, reason) => {
-        await conflicts.archiveConflict(file, reason, true);
-        await conflicts.refreshScheduleCount();
-      },
-      readContentHistory: (): ContentHistoryEntry[] => conflicts.readContentHistory(),
-      appendContentHistory: entry => conflicts.appendContentHistory(entry),
-      failureState: () => failureState(state),
-      isChangePushBusy: () => state.changePush?.busy() ?? false,
-    },
-  };
+/** 仅网络不可达允许换地址回退；HTTP 拒绝、解密、解析、校验、结构错误与落库失败必须原样抛出。 */
+function isUnreachableNetworkError(error: unknown): boolean {
+  const item = error as { name?: unknown; cause?: { code?: unknown } } | undefined;
+  const code = typeof item?.cause?.code === 'string' ? item.cause.code : '';
+  const offline = [
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'ENOTFOUND',
+    'ETIMEDOUT',
+    'ECONNABORTED',
+    'EPIPE',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'EAI_AGAIN',
+    'UND_ERR_SOCKET',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'UND_ERR_BODY_TIMEOUT',
+  ].includes(code);
+  return offline || item?.name === 'TimeoutError' || item?.name === 'AbortError' || isTransientSyncError(error);
 }
 
 /** IPC 只注册一次，每次开库重新绑定。即便回到同一库，也不复用上一次的回调。 */
 export function createSyncService(deps: SyncDependencies) {
   const identity = runtimeIdentity(deps, () => background?.changed());
+  if (deps.globalPauseOnOpen) identity.shares.clearPendingIncoming();
   const background = deps.sharing?.background
     ? createBackgroundSync(deps, identity, deps.sharing.background)
     : undefined;
@@ -133,6 +62,7 @@ export function createSyncService(deps: SyncDependencies) {
         ...deps,
         ...paths,
         libraryId: () => id,
+        isGlobalPaused: () => Boolean(background?.globalPaused()),
         isLibrarySyncEnabled: () => active && !background?.paused(id) && (deps.isLibrarySyncEnabled?.() ?? true),
         isDatabaseRunning: () => active && deps.isDatabaseRunning(),
         waitForDatabase: async () => {
@@ -184,6 +114,9 @@ export function createSyncService(deps: SyncDependencies) {
     )
       await owner.session.refreshLibrarySyncState();
     owner.check();
+    if (!command.libraryId && command.action !== 'rescan') {
+      owner.session.state.onGlobalPauseChanged?.(command.action === 'pause');
+    }
     return background.rows();
   }
   const conflictActions = [
@@ -243,6 +176,8 @@ export function createSyncService(deps: SyncDependencies) {
       }
     },
     manage,
+    isGlobalPaused: () => Boolean(background?.globalPaused()),
+    deviceName: () => current.session.state.deviceName,
     forceTargets(sharedId: string) {
       const state = current.session.state;
       if (sharedId !== state.sharedId) return [];
@@ -251,6 +186,188 @@ export function createSyncService(deps: SyncDependencies) {
         .byLibrary(sharedId)
         .filter(s => s.status === 'accepted' && !s.queued && devices.has(s.deviceId))
         .map(s => ({ name: devices.get(s.deviceId)!, id: s.deviceId, grant: s.inviteId }));
+    },
+    async inspectForceSync(sharedId: string) {
+      const state = current.session.state;
+      if (sharedId !== state.sharedId) throw Error(t('仅支持对当前打开的资料库执行强制同步。'));
+      const globalPaused = Boolean(background?.globalPaused());
+      const paired = state.devices.list();
+      const deviceById = new Map(paired.map(d => [d.deviceId, d]));
+      const targets = state.shares
+        .byLibrary(sharedId)
+        .filter(s => s.status === 'accepted' && !s.queued && deviceById.has(s.deviceId))
+        .map(s => ({ name: deviceById.get(s.deviceId)!.name, id: s.deviceId, grant: s.inviteId }));
+      const activeTarget = (id: string, grant: string) => {
+        const row = state.shares.find(grant);
+        const device = deviceById.get(id);
+        return Boolean(
+          row && row.sharedId === sharedId && row.deviceId === id && row.status === 'accepted' && !row.queued &&
+            device && !device.paused,
+        );
+      };
+      const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+      // 每台有效目标只保留一个结果；同一代次的多个来源在 groupForceConflicts 中合并。
+      const perDevice = new Map<string, ForceSource & { generation: string }>();
+      // 旧缓存 fork 只作为离线来源：仅认仍在本库有效目标里的提供者；缓存的 at 是探测时间，不能冒充创建时间。
+      const fork = deps.restore?.forkInfo?.(sharedId);
+      const forkGeneration = fork && hash(fork.generation) ? fork.generation : undefined;
+      const cachedOwner =
+        forkGeneration && fork?.peerDeviceId
+          ? targets.find(target => target.id === fork.peerDeviceId)
+          : forkGeneration && targets.length === 1
+            ? targets[0]
+            : undefined;
+      const cachedConflict = cachedOwner && activeTarget(cachedOwner.id, cachedOwner.grant) ? fork : undefined;
+      if (cachedConflict && forkGeneration && cachedOwner) {
+        const device = deviceById.get(cachedOwner.id)!;
+        perDevice.set(cachedOwner.id, {
+          generation: forkGeneration,
+          peerDeviceId: cachedOwner.id,
+          deviceName: device.name,
+          peerName: cachedConflict.peerName || device.name,
+          online: false,
+        });
+      }
+      let localGen: string | null = null;
+      if (!globalPaused && state.config.enabled && targets.length) {
+        // 结构错误（如恢复代次非法）必须抛出，不能当作没有冲突。
+        localGen = (await libraryDeclaration(deps.call)).restoreGeneration ?? null;
+        const lineage = localGen ? await deps.restore?.lineage?.(sharedId) : undefined;
+        const localLineage = lineage?.generation === localGen ? lineage : undefined;
+        const secret = state.passphrase;
+        const probeCtrl = new AbortController();
+        for (const target of targets) {
+          const device = deviceById.get(target.id);
+          if (!device || device.paused) continue;
+          const route = { sharedId, deviceId: state.deviceId, targetId: device.deviceId, inviteId: target.grant };
+          if (!activeTarget(device.deviceId, target.grant)) continue;
+          const addresses = [device.lastAddress, ...device.addresses.filter(a => a !== device.lastAddress)].filter(
+            Boolean,
+          );
+          for (const address of addresses) {
+            let block: Awaited<ReturnType<typeof inspectRestore>>;
+            try {
+              block = await inspectRestore(
+                route,
+                address,
+                secret,
+                deps.getVersion(),
+                deps.call,
+                probeCtrl.signal,
+                state.deviceName,
+              );
+            } catch (error) {
+              // 仅网络不可达算离线；HTTP 拒绝、解密、解析与结构错误必须向上抛出。
+              if (isUnreachableNetworkError(error)) continue;
+              throw error;
+            }
+            const offer = block?.offer;
+            if (offer?.force && hash(offer.generation) && offer.generation !== localGen) {
+              if (!hash(offer.digest)) throw Error(t('资料库完整性校验失败。'));
+              const createdAt =
+                typeof offer.createdAt === 'number' && Number.isFinite(offer.createdAt) && offer.createdAt > 0
+                  ? offer.createdAt
+                  : undefined;
+              if (offer.sharedId !== sharedId) throw Error(t('资料库完整性校验失败。'));
+              perDevice.set(device.deviceId, {
+                localLineage,
+                parents: offer.parents,
+                generation: offer.generation,
+                peerDeviceId: device.deviceId,
+                deviceName: device.name,
+                peerName: (typeof offer.initiatorName === 'string' && offer.initiatorName) || device.name,
+                online: true,
+                digest: offer.digest,
+                ...(createdAt === undefined ? {} : { at: createdAt }),
+              });
+            }
+            break;
+          }
+        }
+      }
+      if (current.session.state !== state || state.sharedId !== sharedId)
+        throw Error(t('资料库正在切换。'));
+      for (const source of perDevice.values()) {
+        if (!source.online) continue;
+        const target = targets.find(item => item.id === source.peerDeviceId);
+        if (!target || !activeTarget(target.id, target.grant))
+          throw Error(t('共享状态已改变，请刷新。'));
+      }
+      const { conflicts, conflict } = groupForceConflicts(perDevice);
+      const binding = {
+        sharedId,
+        localGen,
+        targets: targets.map(target => ({ id: target.id, grant: target.grant })),
+      };
+      return { targets, globalPaused, conflict, conflicts, binding };
+    },
+    async adoptForceSync(sharedId: string, confirmation?: string | ForceAdoptConfirmation) {
+      const state = current.session.state;
+      if (sharedId !== state.sharedId) throw Error(t('仅支持对当前打开的资料库执行强制同步。'));
+      if (background?.globalPaused()) throw Error(t('当前处于全局暂停，请先点击「恢复同步」后再遵循对端强制同步。'));
+      if (!deps.restore) throw Error(t('同步状态不可用'));
+      const paired = state.devices.list();
+      const deviceById = new Map(paired.map(d => [d.deviceId, d]));
+      const accepted = state.shares
+        .byLibrary(sharedId)
+        .filter(s => s.status === 'accepted' && !s.queued && deviceById.has(s.deviceId));
+      const confirmed = validateForceConfirmation(confirmation, accepted);
+      const peerDeviceId =
+        typeof confirmation === 'string' ? confirmation : confirmed?.peerDeviceId;
+      const candidates = peerDeviceId ? accepted.filter(s => s.deviceId === peerDeviceId) : accepted;
+      if (!candidates.length) throw Error(t('找不到对应的共享设备。'));
+      if (confirmed && !candidates.length) throw Error(t('所选基准已变化，请重新核对。'));
+      const secret = state.passphrase;
+      const ctrl = new AbortController();
+      for (const share of candidates) {
+        const device = deviceById.get(share.deviceId)!;
+        if (device.paused) continue;
+        const route = { sharedId, deviceId: state.deviceId, targetId: device.deviceId, inviteId: share.inviteId };
+        const addresses = [device.lastAddress, ...device.addresses.filter(a => a !== device.lastAddress)].filter(
+          Boolean,
+        );
+        for (const address of addresses) {
+          let committing = false;
+          try {
+            const queued = await pullRestore(
+              deps.restore.receive,
+              route,
+              address,
+              secret,
+              deps.getVersion(),
+              deps.call,
+              ctrl.signal,
+              commit => {
+                if (commit) {
+                  committing = true;
+                  if (
+                    !validGrant(state, state.sharedId, { ...route, deviceId: route.targetId, targetId: route.deviceId })
+                  )
+                    throw Error(t('共享状态已改变，请刷新。'));
+                  return;
+                }
+                const grant = shareRoute(state, device.deviceId);
+                if (!grant || grant.inviteId !== route.inviteId || secret !== state.passphrase)
+                  throw Error(t('共享状态已改变，请刷新。'));
+              },
+              {
+                adopt: true,
+                peerDeviceId: device.deviceId,
+                peerName: device.name,
+                localName: state.deviceName,
+                ...(confirmed
+                  ? { expectedGeneration: confirmed.generation, expectedDigest: confirmed.digest }
+                  : {}),
+              },
+            );
+            if (queued) return true;
+          } catch (error) {
+            // 导入、校验、基准变化或落库失败必须原样抛出，绝不被后续网络错误掩盖或换地址重做；仅网络不可达回退。
+            if (committing || !isUnreachableNetworkError(error)) throw error;
+          }
+        }
+      }
+      throw Error(t('无法从对端拉取强制同步数据，请确认对端在线且已恢复同步。'));
     },
     async withPausedLibrary<T>(id: string, run: () => Promise<T>) {
       if (exporting.has(id)) throw Error(t('正在备份…'));
@@ -278,14 +395,35 @@ export function createSyncService(deps: SyncDependencies) {
         if (!entry) throw Error(t('资料库不存在。'));
         return scopedConflict(entry, key, event, args);
       });
+      // 对端当前学习历史只在浏览窗口打开的当前库按需读取；同步窗口、主窗口与其他库一律拒绝。
+      ipc.handle('sync:peer-card-history', async (event, payload: unknown) => {
+        if (deps.isSyncWindow?.(event.sender) || !deps.isOurWindow?.(event.sender) || deps.isMainWindow(event.sender))
+          throw Error(t('无效请求。'));
+        const owner = current;
+        owner.check();
+        if (new URL(event.sender.getURL()).searchParams.get('browser') !== '1') throw Error(t('无效请求。'));
+        const result = await requestPeerCardHistory(owner.session.state, payload);
+        owner.check();
+        return result;
+      });
       for (const key of current.handlers.keys()) {
         ipc.handle(key, async (event, ...args) => {
           const owner = current;
           owner.check();
           const handler = owner.handlers.get(key);
           if (!handler) throw Error(t('无效请求。'));
-          const result = await handler(event, ...args);
+          let result = await handler(event, ...args);
           owner.check();
+          // 连接参数可以保留，管理窗口与主窗口都显示当前库实际的普通同步开关。
+          if (deps.pauseOnOpen && background && result?.config && typeof result.librarySyncEnabled === 'boolean') {
+            result = {
+              ...result,
+              config: { ...result.config, enabled: result.config.enabled && result.librarySyncEnabled },
+              paused: background.globalPaused(),
+            };
+          } else if (background && result?.config && typeof result === 'object') {
+            result = { ...result, paused: background.globalPaused() };
+          }
           if (key === 'sync:configure' && background) await background.connectionChanged();
           if (key === 'sync:shares' && args[0]?.action === 'invite' && args[0]?.activate) {
             await background?.reconcile();
@@ -301,7 +439,14 @@ export function createSyncService(deps: SyncDependencies) {
                   return library ? [{ ...entry, library }] : [];
                 })
               : undefined;
-            return { ...result, logs, libraries: background.rows(), paused: background.globalPaused() };
+            const libraries = background.rows();
+            for (const row of libraries) {
+              if (row.phase !== 'paused') continue;
+              // 暂停后不再显示过期的网络错误，保留需要用户裁决的强制同步分叉。
+              row.error = deps.restore?.forkWarning?.(row.sharedId);
+              if (row.error && row.sharedId === owner.session.state.sharedId) result.status.error = row.error;
+            }
+            return { ...result, logs, libraries, paused: background.globalPaused() };
           }
           return result;
         });
@@ -311,6 +456,7 @@ export function createSyncService(deps: SyncDependencies) {
       loadGeneration++;
       suspended = true;
       current.retire();
+      if (!nextId && deps.globalPauseOnOpen) identity.shares.clearPendingIncoming();
       try {
         await Promise.all([background?.suspend(nextId), current.session.suspend()]);
       } finally {
@@ -335,125 +481,5 @@ export function createSyncService(deps: SyncDependencies) {
       if (!suspended) current.session.notifyLocalChange(action);
     },
     stopDiscovery: () => current.session.stopDiscovery(),
-  };
-}
-
-function createLibrarySession(deps: SyncDependencies, identity: ReturnType<typeof runtimeIdentity>) {
-  const { state, conflicts } = createSessionState(deps, identity);
-  const { call, writeLog } = deps;
-  state.changePush = createRuntimeChangePush(state);
-
-  let garbageTimer: ReturnType<typeof setInterval> | undefined;
-  let stopSharing: (() => Promise<void>) | undefined;
-  let stopPairing: (() => void) | undefined;
-
-  /** 在替换数据库前停止旧库的监听、延迟推送及在途同步。 */
-  async function suspend() {
-    clearInterval(garbageTimer);
-    garbageTimer = undefined;
-    const finishingShares = stopSharing?.();
-    stopPairing?.();
-    state.config.enabled = false;
-    state.pendingNudge = false;
-    clearTimeout(state.nextSync);
-    clearTimeout(state.automaticSync);
-    state.changePush?.stop();
-    state.discovery?.close();
-    state.discovery = undefined;
-    state.cycleController?.abort();
-    await Promise.all([startSyncServer(state), state.activeSyncCycle, finishingShares]);
-  }
-
-  async function loadSettings(isCurrent: () => boolean) {
-    state.changePush?.stop();
-    state.changePush = createRuntimeChangePush(state);
-    // 配置与统计先读入本次快照，避免旧请求最后完成时改写新一轮的状态。
-    const snapshot = { ...state, status: { ...state.status } };
-    await readSyncSettings(snapshot);
-    if (!isCurrent()) return;
-    state.status.restoreChecks = snapshot.status.restoreChecks;
-    const { config, deviceName, passphrase } = snapshot;
-    Object.assign(state, { config, deviceName, passphrase });
-    await startSyncServer(state);
-    if (!isCurrent()) return;
-    syncDiscoveryLifecycle(state);
-
-    await conflicts.listScheduleConflicts().catch(error => writeLog('sync:list-conflicts', error));
-    if (!isCurrent()) return;
-    await refreshSettingsConflicts(snapshot);
-    if (!isCurrent()) return;
-    await refreshPendingCounts(snapshot);
-    if (!isCurrent()) return;
-    const { settingsConflicts, dirtyContent, stagedOps, clearPending, clearDisputes, clearRatings, contentPending } =
-      snapshot.status;
-    Object.assign(state.status, {
-      pendingCountsKnown: snapshot.status.pendingCountsKnown,
-      settingsConflicts,
-      dirtyContent,
-      stagedOps,
-      clearPending,
-      clearDisputes,
-      clearRatings,
-      contentPending,
-    });
-    void state.retryShares?.();
-    scheduleAutomaticSync(state);
-    scheduleSync(state);
-
-    // 已安装的周期独立于尝试中的加载：失败保留原周期，替换或挂起后拒绝已入队的旧回调。
-    const collectGarbage = (): void => {
-      if (garbageTimer !== installed) return;
-      void call<{ nodes: number; versions: number; skipped: string; memory?: number }>('syncContentGc', {
-        olderThanMs: 90 * 24 * 60 * 60 * 1000,
-        requiredPeerIds: [
-          ...new Set([
-            ...sharedPeers(state).map(
-              peer => state.devices.pinnedId(peer.address) ?? state.deviceIdByName.get(peer.name) ?? '',
-            ),
-            ...state.shares
-              .list()
-              .filter(row => row.sharedId === state.sharedId && row.status === 'accepted')
-              .map(row => row.deviceId),
-          ]),
-        ],
-      })
-        .then(result => {
-          if (result?.versions || result?.memory) writeLog(t('版本回收'), JSON.stringify(result));
-        })
-        .catch(error => writeLog('sync:content-gc', error));
-    };
-    const installed = setInterval(collectGarbage, 24 * 60 * 60 * 1000).unref();
-    clearInterval(garbageTimer);
-    garbageTimer = installed;
-    collectGarbage();
-  }
-
-  async function refreshLibrarySyncState() {
-    state.cycleController?.abort();
-    await state.activeSyncCycle;
-    state.status.connected = false;
-    state.status.error = '';
-    await startSyncServer(state);
-    syncDiscoveryLifecycle(state);
-    if (state.config.enabled && librarySyncAllowed(state)) scheduleSync(state);
-  }
-
-  function registerIpc(ipcMain: Pick<IpcMain, 'handle'>) {
-    registerSyncIpc(ipcMain, toIpcContext(state, conflicts));
-    stopSharing = registerShareIpc(ipcMain, state, () => scheduleSync(state));
-    stopPairing = registerDeviceIpc(ipcMain, state, () => syncDiscoveryLifecycle(state));
-  }
-
-  return {
-    state,
-    registerIpc,
-    loadSettings,
-    suspend,
-    refreshLibrarySyncState,
-    notifyLocalChange: (action?: string) => notifyLocalChange(state, action),
-    stopDiscovery: () => {
-      state.changePush?.stop();
-      state.discovery?.close();
-    },
   };
 }

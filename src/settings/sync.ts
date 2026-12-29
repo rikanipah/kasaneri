@@ -6,6 +6,12 @@ import { DEFAULT_SETTINGS, normalizeSettings, SYNC_SETTING_KEYS, type StudySetti
 export type { SettingsConflict, SettingsReceiveResult, SettingsSnapshot };
 
 export { SYNC_SETTING_KEYS, isCompatibleFsrsPair } from './index';
+export {
+  GLOBAL_SETTINGS_KEY,
+  isWholeSettingsSnapshot,
+  type WholeSettingsSnapshot,
+  type WholeSettingsVersion,
+} from './whole-settings';
 const settingsKeySet = new Set<string>(SYNC_SETTING_KEYS);
 export const SETTINGS_CONFLICT_PREFIX = 'settingsSyncConflict:';
 export const MAX_SETTINGS_ANCESTORS = 32;
@@ -20,28 +26,6 @@ export function settingBranches(group: SettingGroup | null): SettingBranch[] {
     if (remote.key !== group.key) throw Error('Invalid setting snapshot');
     return { remote, peer: String(item.peer || ''), detectedAt: Number(item.detectedAt) || 0 };
   });
-}
-
-export function appendSettingBranch(
-  prior: SettingBranch[],
-  local: SettingsSnapshot,
-  remote: SettingsSnapshot,
-  peer: string,
-  detectedAt: number,
-): SettingGroup {
-  const rid = settingVersionId(remote);
-  const priorMatch = prior.find(item => settingVersionId(item.remote) === rid);
-  const alternatives = prior.filter(
-    item => settingVersionId(item.remote) !== rid && !remote.ancestors.includes(settingVersionId(item.remote)),
-  );
-  return {
-    key: local.key,
-    local,
-    remote,
-    peer: peer || priorMatch?.peer || '',
-    detectedAt: priorMatch?.detectedAt ?? detectedAt,
-    ...(alternatives.length ? { alternatives } : {}),
-  };
 }
 
 export function presentSettingsGroup(group: SettingGroup, local: SettingsSnapshot): SettingsConflict[] {
@@ -63,48 +47,6 @@ export function remainingSettingGroup(prior: SettingBranch[], local: SettingsSna
     item => item.remote.valueHash !== local.valueHash && !local.ancestors.includes(settingVersionId(item.remote)),
   );
   return first ? { key: local.key, local, ...first, ...(alternatives.length ? { alternatives } : {}) } : null;
-}
-
-/** 仅当远端同时覆盖当前值和所有未决分支，才允许走原快进逻辑。 */
-export function pendingSettingAction(
-  prior: SettingBranch[],
-  local: SettingsSnapshot,
-  remote: SettingsSnapshot,
-  peer: string,
-  now: number,
-): 'normal' | 'skip' | { meta: SettingsSnapshot } | { conflict: SettingGroup } {
-  const localId = settingVersionId(local),
-    rid = settingVersionId(remote);
-  if (
-    !prior.length ||
-    (remote.ancestors.includes(localId) &&
-      prior.every(item => remote.ancestors.includes(settingVersionId(item.remote))))
-  )
-    return 'normal';
-  if (localId === rid || local.ancestors.includes(rid) || prior.some(item => item.remote.ancestors.includes(rid)))
-    return 'skip';
-  if (prior.some(item => settingVersionId(item.remote) === rid && settingsHash(item.remote) === settingsHash(remote)))
-    return 'skip';
-  // 同值版本保留共同来源，手选后再遇到它时能识别已经覆盖。
-  if (local.valueHash === remote.valueHash)
-    return {
-      meta: {
-        ...local,
-        ancestors: mergeAncestors([rid], remote.ancestors, local.ancestors).filter(id => id !== localId),
-      },
-    };
-  return { conflict: appendSettingBranch(prior, local, remote, peer, now) };
-}
-
-export function selectedSettingBranch(group: SettingGroup, selection?: SettingsSnapshot) {
-  const branches = settingBranches(group);
-  if (branches.length >= MAX_SETTINGS_ANCESTORS || (!selection && branches.length > 1))
-    throw Error('Invalid setting selection');
-  const remote = selection
-    ? branches.find(item => settingVersionId(item.remote) === settingVersionId(selection))?.remote
-    : branches[0]?.remote;
-  if (!remote) throw Error('Invalid setting selection');
-  return { remote, versions: branches.map(item => item.remote) };
 }
 
 export function readStudySetting<K extends keyof StudySettings>(obj: StudySettings, key: K): StudySettings[K] {
@@ -153,6 +95,7 @@ export function validateSettingsSnapshot(input: unknown): SettingsSnapshot {
   if (
     typeof item.key !== 'string' ||
     !settingsKeySet.has(item.key) ||
+    item.value === undefined ||
     !Number.isSafeInteger(item.updatedAt) ||
     Number(item.updatedAt) < 0 ||
     typeof item.deviceId !== 'string' ||
@@ -189,4 +132,48 @@ export function shouldTakeRemote(
     remote.updatedAt > local.updatedAt ||
     (remote.updatedAt === local.updatedAt && remote.deviceId.localeCompare(local.deviceId) > 0)
   );
+}
+
+import { isWholeSettingsSnapshot } from './whole-settings';
+export type WholeMetaEntry = {
+  key: string;
+  updatedAt: number;
+  deviceId: string;
+  valueHash: string;
+  ancestors: string[];
+};
+
+export type WholeExportSnapshot = {
+  schema: 1;
+  sourceDeviceId: string;
+  version: string;
+  values: Pick<StudySettings, (typeof SYNC_SETTING_KEYS)[number]>;
+  versions: WholeMetaEntry[];
+};
+
+export type WholeReceivePlan = {
+  action: 'apply' | 'conflict' | 'skip' | 'noop' | 'reject';
+  rejected?: number;
+  applied?: string[];
+  conflicts?: SettingsConflict[];
+  skipped?: number;
+  settings?: StudySettings;
+  metaWrites?: SettingsSnapshot[];
+  deviceIdToPersist?: string | null;
+  assertCompatibleWeights?: boolean;
+  conflictAction?: 'none' | 'write' | 'delete';
+  conflictGroup?: SettingGroup;
+};
+
+export function wholeSnapshotCandidate(incoming: unknown): unknown | undefined {
+  if (!Array.isArray(incoming)) {
+    return incoming && typeof incoming === 'object' ? incoming : undefined;
+  }
+  if (incoming.length !== 1) return undefined;
+  const only = incoming[0];
+  if (!only || typeof only !== 'object') return undefined;
+  if (isWholeSettingsSnapshot(only)) return only;
+  if (!('key' in only) && ('schema' in only || 'values' in only || 'versions' in only || 'version' in only))
+    return only;
+  return undefined;
 }

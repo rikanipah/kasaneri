@@ -6,7 +6,7 @@ const { summarizeReschedulePreview: summarize } = require('../dist/storage-test.
 const plan = (id, beforeDueAt, afterDueAt, deckId = 'parent') =>
   ({ id, deckId, kind: 'planned', beforeDueAt, afterDueAt });
 const skip = (id, reason, deckId = 'child') => ({ id, deckId, kind: 'skipped', reason });
-const at = (d, h = 4) => new Date(2030, 0, d, h).getTime();
+const at = (d, h = 4) => Date.UTC(2030, 0, d, h);
 
 test('F06 direct memberships, newly due subset, separate skip reasons and immutable input', () => {
   const rows = Object.freeze([
@@ -41,13 +41,13 @@ test('F06 one millisecond either side of configured boundary changes the newly d
 });
 
 for (const [date, hours] of [['2026-03-07', 23], ['2026-10-31', 25]]) {
-  test('F06 New York local study day of ' + hours + ' hours', () => {
+  test('F06 UTC cutoffs on New York clock change of ' + hours + ' hours', () => {
     const tz = process.env.TZ;
     try {
       process.env.TZ = 'America/New_York';
-      const start = Date.parse(date + 'T04:00:00');
-      const end = start + hours * 3600000;
-      assert.equal(new Date(end).getHours(), 4);
+      const start = Date.parse(date + 'T04:00:00Z');
+      const end = start + 24 * 3600000;
+      assert.equal(new Date(end).getUTCHours(), 4);
       const total = summarize([plan('a', end, end - 1), plan('b', end - 1, start)], start, 4).total;
       assert.equal(total.newlyDue, 1);
       assert.equal(total.unchanged, 1);

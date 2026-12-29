@@ -111,7 +111,7 @@ test('所有牌组均有本地保留率时，全局改参无需预览且普通�
  assert.deepEqual(ids.map(read),before);
  assert.equal(s.config().settings.desiredRetention,.95);
 }));
-test('全局确认同步改名与全文索引，目录写入失败不提交其他设置或排程',()=>fixture(async c=>{
+test('全局确认忽略改名，设置写入失败不提交其他设置或排程',()=>fixture(async c=>{
  const {s,db,global,snap}=c;
  const id=db.ensureDefaultFolder();
  await s.hierarchyChanged();
@@ -119,25 +119,25 @@ test('全局确认同步改名与全文索引，目录写入失败不提交其�
  const indexed=()=>db.query('SELECT title FROM nodes_substrings WHERE id=?').get(id).title;
  const initial=snap(),previous=title(),input=global();
  input.settings.defaultFolderName='New title';
- db.db.exec("CREATE TEMP TRIGGER fail_rename BEFORE UPDATE OF title ON nodes WHEN NEW.id='folder:unfiled' BEGIN SELECT RAISE(ABORT,'rename failed'); END");
+ db.db.exec("CREATE TEMP TRIGGER fail_rename BEFORE INSERT ON settings WHEN NEW.key='shortcuts' BEGIN SELECT RAISE(ABORT,'shortcuts failed'); END");
  const first=await s.previewConfig(input);
- await assert.rejects(s.confirmConfig(first.token),/rename failed/);
+ await assert.rejects(s.confirmConfig(first.token),/shortcuts failed/);
  assert.deepEqual(snap(),initial);
  assert.equal(s.config().settings.defaultFolderName,previous);
  assert.equal(s.deckConfig(id).title,previous);
  assert.equal(title(),previous);assert.equal(indexed(),previous);
  db.db.exec('DROP TRIGGER fail_rename');
- // 目录标题 UPDATE 和旧索引 DELETE 已执行，随后清理 FTS 队列异常也必须回滚。
+ // 前序设置已写入，随后写主题失败也必须回滚，旧目录的索引待办不应受影响。
  db.query('INSERT OR IGNORE INTO fts_unindexed(node_id) VALUES(?)').run(id);
- db.db.exec("CREATE TEMP TRIGGER fail_index BEFORE DELETE ON fts_unindexed WHEN OLD.node_id='folder:unfiled' BEGIN SELECT RAISE(ABORT,'index failed'); END");
+ db.db.exec("CREATE TEMP TRIGGER fail_index BEFORE INSERT ON settings WHEN NEW.key='theme' BEGIN SELECT RAISE(ABORT,'theme failed'); END");
  const failed=await s.previewConfig(input);
- await assert.rejects(s.confirmConfig(failed.token),/index failed/);
+ await assert.rejects(s.confirmConfig(failed.token),/theme failed/);
  assert.deepEqual(snap(),initial);
  assert.equal(s.deckConfig(id).title,previous);
  assert.equal(title(),previous);assert.equal(indexed(),previous);
  db.db.exec('DROP TRIGGER fail_index');
  const second=await s.previewConfig(input);
  await s.confirmConfig(second.token);
- assert.equal(s.deckConfig(id).title,'New title');
- assert.equal(title(),'New title');assert.equal(indexed(),'New title');
+ assert.equal(s.deckConfig(id).title,previous);
+ assert.equal(title(),previous);assert.equal(indexed(),previous);
 }));

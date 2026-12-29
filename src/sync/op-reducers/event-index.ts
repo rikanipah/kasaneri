@@ -1,6 +1,7 @@
 /** 事件编号集合摘要与兼容旧端的索引比较。 */
 import { createHash } from 'node:crypto';
 import type { StatementSync } from 'node:sqlite';
+import { getRustCore } from '../../core/rust-core';
 
 export function readEventIds(statement: StatementSync, ...args: string[]): string[] {
   statement.setReturnArrays(true);
@@ -13,6 +14,10 @@ export function readEventIds(statement: StatementSync, ...args: string[]): strin
 }
 
 export function eventIdsDigest(ids: readonly string[]): string {
+  const core = getRustCore();
+  if (core && typeof core.syncEventIdsDigest === 'function') {
+    return core.syncEventIdsDigest(JSON.stringify(ids));
+  }
   return createHash('sha256')
     .update(JSON.stringify([...new Set(ids)].sort()))
     .digest('hex');

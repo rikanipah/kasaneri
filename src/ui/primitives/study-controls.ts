@@ -118,8 +118,7 @@ export function renderStudyBar(state: StudyControlsState, actions: StudyControls
       button.hidden = false;
     } else {
       button.hidden = !isHighlightControlVisible(systemZone, key);
-      if (key === 'readingPoint')
-        button.title = actions.shortcutTitle(t('阅读点高亮'), 'toggleHighlightReadingPoint');
+      if (key === 'readingPoint') button.title = actions.shortcutTitle(t('阅读点高亮'), 'toggleHighlightReadingPoint');
     }
     button.setAttribute('aria-pressed', String(isHighlightToggleActive(highlights, systemZone, key)));
   }
@@ -135,7 +134,9 @@ export function renderStudyBar(state: StudyControlsState, actions: StudyControls
   priority.hidden = item?.kind !== 'reading';
   if (item?.kind === 'reading') {
     priority.textContent = t('优先级 {0}', item.priority);
-    priority.title = item.ascendingTodoPriority ? t('待办优先度（10 最高，0 未设置）') : t('设置当前材料的优先级（1 高 / 9 低 / 0 绝对优先）');
+    priority.title = item.ascendingTodoPriority
+      ? t('待办优先度（10 最高，0 未设置）')
+      : t('设置当前材料的优先级（1 高 / 9 低 / 0 绝对优先）');
   }
   const edit = element<HTMLButtonElement>('study-edit');
   edit.hidden = item?.kind !== 'fsrs' || item.id !== current?.id;

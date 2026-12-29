@@ -1,5 +1,9 @@
 /** 窗口只读写界面偏好和卡片视图。备份与同步配置由主进程单独调用。 */
 const preferences = [
+  'archiveDayStartMinutes',
+  'snapshotHours',
+  'archiveDays',
+  'protectionCount',
   'browserFilterLayout',
   'browserSplit',
   'browserEditorWidth',
@@ -40,4 +44,19 @@ export function isWorkerSettingWrite(key: unknown): key is WorkerWriteKey {
 
 export function isWorkerSettingRead(key: unknown): key is WorkerReadKey {
   return isWorkerSettingWrite(key) || key === 'syncDeviceName' || key === 'syncSecret';
+}
+
+export const defaultArchiveDayStart = 0;
+export function validArchiveDayStart(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 1440;
+}
+
+export const retentionLimits = {
+  snapshotHours: [24, 87600],
+  archiveDays: [7, 3650],
+  protectionCount: [3, 1000],
+} as const;
+export function retentionValue(key: keyof typeof retentionLimits, value: unknown) {
+  const [fallback, max] = retentionLimits[key];
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max ? value : fallback;
 }

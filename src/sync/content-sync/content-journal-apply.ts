@@ -1,16 +1,13 @@
 /** 内容版本应用、依赖拓扑调度与孤儿历史垃圾回收。 */
+import { callRustDomain } from '../../core/rust-core';
 import { matchesDeletionHistory } from './content-deletion';
 import { applyAdjustment } from './content-adjustment';
-import { planKindTransition, receiveTodoStart } from '../op-reducers';
+import { planKindTransition } from '../op-reducers';
 import { planReadingPointMove } from './content-reading-points';
 import { planPointEdit, withReadingPointSave } from './reading-point-exchange';
 import type { NodeKind, Repository } from '../../core/model';
 import {
-  ASCENDING_TODO_PRIORITY_SCALE,
-  isPriorityInteger,
-  legacyTodoPriorityToAscending,
-} from '../../core/priority-queue';
-import {
+  archiveDeletedCardConflicts,
   deleteContentDeletedSchedule,
   deleteContentLocal,
   deleteContentPending,
@@ -19,16 +16,19 @@ import {
   deletePendingNode,
   deleteSetting,
   findOrphanNodes,
+  insertTodoStart,
   isPurgedNode,
+  localClearId,
   nodeExists,
   readDeletedSchedule,
   readLiveChildIds,
   readPendingNodeIds,
+  readReadingState,
   setReadingEnabled,
   setReviewEnabled,
+  writeLocalVersion,
 } from '../store';
-import { contentVersionCandidates, type CardContent, type ContentVersion } from './content-versions';
-
+import { type CardContent, type ContentVersion } from './content-versions';
 export type ApplyContentResult =
   | { status: 'empty' }
   | { status: 'applied' | 'current'; versionId: string; merged?: boolean }
@@ -40,10 +40,63 @@ export interface ContentJournalApplyHost {
   repository: Repository;
   indexId(): string;
   captureIfDirty(nodeId: string): void;
+  insert(version: ContentVersion): boolean;
   inspect(nodeId: string): { heads: ContentVersion[]; missing: string[] };
   localVersion(nodeId: string): ContentVersion | null;
   setLocalVersion(version: ContentVersion, confirmed?: boolean): void;
   missingAttachments(content: string, answer: string): string[];
+}
+
+type ApplyHeadPlan =
+  | { decision: 'history'; ids: string[] }
+  | { decision: 'empty' }
+  | { decision: 'conflict'; versionIds: string[] }
+  | { decision: 'editing' }
+  | { decision: 'current' | 'continue'; head: ContentVersion; insertHead: boolean };
+
+type PlacementPlan =
+  | { status: 'pending'; reason: 'structure' }
+  | { status: 'pending'; reason: 'cycle' | 'parent'; ids: string[] }
+  | { status: 'ok'; folderId: string | null; priority: number | null };
+
+type PlacementOk = { folderId: string | null; priority: number | null };
+
+type ApplyWrite =
+  | { type: 'writeSyncedNode'; restore: boolean }
+  | { type: 'kindTransition' }
+  | { type: 'movePoints' }
+  | { type: 'applyAdjustment' }
+  | { type: 'insertTodoStart'; nodeId: string; due: number }
+  | { type: 'setSetting'; key: string; value: unknown }
+  | { type: 'deleteSetting'; key: string }
+  | { type: 'setReviewEnabled'; nodeId: string; enabled: number }
+  | { type: 'setReadingEnabled'; nodeId: string; enabled: number }
+  | { type: 'writeLocalVersion'; nodeId: string; versionId: string; appliedVersionId: string | null }
+  | { type: 'deleteDirtyNode'; nodeId: string }
+  | { type: 'removeSyncedNode'; nodeId: string };
+
+type ApplyStepPlan =
+  | {
+      decision: 'result';
+      result: ApplyContentResult;
+      writes: ApplyWrite[];
+      deferredSource: string | null;
+      placement: PlacementOk | null;
+    }
+  | {
+      decision: 'write';
+      result: { status: 'applied'; versionId: string };
+      placement: PlacementOk;
+      effectiveSourceId: string | null;
+      readingPointSave: boolean;
+      write: ApplyWrite[];
+      tail: ApplyWrite[];
+      deferredSource: string | null;
+    };
+
+/** 提取正文与答案中的附件引用编号，去重排序规则交给共享 Rust。 */
+export function planContentAssetIds(content: string, answer: string): string[] {
+  return callRustDomain<string[]>('planContentAssetIds', { content, answer });
 }
 
 type GarbageStore = Pick<Repository, 'getSetting' | 'transaction'> &
@@ -95,9 +148,17 @@ export function collectJournalGarbage(
   return { nodes: orphans.length, versions, skipped: '' };
 }
 
-export function applyContentNode(host: ContentJournalApplyHost, nodeId: string, editing = false): ApplyContentResult {
+export function applyContentNode(
+  host: ContentJournalApplyHost,
+  nodeId: string,
+  editing = false,
+  chosenDeletion?: string,
+): ApplyContentResult {
   return host.repository.transaction(() => {
     const result = applyVersion(host, nodeId, editing);
+    if (chosenDeletion && result.status === 'applied' && result.versionId === chosenDeletion) {
+      archiveDeletedCardConflicts(host.repository, nodeId);
+    }
     if (result.status === 'applied' || result.status === 'current' || result.status === 'empty') {
       deletePendingNode(host.repository, nodeId);
     }
@@ -140,22 +201,11 @@ export function applyPendingContentNodes(
     }
   }
 
-  const deferrable = new Set(
-    [...results.entries()]
-      .filter(
-        ([, res]) =>
-          res.status === 'pending' &&
-          (res.reason === 'parent' || res.reason === 'source' || res.reason === 'children' || res.reason === 'cycle'),
-      )
-      .map(([id]) => id),
-  );
-  const hasDeferredCycle = [...results.entries()].some(
-    ([, res]) =>
-      res.status === 'pending' &&
-      res.reason === 'source' &&
-      res.ids.length > 0 &&
-      res.ids.every(id => deferrable.has(id)),
-  );
+  const pendingPlan = callRustDomain<{ deferrable: string[]; hasDeferredCycle: boolean }>('planContentApplyPending', {
+    results: [...results.entries()].map(([nodeId, result]) => ({ nodeId, result })),
+  });
+  const deferrable = new Set(pendingPlan.deferrable);
+  const hasDeferredCycle = pendingPlan.hasDeferredCycle;
   if (hasDeferredCycle) {
     const rollbackSentinel = Symbol('deferred-source-rollback');
     try {
@@ -194,10 +244,19 @@ export function applyPendingContentNodes(
             subWaiting.delete(nodeId);
           }
         }
-        for (const sourceId of deferredSources) {
-          if (!nodeExists(host.repository, sourceId)) throw rollbackSentinel;
-        }
-        for (const [nodeId, result] of subResults) results.set(nodeId, result);
+        const existing = [...deferredSources].filter(sourceId => nodeExists(host.repository, sourceId));
+        const merged = callRustDomain<{
+          entries: Array<{ nodeId: string; result: ApplyContentResult }>;
+          rollback: boolean;
+        }>('planContentApplyPendingMerge', {
+          results: [...results.entries()].map(([nodeId, result]) => ({ nodeId, result })),
+          updates: [...subResults.entries()].map(([nodeId, result]) => ({ nodeId, result })),
+          deferredSources: [...deferredSources],
+          existing,
+        });
+        if (merged.rollback) throw rollbackSentinel;
+        results.clear();
+        for (const { nodeId, result } of merged.entries) results.set(nodeId, result);
       });
     } catch (error) {
       if (error !== rollbackSentinel) throw error;
@@ -214,43 +273,25 @@ export function placement(
 ):
   | { folderId: string | null; priority: number | null; movePoints?: (version: string) => void }
   | Extract<ApplyContentResult, { status: 'pending' }> {
-  const { kind, parentId, sourceId, position, priority, priorityScale } = value;
-  const tagged = priorityScale === ASCENDING_TODO_PRIORITY_SCALE;
+  const { parentId } = value;
   const ascending = host.repository.ascendingTodoPriority;
-  if (
-    !['folder', 'topic', 'material', 'cloze'].includes(kind) ||
-    planKindTransition(host.repository, nodeId, storedKind, value) === false ||
-    (storedKind && (storedKind === 'folder') !== (kind === 'folder')) ||
-    !Number.isSafeInteger(position) ||
-    (priorityScale !== undefined && (!tagged || !ascending)) ||
-    (tagged ? !isPriorityInteger(priority) : priority !== null && !isPriorityInteger(priority, 9)) ||
-    (parentId !== null && (typeof parentId !== 'string' || !parentId)) ||
-    (sourceId !== null && (typeof sourceId !== 'string' || !sourceId || sourceId === nodeId))
-  ) {
-    return { status: 'pending', reason: 'structure' };
-  }
-  let folderId: string | null = null;
-  if (parentId !== null) {
-    const path = host.repository.path(parentId);
-    if (path.some(node => node.id === nodeId)) return { status: 'pending', reason: 'cycle', ids: [parentId] };
-    if (!path.length) return { status: 'pending', reason: 'parent', ids: [parentId] };
-    const missingParent = path[0].parentId;
-    if (missingParent !== null) return { status: 'pending', reason: 'parent', ids: [missingParent] };
-    if (kind === 'folder' && path.at(-1)?.kind !== 'folder') return { status: 'pending', reason: 'structure' };
-    if (kind !== 'folder') folderId = path.reverse().find(node => node.kind === 'folder')?.id ?? null;
-  }
-  if (kind !== 'folder' && !folderId) return { status: 'pending', reason: 'structure' };
+  const path =
+    typeof parentId === 'string' && parentId
+      ? host.repository.path(parentId).map(node => ({ id: node.id, parentId: node.parentId ?? null, kind: node.kind }))
+      : null;
+  const plan = callRustDomain<PlacementPlan>('planContentApplyPlacement', {
+    nodeId,
+    value,
+    storedKind: storedKind ?? null,
+    ascending,
+    transitionBlocked: planKindTransition(host.repository, nodeId, storedKind, value) === false,
+    path,
+  });
+  if (plan.status === 'pending') return plan;
   let movePoints = planReadingPointMove(host.repository, nodeId, value, () => host.localVersion(nodeId)?.id);
   if (movePoints === false && storedKind === value.kind) movePoints = planPointEdit(host.repository, nodeId, value);
   if (movePoints === false) return { status: 'pending', reason: 'structure' };
-  return { folderId, priority: ascending && !tagged ? legacyTodoPriorityToAscending(priority) : priority, movePoints };
-}
-
-function isDeadSource(host: ContentJournalApplyHost, sourceId: string): boolean {
-  const { heads, missing } = host.inspect(sourceId);
-  if (missing.length) return false;
-  if (heads.length === 1 && heads[0].value === null) return true;
-  return !heads.length && isPurgedNode(host.repository, sourceId);
+  return { folderId: plan.folderId, priority: plan.priority, movePoints };
 }
 
 export function applyVersion(
@@ -264,88 +305,195 @@ export function applyVersion(
   host.captureIfDirty(nodeId);
 
   const { heads, missing } = host.inspect(nodeId);
-  if (missing.length) return { status: 'pending', reason: 'history', ids: missing };
-  if (!heads.length) return { status: 'empty' };
-
-  // 回执只说明版本已送达。并行修改须由用户明确选择，不能按发布时间覆盖。
-  if (heads.length > 1) return { status: 'conflict', versionIds: heads.map(version => version.id) };
-  const head = heads[0];
   const previous = host.localVersion(nodeId);
-  if (head.id === previous?.id) {
-    host.setLocalVersion(head, true);
-    return { status: 'current', versionId: head.id };
+  const headPlan = callRustDomain<ApplyHeadPlan>('planContentApplyHead', {
+    nodeId,
+    editing,
+    heads,
+    missing,
+    deletionGuard: host.repository.getSetting(`syncDeletionGuard:${nodeId}`),
+    previousId: previous?.id ?? null,
+  });
+  if (headPlan.decision === 'history') return { status: 'pending', reason: 'history', ids: headPlan.ids };
+  if (headPlan.decision === 'empty') return { status: 'empty' };
+  if (headPlan.decision === 'conflict') return { status: 'conflict', versionIds: headPlan.versionIds };
+  if (headPlan.decision === 'editing') return { status: 'pending', reason: 'editing' };
+  if (headPlan.insertHead) host.insert(headPlan.head);
+  if (headPlan.decision === 'current') {
+    host.setLocalVersion(headPlan.head, true);
+    return { status: 'current', versionId: headPlan.head.id };
   }
-  if (editing) return { status: 'pending', reason: 'editing' };
+  // 只折叠完整结果一致的分支；父链取全部当前头，旧版本重传不会重新产生冲突。
+  const head = headPlan.head;
   const value = head.value;
   const current = host.repository.getNode(nodeId);
-  if (!value) {
-    if (nodeId === 'folder:unfiled') return { status: 'pending', reason: 'deletion' };
-    const key = `syncDeletionGuard:${nodeId}` as const;
-    const guard = host.repository.getSetting(key) as { head: string; digest?: string } | null;
-    if (current && guard?.head === head.id && !matchesDeletionHistory(host.repository, nodeId, guard.digest)) {
-      return { status: 'pending', reason: 'deletion' };
-    }
-    if (current?.hasChildren) {
-      const ids = readLiveChildIds(host.repository, nodeId).map(row => String(row.id));
-      return { status: 'pending', reason: 'children', ids };
-    }
-    if (guard) deleteSetting(host.repository, key);
-    if (current) host.repository.removeSyncedNode(current);
-    host.setLocalVersion(head, true);
-    return { status: 'applied', versionId: head.id };
-  }
   const stored = current ?? host.repository.getNode(nodeId, true);
-  const restoring = !current && !!stored;
   const purged = !stored && isPurgedNode(host.repository, nodeId);
-  if (!purged && previous && contentVersionCandidates(nodeId, head.parents, previous.value).includes(head.id)) {
-    host.setLocalVersion(head, true);
-    return { status: 'applied', versionId: head.id };
+  const guard = host.repository.getSetting(`syncDeletionGuard:${nodeId}`);
+  const guardHead = guard && typeof guard === 'object' ? (guard as { head?: unknown }).head : undefined;
+  const historyOk =
+    !value && current && guardHead === head.id
+      ? matchesDeletionHistory(host.repository, nodeId, (guard as { digest?: unknown }).digest)
+      : true;
+  const liveChildIds =
+    !value && current?.hasChildren ? readLiveChildIds(host.repository, nodeId).map(row => String(row.id)) : null;
+  const restoring = !current && !!stored;
+  const deletedSchedule =
+    restoring && stored && value && stored.kind === value.kind
+      ? (readDeletedSchedule(host.repository, nodeId) ?? null)
+      : null;
+  const transition = value ? planKindTransition(host.repository, nodeId, stored?.kind, value) : undefined;
+  const path =
+    value && typeof value.parentId === 'string' && value.parentId
+      ? host.repository
+          .path(value.parentId)
+          .map(node => ({ id: node.id, parentId: node.parentId ?? null, kind: node.kind }))
+      : null;
+  const sourceId = value?.sourceId;
+  const source =
+    typeof sourceId !== 'string'
+      ? null
+      : nodeExists(host.repository, sourceId)
+        ? { exists: true, dead: false }
+        : (() => {
+            const { missing, heads } = host.inspect(sourceId);
+            return { exists: false, missing, heads, purged: isPurgedNode(host.repository, sourceId) };
+          })();
+  const attachments =
+    value && typeof value.title === 'string' && typeof value.content === 'string' && typeof value.answer === 'string'
+      ? host.missingAttachments(value.content, value.answer)
+      : [];
+  const todoStart =
+    value && !stored && !purged
+      ? {
+          ascending: host.repository.ascendingTodoPriority,
+          localClear: !!localClearId(host.repository, nodeId),
+          unavailable: !!host.repository.getSetting(`todoStartUnavailable:${nodeId}`),
+          existingSeed: !!host.repository.getSetting(`todoStart:${nodeId}`),
+          readingStateExists: !!readReadingState(host.repository, nodeId),
+        }
+      : null;
+  const plan = callRustDomain<ApplyStepPlan>('planContentApplyStep', {
+    nodeId,
+    head,
+    allowPurged,
+    current: current
+      ? {
+          kind: current.kind,
+          title: current.title,
+          hasChildren: current.hasChildren,
+          content: current.content,
+          answer: current.answer,
+        }
+      : null,
+    stored: stored ? { kind: stored.kind } : null,
+    purged,
+    guard: guard ?? null,
+    historyOk,
+    liveChildIds,
+    previous: previous ? { value: previous.value } : null,
+    deferrableSources: deferrableSources ? [...deferrableSources] : [],
+    placement: {
+      ascending: host.repository.ascendingTodoPriority,
+      transitionBlocked: transition === false,
+      path,
+    },
+    hasTransition: typeof transition === 'function',
+    source,
+    attachments,
+    deletedSchedule,
+    todoStart,
+  });
+  if (plan.deferredSource) deferredSources?.add(plan.deferredSource);
+  let movePoints: ((versionId: string) => void) | undefined;
+  if (plan.placement && value) {
+    const planned = planReadingPointMove(host.repository, nodeId, value, () => host.localVersion(nodeId)?.id);
+    const resolved =
+      planned === false && stored?.kind === value.kind ? planPointEdit(host.repository, nodeId, value) : planned;
+    if (resolved === false) return { status: 'pending', reason: 'structure' };
+    movePoints = resolved;
   }
-  const { kind, sourceId, title, content, answer } = value;
-  if (
-    typeof title !== 'string' ||
-    typeof content !== 'string' ||
-    typeof answer !== 'string' ||
-    (title !== current?.title && !title.trim())
-  )
-    return { status: 'pending', reason: 'invalid-text' };
-  const place = placement(host, nodeId, value, stored?.kind);
-  if ('status' in place) return place;
-  const { folderId, priority } = place;
-  let effectiveSourceId = sourceId;
-  if (sourceId !== null && !nodeExists(host.repository, sourceId)) {
-    if (deferrableSources?.has(sourceId)) {
-      deferredSources?.add(sourceId);
-    } else if (isDeadSource(host, sourceId)) {
-      effectiveSourceId = null;
-    } else {
-      return { status: 'pending', reason: 'source', ids: [sourceId] };
+  if (plan.decision === 'result') {
+    for (const write of plan.writes) {
+      switch (write.type) {
+        case 'deleteSetting':
+          deleteSetting(host.repository, write.key);
+          break;
+        case 'removeSyncedNode':
+          if (current) host.repository.removeSyncedNode(current);
+          break;
+        case 'writeLocalVersion':
+          writeLocalVersion(host.repository, write.nodeId, write.versionId, write.appliedVersionId);
+          break;
+        case 'deleteDirtyNode':
+          deleteDirtyNode(host.repository, write.nodeId);
+          break;
+        default:
+          break;
+      }
     }
+    return plan.result;
   }
-  const attachments = host.missingAttachments(content, answer);
-  if (attachments.length) return { status: 'pending', reason: 'attachment', ids: attachments };
-  if (purged && !allowPurged) return { status: 'pending', reason: 'restore' };
-
-  const schedule = restoring && stored.kind === kind ? readDeletedSchedule(host.repository, nodeId) : null;
-  const transition = planKindTransition(host.repository, nodeId, stored?.kind, value);
-  if (transition === false) return { status: 'pending', reason: 'structure' };
-  const write = () => {
-    host.repository.writeSyncedNode(
-      { id: nodeId, ...value, priority, sourceId: effectiveSourceId, folderId },
-      stored,
-      restoring,
-    );
-    transition?.();
-    if (!stored && !purged) receiveTodoStart(host.repository, nodeId, head.id, value);
-    place.movePoints?.(head.id);
+  if (!value) return { status: 'pending', reason: 'structure' };
+  const runWrite = () => {
+    for (const write of plan.write) {
+      switch (write.type) {
+        case 'writeSyncedNode':
+          host.repository.writeSyncedNode(
+            {
+              id: nodeId,
+              ...value,
+              priority: plan.placement.priority,
+              sourceId: plan.effectiveSourceId,
+              folderId: plan.placement.folderId,
+            },
+            stored,
+            write.restore,
+          );
+          break;
+        case 'kindTransition':
+          if (typeof transition === 'function') transition();
+          break;
+        case 'insertTodoStart':
+          insertTodoStart(host.repository, write.nodeId, write.due);
+          break;
+        case 'setSetting':
+          host.repository.setSetting(write.key, write.value);
+          break;
+        case 'movePoints':
+          movePoints?.(head.id);
+          break;
+        default:
+          break;
+      }
+    }
   };
   // 只在已验证本地坐标的更新路径为移动前后建档，新增和恢复等待点事件到齐。
-  if (current && current.kind !== 'folder' && (current.content !== content || current.answer !== answer))
-    withReadingPointSave(host.repository, nodeId, write);
-  else write();
-  if (!restoring && !transition) applyAdjustment(host.repository, nodeId, value);
-  if (typeof schedule?.review === 'number') setReviewEnabled(host.repository, nodeId, schedule.review);
-  if (typeof schedule?.reading === 'number') setReadingEnabled(host.repository, nodeId, schedule.reading);
-  host.setLocalVersion(head, true);
-  return { status: 'applied', versionId: head.id };
+  if (plan.readingPointSave) withReadingPointSave(host.repository, nodeId, runWrite);
+  else runWrite();
+  for (const write of plan.tail) {
+    switch (write.type) {
+      case 'applyAdjustment':
+        applyAdjustment(host.repository, nodeId, value);
+        break;
+      case 'setReviewEnabled':
+        setReviewEnabled(host.repository, write.nodeId, write.enabled);
+        break;
+      case 'setReadingEnabled':
+        setReadingEnabled(host.repository, write.nodeId, write.enabled);
+        break;
+      case 'writeLocalVersion':
+        writeLocalVersion(host.repository, write.nodeId, write.versionId, write.appliedVersionId);
+        break;
+      case 'deleteDirtyNode':
+        deleteDirtyNode(host.repository, write.nodeId);
+        break;
+      case 'setSetting':
+        host.repository.setSetting(write.key, write.value);
+        break;
+      default:
+        break;
+    }
+  }
+  return plan.result;
 }

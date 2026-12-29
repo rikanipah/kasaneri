@@ -213,7 +213,7 @@ test('desktop worker actions clean only the chosen synthetic library', async t=>
     });
     assert.ok(staged.move);
     assert.deepEqual(staged.exportedCardIds,[first]);
-    const path=await exportLibraryPackage(stage,'Synthetic',join(root,'export.kasaneri'));
+    const path=await exportLibraryPackage(stage,'Synthetic',join(root,'export.kn'));
     const written=lstatSync(path,{bigint:true});
     const file={path,stamp:[written.dev,written.ino,written.ctimeNs,written.mtimeNs,written.size].join(':')};
     const selection={cardIds:staged.exportedCardIds,folderIds:staged.removableFolderIds};
@@ -239,7 +239,7 @@ test('desktop worker actions clean only the chosen synthetic library', async t=>
     const conflict=/原卡片未删除|original cards were not removed|No originals were removed/i;
     for(const payload of [
       {...request,move:{}},{...request,cardIds:[second]},
-      {...request,file:{...file,stamp:file.stamp+'0'}},{...request,file:{...file,path:join(root,'missing.kasaneri')}},
+      {...request,file:{...file,stamp:file.stamp+'0'}},{...request,file:{...file,path:join(root,'missing.kn')}},
     ]){
       await assert.rejects(remove(payload),conflict);
       await unchanged();
@@ -282,4 +282,58 @@ test('快照附件缺失或同尺寸损坏时不能覆盖现稿，补回后可�
  writeFileSync(a.path,a.bytes);
  assert.deepEqual(db.fileSnapshotRestore(old),{changed:true});
  assert.equal(db.getNode(id).content,a.markup);
+});
+
+function attachmentConflict(t,trashFirst=false) {
+ const {ContentJournal}=require('../dist/storage-test.cjs');
+ const {root,db,reopen}=fixture(t),peer=reopen(join(root,'peer'));
+ const file=asset(db,'candidate'),other=asset(db,'answer-only');
+ if(trashFirst)assert.equal(db.trashUnusedAssets().moved,2);
+ const deck={id:'10',parentId:null,sourceId:null,kind:'folder',title:'目录',content:'',answer:'',anchor:null,position:1};
+ const node={...deck,id:'11',parentId:'10',kind:'cloze',title:'题',content:'旧正文',answer:'答案'};
+ const local=new ContentJournal(db),remote=new ContentJournal(peer);
+ for(const [repo,journal] of [[db,local],[peer,remote]]){
+ repo.importData([deck,node],'attachment-conflict');
+ journal.captureDirty();
+ repo.save({id:'11',revision:repo.getNode('11').revision,content:repo===db?'本地':file.markup,answer:repo===db?'答案':other.markup});
+ }
+ local.captureDirty();
+ local.receive(remote.captureDirty());
+ assert.notEqual(local.apply('11').status,'applied');
+ const heads=local.inspect('11').heads;
+ assert.equal(heads.length,2);
+ function choose(content){
+ local.choose('11',heads.map(h=>h.id),heads.find(h=>h.value.content===content).id);
+ local.apply('11');
+ assert.equal(db.getNode('11').content,content);
+ assert.equal(local.listConflicts().length,0);
+ }
+ return {db,file,other,choose};
+}
+test('冲突另一版的正文和答案附件不列为闲置，手动清理后仍可裁决',t=>{
+ const {db,file,other,choose}=attachmentConflict(t),spare=asset(db,'spare');
+ const usage=db.assetUsage();
+ assert.equal(usage.unused,1);
+ assert.equal(usage.unusedBytes,spare.bytes.length);
+ assert.deepEqual(db.unusedAssets(1).items.map(x=>x.id),[spare.id]);
+ assert.equal(db.trashUnusedAssets().moved,1);
+ choose(file.markup);
+ assert.equal(db.getNode('11').answer,other.markup);
+ for(const f of [file,other])assert.deepEqual(readFileSync(f.path),f.bytes);
+});
+test('冲突与当前卡共享附件时不重复扣减，自动清理保护候选，放弃后可释放',async t=>{
+ const {db,file,other,choose}=attachmentConflict(t),id=card(db,file.markup,other.markup);
+ assert.equal(db.assetUsage().unused,0);
+ db.remove(id);db.trashPurge(id);await drain(db);
+ for(const f of [file,other])assert.deepEqual(readFileSync(f.path),f.bytes);
+ choose('本地');
+ assert.equal(db.trashUnusedAssets().moved,2);
+});
+test('已在回收站的唯一冲突附件不能永久删除，恢复后可裁决',t=>{
+ const {db,file,other,choose}=attachmentConflict(t,true);
+ for(const f of [file,other]){
+ assert.throws(()=>db.purgeTrashedAsset(f.id),/仍被卡片引用/);
+ db.restoreAsset(f.id);
+ }
+ choose(file.markup);
 });

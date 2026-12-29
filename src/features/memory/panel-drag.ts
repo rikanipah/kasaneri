@@ -1,4 +1,4 @@
-/** 记忆树面板的指针拖拽、选区拖放与目录跨树落点控制器。 */
+/** 关联树面板的指针拖拽、选区拖放与目录跨树落点控制器。 */
 import { t } from '../../core/i18n';
 import type { MemoryBranch, MemoryTreeRowItem, RelationRole } from '../../core/model';
 import type { TreeSelection } from '../../ui/trees';

@@ -1,4 +1,6 @@
 /** 管理复习牌组与体系文件夹及其独立卡片归属。 */
+import { containerName, moveContainerName, type NameUndo } from './container-name';
+import { placeContainer, recordContainer, promoteChildren, restorePromoted } from './zone-promotions';
 import { randomUUID } from 'node:crypto';
 import { t } from '../../core/i18n';
 import {
@@ -15,6 +17,7 @@ import {
   cardRows,
   containerRows,
   displayNode,
+  groupZoneBranches,
   hasRawZoneChildren,
   titleText,
   treeNode,
@@ -30,8 +33,9 @@ export class ZoneContainersRepository {
   constructor(private readonly sql: SqlCore) {}
 
   listContainers(zone: ZoneKind): TreeNode[] {
+    const tables = zoneTables(zone);
     const rows = this.sql
-      .query(`${containerRows(zoneTables(zone), true)} ORDER BY c.parent_id,c.position,c.id`)
+      .query(`${containerRows(tables, true)} ORDER BY c.parent_id,c.position,c.id`)
       .all() as TreeRow[];
     return rows.map(treeNode);
   }
@@ -65,18 +69,16 @@ export class ZoneContainersRepository {
         return { items, cursor: { position: last.position, id: last.id } };
       items.push(displayNode(row));
     }
-    return { items, cursor: null };
+    return {
+      items,
+      cursor: null,
+    };
   }
 
   branches(zone: ZoneKind): DirectoryBranch[] {
-    const rows = this.sql.query(zoneBranchesSql(zone, zoneTables(zone))).all() as TreeRow[];
-    const groups = new Map<string | null, TreeNode[]>();
-    for (const row of rows) {
-      const items = groups.get(row.parentId);
-      if (items) items.push(displayNode(row));
-      else groups.set(row.parentId, [displayNode(row)]);
-    }
-    return [...groups].map(([parentId, items]) => ({ parentId, items }));
+    const tables = zoneTables(zone);
+    const rows = this.sql.query(zoneBranchesSql(zone, tables)).all() as TreeRow[];
+    return groupZoneBranches(rows, root => root);
   }
 
   path(zone: ZoneKind, id: string): TreeNode[] {
@@ -115,8 +117,8 @@ export class ZoneContainersRepository {
       this.sql
         .query(`INSERT INTO ${tables.containers}(id,parent_id,title,position,created_at,updated_at)
         VALUES(?,?,?,?,?,?)`)
-        .run(id, parentId, name, position, now, now);
-      this.recordContainer(tables, id, now);
+        .run(id, parentId, containerName(this.sql, tables.containers, parentId, name), position, now, now);
+      recordContainer(this.sql, tables, id, now);
       return id;
     });
   }
@@ -124,22 +126,29 @@ export class ZoneContainersRepository {
   renameContainer(zone: ZoneKind, id: string, title: string): void {
     const tables = zoneTables(zone),
       name = titleText(title);
+    if (id === tables.defaultId) throw Error(t('默认容器不能重命名。'));
     this.sql.transaction(() => {
       const now = Date.now();
-      if (
-        !this.sql
-          .query(`UPDATE ${tables.containers} SET title=?,updated_at=? WHERE id=? AND deleted_at IS NULL`)
-          .run(name, now, id).changes
-      )
-        throw Error(t('目标位置不存在。'));
-      this.recordContainer(tables, id, now);
+      const { parentId } = this.requireContainer(tables, id);
+      const resolved = containerName(this.sql, tables.containers, parentId, name, id);
+      this.sql
+        .query(`UPDATE ${tables.containers} SET title=?,updated_at=? WHERE id=? AND deleted_at IS NULL`)
+        .run(resolved, now, id);
+      recordContainer(this.sql, tables, id, now);
     });
   }
 
-  moveContainer(zone: ZoneKind, id: string, parentId: string | null, peerId?: string, after = false): void {
+  moveContainer(
+    zone: ZoneKind,
+    id: string,
+    parentId: string | null,
+    peerId?: string,
+    after = false,
+    nameUndo?: NameUndo,
+  ) {
     const tables = zoneTables(zone);
     this.requireMovable(tables, id);
-    this.sql.transaction(() => {
+    return this.sql.transaction(() => {
       const node = this.requireContainer(tables, id);
       if (parentId !== null) {
         this.requireContainer(tables, parentId);
@@ -147,35 +156,19 @@ export class ZoneContainersRepository {
           throw Error(t('无法移动到自身或自己的下级。'));
       }
       if (peerId === undefined && node.parentId === parentId) return;
-      const siblings = this.sql
-        .query(`SELECT id,position FROM ${tables.containers}
-        WHERE parent_id IS ? AND deleted_at IS NULL ORDER BY position,id`)
-        .all(parentId) as Positioned[];
-      const ordered = siblings.filter(sibling => sibling.id !== id && sibling.id !== tables.defaultId);
-      let index = ordered.length;
-      if (peerId === tables.defaultId && parentId === null) index = 0;
-      else if (peerId !== undefined) {
-        const peer = ordered.findIndex(sibling => sibling.id === peerId);
-        if (peer < 0) throw Error(t('目标位置不存在。'));
-        index = peer + Number(after);
-      }
-      ordered.splice(index, 0, node);
-      const write = this.sql.query(`UPDATE ${tables.containers} SET parent_id=?,position=?,updated_at=? WHERE id=?`);
-      const now = Date.now();
-      ordered.forEach((sibling, position) => {
-        if (sibling.position === position && (sibling.id !== id || node.parentId === parentId)) return;
-        write.run(parentId, position, now, sibling.id);
-        this.recordContainer(tables, sibling.id, now);
-      });
+      const renamed = moveContainerName(this.sql, tables.containers, node, parentId, nameUndo);
+      placeContainer(this.sql, tables, node, parentId, peerId, after);
+      return renamed;
     });
   }
 
-  removeContainer(zone: ZoneKind, id: string, onlyIfEmpty = false): ZoneContainerRemoval {
+  removeContainer(zone: ZoneKind, id: string, onlyIfEmpty = false, single = false): ZoneContainerRemoval {
     const tables = zoneTables(zone);
     this.requireMovable(tables, id);
     return this.sql.transaction(() => {
-      this.requireContainer(tables, id);
+      const current = this.requireContainer(tables, id);
       if (onlyIfEmpty && hasRawZoneChildren(this.sql, tables, id)) throw Error(t('容器已有内容，无法撤销新建。'));
+      const promotion = single ? promoteChildren(this.sql, tables, id, current.parentId) : {};
       const subtree = `WITH RECURSIVE subtree(id) AS (
         SELECT ? UNION SELECT c.id FROM ${tables.containers} c JOIN subtree s ON c.parent_id=s.id WHERE c.deleted_at IS NULL
       )`;
@@ -236,7 +229,7 @@ export class ZoneContainersRepository {
           );
         this.recordMembership(tables, card.id, tables.defaultId, now, card.position ?? undefined);
       }
-      return { containers, cards, deckSettings };
+      return { containers, cards, deckSettings, ...promotion };
     });
   }
 
@@ -257,9 +250,14 @@ export class ZoneContainersRepository {
           container.parentId && !restoringIds.has(container.parentId) && !aliveParent.get(container.parentId)
             ? null
             : container.parentId;
-        writeContainer.run(parentId, container.title, container.position, now, container.id);
+        const title =
+          parentId && restoringIds.has(parentId)
+            ? container.title
+            : containerName(this.sql, tables.containers, parentId, container.title, container.id, snapshot.promoted);
+        writeContainer.run(parentId, title, container.position, now, container.id);
       }
-      for (const container of snapshot.containers) this.recordContainer(tables, container.id, now);
+      for (const container of snapshot.containers) recordContainer(this.sql, tables, container.id, now);
+      restorePromoted(this.sql, tables, snapshot, now);
       const projection = zone === 'system' ? systemCardProjection(this.sql) : null;
       if (projection) {
         // 各文件夹的事件时钟独立；同一刻撤销也必须让归属不早于各自的恢复事件。
@@ -344,13 +342,6 @@ export class ZoneContainersRepository {
     return Object.fromEntries(rows.map(row => [String(row.id), Number(row.count)]));
   }
 
-  private recordContainer(zone: ZoneTables, id: string, at: number): void {
-    const payload = this.sql
-      .query(`SELECT title,parent_id AS parentId,position FROM ${zone.containers} WHERE id=?`)
-      .get(id)!;
-    recordMemoryEvent(this.sql, { scope: zone.containerScope, a: id, b: '__container__', state: 'on', payload }, at);
-  }
-
   private recordMembership(zone: ZoneTables, id: string, containerId: string, at: number, position?: number): void {
     const payload = position === undefined ? { containerId } : { containerId, position };
     recordMemoryEvent(this.sql, { scope: zone.membershipScope, a: id, b: '__membership__', state: 'on', payload }, at);
@@ -360,10 +351,10 @@ export class ZoneContainersRepository {
     recordMemoryEvent(this.sql, { scope: 'system_card_parent', a: childId, b: parentCardId, state, payload: {} }, at);
   }
 
-  private requireContainer(zone: ZoneTables, id: string): Positioned & { parentId: string | null } {
+  private requireContainer(zone: ZoneTables, id: string): Positioned & { parentId: string | null; title: string } {
     const node = this.sql
-      .query(`SELECT id,parent_id AS parentId,position FROM ${zone.containers} WHERE id=? AND deleted_at IS NULL`)
-      .get(id) as (Positioned & { parentId: string | null }) | undefined;
+      .query(`SELECT id,parent_id AS parentId,position,title FROM ${zone.containers} WHERE id=? AND deleted_at IS NULL`)
+      .get(id) as (Positioned & { parentId: string | null; title: string }) | undefined;
     if (!node) throw Error(t('目标位置不存在。'));
     return node;
   }

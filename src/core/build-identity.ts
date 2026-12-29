@@ -38,9 +38,16 @@ export function hasPeerBuildMismatch(
   return false;
 }
 
+type RawBuildIdentity = {
+  dirty?: unknown;
+  commit?: unknown;
+  digest?: unknown;
+  schema?: unknown;
+};
+
 export function parseBuildIdentity(input: unknown): BuildIdentity | null {
   if (!input || typeof input !== 'object') return null;
-  const value = input as Record<string, unknown>;
+  const value = input as RawBuildIdentity;
   if (
     value.dirty === true ||
     typeof value.commit !== 'string' ||

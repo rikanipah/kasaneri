@@ -4,7 +4,7 @@ const { mkdtempSync, existsSync, writeFileSync, readFileSync, mkdirSync, readdir
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const {
-  onboardingDefaults, validateLibraryChoice, prepareLibraryStartup, openLibraryV48, readLibraryRegistry,
+  childLibraryDestination, inspectLibraryDestination, onboardingDefaults, validateLibraryChoice, prepareLibraryStartup, openLibraryV48, readLibraryRegistry,
   createLibraryEntry, setActiveLibrary,
 } = require('../dist/storage-test.cjs');
 
@@ -233,3 +233,145 @@ for (const name of ['leafloop', 'incremental-reading']) {
     assert.equal(second.paths.libraryDir,join(dir,'library'));
   });
 }
+test('旧默认库回溯和强制换库后重启沿用本机身份，旧目录与外来快照不被改写', async t => {
+  const { root, data, boot, seed } = fixture(t);
+  const { writeSnapshot, restoreSnapshot, distributeRestore, createArchive } = require('../dist/storage-test.cjs');
+  const live = join(data, 'library'), source = join(root, '外部库');
+  await seed(live);
+  const first = await boot(null, unexpected);
+  const marker = dir => join(dir, '.kasaneri-identity.json');
+  const original = readFileSync(marker(live), 'utf8');
+  const id = await seed(source);
+  const snap = await writeSnapshot(source, join(root, 'snapshots'));
+  const foreign = JSON.stringify({ schemaVersion: 1, sharedId: require('node:crypto').randomUUID() });
+  writeFileSync(marker(join(snap, 'library')), foreign);
+  for (const force of [false, true]) {
+    const previous = await restoreSnapshot(snap, live, async () => {
+      await createArchive(live, force ? 'force' : 'restore');
+    }, distributeRestore(first.entry.sharedId, undefined, force), undefined, undefined, force);
+    const reopened = await boot(null, unexpected);
+    assert.equal(reopened.entry.sharedId, first.entry.sharedId);
+    assert.equal(readFileSync(marker(previous), 'utf8'), original);
+    assert.equal(readFileSync(marker(live), 'utf8'), original);
+    assert.equal(readFileSync(marker(join(snap, 'library')), 'utf8'), foreign);
+    const { repository } = await openLibraryV48(reopened.paths.libraryDir, join(root, 'backups'));
+    try { assert.equal(repository.getNode(id).title, '对照'); }
+    finally { repository.close(); }
+  }
+});
+
+test('换库前本机身份变化时中止，不接管其他库也不留下替换目录', async t => {
+  const { root, data, boot, seed } = fixture(t);
+  const { writeSnapshot, restoreSnapshot } = require('../dist/storage-test.cjs');
+  const live = join(data, 'library'), marker = join(live, '.kasaneri-identity.json');
+  const original = await seed(live);
+  await boot(null, unexpected);
+  const snap = await writeSnapshot(live, join(root, 'snapshots'));
+  const extra = await seed(live);
+  const changed = JSON.stringify({ schemaVersion: 1, sharedId: require('node:crypto').randomUUID() });
+  await assert.rejects(restoreSnapshot(snap, live, async () => {
+    writeFileSync(marker, changed);
+  }), /身份不一致/);
+  assert.equal(readFileSync(marker, 'utf8'), changed);
+  assert.ok(!readdirSync(data).some(name => /^(import-backup-|\.ir-restore-)/.test(name)));
+  const { repository } = await openLibraryV48(live, join(root, 'backups'));
+  try {
+    assert.notEqual(extra, original);
+    assert.equal(repository.getNode(original).title, '对照');
+    assert.equal(repository.getNode(extra).title, '对照(2)');
+  }
+  finally { repository.close(); }
+});
+
+test('直接选空目录，显示名可以含分隔符，目录超过旧库名长度，重开后仍独立',async t=>{
+  const {state,parent,boot,choose,seed}=fixture(t);
+  const path=join(parent,'日本語 ノート'+'中'.repeat(62));
+  mkdirSync(path,{recursive:true});
+  const input={mode:'createAt',name:'数学 / 复习',path};
+  assert.throws(()=>choose({...input,name:'  '}));
+  assert.throws(()=>choose({...input,path:state}));
+  const first=choose(input);
+  assert.equal(first.dataDir,path);
+  const result=await boot(null,async()=>first);
+  assert.equal(result.paths.libraryDir,join(path,'library'));
+  assert.equal(result.entry.displayName,input.name);
+  await seed(result.paths.libraryDir);
+  const again=await boot({dataDir:path},unexpected);
+  assert.equal(again.entry.displayName,input.name);
+  assert.equal(again.entry.sharedId,result.entry.sharedId);
+  assert.throws(()=>choose(input));
+});
+test('直接选目录：空目录竞争、非空和嵌套路径均不覆盖',async t=>{
+  const {parent,boot,choose,state}=fixture(t);
+  const input={mode:'createAt',name:'CON',path:parent};
+  const absent=choose(input);
+  mkdirSync(parent);
+  await assert.rejects(boot(null,async()=>absent));
+  const empty=choose(input);
+  writeFileSync(join(parent,'keep'),'original');
+  await assert.rejects(boot(null,async()=>empty));
+  assert.throws(()=>choose(input));
+  assert.deepEqual(readdirSync(parent),['keep']);
+  assert.equal(existsSync(state),false);
+});
+
+test('onboardingDefaults 遇到 data 和 data(2) 顺延为 data(3)', t => {
+  const { root, data } = fixture(t);
+  assert.deepEqual(onboardingDefaults(data), { path: root, name: 'data' });
+  mkdirSync(data);
+  assert.deepEqual(onboardingDefaults(data), { path: root, name: 'data(2)' });
+  mkdirSync(join(root, 'data(2)'));
+  assert.deepEqual(onboardingDefaults(data), { path: root, name: 'data(3)' });
+});
+
+test('onboardingDefaults 与建库名校验的 64 字符边界', t => {
+  const { root, parent, state, choose } = fixture(t);
+  const base64 = '库'.repeat(64);
+  const second64 = '库'.repeat(61) + '(2)';
+  const third64 = '库'.repeat(61) + '(3)';
+  assert.deepEqual(onboardingDefaults(join(root, base64)), { path: root, name: base64 });
+  mkdirSync(join(root, base64));
+  const second = onboardingDefaults(join(root, base64));
+  assert.equal(second.name, second64);
+  assert.equal(Array.from(second.name).length, 64);
+  mkdirSync(join(root, second64));
+  const third = onboardingDefaults(join(root, base64));
+  assert.equal(third.name, third64);
+  assert.equal(Array.from(third.name).length, 64);
+  assert.deepEqual(onboardingDefaults(join(root, '库'.repeat(65))), { path: root, name: 'Study-01' });
+  const choice = choose({ mode: 'create', name: base64, path: parent });
+  assert.equal(choice.dataDir, join(parent, base64));
+  assert.throws(() => choose({ mode: 'create', name: '库'.repeat(65), path: parent }), /1 至 64/);
+  assert.equal(existsSync(state), false);
+});
+
+
+test('建库预检区分工作库、备份、普通目录和文件，子目录预览不写入', async t => {
+  const { parent, state, seed, choose } = fixture(t);
+  assert.throws(() => inspectLibraryDestination('relative'));
+  assert.equal(inspectLibraryDestination(parent), 'available');
+  assert.equal(existsSync(parent), false);
+  mkdirSync(parent);
+  assert.equal(inspectLibraryDestination(parent), 'available');
+  const backup = join(parent, '复习.kn');
+  writeFileSync(backup, 'original');
+  assert.equal(inspectLibraryDestination(parent), 'occupied');
+  assert.throws(() => inspectLibraryDestination(backup));
+  const child = childLibraryDestination({path: parent, name: '学习'});
+  assert.equal(child, join(parent, '学习'));
+  assert.equal(existsSync(child), false);
+  assert.equal(childLibraryDestination({path: parent, name: '../outside'}), join(parent, 'Study-01'));
+  mkdirSync(child);
+  assert.equal(childLibraryDestination({path: parent, name: '学习'}), join(parent, '学习(2)'));
+  writeFileSync(join(child, 'library.sqlite'), 'not a database');
+  assert.equal(inspectLibraryDestination(child), 'occupied');
+  assert.throws(() => choose({mode:'createAt', path: child, name:'学习'}));
+  await seed(join(parent, 'library'));
+  assert.equal(inspectLibraryDestination(parent), 'existing');
+  assert.equal(inspectLibraryDestination(join(parent,'library')), 'existing');
+  assert.throws(() => childLibraryDestination({path: parent, name: '学习'}));
+  assert.throws(() => choose({mode:'createAt', path: parent, name:'学习'}));
+  assert.deepEqual(choose({mode:'open',path:parent}), {dataDir:parent});
+  assert.equal(readFileSync(backup,'utf8'),'original');
+  assert.equal(existsSync(state),false);
+});

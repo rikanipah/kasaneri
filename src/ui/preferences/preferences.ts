@@ -19,7 +19,7 @@ import {
   type ReviewSettings,
 } from '../../core/settings';
 import { isReviewDeckId, type TreeNode, type DeckConfiguration } from '../../core/model';
-import { renderFilesTab, renderGeneralTab, renderShortcutsTab } from './preferences-general-tabs';
+import { renderGeneralTab, renderShortcutsTab } from './preferences-general-tabs';
 import {
   createDailyLimitField,
   createPreferenceField,
@@ -39,7 +39,6 @@ export type PreferenceTab =
   | 'general'
   | 'review'
   | 'reading'
-  | 'files'
   | 'backup'
   | 'trash'
   | 'shortcuts'
@@ -145,7 +144,7 @@ export class PreferencesDialog {
     const SHELL: Array<[string, string, PreferenceTab[]]> = this.deck
       ? [[t('设置'), '', ['general', 'review']]]
       : [
-          [t('选项'), '', ['appearance', 'general', 'review', 'reading', 'files', 'backup']],
+          [t('选项'), '', ['appearance', 'general', 'review', 'reading', 'backup']],
           [t('其它'), '', ['shortcuts', 'contextMenu']],
         ];
     const LABELS: { [key in PreferenceTab]: string } = {
@@ -153,7 +152,6 @@ export class PreferencesDialog {
       general: t('常规'),
       review: t(this.deck ? '复习设置' : '默认复习'),
       reading: t(this.deck || this.node?.kind === 'folder' ? '待办设置' : '默认待办'),
-      files: t('文件管理'),
       backup: t('数据'),
       trash: t('垃圾桶'),
       shortcuts: t('快捷键'),
@@ -246,7 +244,11 @@ export class PreferencesDialog {
     let currentCard: HTMLElement | null = null;
     let sectionHost = body;
     if (!this.deck && this.tab === 'shortcuts') {
-      renderShortcutsTab(body, this.draft.shortcuts, () => commit());
+      renderShortcutsTab(
+        body,
+        () => this.draft.shortcuts,
+        () => commit(),
+      );
     } else {
       const owner = this;
       const host: PreferencesTabHost = {
@@ -322,8 +324,6 @@ export class PreferencesDialog {
         });
       } else if (this.tab === 'reading') {
         renderGlobalReadingTab(host, section, hint, field, limitField);
-      } else if (this.tab === 'files') {
-        renderFilesTab(() => currentCard || body, hint);
       } else if (this.tab === 'backup') {
         const panels = backupTabs(body);
         sectionHost = panels.trash;

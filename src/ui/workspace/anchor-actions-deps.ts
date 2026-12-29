@@ -13,22 +13,17 @@ export type AnchorActionsDeps = {
   };
   editor: {
     current: () => Draft | null;
-    editorFor: (
-      section: 'question' | 'answer',
-    ) =>
-      | {
-          view: import('../editor').ReadingEditor['view'];
-          sourcePosition: (offset: number) => number;
-          addReadingPointAt?: (anchor?: { sourceFrom: number; sourceTo: number }) => unknown;
-        }
-      | null;
+    editorFor: (section: 'question' | 'answer') => {
+      view: import('../editor').ReadingEditor['view'];
+      sourcePosition: (offset: number) => number;
+      addReadingPointAt?: (anchor?: { sourceFrom: number; sourceTo: number }) => unknown;
+    } | null;
     forgetDraft: (id: string) => void;
     isDirected: (id: string) => boolean;
   };
   views: {
     browser: {
       visible: () => boolean;
-      hasUnsavedEdit: (id: string, content: string, answer: string) => boolean;
       reloadEdit: (id: string) => Promise<void>;
       refresh: () => void;
     };

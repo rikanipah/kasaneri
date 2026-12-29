@@ -97,7 +97,18 @@ async function machine(root, name, password, count, desktopVersion) {
     return r.libraries.find(row => row.id === r.activeId);
   };
   const paths = entry => resolveLibraryPaths(dataDir, entry);
-  const sharing = createSharingHost({ stateDir, dataDir, baseDir, pick: async () => collections, isBusy: () => false });
+  let picked = 0;
+  const sharing = createSharingHost({
+    stateDir,
+    dataDir,
+    baseDir,
+    pick: async () => {
+      const dir = join(collections, 'accepted-' + ++picked);
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    },
+    isBusy: () => false,
+  });
   const live = new Set(),
     logs = [],
     handlers = new Map();

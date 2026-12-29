@@ -1,3 +1,4 @@
+import { recordForceHistory } from './force-history';
 import { createArchive, unpackArchive } from './archives';
 import type { BackupLocations } from './backup-extras';
 /** 整库导入导出与窗口冻结、同步暂停、失败恢复。 */
@@ -5,6 +6,7 @@ import { dialog, ipcMain } from 'electron';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { t } from '../core/i18n';
+import type { ForceSyncProgress } from '../core/model';
 import type { WindowHost } from './window-host';
 import { distributeRestore, type ReceivedRestore } from './restore-distribution';
 import { restoreSnapshot } from './snapshot';
@@ -16,6 +18,7 @@ export interface SnapshotIpcDeps {
   windows: Pick<WindowHost, 'windowOf' | 'isWorkspaceWindow' | 'prepareSnapshotRestore'>;
   snapshot: {
     forceTargets: (shared: string) => { name: string; id: string; grant: string }[];
+    deviceName?: () => string;
     withSnapshot: <T>(run: () => Promise<T>) => Promise<T>;
     exportSnapshot: (destination: string) => Promise<string>;
     pauseSync: () => Promise<void>;
@@ -24,10 +27,12 @@ export interface SnapshotIpcDeps {
     setLibrarySwitching: (value: boolean) => void;
   };
   host: {
+    stateDir?: string;
     closeDatabase: () => Promise<void>;
     bootDatabase: () => Promise<void>;
     writeLog: (context: string, error: unknown) => void;
     relaunch: () => void;
+    onProgress?: (progress: ForceSyncProgress) => void;
   };
 }
 
@@ -60,6 +65,7 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
     extras = false,
     head?: { id: string; revision: string },
     confirmed?: string,
+    extraParents?: string[],
   ) {
     const sharedId = groupedDeps.sharedId();
     if (received && received.offer.sharedId !== sharedId) throw Error(t('共享状态已改变，请刷新。'));
@@ -68,6 +74,23 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
     const target = deps.libraryDir();
     const locations = groupedDeps.locations();
     const force = confirmed !== undefined || received?.offer.force === true;
+    let backup: string | undefined;
+    let initiatedAt: number | undefined;
+    const record = (success: boolean) => {
+      if (!force || !deps.stateDir) return;
+      const device = (received ? received.offer.initiatorName : deps.deviceName?.()) || t('未知');
+      const names = confirmed
+        ? (JSON.parse(confirmed) as { name: string }[]).map(target => target.name).join('、')
+        : '';
+      recordForceHistory(deps.stateDir, sharedId, {
+        at: initiatedAt ?? Date.now(),
+        device,
+        backup,
+        ...(received?.offer.generation ? { decisionId: received.offer.generation } : {}),
+        direction: received ? t('{0} → 本机', device) : t('本机 → {0}', names),
+        result: success ? (received ? t('已覆盖本机') : t('已生成强制同步基准')) : t('强制同步失败。'),
+      });
+    };
     let navigated = false;
     const invalidate = () => {
       navigated = true;
@@ -107,6 +130,7 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
           assertTarget();
           lease.assertValid();
           if (confirmed !== undefined) {
+            deps.onProgress?.({ sharedId, stage: t('操作前自动存档…'), percent: 10 });
             deps.setLibrarySwitching(true);
             closing = true;
             await deps.closeDatabase();
@@ -116,18 +140,31 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
               if (JSON.stringify(deps.forceTargets(sharedId)) !== confirmed) throw Error(t('共享状态已改变，请刷新。'));
             };
             const archive = await createArchive(target, 'force', locations, check);
+            backup = archive.id;
+            deps.onProgress?.({ sharedId, stage: t('正在准备分发快照…'), percent: 25 });
             await unpackArchive(target, archive.id, async folder => {
               check();
+              initiatedAt = Date.now();
               await restoreSnapshot(
                 folder,
                 target,
-                async () => check(),
-                distributeRestore(sharedId, undefined, true),
+                async () => {
+                  check();
+                  deps.onProgress?.({ sharedId, stage: t('正在替换资料库并通知设备…'), percent: 92 });
+                  return archive;
+                },
+                distributeRestore(sharedId, undefined, {
+                  initiatorName: deps.deviceName?.(),
+                  createdAt: initiatedAt,
+                  extraParents,
+                  onProgress: deps.onProgress,
+                }),
                 locations,
                 archive,
                 true,
               );
             });
+            deps.onProgress?.({ sharedId, stage: t('正在替换资料库并通知设备…'), percent: 100 });
           } else
             await restoreSnapshot(
               source,
@@ -135,22 +172,29 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
               async () => {
                 assertTarget();
                 lease.assertValid();
+                deps.onProgress?.({ sharedId, stage: t('操作前自动存档…'), percent: 90 });
                 deps.setLibrarySwitching(true);
                 closing = true;
                 await deps.closeDatabase();
                 assertTarget();
                 lease.assertValid();
-                await createArchive(target, force ? 'force' : 'restore', locations);
+                const saved = await createArchive(target, force ? 'force' : 'restore', locations);
+                backup = saved.id;
                 assertTarget();
                 lease.assertValid();
+                deps.onProgress?.({ sharedId, stage: t('正在替换资料库并通知设备…'), percent: 96 });
+                return saved;
               },
               distributeRestore(sharedId, received),
-              extras || force ? locations : undefined,
+              extras ? { ...locations, consumeUnpackedTrash: true } : force ? locations : undefined,
               head,
               force,
             );
+          if (received) deps.onProgress?.({ sharedId, stage: t('正在替换资料库并通知设备…'), percent: 100 });
           restored = true;
+          record(true);
         } catch (error) {
+          record(false);
           if (closing && !deps.isShuttingDown() && existsSync(join(target, 'library.sqlite'))) {
             try {
               await deps.bootDatabase();
@@ -165,7 +209,9 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
           throw error;
         }
         // 成功后旧窗口仍冻结，直到正常重启；恢复不走切库的关闭副窗／重载路径。
-        if (!deps.isShuttingDown()) deps.relaunch();
+        if (!deps.isShuttingDown()) {
+          deps.relaunch();
+        }
         return { ok: true };
       });
     } finally {
@@ -208,6 +254,16 @@ export function registerSnapshotIpc(groupedDeps: SnapshotIpcDeps) {
       return restore(event.sender, path, undefined, extras, version);
     });
   });
-  return (owner: Electron.BrowserWindow, received: ReceivedRestore) =>
-    restore(owner.webContents, received.folder, received);
+  return {
+    applyReceived: (owner: Electron.BrowserWindow, received: ReceivedRestore) =>
+      restore(owner.webContents, received.folder, received),
+    executeForce: async (owner: Electron.BrowserWindow, extraParents?: string[]) => {
+      const shared = groupedDeps.sharedId();
+      const targets = deps.forceTargets(shared);
+      if (!targets.length) throw Error(t('当前库没有已接受共享的设备。'));
+      return (
+        await restore(owner.webContents, 'force', undefined, false, undefined, JSON.stringify(targets), extraParents)
+      ).ok;
+    },
+  };
 }

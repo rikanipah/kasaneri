@@ -9,6 +9,7 @@ import { registerMainRequests } from '../main-requests';
 import { registerTerminalHost } from '../terminal-host';
 import type { WindowHost } from '../window-host';
 import { createCardMoveSave, type CardMoveLease } from './card-move-save';
+import { uniqueReadingPointName } from '../../data/repositories';
 
 const zoneViewActions = new Set([
   'zoneCreateContainer',
@@ -148,6 +149,14 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
         windows.broadcastMain('reading:synced-content', true);
       return result;
     }
+    if (action === 'syncRestoreBranch' || action === 'syncDeleteBranch') {
+      const result = await client.request<typeof action, T>(action, {
+        ...(payload as object),
+        protectedIds: [...protectedCards()],
+      });
+      if (client.available) windows.broadcastMain('reading:synced-content', true);
+      return result;
+    }
     if (action === 'syncContentDelete') {
       const result = await client.request<typeof action, T>(action, {
         ...(payload as object),
@@ -237,7 +246,7 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
         throw Error(t('无效的卡片请求。'));
       await waitForDatabase();
       if (event.sender.isDestroyed()) return null;
-      if (cardMoves.has(id)) throw Error(t('移除导出') + ' · ' + t('正在处理…'));
+      if (cardMoves.has(id)) throw Error(t('剪切导出') + ' · ' + t('正在处理…'));
       const sender = event.sender.id;
       let slots = editorCards.get(sender);
       if (!slots) {
@@ -265,6 +274,33 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
       retryAfterEditing();
     });
 
+    ipcMain.on('reading:reading-point-name', (event, payload: unknown) => {
+      if (!windows.isOurWindow(event.sender)) {
+        event.returnValue = { error: t('无效请求。') };
+        return;
+      }
+      const data =
+        payload && typeof payload === 'object' && !Array.isArray(payload)
+          ? (payload as { desired?: unknown; existing?: unknown })
+          : null;
+      const desired = data?.desired;
+      const existing = data?.existing;
+      if (
+        typeof desired !== 'string' ||
+        desired.length > 1024 ||
+        !Array.isArray(existing) ||
+        existing.length > 512 ||
+        existing.some(value => typeof value !== 'string' || value.length > 1024)
+      ) {
+        event.returnValue = { error: t('无效请求。') };
+        return;
+      }
+      try {
+        event.returnValue = { name: uniqueReadingPointName(desired, existing as string[]) };
+      } catch (error) {
+        event.returnValue = { error: error instanceof Error ? error.message : String(error) };
+      }
+    });
     ipcMain.handle('reading:ui-state-get', (event, key: unknown) => {
       if (!windows.isOurWindow(event.sender) || typeof key !== 'string' || !key || key.length > 64)
         throw Error(t('无效的本机状态请求。'));
@@ -273,7 +309,10 @@ export function createIpcHost(options: IpcHostOptions): IpcHost {
     ipcMain.handle('reading:ui-state-set', (event, key: unknown, value: unknown) => {
       if (!windows.isOurWindow(event.sender) || typeof key !== 'string' || !key || key.length > 64)
         throw Error(t('无效的本机状态请求。'));
+      if (key === 'darkGradeStyle' && (typeof value !== 'string' || !/^s[1-4]$/.test(value)))
+        throw Error(t('无效请求。'));
       uiState.set(key, value);
+      if (key === 'darkGradeStyle') windows.broadcastMain('reading:grade-style', value);
     });
     ipcMain.handle('reading:language-get', event => {
       if (!windows.isOurWindow(event.sender)) throw Error(t('无效请求。'));

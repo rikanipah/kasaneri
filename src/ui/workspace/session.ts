@@ -208,17 +208,14 @@ export class StudySession {
     await this.deps.services.refreshCounts();
   }
 
-  async start(mode: 'cards' | 'reading' = 'cards', folderId?: string): Promise<void> {
+  async start(mode: 'cards' | 'reading' = 'cards', folderId?: string, cardIds?: string[]): Promise<void> {
     await this.deps.services.save();
     const browser = this.deps.views.browser();
     if (mode === 'reading' && this.deps.readingAndMode.editorMode() === 'reading')
       this.deps.readingAndMode.setEditorMode('live');
-    if (browser.visible) {
-      await browser.flushEdit();
-      browser.hide();
-    }
+    if (browser.visible) browser.hide();
     if (!this.study) this.origin = this.deps.views.current()?.note.id || null;
-    this.study = await this.studyRequest('reviewStart', { mode, folderId });
+    this.study = await this.studyRequest('reviewStart', { mode, folderId, ...(cardIds?.length ? { cardIds } : {}) });
     await this.present();
   }
 

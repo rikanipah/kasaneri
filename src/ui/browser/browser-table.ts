@@ -195,6 +195,16 @@ export class ReviewBrowserTable {
     this.reveal(id);
   }
 
+  selectAll(): void {
+    if (!this.items.length) return;
+    const ids = this.items.map(row => row.id);
+    this.selection.select(ids[0]);
+    if (ids.length > 1) this.selection.extend(ids, ids[ids.length - 1]);
+    this.active = ids[0];
+    this.markSelection();
+    this.actions.select(ids, this.active);
+  }
+
   private select(id: string, event?: MouseEvent | KeyboardEvent): void {
     if (event?.ctrlKey || event?.metaKey) {
       this.selection.toggle(id);
@@ -447,6 +457,9 @@ export class ReviewBrowserTable {
       const element = document.createElement('tr');
       element.dataset.id = row.id;
       element.classList.toggle('is-alternate', index % 2 === 1);
+      const isHold = Boolean(row.hold || row.state === 'hold');
+      element.classList.toggle('is-hold', isHold);
+      element.classList.toggle('is-paused', !isHold && row.state === 'suspended');
       for (const column of visible) {
         const cell = element.insertCell();
         cell.textContent = formatCellValue(row, column.key);

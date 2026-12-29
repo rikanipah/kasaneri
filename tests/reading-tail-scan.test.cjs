@@ -143,3 +143,50 @@ test('预检退出即释放游标，另一连接改优先度后本次正式选�
     other.close();
   }
 });
+
+test('04-01 跨学习日、额度耗尽、全搁置与撤销置后失效拦截，额度耗尽长队列仅扫描一次候选', async t => {
+  const { db, study, folder, add, submit, tail, clock, scans } = await fixture(t);
+  const cfg = study.config();
+  await study.saveConfig({ ...cfg, settings: { ...cfg.settings, readingPerDay: 1 } });
+
+  const ids = [];
+  for (let i = 0; i < 30; i++) ids.push(add(`C${i}`, 10 - (i % 10)));
+
+  // 1) 启动并置尾首卡，然后评价下一张耗尽当日额度（1 张）
+  let snap = study.startDeck(folder, 'reading');
+  const firstId = snap.item.id;
+  snap = tail(snap);
+  const secondId = snap.item.id;
+  const exhausted = submit(snap, 'read');
+  assert.equal(exhausted.item, null);
+
+  // 2) 额度耗尽时撤销置后（unqueue）：因额度已耗尽必须拒绝
+  assert.throws(() => study.unqueue(firstId, exhausted.sessionId), /排程已变化|无法撤销/);
+
+  // 3) 额度耗尽时刷新长队列：只向 candidates 拉取 1 次（不得二次重复扫描 29 张无效候选）
+  const beforeScanCount = scans.length;
+  const refreshed = study.refresh('reading');
+  assert.equal(refreshed.item, null);
+  assert.equal(scans.length - beforeScanCount, 1, '额度耗尽时 next 不得二次重复拉取同一批候选');
+
+  // 4) 跨到下一学习日：额度重置，先将全部卡搁置确认全搁置返回 null，再解除单卡并验证刚到期可推出
+  clock.now += 86400000;
+  for (const id of ids) db.query('UPDATE reading_state SET buried_until=? WHERE node_id=?').run(clock.now + 3600000, id);
+  study.invalidate();
+  assert.equal(study.refresh('reading').item, null);
+
+  const target = ids[5];
+  db.query('UPDATE reading_state SET buried_until=0, due_at=? WHERE node_id=?').run(clock.now, target);
+  study.invalidate();
+  const nextDaySnap = study.refresh('reading');
+  assert.equal(nextDaySnap.item.id, target);
+
+  // 5) 置尾后被外部搁置，再执行 unqueue 必须拒绝
+  const other = ids[6];
+  db.query('UPDATE reading_state SET buried_until=0, due_at=? WHERE node_id=?').run(clock.now, other);
+  study.invalidate();
+  const afterTail = tail(nextDaySnap);
+  assert.equal(afterTail.item.id, other);
+  db.query('UPDATE reading_state SET buried_until=? WHERE node_id=?').run(clock.now + 3600000, target);
+  assert.throws(() => study.unqueue(target, afterTail.sessionId), /排程已变化|无法撤销/);
+});

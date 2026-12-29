@@ -6,7 +6,7 @@ const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { openLibraryV48, StudyService, ContentJournal, Repository } = require('../dist/storage-test.cjs');
 
-const at = n => +new Date(2026, 11, 14 + n, 4); // 周一
+const at = n => Date.UTC(2026, 11, 14 + n, 4); // 周一
 const prefer = day => Array.from({ length: 7 }, (_, i) => i === day % 7 ? 1 : 0.0001);
 const DAY = 86400000;
 
@@ -96,9 +96,12 @@ for (const action of ['read', 'later']) {
     assert.deepEqual(grade(8), original);
     f.s.undo();
     await f.settings({ readingFuzz: false });
+    assert.deepEqual(grade(8), original);
+    f.s.undo();
+    await f.settings({ readingEasyDays: Array(7).fill(1) });
     assert.deepEqual(grade(10), original);
     f.s.undo();
-    await f.settings({ readingFuzz: true, shareEasyDays: true });
+    await f.settings({ readingFuzz: true, shareEasyDays: true, readingEasyDays: prefer(8) });
     assert.deepEqual(grade(12), original);
     f.day(11);
     await f.settings({ newCardSortBaseDays: 10, readingFuzz: false });
@@ -155,7 +158,7 @@ test('轻松日延长的实际排程仍可同步同一评价上的优先度换�
 
 test('待办选卡在单次扫描内复用配额，跨日、切换可用组和置尾时重新核对', () => {
   const {rankedTodo}=require('../dist/storage-test.cjs');
-  const now=+new Date(2026, 11, 14, 6);
+  const now=Date.UTC(2026, 11, 14, 6);
   const rows=['a','b','c'].map((id,i)=>({
     id, folder_id:i===2?'other':'main', kind:'material', created:'2026-01-01',
     due_at:now-1,algorithm_due:i===0?now:now-1, interval_ms:DAY, action:'read',

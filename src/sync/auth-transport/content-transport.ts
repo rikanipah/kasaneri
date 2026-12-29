@@ -1,7 +1,14 @@
 /** 分页拉取内容版本及附件，持久化进度后发送接收回执。 */
-import { mobileAttachmentPath, receiveMobileAttachment } from './mobile-attachment';
+import {
+  mobileCacheCheck,
+  mobileAttachmentPath,
+  mobileTextPath,
+  receiveMobileAttachment,
+  receiveMobileText,
+} from './mobile-attachment';
 import { receiveImageText } from './image-text';
 import type { SyncRequest } from './sync-request';
+import { CARD_HISTORY_PATH } from './card-history-transport';
 import { POINTS_PAGE_BYTES, POINTS_PATH, POINTS_PUSH_PATH } from './point-transport';
 import { t } from '../../core/i18n';
 import type { SyncPendingItem } from '../../core/model';
@@ -13,6 +20,7 @@ import {
   type DeletionReceiptReason,
 } from '../content-sync';
 import { ASCENDING_TODO_PRIORITY_SCALE } from '../../core/priority-queue';
+import { normalizeOriginDeviceName } from '../store';
 import { CONTENT_ASSET_CHUNK, CONTENT_ASSET_PATH, deletionRequest } from '../content-sync';
 
 export const CONTENT_CAPABILITIES = {
@@ -23,6 +31,7 @@ export const CONTENT_CAPABILITIES = {
   contentAnchorRanges: 1,
   contentSeq: 1,
   contentAck: 1,
+  cardHistory: 1,
 };
 export function contentCapabilities(allowed: boolean, priorityScale: unknown) {
   if (!allowed) return {};
@@ -31,6 +40,7 @@ export function contentCapabilities(allowed: boolean, priorityScale: unknown) {
     ...CONTENT_CAPABILITIES,
     imageText: deletion,
     imageLayout: deletion,
+    mobileText: deletion,
     contentDelete: deletion,
     contentDeleteHistory: deletion,
   };
@@ -38,17 +48,32 @@ export function contentCapabilities(allowed: boolean, priorityScale: unknown) {
 export const CONTENT_IDS_PATH = '/sync/content/ids';
 export const CONTENT_READ_PATH = '/sync/content/read';
 export const CONTENT_DELETE_PATH = '/sync/content/delete';
+export const BRANCH_PATH = '/sync/content/restore-branch';
+export const DELETE_BRANCH_PATH = '/sync/content/delete-branch';
 export function contentRequestLimit(path?: string) {
-  if (path === mobileAttachmentPath) return 512 * 1024;
+  if (path === mobileAttachmentPath || path === mobileTextPath || path === BRANCH_PATH || path === DELETE_BRANCH_PATH)
+    return 512 * 1024;
   return path === POINTS_PUSH_PATH ? POINTS_PAGE_BYTES + 32768 : 32768;
 }
 export function isContentChange(
   path?: string,
-): path is typeof mobileAttachmentPath | typeof CONTENT_DELETE_PATH | '/sync/content/image-text' {
-  return path === mobileAttachmentPath || path === '/sync/content/image-text' || path === CONTENT_DELETE_PATH;
+): path is
+  | typeof mobileAttachmentPath
+  | typeof mobileTextPath
+  | typeof CONTENT_DELETE_PATH
+  | '/sync/content/image-text' {
+  return (
+    path === mobileAttachmentPath ||
+    path === mobileTextPath ||
+    path === '/sync/content/image-text' ||
+    path === CONTENT_DELETE_PATH
+  );
 }
 const contentPaths = new Set([
+  BRANCH_PATH,
+  DELETE_BRANCH_PATH,
   mobileAttachmentPath,
+  mobileTextPath,
   '/sync/content/ack',
   '/sync/content/image-text',
   POINTS_PATH,
@@ -57,6 +82,7 @@ const contentPaths = new Set([
   CONTENT_READ_PATH,
   CONTENT_ASSET_PATH,
   CONTENT_DELETE_PATH,
+  CARD_HISTORY_PATH,
 ]);
 export const isContentPath = (path: string | undefined) => !!path && contentPaths.has(path);
 
@@ -166,15 +192,28 @@ export async function pullAsset(
   }
 }
 
+// 原设备名只保留规范化后的显示名；缺失或无效时保持未知，不按当前对端补写。
+function withOriginDeviceName(version: ContentVersion): ContentVersion {
+  const originDeviceName = normalizeOriginDeviceName(version.originDeviceName);
+  if (originDeviceName)
+    return version.originDeviceName === originDeviceName ? version : { ...version, originDeviceName };
+  if (version.originDeviceName === undefined) return version;
+  const { originDeviceName: _dropped, ...rest } = version;
+  return rest;
+}
+
 async function pullVersions(
   ids: string[],
   post: <T = unknown>(path: string, payload: unknown) => Promise<T>,
   call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
-): Promise<number> {
-  if (!ids.length) return 0;
+): Promise<string[]> {
+  if (!ids.length) return [];
   const missing = await call<string[]>('syncContentMissing', { ids });
-  if (!missing.length) return 0;
-  const response = await post<{ versions?: ContentVersion[] }>(CONTENT_READ_PATH, { ids: missing });
+  if (!missing.length) return [];
+  const response = await post<{ versions?: ContentVersion[] }>(CONTENT_READ_PATH, {
+    ids: missing,
+    includeOrigin: true,
+  });
   const versions: ContentVersion[] | undefined = response?.versions;
   if (
     !Array.isArray(versions) ||
@@ -183,8 +222,8 @@ async function pullVersions(
   ) {
     throw Error(t('对端未返回所请求的卡片版本。'));
   }
-  await call('syncContentReceive', { versions });
-  return versions.length;
+  await call('syncContentReceive', { versions: versions.map(withOriginDeviceName) });
+  return versions.map(version => version.id);
 }
 
 export async function pullContentVersions(
@@ -195,6 +234,7 @@ export async function pullContentVersions(
   acknowledgeAsDeviceId?: string,
 ): Promise<{
   received: number;
+  receivedIds: string[];
   applied: number;
   merged: number;
   conflicts: number;
@@ -202,8 +242,21 @@ export async function pullContentVersions(
   pending: number;
   attachments: number;
   waiting: SyncPendingItem[];
+  peerIndexId: string;
+  peerIds: string[];
+  appliedIds: string[];
 }> {
   let received = 0;
+  const receivedIds: string[] = [];
+  const peerIds: string[] = [];
+  const seenPeerIds = new Set<string>();
+  const collectPeerIds = (ids: string[]) => {
+    for (const id of ids) {
+      if (seenPeerIds.has(id)) continue;
+      seenPeerIds.add(id);
+      peerIds.push(id);
+    }
+  };
   let indexId = '';
   let since = 0;
   if (seqDeviceId) {
@@ -239,11 +292,14 @@ export async function pullContentVersions(
         throw Error(t('对端返回的卡片版本分页无效。'));
       }
       if (!entries.length) break;
-      received += await pullVersions(
+      collectPeerIds(entries.map((entry: { id: string }) => entry.id));
+      const fetched = await pullVersions(
         entries.map((entry: { id: string }) => entry.id),
         post,
         call,
       );
+      received += fetched.length;
+      receivedIds.push(...fetched);
 
       since = entries[entries.length - 1].seq;
       await call('syncContentPeerSeqSave', { deviceId: seqDeviceId, indexId, seq: since });
@@ -265,7 +321,10 @@ export async function pullContentVersions(
       ) {
         throw Error(t('对端返回的卡片版本分页无效。'));
       }
-      received += await pullVersions(ids, post, call);
+      collectPeerIds(ids);
+      const fetched = await pullVersions(ids, post, call);
+      received += fetched.length;
+      receivedIds.push(...fetched);
       after = page.nextAfter;
     } while (after !== null);
   }
@@ -298,6 +357,7 @@ export async function pullContentVersions(
   }
   return {
     received,
+    receivedIds,
     applied,
     merged,
     attachments,
@@ -305,6 +365,15 @@ export async function pullContentVersions(
     structureConflicts: report.structureConflicts,
     pending: report.pending,
     waiting: report.waiting ?? [],
+    peerIndexId: indexId,
+    peerIds,
+    appliedIds:
+      report.conflicts === 0 &&
+      report.pending === 0 &&
+      !report.structureConflicts &&
+      !(report.waiting && report.waiting.length)
+        ? receivedIds.slice()
+        : [],
   };
 }
 
@@ -322,6 +391,8 @@ export async function receiveContentChange(
 ) {
   if (path === mobileAttachmentPath)
     return payload.priorityScale === ASCENDING_TODO_PRIORITY_SCALE ? receiveMobileAttachment(payload, call) : null;
+  if (path === mobileTextPath)
+    return payload.priorityScale === ASCENDING_TODO_PRIORITY_SCALE ? receiveMobileText(payload, call) : null;
   if (path === '/sync/content/image-text') {
     return payload.priorityScale === ASCENDING_TODO_PRIORITY_SCALE ? receiveImageText(payload, call) : null;
   }
@@ -330,4 +401,34 @@ export async function receiveContentChange(
   if (!request) return null;
   const report = await call<DeletionReport>('syncContentDelete', request);
   return deletionReply(report, payload.checkEditMirror, payload.includeReason);
+}
+
+export async function readContentRequest(
+  path: string | undefined,
+  payload: SyncRequest,
+  secret: string,
+  call: <T = unknown>(action: string, payload?: unknown) => Promise<T>,
+) {
+  if (path === CONTENT_IDS_PATH) {
+    const request = contentListRequest(payload);
+    return request ? call('syncContentList', request) : null;
+  }
+  if (path === CONTENT_ASSET_PATH) {
+    const { id, offset } = payload;
+    if (payload.ids !== undefined) return mobileCacheCheck(payload, secret, call);
+    return isVersionId(id) && typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0
+      ? { chunk: await call('syncContentAssetRead', { id, offset }) }
+      : null;
+  }
+  const ids = payload.ids;
+  if (path !== CONTENT_READ_PATH || !Array.isArray(ids) || ids.length > CONTENT_BATCH_SIZE || !ids.every(isVersionId))
+    return null;
+  const versions = await call<ContentVersion[]>('syncContentRead', { ids });
+  // 旧客户端严格校验版本字段，只有显式声明支持时才传递来源。
+  return {
+    versions:
+      payload.includeOrigin === true
+        ? versions.map(withOriginDeviceName)
+        : versions.map(({ originDeviceName: _name, ...v }) => v),
+  };
 }

@@ -1,4 +1,4 @@
-/** 将移除导出绑定到源库和选中内容，在目标可恢复提交后才允许清理。 */
+/** 将剪切导出绑定到源库和选中内容，在目标可恢复提交后才允许清理。 */
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import type { StatementSync } from 'node:sqlite';
@@ -57,7 +57,7 @@ type View = { generation: string; digest: string; assets?: string[] };
 const recent = new WeakMap<ProofReader, View>();
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const conflict = (): never => {
-  throw Error(t('移除导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
+  throw Error(t('剪切导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
 };
 const mismatch = (): never => {
   throw Error(

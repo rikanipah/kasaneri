@@ -7,13 +7,17 @@ export type SyncPanelDeps = {
   hint: (text: string) => void;
   section: (name: string) => HTMLElement;
 };
-export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncPanelDeps): void {
+export function renderSync(
+  host: HTMLElement,
+  state: SyncPanelState,
+  deps: SyncPanelDeps,
+): ((next: SyncStatus) => void) | undefined {
   const initialSync = state.status;
   if (!initialSync) {
     deps.hint(t('读取同步设置失败，点击「同步」重试。'));
     return;
   }
-  const { section, hint } = deps;
+  const { section } = deps;
 
   const feedback = preferenceHint('');
   feedback.hidden = true;
@@ -26,11 +30,9 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
     return await action(() => isActive() && currentVersion === version);
   };
 
-  // 分隔线上方：暂停同步/恢复同步一体按钮 + 全量同步内容
+  // 分隔线上方：全量同步内容（暂停/恢复同步已移至主界面「同步设置」左侧）
   const topActions = document.createElement('div');
   topActions.className = 'sync-status-row';
-  const toggleBtn = document.createElement('button');
-  toggleBtn.type = 'button';
   const fullBtn = document.createElement('button');
   fullBtn.type = 'button';
   fullBtn.textContent = t('全量同步内容');
@@ -45,13 +47,13 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   fullAccept.type = 'button';
   fullAccept.textContent = t('确定');
   fullConfirm.append(fullWarn, fullCancel, fullAccept);
-  topActions.append(toggleBtn, fullBtn);
+  topActions.append(fullBtn);
   host.append(topActions, fullConfirm);
 
+  let changing = false;
   let enabled = initialSync.config.enabled ?? state.draft.startEnabled;
   const renderTopControls = (next?: SyncStatus) => {
     if (next) enabled = next.config.enabled ?? next.config.startEnabled;
-    toggleBtn.textContent = enabled ? t('暂停同步') : t('恢复同步');
     fullBtn.disabled = !enabled || Boolean(next?.status.running);
     if (fullBtn.disabled) fullConfirm.hidden = true;
   };
@@ -69,10 +71,10 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
         if (!isActive()) return true;
         state.draft = next.config;
         state.hasPassphrase = Boolean(next.hasPassphrase);
+        if (typeof next.passphrase === 'string') state.passphrase = next.passphrase;
         state.name = next.deviceName || '';
         renderKeyStatus();
         renderTopControls(next);
-        renderAddresses(next);
         return true;
       } catch (reason) {
         feedback.hidden = false;
@@ -80,16 +82,6 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
       }
     });
 
-  toggleBtn.onclick = async () => {
-    toggleBtn.disabled = true;
-    feedback.hidden = true;
-    try {
-      const nextEnabled = !enabled;
-      await apply({ enabled: nextEnabled, startEnabled: nextEnabled });
-    } finally {
-      toggleBtn.disabled = false;
-    }
-  };
   fullBtn.onclick = () => {
     fullConfirm.hidden = false;
   };
@@ -99,7 +91,8 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   fullAccept.onclick = async () => {
     fullConfirm.hidden = true;
     if (fullBtn.disabled) return;
-    fullBtn.disabled = toggleBtn.disabled = true;
+    changing = true;
+    fullBtn.disabled = true;
     feedback.hidden = true;
     try {
       const next = await (window.syncControls ?? window.reading).syncFullContent();
@@ -115,7 +108,7 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
       feedback.hidden = false;
       feedback.textContent = errorText(reason);
     } finally {
-      toggleBtn.disabled = false;
+      changing = false;
       fullBtn.disabled = !enabled;
     }
   };
@@ -147,25 +140,45 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   const key = document.createElement('input');
   key.type = 'password';
   key.id = 'sync-passphrase';
+  key.value = state.passphrase;
   key.onchange = () => {
-    const passphrase = key.value;
-    if (passphrase) {
-      key.value = '';
-      void apply({ passphrase });
-    }
+    void apply({ passphrase: key.value });
   };
+  let keyVisible = false;
+  const eyeBtn = document.createElement('button');
+  eyeBtn.type = 'button';
+  eyeBtn.className = 'sync-eye-btn';
+  const renderEye = () => {
+    key.type = keyVisible ? 'text' : 'password';
+    const label = keyVisible ? t('隐藏口令') : t('显示口令');
+    eyeBtn.title = label;
+    eyeBtn.setAttribute('aria-label', label);
+    eyeBtn.setAttribute('aria-pressed', String(keyVisible));
+    eyeBtn.innerHTML = keyVisible
+      ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20C5 20 1 12 1 12a21.77 21.77 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19M1 1l22 22"/><path d="M10.58 10.58a2 2 0 0 0 2.83 2.83"/></svg>'
+      : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+  };
+  eyeBtn.onclick = () => {
+    keyVisible = !keyVisible;
+    renderEye();
+  };
+  renderEye();
   const clearKey = document.createElement('button');
   clearKey.type = 'button';
   clearKey.textContent = t('清除口令');
-  clearKey.onclick = () => void apply({ passphrase: '' });
+  clearKey.onclick = () => {
+    key.value = '';
+    void apply({ passphrase: '' });
+  };
   const renderKeyStatus = (): void => {
-    key.placeholder = state.hasPassphrase ? t('已保存，输入可更换') : t('两端填写相同口令');
+    key.value = state.passphrase;
+    key.placeholder = t('可留空；若填写，两端须保持一致');
     clearKey.hidden = !state.hasPassphrase;
   };
   renderKeyStatus();
   const keyControls = document.createElement('span');
   keyControls.className = 'sync-key-controls';
-  keyControls.append(key, clearKey);
+  keyControls.append(key, eyeBtn, clearKey);
   keyRow.append(keyText, keyControls);
   connection.append(keyRow);
 
@@ -175,42 +188,14 @@ export function renderSync(host: HTMLElement, state: SyncPanelState, deps: SyncP
   nameText.textContent = t('本机设备名');
   const deviceNameInput = document.createElement('input');
   deviceNameInput.type = 'text';
-  deviceNameInput.placeholder = t('例如：台式机');
   deviceNameInput.value = state.name || '';
   deviceNameInput.setAttribute('aria-label', t('本机设备名'));
   deviceNameInput.onchange = () => void apply({ name: deviceNameInput.value.trim() });
   nameRow.append(nameText, deviceNameInput);
   connection.append(nameRow);
 
-  const addressBox = document.createElement('div');
-  addressBox.className = 'sync-address-box';
-  const addressTitle = document.createElement('p');
-  addressTitle.className = 'preference-hint';
-  addressTitle.textContent = t('本机地址（把其中一条填到另一台机器的「对端」里）：');
-  const addressList = document.createElement('div');
-  addressList.className = 'sync-addresses';
-  addressBox.append(addressTitle, addressList);
-  connection.append(addressBox);
-
-  const renderAddresses = (next: SyncStatus): void => {
-    const addresses: Array<{ address: string; kind: string }> = next.addresses || [];
-    const listenPort = next.port || next.config.port;
-    const rows = addresses.map(item => {
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'sync-address';
-      const address = item.address + ':' + listenPort;
-      row.textContent = address + '（' + item.kind + '）';
-      row.title = t('点击复制');
-      row.onclick = () => {
-        void navigator.clipboard.writeText(address);
-        row.textContent = t('已复制 {0}', address);
-      };
-      return row;
-    });
-    addressList.replaceChildren(...(rows.length ? rows : [preferenceHint(t('没有检测到可用网卡地址。'))]));
+  // 概览刷新只更新按钮，保留端口、设备名称和口令草稿。
+  return next => {
+    if (isActive() && !changing) renderTopControls(next);
   };
-  renderAddresses(initialSync);
-
-  hint(t('使用可信局域网或 Tailscale 连接，两端填写相同口令并互相添加对端地址。开启后每 60 秒静默同步。'));
 }

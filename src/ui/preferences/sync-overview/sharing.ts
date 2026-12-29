@@ -48,9 +48,8 @@ export class ShareDraft {
     const choice = { library, device, before, checked, box };
     box.type = 'checkbox';
     box.checked = checked;
-    box.disabled =
-      Boolean(before?.direction === 'in' && before.status === 'pending') ||
-      (!checked && (device.paused || (byDevice && library.syncEnabled === false)));
+    // 暂停状态也允许勾选共享对象，保存后由后台排队，恢复同步时送达。
+    box.disabled = Boolean(before?.direction === 'in' && before.status === 'pending');
     box.onchange = () => {
       choice.checked = box.checked;
       if (box.checked === checked) this.pending.delete(choice);

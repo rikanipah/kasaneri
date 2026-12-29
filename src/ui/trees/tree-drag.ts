@@ -37,7 +37,7 @@ export class TreeDragController {
 
   dragMove(event: PointerEvent): void {
     const pointer = this.pointer;
-    if (!pointer) return;
+    if (!pointer || event.pointerId !== pointer.pointerId) return;
     if (!pointer.dragging) {
       if (Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) < 4) return;
       pointer.dragging = true;
@@ -53,6 +53,7 @@ export class TreeDragController {
 
   dragEnd(event: PointerEvent): void {
     const pointer = this.pointer;
+    if (!pointer || event.pointerId !== pointer.pointerId) return;
     this.pointer = null;
     this.clearDropPaint();
     document.body.classList.remove('is-dragging-tree');
@@ -71,7 +72,8 @@ export class TreeDragController {
     else this.tree.actions.move(nodes, drop.parentId, drop.peerId, drop.allowCardParent, drop.after);
   }
 
-  dragCancel(): void {
+  dragCancel(pointerId?: number): void {
+    if (pointerId !== undefined && this.pointer && this.pointer.pointerId !== pointerId) return;
     this.pointer = null;
     this.dragged = [];
     if (this.outsideIds.length) this.tree.actions.previewOutside?.(null);

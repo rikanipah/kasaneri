@@ -4,7 +4,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, isAbsolute, join } from 'node:path';
 import { BrowserWindow, dialog } from 'electron';
 import { getLocale, t } from '../core/i18n';
-import { onboardingDefaults, validateLibraryChoice, type StartupConfiguration } from './startup-library';
+import { attachDefaultContextMenu } from './window-host';
+import {
+  childLibraryDestination,
+  inspectLibraryDestination,
+  onboardingDefaults,
+  validateLibraryChoice,
+  type StartupConfiguration,
+} from './startup-library';
 export { existingLibrary, type StartupConfiguration } from './startup-library';
 export function readStartupConfiguration(path: string): StartupConfiguration | null {
   if (!existsSync(path)) return null;
@@ -27,6 +34,7 @@ export async function showOnboarding(
 ): Promise<StartupConfiguration | null> {
   const window = new BrowserWindow({
     title: t('设置资料库'),
+    icon: join(__dirname, process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     useContentSize: true,
     width: 650,
     height: 680,
@@ -45,8 +53,12 @@ export async function showOnboarding(
   window.removeMenu();
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
+  attachDefaultContextMenu(window.webContents);
   window.webContents.ipc.handle('onboarding:default', () => defaultDataDir);
-  window.webContents.ipc.handle('onboarding:defaults', () => onboardingDefaults(defaultDataDir));
+  window.webContents.ipc.handle('onboarding:defaults', () => {
+    const { path, name } = onboardingDefaults(defaultDataDir);
+    return { path: join(path, name), name };
+  });
   // 窗口关闭和 closed 通知之间仍可能收到排队的 IPC。首个有效提交或退出决定结果。
   let closing = false;
   window.once('close', () => {
@@ -55,11 +67,17 @@ export async function showOnboarding(
   window.webContents.ipc.handle('onboarding:choose', async (_event, mode: unknown) => {
     if (closing) return '';
     const selected = await dialog.showOpenDialog(window, {
-      title: mode === 'create' ? t('选择存放新库的父文件夹') : t('选择资料库文件夹'),
+      title: t('选择资料库文件夹'),
       properties: mode === 'open' ? ['openDirectory'] : ['openDirectory', 'createDirectory'],
     });
     return closing || selected.canceled ? '' : selected.filePaths[0] || '';
   });
+  window.webContents.ipc.handle('onboarding:inspect', (_event, path: unknown) =>
+    closing ? undefined : inspectLibraryDestination(path),
+  );
+  window.webContents.ipc.handle('onboarding:child', (_event, input: unknown) =>
+    closing ? undefined : childLibraryDestination(input),
+  );
   return new Promise((done, fail) => {
     let selected: StartupConfiguration | null = null;
     const finish = (choice: StartupConfiguration | null) => {
@@ -68,7 +86,12 @@ export async function showOnboarding(
       window.close();
     };
     window.webContents.ipc.handle('onboarding:submit', (_event, input: unknown) => {
-      if (!closing) finish(validateLibraryChoice(input, stateDir));
+      if (closing) return;
+      if (input && typeof input === 'object' && 'mode' in input && input.mode === 'createAt' && 'path' in input) {
+        const status = inspectLibraryDestination(input.path);
+        if (status !== 'available') return status;
+      }
+      finish(validateLibraryChoice(input, stateDir));
     });
     window.webContents.ipc.handle('onboarding:cancel', () => {
       if (!closing) finish(null);
@@ -77,7 +100,13 @@ export async function showOnboarding(
     window.once('ready-to-show', () => {
       if (!closing) window.show();
     });
-    void window.loadFile(join(__dirname, 'onboarding.html'), { query: { locale: getLocale() } }).catch(error => {
+    const query: Record<string, string> = { locale: getLocale() };
+    if (parent) {
+      const params = new URL(parent.webContents.getURL()).searchParams;
+      query.theme = params.get('theme') ?? 'dark';
+      query.accent = params.get('accent') ?? '';
+    }
+    void window.loadFile(join(__dirname, 'onboarding.html'), { query }).catch(error => {
       if (closing) return;
       fail(error);
       if (!window.isDestroyed()) window.destroy();

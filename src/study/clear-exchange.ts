@@ -306,30 +306,31 @@ export function applyMatchedClear(db: Repository, cardId: string, clearId: strin
 export function applyClearMarkers(db: Repository, items: unknown) {
   if (!Array.isArray(items)) throw changed();
   const result = { applied: 0, deferred: 0, disputed: 0 };
-  const entries = new Map<string, ClearMarker>();
+  const entries = new Map<string, { marker: ClearMarker; applied: unknown }>();
   const forks = new Set<string>();
   const byCard = new Map<string, string>();
-  for (const raw of items) {
-    const marker = parseMarker(raw);
-    if (!marker) {
-      result.disputed++;
-      continue;
-    }
-    const known = entries.get(marker.clearId);
-    if (known && !sameMarker(known, marker)) forks.add(marker.clearId);
-    const other = byCard.get(marker.cardId);
-    if (other && other !== marker.clearId) {
-      forks.add(other);
-      forks.add(marker.clearId);
-    }
-    entries.set(marker.clearId, known?.continuity ? known : marker);
-    byCard.set(marker.cardId, marker.clearId);
-  }
   return db.transaction(() => {
-    for (const marker of entries.values()) {
+    for (const raw of items) {
+      const marker = parseMarker(raw);
+      if (!marker) {
+        result.disputed++;
+        continue;
+      }
+      // 已核实的归档凭据先排除，避免误报同批当前代分叉。
+      const archived = db.getSetting(markerKey(marker.clearId));
+      if (typeof archived === 'string' && archived === hash(coreMarker(marker))) continue;
+      const known = entries.get(marker.clearId)?.marker;
+      if (known && !sameMarker(known, marker)) forks.add(marker.clearId);
+      const other = byCard.get(marker.cardId);
+      if (other && other !== marker.clearId) {
+        forks.add(other);
+        forks.add(marker.clearId);
+      }
+      entries.set(marker.clearId, { marker: known?.continuity ? known : marker, applied: archived });
+      byCard.set(marker.cardId, marker.clearId);
+    }
+    for (const { marker, applied } of entries.values()) {
       const { cardId, clearId, previous } = marker;
-      const applied = db.getSetting(markerKey(clearId));
-      if (typeof applied === 'string' && applied === hash(coreMarker(marker))) continue;
       const current = parseMarker(applied);
       if (sameMarker(current, marker) && !forks.has(clearId)) continue;
       const prior = db.getSetting(pendingKey(clearId)) as Pending | null;

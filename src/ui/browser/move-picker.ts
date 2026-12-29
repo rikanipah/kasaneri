@@ -1,3 +1,4 @@
+import { isProtectedTodoFolder } from '../../core/default-containers';
 import { t } from '../../core/i18n';
 import { arrangeContextMenu } from '../preferences';
 import { applyMenuTone, markMenuTones, positionMenu } from '../primitives';
@@ -13,6 +14,7 @@ export type MovePickerDeps = {
     save: () => Promise<void>;
     message: (text: string) => void;
     ask: (heading: string, initial: string, description?: string) => Promise<string | null>;
+    evaluateTodo?: (ids: string[]) => void;
   };
   tree: {
     selectedForMove(node: TreeNode): TreeNode[];
@@ -65,7 +67,8 @@ export async function chooseMoveFolder(
   box.className = 'move-box';
   const input = document.createElement('input');
   input.type = 'search';
-  input.placeholder = t('输入文件夹名称…');
+  input.placeholder = t('按名称搜索文件夹');
+  input.setAttribute('aria-label', t('按名称搜索文件夹'));
   input.className = 'move-input';
   const list = document.createElement('div');
   list.className = 'move-list';
@@ -173,6 +176,10 @@ export async function chooseMoveFolder(
 export async function removeMany(deps: MovePickerDeps, nodes: TreeNode[]): Promise<void> {
   const targets = nodes.filter(node => node.id);
   if (!targets.length) return;
+  if (targets.some(isProtectedTodoFolder)) {
+    deps.services.message(t('默认文件夹和「日记」「恢复」不能删除，请使用「清空」。'));
+    return;
+  }
   if (deps.state.confirmDelete()) {
     const confirmed = await deps.services.ask(
       t('删除全部卡片'),
@@ -237,6 +244,10 @@ export function openSelectionMenu(deps: MovePickerDeps, nodes: TreeNode[], event
   title.className = 'context-menu-title';
   title.textContent = t('已选 {0} 项', nodes.length);
   menu.append(title);
+  const cardIds = nodes.filter(node => node.kind !== 'folder').map(node => node.id);
+  if (cardIds.length && deps.services.evaluateTodo) {
+    item('待办评价', () => deps.services.evaluateTodo!(cardIds));
+  }
   item('移至…', () => void openMovePicker(deps, nodes[0]!));
   item('删除所有卡片', () => void removeMany(deps, nodes), true);
   if (arrangeContextMenu(menu, 'selection')) {

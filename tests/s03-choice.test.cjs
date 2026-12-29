@@ -11,7 +11,7 @@ test('普通导入五个入口的跳过、采用、取消及切库保护', async
     stateDir = join(root, 'state');
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   const src = join(root, 'src'),
-    file = join(root, 'example.kasaneri');
+    file = join(root, 'example.kn');
   const db = (await openLibraryV48(src, join(root, 'backup'), Date.now())).repository;
   db.setSetting('studySettings', { readingPerDay: 39 });
   db.close();
@@ -89,18 +89,19 @@ test('普通导入五个入口的跳过、采用、取消及切库保护', async
         local.close();
       }
     }
-    await merge();
+    // 依据 md/对齐/01-数据.md:162：取消并入当前库，旧 IPC 通道明确拦截且不触发 worker 合并。
+    await assert.rejects(merge(), /已取消资料库合并与局部传输/);
     for (const action of ['importAnkiBundle', 'importAnkiDirectory', 'importAnkiPackage']) await anki(action);
     assert.deepEqual(
       calls.map(x => x.name),
-      choice === 2 ? [] : ['mergeLibrary', 'importAnkiExport', 'importAnkiSource', 'importAnkiSource'],
+      choice === 2 ? [] : ['importAnkiExport', 'importAnkiSource', 'importAnkiSource'],
     );
     for (const { input } of calls) assert.equal(input.adoptParameters, choice === 1);
     calls.length = 0;
   }
-  assert.equal(dialogs, 15);
+  assert.equal(dialogs, 12);
   switched = true;
-  await assert.rejects(merge(), /切换/);
+  await assert.rejects(merge(), /已取消资料库合并与局部传输/);
   await assert.rejects(anki('importAnkiPackage'), /切换/);
   assert.equal(calls.length, 0);
 });

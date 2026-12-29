@@ -69,7 +69,8 @@ type Transfer = { selectedIds: string } | Merge;
 
 // 目标库触发器会从原始排程与评价内容重建指标；旧库没有派生指标列。
 const fields = 'node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details,undone_at';
-const addReview = `INSERT INTO hist.review_log(event_id,${fields}) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING` as const;
+const addReview =
+  `INSERT INTO hist.review_log(event_id,${fields}) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING` as const;
 type ReviewTarget = {
   query(sql: typeof addReview): Pick<StatementSync, 'run'>;
   readonly sync: { appendSyncOp(kind: 'review', eventId: string): void };

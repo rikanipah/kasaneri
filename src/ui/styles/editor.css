@@ -263,7 +263,11 @@ body.study-cards-mode .card-editor .cm-editor.is-over-text .cm-content {cursor:t
 .cm-editor.is-link-modifier [data-editor-link] {cursor:pointer;}
 .md-editor-link-preview::after {content:'↗';display:inline-block;vertical-align:.18em;margin-inline-start:.2em;font-size:.75em;line-height:1;}
 .external-link-mark {display:inline-block;vertical-align:.18em;margin-inline-start:.2em;font-size:.75em;line-height:1;}
-#context-menu {position:fixed;z-index:30;min-width:180px;background:#292929;border:1px solid #484848;box-shadow:0 8px 32px #0008;border-radius:7px;padding:5px;}
+#context-menu {position:fixed;z-index:30;min-width:180px;max-height:calc(100vh - 16px);overflow-y:auto;background:#292929;border:1px solid #484848;box-shadow:0 8px 32px #0008;border-radius:7px;padding:5px;}
+#context-menu.library-switcher-menu {display:flex;flex-direction:column;overflow:hidden;}
+#context-menu.library-switcher-menu[hidden] {display:none;}
+#context-menu .library-switcher-scroll {flex:1 1 auto;min-height:0;overflow-y:auto;scrollbar-width:thin;}
+#context-menu .library-switcher-foot {flex:none;}
 #context-menu button {display:block;text-align:left;width:100%;padding:6px 10px;font-size:13px;}
 #context-menu .anchor-selection-actions {display:flex;gap:4px;}
 #context-menu .anchor-selection-actions button {flex:1;width:auto;text-align:center;}
@@ -307,6 +311,13 @@ dialog input {background:var(--background-primary);border:1px solid #555;border-
 .occlusion-list button {display:block;width:100%;padding:5px 8px;text-align:left;}
 .occlusion-list button[aria-pressed="true"] {background:var(--background-active);box-shadow:inset 2px 0 var(--accent);}
 #switcher {padding:12px;width:min(600px,90vw);}
+#export-parameters {background:var(--background-secondary);border-color:var(--border);overflow-wrap:anywhere;}
+#export-parameters h3 {margin-bottom:8px;}
+#export-detail {margin:0 0 16px;color:var(--text-muted);line-height:1.6;}
+#export-parameters label {display:flex;align-items:flex-start;gap:8px;cursor:pointer;}
+#export-parameters input {flex:none;width:15px;height:15px;margin:3px 0 0;accent-color:var(--accent);}
+#export-parameters .dialog-actions {margin-top:22px;flex-wrap:wrap;}
+#export-parameters .primary:hover {filter:brightness(1.08);}
 .prompt-dont-ask {display:inline-flex;align-items:center;gap:6px;margin:0 0 12px;font-size:12px;color:var(--text-muted);cursor:pointer;user-select:none;}
 .prompt-dont-ask[hidden] {display:none;}
 .prompt-dont-ask input {width:auto;margin:0;}
@@ -360,3 +371,15 @@ body.compact-study-tools #study-priority {display:none;}
 .cm-editor .reading-point-highlight.is-flashing {
   background: rgba(var(--reading-point-rgb), .45);
 }
+
+/* 深色复习按钮与安卓的四档配色相同。待办区仍使用原操作样式。 */
+:root[data-theme="dark"] {--grade-again:#8c2e39;--grade-hard:#94571e;--grade-good:#1f663f;--grade-easy:#21538c;}
+:root[data-theme="dark"][data-dark-grade-style="s1"] {--grade-again:#bf3946;--grade-hard:#c77420;--grade-good:#268c52;--grade-easy:#2672c4;}
+:root[data-theme="dark"][data-dark-grade-style="s2"] {--grade-again:#a63440;--grade-hard:#ad6521;--grade-good:#237848;--grade-easy:#2462a8;}
+:root[data-theme="dark"][data-dark-grade-style="s4"] {--grade-again:#752933;--grade-hard:#7c4b1d;--grade-good:#1c5636;--grade-easy:#1e4775;}
+:root[data-theme="dark"] body:not(.study-reading-mode) .study-action.grade-again {background:var(--grade-again);}
+:root[data-theme="dark"] body:not(.study-reading-mode) .study-action.grade-hard {background:var(--grade-hard);}
+:root[data-theme="dark"] body:not(.study-reading-mode) .study-action.grade-good {background:var(--grade-good);}
+:root[data-theme="dark"] body:not(.study-reading-mode) .study-action.grade-easy {background:var(--grade-easy);}
+:root[data-theme="dark"] body:not(.study-reading-mode) .study-action[class*="grade-"] {color:white;border-color:#ffffff30;}
+:root[data-theme="dark"] body:not(.study-reading-mode) .study-action[class*="grade-"]:enabled:hover {filter:brightness(1.12);}

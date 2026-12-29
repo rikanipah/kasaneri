@@ -148,8 +148,7 @@ export function createUndoBridge(groupedDeps: UndoBridgeDeps) {
         const note = await deps.request<Material | null>('get', { id: text.id });
         const key = text.section === 'answer' ? 'answer' : 'content';
         const browser = deps.browser();
-        if (!note || note[key] !== text.after || browser.hasUnsavedEdit(note.id, note.content, note.answer))
-          throw Error(t('正文已变化，无法撤销这次编辑。'));
+        if (!note || note[key] !== text.after) throw Error(t('正文已变化，无法撤销这次编辑。'));
         const current = cardDocuments(note.content, note.answer, note.documents);
         if (expectedObjects !== undefined && JSON.stringify(current[key].objects) !== expectedObjects)
           throw Error(t('正文已变化，无法撤销这次编辑。'));
@@ -174,7 +173,7 @@ export function createUndoBridge(groupedDeps: UndoBridgeDeps) {
           content: documents.content.text,
           answer: documents.answer.text,
           documents,
-          readingPointChange: { before: raw, revision: note.revision, value, preserve },
+          readingPointChange: { before: raw, revision: note.revision, value, preserve, restoreNames: true },
           anchors: text.anchors.map(anchor => ({ ...anchor, section: text.section })),
         });
         // 只在事务成功后生成逆向记录，保留附件文档并对调锚点与阅读点的校验方向。

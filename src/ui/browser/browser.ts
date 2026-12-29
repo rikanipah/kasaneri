@@ -1,24 +1,17 @@
 /** 渲染浏览窗口的筛选、卡片列表和卡片信息。 */
 import { t } from '../../core/i18n';
-import type {
-  CatalogQuery,
-  CatalogRow,
-  CatalogStatus,
-  CardPickOptions,
-  CatalogTreeNode,
-  TreeNode,
-  SyncConflictItem,
-} from '../../core/model';
-import { browserStateLabel } from './browser-table-columns';
-import { DirectoryTree, mountHScroll } from '../trees';
+import type { FolderInfo, TreeNode } from '../../core/model';
 import { StatisticsDialog } from '../statistics';
+import { DirectoryTree, mountHScroll } from '../trees';
 import {
   loadBrowserConflicts,
   openBrowserConflict,
   showBrowserInformation,
   type BrowserConflictsHost,
 } from './browser-conflicts';
+import { createContainerPath, type BrowserZone } from './browser-containers';
 import { highlightBrowserFilters, renderBrowserFilters, type BrowserFiltersHost } from './browser-filters';
+import { bindBrowserHost, createBrowserState, type BrowserCard, type BrowserState } from './browser-hosts';
 import {
   applyBrowserRatio,
   bindBrowserFooter,
@@ -34,33 +27,23 @@ import {
   openBrowser,
   refreshBrowserFolders,
   reloadBrowser,
+  syncBrowserViewMode,
   type BrowserOpenHost,
 } from './browser-reload';
-type BrowserCard = CatalogTreeNode | CatalogRow;
+import { mountBrowserSearchBar, type BrowserSearchBarController } from './browser-search-bar';
+import { browserRowClass, browserStateLabel } from './browser-table-columns';
+
 export class CardBrowser {
-  visible = false;
-  private zone: 'main' | 'review' | 'system' = 'main';
-  private pickOptions: CardPickOptions | null = null;
-  private activeId: string | null = null;
-  private selectedIds = new Set<string>();
-  private infoId: string | null = null;
-  private total = 0;
-  private sequence = 0;
-  private ratio = 42;
-  private folderId: string | null = null;
-  private kinds = new Set<NonNullable<CatalogQuery['kinds']>[number]>();
-  private statuses = new Set<CatalogStatus>();
-  private expandedDecks = new Set<string>();
-  private groupOpen: Record<string, boolean> = { folder: true, kind: false, status: false };
-  private conflicts = new Map<string, SyncConflictItem[]>();
-  private folderCounts: BrowserOpenHost['folderCounts'] = {};
-  private groups = new Map<string | null, CatalogTreeNode[]>();
-  private nodes = new Map<string, BrowserCard>();
-  private parents = new Map<string, string | null>();
+  private readonly state: BrowserState = createBrowserState();
   private readonly title: HTMLElement;
   private readonly cardTree: DirectoryTree;
-  private reviewTable: BrowserOpenHost['reviewTable'] | null = null;
+  private readonly searchBar: BrowserSearchBarController;
   private readonly information: StatisticsDialog;
+
+  get visible(): boolean {
+    return this.state.visible;
+  }
+
   constructor(
     private host: HTMLElement,
     private rule: HTMLElement,
@@ -75,12 +58,13 @@ export class CardBrowser {
     this.information = new StatisticsDialog(
       window.reading.request,
       () => {
-        if (this.activeId) void this.actions.contentChanged(this.activeId);
+        if (this.state.activeId) void this.actions.contentChanged(this.state.activeId);
         void this.refresh();
       },
       this.element('browser-information'),
       id => this.actions.reviewMemory(id),
     );
+    const s = this.state;
     this.cardTree = new DirectoryTree(
       this.element('browser-card-tree'),
       {
@@ -88,15 +72,15 @@ export class CardBrowser {
         context: (node, event) => {
           if (node)
             this.actions.context(
-              { id: node.id, kind: node.kind, deletedAt: this.nodes.get(node.id)?.deletedAt ?? null },
+              { id: node.id, kind: node.kind, deletedAt: s.nodes.get(node.id)?.deletedAt ?? null },
               event,
             );
         },
         move: (nodes, ...args) => {
-          if (!nodes.some(n => this.nodes.get(n.id)?.hold)) this.actions.moveTree(nodes, ...args);
+          if (!nodes.some(n => s.nodes.get(n.id)?.hold)) this.actions.moveTree(nodes, ...args);
         },
         moveAsParent: (nodes, target) => {
-          if (!nodes.some(n => this.nodes.get(n.id)?.hold)) this.actions.moveAsParent(nodes, target);
+          if (!nodes.some(n => s.nodes.get(n.id)?.hold)) this.actions.moveAsParent(nodes, target);
         },
         rename: node => this.actions.openWindow(node.id),
         deselect: () => this.selectionChanged(),
@@ -104,19 +88,15 @@ export class CardBrowser {
       this.element('browser-expand') as HTMLButtonElement,
       {
         request: async (action, payload) => {
-          if (action === 'children') return { items: this.groups.get(payload?.parentId ?? null) ?? [], cursor: null };
-          if (action === 'directoryBranches') return [...this.groups].map(([parentId, items]) => ({ parentId, items }));
+          if (action === 'children') return { items: s.groups.get(payload?.parentId ?? null) ?? [], cursor: null };
+          if (action === 'directoryBranches') return [...s.groups].map(([parentId, items]) => ({ parentId, items }));
           if (action === 'directoryPath') {
             const result: TreeNode[] = [],
               seen = new Set<string>();
-            for (
-              let id: string | null = payload?.id ?? null;
-              id && this.nodes.has(id);
-              id = this.parents.get(id) ?? null
-            ) {
+            for (let id: string | null = payload?.id ?? null; id && s.nodes.has(id); id = s.parents.get(id) ?? null) {
               if (seen.has(id)) throw Error(t('目录包含循环关系。'));
               seen.add(id);
-              const node = this.nodes.get(id);
+              const node = s.nodes.get(id);
               if (node && 'hasChildren' in node) result.unshift(node);
             }
             return result;
@@ -124,11 +104,12 @@ export class CardBrowser {
           throw Error(t('无效请求。'));
         },
         open: node => {
-          if (!this.nodes.get(node.id)?.deletedAt) this.actions.openWindow(node.id);
+          if (!s.nodes.get(node.id)?.deletedAt) this.actions.openWindow(node.id);
         },
         selectionChanged: () => this.selectionChanged(),
-        parentFor: node => this.parents.get(node.id) ?? null,
-        rowStatus: node => (this.pickOptions ? '' : browserStateLabel(this.nodes.get(node.id))),
+        parentFor: node => s.parents.get(node.id) ?? null,
+        rowStatus: node => (s.pickOptions ? '' : browserStateLabel(s.nodes.get(node.id))),
+        rowClass: node => (s.pickOptions ? '' : browserRowClass(s.nodes.get(node.id))),
         preserveBranchOrder: true,
       },
     );
@@ -136,294 +117,208 @@ export class CardBrowser {
     this.element('browser-expand').onclick = () =>
       void this.actions.run(async () => {
         if (this.cardTree.hasExpandedBranches()) this.cardTree.collapseAll();
-        else await this.cardTree.expandAll(getBrowserExpandLimit(this.zone, this.pickOptions));
+        else await this.cardTree.expandAll(getBrowserExpandLimit(s.zone, s.pickOptions));
       });
     const query = this.element('browser-query') as HTMLInputElement;
+    this.searchBar = mountBrowserSearchBar({
+      query,
+      saveBtn: this.host.querySelector<HTMLButtonElement>('#browser-query-save'),
+      clearBtn: this.host.querySelector<HTMLButtonElement>('#browser-query-clear'),
+      historyBtn: this.host.querySelector<HTMLButtonElement>('#browser-query-history'),
+      dropdown: this.host.querySelector<HTMLElement>('#browser-search-dropdown'),
+      selectAllBtn: this.host.querySelector<HTMLButtonElement>('#browser-select-all'),
+      onSearch: () => void this.actions.run(() => this.reload()),
+      onSelectAll: () => this.selectAllVisible(),
+    });
     query.onkeydown = event => {
       if (event.key === 'Enter' && !event.isComposing) {
         event.preventDefault();
+        this.searchBar.recordCurrent();
+        this.searchBar.closeDropdown();
         void this.actions.run(() => this.reload());
       }
     };
     query.oninput = event => {
       if (!(event as InputEvent).isComposing && !query.value) void this.actions.run(() => this.reload());
     };
-    const owner = this;
-    bindBrowserFooter({
-      get pickOptions() {
-        return owner.pickOptions;
-      },
-      get zone() {
-        return owner.zone;
-      },
-      get folderId() {
-        return owner.folderId;
-      },
-      get selectedIds() {
-        return owner.selectedIds;
-      },
-      get nodes() {
-        return owner.nodes;
-      },
-      hasExportCards: Boolean(this.actions.exportCards),
-      element: id => this.element(id),
-      selectedCards: () => this.selectedCards(),
-      enabled: node => this.enabled(node),
-      refresh: () => void this.refresh(),
-      reload: () => this.reload(),
-      ...this.actions,
-      exportCards: (ids, anchor) => this.actions.exportCards!(ids, anchor),
-      runAction: task => void this.actions.run(task),
-    });
+    bindBrowserFooter(
+      Object.assign(Object.create(s), {
+        element: (id: string) => this.element(id),
+        selectedCards: () => this.selectedCards(),
+        enabled: (node: BrowserCard) => this.enabled(node),
+        refresh: () => void this.refresh(),
+        reload: () => this.reload(),
+        ...this.actions,
+        runAction: (task: () => Promise<void>) => void this.actions.run(task),
+      }),
+    );
     bindBrowserResize(this.layoutHost());
   }
+
+  currentZone(): BrowserZone {
+    return this.state.zone;
+  }
+
+  private selectAllVisible(): void {
+    if (this.state.zone === 'review' || this.state.zone === 'all') {
+      this.state.reviewTable?.selectAll();
+      return;
+    }
+    const ids = [...this.state.nodes.keys()];
+    if (!ids.length) return;
+    this.updateSelection(
+      ids,
+      this.state.activeId && this.state.nodes.has(this.state.activeId) ? this.state.activeId : ids[0],
+    );
+  }
+
   private element(id: string) {
     return this.host.querySelector<HTMLElement>('#' + id)!;
   }
-  private applyRatio() {
-    applyBrowserRatio(this.layoutHost());
-  }
+
   private layoutHost(): BrowserLayoutHost {
-    const owner = this;
-    return {
+    return bindBrowserHost(this.state, this, {
       host: this.host,
       rule: this.rule,
       title: this.title,
-      get ratio() {
-        return owner.ratio;
-      },
-      set ratio(v) {
-        owner.ratio = v;
-      },
-      zone: this.zone,
-      pickOptions: this.pickOptions,
-      total: this.total,
-      selectedIds: this.selectedIds,
-      nodes: this.nodes,
-      hasExportCards: Boolean(this.actions.exportCards),
-      element: id => this.element(id),
+      element: (id: string) => this.element(id),
       selectedCards: () => this.selectedCards(),
-      enabled: node => this.enabled(node),
-      finishSelection: confirm => this.finishSelection(confirm),
-      runAction: task => void this.actions.run(task),
-    };
+      enabled: (node: BrowserCard) => this.enabled(node),
+      finishSelection: (confirm: boolean) => this.finishSelection(confirm),
+      runAction: (task: () => Promise<void>) => void this.actions.run(task),
+    });
   }
-  private selectedCards() {
-    return [...this.selectedIds]
-      .map(id => this.nodes.get(id))
+
+  private selectedCards(): BrowserCard[] {
+    return [...this.state.selectedIds]
+      .map(id => this.state.nodes.get(id))
       .filter((node): node is BrowserCard => !!node && !node.deletedAt);
   }
+
   private enabled(node: BrowserCard) {
     return node.kind === 'cloze' ? node.reviewEnabled : node.pushEnabled;
   }
+
   private selectionChanged() {
     this.updateSelection(this.cardTree.selectionIds(), this.cardTree.selectedNode()?.id ?? null);
   }
+
   private updateSelection(ids: string[], active: string | null): void {
-    const previous = this.activeId;
-    this.selectedIds = new Set(ids);
-    this.activeId = active;
+    const previous = this.state.activeId;
+    this.state.selectedIds = new Set(ids);
+    this.state.activeId = active;
     this.highlight();
-    if (this.activeId !== previous) void this.showInformation();
+    if (this.state.activeId !== previous) void this.showInformation();
   }
+
   private conflictsHost(): BrowserConflictsHost {
-    const owner = this;
-    return {
-      get conflicts() {
-        return owner.conflicts;
-      },
-      set conflicts(v) {
-        owner.conflicts = v;
-      },
-      nodes: this.nodes,
+    return bindBrowserHost(this.state, this, {
       beforeQuery: () => this.actions.beforeQuery(),
-      contentChanged: id => this.actions.contentChanged(id),
-      reloadEdit: id => this.reloadEdit(id),
+      contentChanged: (id: string) => this.actions.contentChanged(id),
+      reloadEdit: (id: string) => this.reloadEdit(id),
       refresh: () => this.refresh(),
-    };
+    });
   }
+
   private filtersHost(): BrowserFiltersHost {
-    const owner = this;
-    return {
+    return bindBrowserHost(this.state, this, {
       filters: this.filters,
-      zone: this.zone,
-      get folderId() {
-        return owner.folderId;
-      },
-      set folderId(v) {
-        owner.folderId = v;
-      },
-      kinds: this.kinds,
-      statuses: this.statuses,
-      expandedDecks: this.expandedDecks,
-      groupOpen: this.groupOpen,
-      folderCounts: this.folderCounts,
+      isPicker: Boolean(this.state.pickOptions),
+      switchZone: (next: BrowserZone) => void this.actions.run(() => this.switchZone(next)),
+      createContainer: (rawPath: string, folders: FolderInfo[]) =>
+        this.actions.run(() => this.createAndSelectContainer(rawPath, folders)),
       runReload: () => void this.actions.run(() => this.reload()),
-    };
+    });
   }
+
+  private async switchZone(next: BrowserZone): Promise<void> {
+    if (!this.state.visible || this.state.pickOptions || this.state.zone === next) return;
+    const seq = ++this.state.sequence;
+    this.state.zone = next;
+    this.state.folderId = null;
+    this.state.folderHistory.clear();
+    if (!(await syncBrowserViewMode(this.reloadHost(), seq))) return;
+    await this.refreshFolders();
+    if (!this.state.visible || seq !== this.state.sequence) return;
+    await this.reload(true);
+  }
+
+  private async createAndSelectContainer(rawPath: string, folders: FolderInfo[]): Promise<void> {
+    const id = await createContainerPath(this.state.zone, rawPath, folders);
+    if (!id) return;
+    if (id !== this.state.folderId) {
+      this.state.folderHistory.push(this.state.folderId);
+      this.state.folderId = id;
+    }
+    await this.refreshFolders();
+    await this.reload();
+  }
+
   private reloadHost(): BrowserOpenHost {
-    const owner = this;
-    return {
-      get visible() {
-        return owner.visible;
-      },
-      set visible(v) {
-        owner.visible = v;
-      },
-      get zone() {
-        return owner.zone;
-      },
-      set zone(v) {
-        owner.zone = v;
-      },
-      get pickOptions() {
-        return owner.pickOptions;
-      },
-      set pickOptions(v) {
-        owner.pickOptions = v;
-      },
-      get sequence() {
-        return owner.sequence;
-      },
-      set sequence(v) {
-        owner.sequence = v;
-      },
-      get reviewTable() {
-        return owner.reviewTable;
-      },
-      set reviewTable(v) {
-        owner.reviewTable = v;
-      },
-      get activeId() {
-        return owner.activeId;
-      },
-      set activeId(v) {
-        owner.activeId = v;
-      },
-      get selectedIds() {
-        return owner.selectedIds;
-      },
-      set selectedIds(v) {
-        owner.selectedIds = v;
-      },
-      get folderId() {
-        return owner.folderId;
-      },
-      set folderId(v) {
-        owner.folderId = v;
-      },
-      kinds: this.kinds,
-      get statuses() {
-        return owner.statuses;
-      },
-      set statuses(v) {
-        owner.statuses = v;
-      },
-      get groups() {
-        return owner.groups;
-      },
-      set groups(v) {
-        owner.groups = v;
-      },
-      get nodes() {
-        return owner.nodes;
-      },
-      set nodes(v) {
-        owner.nodes = v;
-      },
-      parents: this.parents,
-      get total() {
-        return owner.total;
-      },
-      set total(v) {
-        owner.total = v;
-      },
-      get groupOpen() {
-        return owner.groupOpen;
-      },
-      set groupOpen(v) {
-        owner.groupOpen = v;
-      },
-      get expandedDecks() {
-        return owner.expandedDecks;
-      },
-      set expandedDecks(v) {
-        owner.expandedDecks = v;
-      },
-      get ratio() {
-        return owner.ratio;
-      },
-      set ratio(v) {
-        owner.ratio = v;
-      },
-      get conflicts() {
-        return owner.conflicts;
-      },
-      get folderCounts() {
-        return owner.folderCounts;
-      },
-      set folderCounts(v) {
-        owner.folderCounts = v;
-      },
+    return bindBrowserHost(this.state, this, {
       cardTree: this.cardTree,
       host: this.host,
       rule: this.rule,
       filters: this.filters,
-      element: id => this.element(id),
+      element: (id: string) => this.element(id),
       highlightFilters: () => this.highlightFilters(),
       highlight: () => this.highlight(),
       showInformation: () => this.showInformation(),
       beforeQuery: () => this.actions.beforeQuery(),
       beforeOpen: () => this.actions.beforeOpen(),
-      setVisibility: v => this.actions.visibility(v),
-      updateSelection: (ids, active) => this.updateSelection(ids, active),
-      openWindow: id => this.actions.openWindow(id),
-      context: (row, event) => this.actions.context(row, event),
-      hasConflict: id => this.hasConflict(id),
-      applyRatio: () => this.applyRatio(),
+      setVisibility: (v: boolean) => this.actions.visibility(v),
+      updateSelection: (ids: string[], active: string | null) => this.updateSelection(ids, active),
+      openWindow: (id: string) => this.actions.openWindow(id),
+      context: (row: { id: string; kind: TreeNode['kind']; deletedAt: string | null }, event: MouseEvent) =>
+        this.actions.context(row, event),
+      hasConflict: (id: string) => this.hasConflict(id),
+      applyRatio: () => applyBrowserRatio(this.layoutHost()),
       refreshFolders: () => this.refreshFolders(),
       loadConflicts: () => this.loadConflicts(),
-      openConflict: id => this.openConflict(id),
+      openConflict: (id: string) => this.openConflict(id),
       runReload: () => void this.actions.run(() => this.reload()),
-    };
-  }
-  private async showInformation() {
-    const owner = this;
-    return showBrowserInformation({
-      conflicts: this.conflicts,
-      nodes: this.nodes,
-      activeId: this.activeId,
-      get infoId() {
-        return owner.infoId;
-      },
-      set infoId(v) {
-        owner.infoId = v;
-      },
-      information: this.information,
-      element: id => this.element(id),
-      onOpenConflict: id => this.openConflict(id),
     });
   }
+
+  private async showInformation() {
+    return showBrowserInformation(
+      bindBrowserHost(this.state, this, {
+        information: this.information,
+        element: (id: string) => this.element(id),
+        onOpenConflict: (id: string) => this.openConflict(id),
+      }),
+    );
+  }
+
   private highlight() {
     highlightBrowserSelection(this.layoutHost());
   }
+
   private async finishSelection(confirm: boolean) {
     return finishBrowserSelection(
       {
-        pickOptions: this.pickOptions,
-        selectedIds: this.selectedIds,
+        pickOptions: this.state.pickOptions,
+        selectedIds: this.state.selectedIds,
         hide: () => this.hide(),
         closed: () => this.actions.closed(),
       },
       confirm,
     );
   }
+
   private async reload(expandOnOpen = false, createdId?: string) {
     return reloadBrowser(this.reloadHost(), expandOnOpen, createdId);
   }
-  open(status?: 'conflict', initialId?: string | null, zone: 'main' | 'review' | 'system' = 'main') {
-    return this.actions.run(() => openBrowser(this.reloadHost(), status, initialId, zone));
+
+  open(status?: 'conflict', initialId?: string | null, zone: BrowserZone = 'main') {
+    return this.actions.run(async () => {
+      this.state.folderHistory.clear();
+      void this.searchBar.load();
+      await openBrowser(this.reloadHost(), status, initialId, zone);
+      this.searchBar.syncControls();
+    });
   }
+
   close() {
     return this.actions.run(async () => {
       await this.actions.beforeQuery();
@@ -431,66 +326,81 @@ export class CardBrowser {
       await this.actions.closed();
     });
   }
+
   hide() {
-    this.visible = false;
-    this.sequence++;
+    this.state.visible = false;
+    this.state.sequence++;
+    this.searchBar.closeDropdown();
+    this.cardTree.cancelDrag();
     this.information.clear();
     this.host.hidden = true;
     this.rule.hidden = true;
     this.filters.hidden = true;
     this.actions.visibility(false);
   }
+
   toggle() {
-    return this.visible ? this.close() : this.open();
+    return this.state.visible ? this.close() : this.open();
   }
+
   private async refreshFolders() {
     return refreshBrowserFolders(this.reloadHost(), folders => renderBrowserFilters(this.filtersHost(), folders));
   }
+
   refresh() {
     return this.actions.run(async () => {
-      if (!this.visible) return;
+      if (!this.state.visible) return;
       await this.refreshFolders();
       await this.loadConflicts().catch(() => {});
       await this.reload();
     });
   }
+
   showCreated(id: string) {
     return this.reload(false, id);
   }
-  async flushEdit(): Promise<void> {}
-  hasUnsavedEdit(_id: string, _content: string, _answer: string): boolean {
-    return false;
-  }
+
   async reloadEdit(id: string) {
-    if (this.visible && this.activeId === id) await this.showInformation();
+    if (this.state.visible && this.state.activeId === id) await this.showInformation();
   }
+
   filterFolder(id: string) {
-    this.folderId = id;
+    if (id !== this.state.folderId) this.state.folderHistory.push(this.state.folderId);
+    this.state.folderId = id;
     this.highlightFilters();
     void this.refresh();
   }
+
   markActive(id: string, _folderId?: string | null) {
-    if (!this.visible || !this.nodes.has(id)) return;
-    if (this.zone === 'review') this.reviewTable?.focus(id);
+    if (!this.state.visible || !this.state.nodes.has(id)) return;
+    if (this.state.zone === 'review' || this.state.zone === 'all') this.state.reviewTable?.focus(id);
     else void this.cardTree.reveal(id).then(() => this.selectionChanged());
   }
+
   reviewMemoryCardId(): string | null {
-    return this.visible && this.activeId && !this.nodes.get(this.activeId)?.deletedAt ? this.activeId : null;
+    return this.state.visible && this.state.activeId && !this.state.nodes.get(this.state.activeId)?.deletedAt
+      ? this.state.activeId
+      : null;
   }
+
   hasConflict(id: string): boolean {
-    return Boolean(this.conflicts.get(id)?.length);
+    return Boolean(this.state.conflicts.get(id)?.length);
   }
+
   private highlightFilters() {
     highlightBrowserFilters(this.filtersHost());
   }
+
   private async loadConflicts() {
     return loadBrowserConflicts(this.conflictsHost());
   }
+
   async openConflict(id: string): Promise<void> {
     return openBrowserConflict(this.conflictsHost(), id);
   }
+
   conflictHeads(id: string): string[] | undefined {
-    return this.conflicts
+    return this.state.conflicts
       .get(id)
       ?.find(item => item.kind === 'content')
       ?.versions.map(v => v.id);

@@ -40,7 +40,8 @@ export function renderGraphFrame(state: GraphEngineState, ensureAdjacency: () =>
   const w = state.width,
     h = state.height;
   ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
-  ctx.fillStyle = '#1c1c1c';
+  const light = document.documentElement.dataset.theme === 'light';
+  ctx.fillStyle = light ? '#ffffff' : '#1c1c1c';
   ctx.fillRect(0, 0, w, h);
 
   const n = state.nodes.length;
@@ -193,7 +194,7 @@ export function renderGraphFrame(state: GraphEngineState, ensureAdjacency: () =>
 
     const baseColor = state.opts.colorByFolder ? FOLDER_PALETTE[state.nodeColorIdx[i]] : '#a9dbc2';
     ctx.globalAlpha = dimmed ? 0.14 : 1;
-    ctx.fillStyle = isFocus ? '#ffffff' : baseColor;
+    ctx.fillStyle = isFocus ? (light ? '#365b83' : '#ffffff') : baseColor;
     if (useLod && sr < 2.8) {
       ctx.fillRect(sx - sr, sy - sr, sr * 2, sr * 2);
     } else {
@@ -250,7 +251,11 @@ export function renderGraphFrame(state: GraphEngineState, ensureAdjacency: () =>
       const isHot = idx === focusIdx || (neighbors && neighbors.has(idx)) || state.searchMatches.has(idx);
       const alpha = isHot ? 0.96 : 0.78 * labelFade;
       if (alpha <= 0.04) return;
-      ctx.fillStyle = isHot ? `rgba(244,244,244,${alpha})` : `rgba(218,218,218,${alpha})`;
+      ctx.fillStyle = light
+        ? 'rgba(36,41,47,' + alpha + ')'
+        : isHot
+          ? `rgba(244,244,244,${alpha})`
+          : `rgba(218,218,218,${alpha})`;
       ctx.fillText(label, sx, by1);
       drawn++;
     };

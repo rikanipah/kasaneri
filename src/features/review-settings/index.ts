@@ -1,3 +1,4 @@
+import { cutoffOptions } from '../../core/day-cutoff';
 /** 复习设置分区：FSRS 模型参数、牌组覆盖、一键优化、留存度测算与工作量模拟。 */
 import { t } from '../../core/i18n';
 import type { DailyLimitKey, ReviewSettings, StudySettings } from '../../core/settings';
@@ -26,6 +27,7 @@ export type ReviewOptimizeState = BatchView & {
   result: OptimizeResult | null;
   note: string;
   pendingWeights: number[] | null;
+  training?: { stopping: boolean };
   modelDrafts?: Partial<Record<ReviewSettings['fsrsVersion'], string>>;
   restoredWeights?: string;
   compareTrainingSamples?: boolean;
@@ -74,7 +76,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
     input.setAttribute('aria-label', label);
     input.disabled = (!!deck && inherit) || !profile.enableShortTerm;
     input.value = (profile[key] || []).join(' ');
-    input.placeholder = t('例如：1m 10m（可写 s/m/h/d）');
+    input.placeholder = t('空格分隔，单位 s/m/h/d');
     row.append(text, input);
     container().append(row);
   };
@@ -91,8 +93,9 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   limitField(t('每天最多新卡'), 'newPerDay');
   limitField(t('每天最多复习'), 'reviewPerDay');
   if (!deck) {
-    field(t('待办和记忆的学习日'), 'dayStartHour', 'number', undefined, [0, 23, 1]);
-    hint(t('「新的一天」默认凌晨 4 点：每日上限从这里重新计数，搁置也是挪到下一个这个时间点。'));
+    field(t('学习日开始时间（时）'), 'dayStartHour', 'select', cutoffOptions());
+    field(t('实际日开始时间（时）'), 'actualDayStartHour', 'select', cutoffOptions());
+    hint(t('学习日用于排程、额度和评分统计。实际日用于日记、新增和编辑日期。保留期按实际经过的小时计算。'));
     hint(t('0 张不出新卡或复习卡。已进入短期学习或重学的卡片不占用这两种额度。'));
   } else {
     hint(t('0 张不出卡。子牌组仍受各级父牌组的剩余额度限制。'));
@@ -118,8 +121,8 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
     ['before', t('复习之前')],
   ]);
   hint(t('学习中（红色）的卡片在到期前这么多分钟内可以直接学，默认 20 分钟；填 0 表示必须等到点。'));
-  field(t('记忆难点（leech）阈值'), 'leechThreshold', 'number', undefined, [0, 1000000, 1]);
-  field(t('记忆难点（leech）处理'), 'leechAction', 'select', [
+  field(t('leech 阈值'), 'leechThreshold', 'number', undefined, [0, 1000000, 1]);
+  field(t('leech 处理'), 'leechAction', 'select', [
     ['suspend', t('暂停卡片并添加 leech 标签')],
     ['tag', t('只加 leech 标签')],
   ]);
@@ -165,10 +168,10 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   const model = document.createElement('select');
   model.dataset.setting = 'fsrsVersion';
   model.setAttribute('aria-label', modelLabel.textContent);
-  for (const version of ['FSRS-6', 'FSRS-7']) {
+  for (const version of ['FSRS-6']) {
     const item = document.createElement('option');
     item.value = version;
-    item.textContent = version === 'FSRS-6' ? t('FSRS-6（默认，与 Anki 一致）') : t('FSRS-7（实验性，默认权重未冻结）');
+    item.textContent = t('FSRS-6（默认，与 Anki 一致）');
     model.append(item);
   }
   model.value = profile.fsrsVersion;
@@ -217,7 +220,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   // 草稿随设置窗口销毁。收集前先换成目标模型的文本，避免将旧权重写入新模型。
   model.onchange = () => {
     const next = model.value;
-    if (next !== 'FSRS-6' && next !== 'FSRS-7') return;
+    if (next !== 'FSRS-6') return;
     if (next === profile.fsrsVersion || state.busy) return;
     const drafts = (state.modelDrafts ??= {});
     drafts[profile.fsrsVersion] = weightsInput.value;
@@ -233,7 +236,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   };
   weightsRow.append(weightsText, weightsInput);
   container().append(weightsRow);
-  hint(t('参数沿用导入值，也可手动粘贴。切换模型时，可清空参数以使用该模型默认值；修改设置不重置已学进度。'));
+  hint(t('参数沿用导入值，也可手动粘贴。清空参数可使用 FSRS-6 默认值；修改设置不重置已学进度。'));
   if (state.modelDrafts)
     hint(t('已切换模型。当前窗口保留各模型草稿，只保存所选模型的参数。建议在默认复习中执行「一键层级优化全部」。'));
 
@@ -265,17 +268,19 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
           state.note = t('无法开始优化：{0}', reason instanceof Error ? reason.message : String(reason));
           return;
         }
+        if (profile.fsrsVersion === 'FSRS-6') state.training = { stopping: false };
         state.note = t('正在用全部符合条件的记录优化参数…');
         rerender();
         const live = document.querySelector('#preferences .progress') as HTMLElement | null;
         if (live) live.hidden = false;
         timer = setInterval(() => {
+          if (state.training?.stopping) return;
           seconds++;
           const note = document.querySelector('#preferences .preference-optimize .preference-hint');
           if (note) note.textContent = t('正在本地计算参数优化… 已用 {0} 秒', seconds);
         }, 1000);
         try {
-          state.result = await window.reading.request<OptimizeResult>('optimizeDeck', {
+          const result = await window.reading.request<OptimizeResult | { cancelled: true }>('optimizeDeck', {
             folderId: deck ? deck.folderId : null,
             modelVersion: profile.fsrsVersion,
             enableShortTerm: profile.enableShortTerm,
@@ -283,6 +288,11 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
             evaluate: false,
             ...(compareTrainingSamples ? { compareTrainingSamples: true } : {}),
           });
+          if ('cancelled' in result) {
+            state.note = t('已取消');
+            return;
+          }
+          state.result = result;
           state.comparisonRequestedForResult = compareTrainingSamples;
           state.note = t(
             '输入 {0} 张卡、{1} 条评价，生成 {2} 个训练样本。耗时 {3} 秒。点「应用优化参数」应用结果。',
@@ -296,6 +306,7 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
         }
       } finally {
         if (timer) clearInterval(timer);
+        state.training = undefined;
         state.busy = false;
         hideProgress();
         rerender();
@@ -380,6 +391,28 @@ export function renderReviewSettings(state: ReviewOptimizeState, helpers: Review
   );
 
   optimizeRow.append(optimizeButton, comparisonOption, evaluateButton, progress, optimizeStatus);
+  const task = state.training;
+  if (task) {
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = t('取消训练');
+    cancel.hidden = false;
+    cancel.disabled = task.stopping;
+    cancel.onclick = async () => {
+      if (task !== state.training || task.stopping) return;
+      task.stopping = cancel.disabled = true;
+      try {
+        const accepted = await window.reading.cancelTraining();
+        if (state.training === task)
+          optimizeStatus.textContent = accepted ? t('正在停止训练，原参数保持不变。') : t('正在等待训练结果…');
+      } catch (error) {
+        if (state.training !== task) return;
+        task.stopping = cancel.disabled = false;
+        optimizeStatus.textContent = error instanceof Error ? error.message : String(error);
+      }
+    };
+    optimizeRow.append(cancel, preferenceHint(t('取消将丢弃本次训练结果，原参数保持不变。')));
+  }
   if (state.result) {
     if (state.comparisonRequestedForResult)
       optimizeRow.append(...trainingComparisonMessages(state.result.comparison).map(preferenceHint));

@@ -77,22 +77,28 @@ else {
   app
     .whenReady()
     .then(async () => {
-      const started = await libraries.bootAndStartServices(ipcMain, windows, {
-        call: ipc.call,
-        protectedCards: ipc.protectedCards,
-        setNotifyLocalChange: ipc.setNotifyLocalChange,
-      });
-      if (!started) {
-        app.quit();
-        return;
-      }
       protocol.handle(
         'reading-asset',
         assetHandler(() => libraries.getPaths().libraryDir, ipc.call),
       );
-      const mainWindow = windows.createWorkspaceWindow(false);
-      windows.setMainWindow(mainWindow);
-      await windows.loadWorkspace(mainWindow);
+      const started = await libraries.bootAndStartServices(
+        ipcMain,
+        windows,
+        {
+          call: ipc.call,
+          protectedCards: ipc.protectedCards,
+          setNotifyLocalChange: ipc.setNotifyLocalChange,
+        },
+        async () => {
+          const mainWindow = windows.createWorkspaceWindow(false);
+          windows.setMainWindow(mainWindow);
+          await windows.loadWorkspace(mainWindow);
+        },
+      );
+      if (!started) {
+        app.quit();
+        return;
+      }
     })
     .catch(error => {
       dialog.showErrorBox(t('程序启动失败'), String(error));

@@ -1,4 +1,4 @@
-// 合库时核对标题占位、目录重排、卡片稳定顺序与失败重试。
+// 合库时核对普通卡同名保留、目录重排、卡片稳定顺序与失败重试。
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {mkdtempSync, rmSync} = require('node:fs');
@@ -23,7 +23,7 @@ function setup(t) {
   return {source, target, add, run};
 }
 
-test('合并保留同位置卡片的 ID 顺序、正文和父子归属，标题补缺后继续顺延', t => {
+test('合并保留同位置卡片的顺序、正文和父子归属，普通卡保留同名并按新 ID 区分', t => {
   const {source, target, add, run} = setup(t);
   const dir = target.ensureDefaultFolder();
   for (const title of ['研究', '研究(3)', '研究(4)']) {
@@ -34,16 +34,18 @@ test('合并保留同位置卡片的 ID 顺序、正文和父子归属，标题�
   const expected = source.query("SELECT content FROM nodes WHERE kind='material' ORDER BY position,id").all();
   const result = run();
   assert.equal(result.cards, ids.length);
-  const rows = target.query(`SELECT n.title,n.content FROM nodes n JOIN nodes c ON n.parent_id=c.id
+  const rows = target.query(`SELECT n.id,n.title,n.content FROM nodes n JOIN nodes c ON n.parent_id=c.id
     JOIN nodes p ON c.parent_id=p.id WHERE p.parent_id=? AND p.title='父目录' AND c.title='子目录'
     AND n.folder_id=c.id ORDER BY n.position`).all(result.folderId);
   assert.deepEqual(rows.map(r => r.content), expected.map(r => r.content));
-  assert.deepEqual(rows.map(r => r.title), ['研究(2)', ...ids.slice(1).map((_, i) => '研究(' + (i + 5) + ')')]);
+  assert.deepEqual(rows.map(r => r.title), ids.map(() => '研究'));
+  assert.equal(new Set(rows.map(r => r.id)).size, ids.length);
+  assert.equal(rows.some(r => ids.includes(r.id)), false);
   assert.equal(target.query('PRAGMA foreign_key_check').get(), undefined);
   assert.equal(source.query("SELECT count(*) n FROM nodes WHERE title='研究'").get().n, ids.length);
 });
 
-test('中途写入失败后回滚，重试不保留上次的标题占位', t => {
+test('中途写入失败后回滚，重试不重复导入或残留节点', t => {
   const {source, target, add, run} = setup(t);
   add('第一张', '正文一');
   add('第二张', '正文二');

@@ -18,8 +18,8 @@ const profile = {
   learningStepFuzz: false, reviewFuzz: true, loadBalance: false, easyDays: [1, 1, 1, 1, 1, 1, 1],
   rescheduleOnChange: false, leechThreshold: 0,
 };
-const noon = day => new Date(2026, 0, day, 12).getTime();
-const due = day => new Date(2026, 0, day, 4).getTime();
+const noon = day => new Date(Date.UTC(2026, 0, day, 12)).getTime();
+const due = day => new Date(Date.UTC(2026, 0, day, 4)).getTime();
 
 test('FSRS-6 独立抽日按小数开窗，前档实际日传递到下一档下限，算法日保持不变', async () => {
   const { outputFiles } = buildSync({

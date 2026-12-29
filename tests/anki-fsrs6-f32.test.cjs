@@ -31,7 +31,7 @@ const UNSEEN_WEIGHTS = [
 test('FSRS-6 单精度长历史多权重四档评分分别验证交互落盘与连续回放精度', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kn-fsrs6-f32-'));
   const repo = new Repository(dir);
-  let now = new Date(2026, 2, 1, 10, 0, 0).getTime();
+  let now = new Date(Date.UTC(2026, 2, 1, 10, 0, 0)).getTime();
   try {
     const study = await StudyService.create(repo, () => now);
     const baseCfg = study.config();
@@ -154,7 +154,7 @@ test('FSRS-6 单精度长历史多权重四档评分分别验证交互落盘与�
 test('再学习毕业 Easy 档复用模型基线并严格保持四档单调', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kn-fsrs6-relearn-easy-'));
   const repo = new Repository(dir);
-  let now = new Date(2026, 4, 10, 10, 0, 0).getTime();
+  let now = new Date(Date.UTC(2026, 4, 10, 10, 0, 0)).getTime();
   try {
     const study = await StudyService.create(repo, () => now);
     const baseCfg = study.config();

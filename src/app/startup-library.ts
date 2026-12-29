@@ -1,6 +1,6 @@
 /** 首次选库与已有库启动共用的路径判定，保持 Electron 窗口之外可单测。 */
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { t } from '../core/i18n';
 import {
   bindDirectory,
@@ -9,12 +9,15 @@ import {
   physicalPath,
   libraryLabel,
   readDirectoryIdentity,
+  requireDirectoryLeaf,
+  validDirectoryLeaf,
   requireLibraryName,
-  numberedLibraryName,
   validLibraryName,
 } from './library-identity';
 import {
   DEFAULT_LIBRARY_ID,
+  dedupeLibraryLabel,
+  checkedLibraryLocation,
   checkedLibraryPaths,
   hasLibraryRegistry,
   initializeNamedDefault,
@@ -40,10 +43,7 @@ export type StartupConfiguration = {
 export function onboardingDefaults(root: string) {
   const path = dirname(root);
   const base = validLibraryName(basename(root)) ? basename(root) : 'Study-01';
-  let name = base;
-  for (let i = 2; existsSync(join(path, name)); i++) {
-    name = numberedLibraryName(base, i);
-  }
+  const name = dedupeLibraryLabel({ libraries: [] }, base, undefined, path, true);
   return { path, name };
 }
 
@@ -51,7 +51,36 @@ export function existingLibrary(directory: string): string | undefined {
   return [join(directory, 'library', 'library.sqlite'), join(directory, 'library.sqlite')].find(existsSync);
 }
 
-/** 新建选父目录；打开选已有库。旧引导没有 mode，仍允许输入空目录或完整的新库根路径。 */
+/** 只检查目标，不建目录、不写登记。只有可识别的工作库才提供打开入口。 */
+export function inspectLibraryDestination(path: unknown): 'available' | 'existing' | 'occupied' {
+  if (typeof path !== 'string' || !isAbsolute(path.trim())) throw Error(t('请输入完整的资料库文件夹路径。'));
+  const root = resolve(path.trim());
+  const stat = statSync(root, { throwIfNoEntry: false });
+  if (!stat) return 'available';
+  if (!stat.isDirectory()) throw Error(t('所选位置是文件，请选择文件夹。'));
+  const db = existingLibrary(root);
+  if (db) {
+    try {
+      readSnapshotSchemaVersion(db);
+      return 'existing';
+    } catch {
+      // 同名文件不一定是工作库。保留原文件，显式打开时仍报告具体校验错误。
+      return 'occupied';
+    }
+  }
+  return readdirSync(root).length ? 'occupied' : 'available';
+}
+
+export function childLibraryDestination(input: unknown): string {
+  const { path, name } = (input ?? {}) as { path?: unknown; name?: unknown };
+  if (typeof path !== 'string' || inspectLibraryDestination(path) !== 'occupied')
+    throw Error(t('请选择空文件夹，或选择已有的 Kasaneri 资料库。'));
+  const root = resolve(path.trim());
+  const leaf = typeof name === 'string' && validLibraryName(name.trim()) ? name.trim() : 'Study-01';
+  return join(root, dedupeLibraryLabel({ libraries: [] }, leaf, undefined, root, true));
+}
+
+/** createAt 直接使用目标目录。旧 create 请求仍按父目录和文件夹名解析。 */
 export function validateLibraryChoice(input: unknown, stateDir: string): StartupConfiguration {
   const values = input as {
     displayName?: unknown;
@@ -64,11 +93,27 @@ export function validateLibraryChoice(input: unknown, stateDir: string): Startup
   if (!values || typeof values.path !== 'string' || !isAbsolute(values.path.trim()))
     throw Error(t('请输入完整的资料库文件夹路径。'));
   const { mode } = values;
-  if (mode !== undefined && mode !== 'open' && mode !== 'create') throw Error(t('无效请求。'));
+  if (mode !== undefined && mode !== 'open' && mode !== 'create' && mode !== 'createAt') throw Error(t('无效请求。'));
   const selected = resolve(values.path.trim());
+  if (mode === 'createAt' && process.platform === 'win32') {
+    const root = parse(selected).root;
+    if (
+      !parse(values.path.trim()).root.replace(/[/\\]/g, '') ||
+      selected
+        .slice(root.length)
+        .split(sep)
+        .filter(Boolean)
+        .some(part => !validDirectoryLeaf(part))
+    )
+      throw Error(t('请输入完整的资料库文件夹路径。'));
+  }
   if (existsSync(selected) && !statSync(selected).isDirectory()) throw Error(t('所选位置是文件，请选择文件夹。'));
   let dataDir = selected;
-  if (mode === 'create') {
+  let displayName = values.displayName ? libraryLabel(values.displayName) : undefined;
+  if (mode === 'createAt') {
+    displayName = libraryLabel(values.name);
+    if (!displayName) throw Error(t('资料库名称不能为空。'));
+  } else if (mode === 'create') {
     const name = requireLibraryName(typeof values.name === 'string' ? values.name : '');
     dataDir = join(selected, name);
     if (existsSync(dataDir)) throw Error(t('资料库名称或目录已存在。'));
@@ -78,20 +123,20 @@ export function validateLibraryChoice(input: unknown, stateDir: string): Startup
   assertSeparateDirectories(dataDir, stateDir);
   const database = existingLibrary(dataDir);
   if (database) {
-    if (mode === 'create') throw Error(t('资料库名称或目录已存在。'));
+    if (mode === 'create' || mode === 'createAt') throw Error(t('资料库名称或目录已存在。'));
     readSnapshotSchemaVersion(database);
     return { dataDir };
   }
   if (mode === 'open') throw Error(t('所选文件夹中找不到 Kasaneri 资料库（library.sqlite）。'));
   if (existsSync(dataDir) && readdirSync(dataDir).length)
     throw Error(t('请选择空文件夹，或选择已有的 Kasaneri 资料库。'));
-  requireLibraryName(basename(dataDir));
+  requireDirectoryLeaf(dataDir);
   assertOutsideLibraries(dataDir);
   return {
     dataDir,
-    ...(values.displayName ? { displayName: libraryLabel(values.displayName) } : {}),
+    ...(displayName ? { displayName } : {}),
     initialOptions: { backup: values.backup === true, sync: values.sync === true },
-    ...(mode === undefined && existsSync(dataDir) ? { legacyEmpty: true } : {}),
+    ...((mode === undefined || mode === 'createAt') && existsSync(dataDir) ? { legacyEmpty: true } : {}),
   };
 }
 
@@ -130,7 +175,7 @@ export async function prepareLibraryStartup(
       (saved.initialSharedId !== undefined && saved.initialSharedId !== active.sharedId)
     )
       throw Error(t('资料库身份不一致，请检查原目录和副本。'));
-    checkedLibraryPaths(dataDir, preview, active.id);
+    checkedLibraryLocation(dataDir, preview, active.id);
     if (found) readSnapshotSchemaVersion(join(activeDir, 'library.sqlite'));
     else if (saved.initialSharedId !== active.sharedId || readdirSync(activeDir).length)
       throw Error(t('库目录不存在，请重新打开正确的资料库。'));
@@ -143,7 +188,7 @@ export async function prepareLibraryStartup(
     dataDir = chosen.dataDir;
     assertSeparateDirectories(dataDir, stateDir);
     if (chosen.initialOptions) {
-      requireLibraryName(basename(dataDir));
+      requireDirectoryLeaf(dataDir);
       assertOutsideLibraries(dataDir);
       if (chosen.legacyEmpty) {
         if (readdirSync(dataDir).length) throw Error(t('资料库名称或目录已存在。'));
@@ -177,7 +222,9 @@ export async function prepareLibraryStartup(
   }
   const registry = readLibraryRegistry(stateDir);
   const entry = registry.libraries.find(item => item.id === registry.activeId)!;
-  const paths = checkedLibraryPaths(dataDir, registry, entry.id);
+  const paths = (chosen ?? saved)?.initialOptions
+    ? checkedLibraryLocation(dataDir, registry, entry.id)
+    : checkedLibraryPaths(dataDir, registry, entry.id);
   // 已有旧库沿用原布局。首次核验后将本机根路径和库内身份绑定，后台打开也使用同一检查。
   if (choose && entry.id === DEFAULT_LIBRARY_ID && !entry.path && !registry.legacyRoot) {
     readSnapshotSchemaVersion(join(paths.libraryDir, 'library.sqlite'));

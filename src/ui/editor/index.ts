@@ -1,7 +1,7 @@
 /** 编辑器子包统一出口：收敛编辑器门面、标题大纲、公式渲染与区间工具。 */
 export { ReadingEditor } from './reading-editor';
 export { hasPendingEditorInput, holdEditorWrites } from './write-hold';
-export { appendTextStyleMenu } from './text-style-menu';
+export { appendClipboardMenu, appendTextStyleMenu } from './text-style-menu';
 export { toggleWrap } from './toggle-wrap';
 export { toggleCellInline } from './widgets';
 export type { AttachmentTarget, EditorMode, EditorOptions } from './reading-editor';

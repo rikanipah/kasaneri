@@ -10,7 +10,7 @@ import { migrateAnki } from './migrate-anki';
 import { migrateDecks } from './migrate-decks';
 import { migrateFtsSplit } from './migrate-fts-split';
 import { migrateDueTotals } from './migrate-due-totals';
-import { migrateHistorySplit, restoreHistoryToMain } from './migrate-history-split';
+import { migrateHistorySplit, repairAnkiMetrics, restoreHistoryToMain } from './migrate-history-split';
 import { migrateStudy } from './migrate-study';
 export { hasLegacyPriorityLayout, hasAscendingPriorityLayout, migrateNodePriorityV48 } from './migrate-priority-v48';
 import { migrateV7ToV39 } from './migrate-v7-v39';
@@ -21,6 +21,7 @@ import { installHistoryPair } from '../history-pair';
 export function migrateLibrary(repository: Repository): void {
   migrateSchema(repository);
   installHistoryPair(repository.db);
+  repairAnkiMetrics(repository);
 }
 function migrateSchema(repository: Repository) {
   const initialVersion = Number(repository.query('PRAGMA user_version').get()!.user_version);

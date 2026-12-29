@@ -443,3 +443,45 @@ test('a cleanup record never excuses a corrupted, missing or unindexed but still
   }
  }
 });
+
+test('08-03 整库恢复缺历史或损坏附件时拒绝替换且保留活库，解除故障后重试成功',async t=>{
+ const {db,folder,live,root,out}=fixture(t);
+ const bytes=Buffer.from('0803-snapshot-asset-payload');
+ const asset=addAsset(db,bytes);
+ const {grade,card}=await studyCard(db,folder);
+ grade();
+ const snap=await writeSnapshot(live,out);
+ const liveTitleBefore=db.getNode(folder.id).title;
+
+ // 1) 缺失 history.sqlite：拒绝替换且不关闭活库
+ const snapHist=join(snap,'library','history.sqlite');
+ const histBackup=join(root,'hist-backup.sqlite');
+ fs.renameSync(snapHist,histBackup);
+ let closed=false;
+ await assert.rejects(restoreSnapshot(snap,live,async()=>{closed=true;}),/历史日志库/);
+ assert.equal(closed,false);
+ assert.equal(db.getNode(folder.id).title,liveTitleBefore);
+ fs.renameSync(histBackup,snapHist);
+
+ // 2) 损坏已登记附件字节：拒绝替换且不关闭活库
+ const snapAsset=join(snap,'library','assets',asset.relativePath);
+ const assetBackup=fs.readFileSync(snapAsset);
+ fs.writeFileSync(snapAsset,Buffer.from('corrupted-bytes-of-same-len'));
+ await assert.rejects(restoreSnapshot(snap,live,async()=>{closed=true;}),/校验失败|附件/);
+ assert.equal(closed,false);
+ assert.equal(db.getNode(folder.id).title,liveTitleBefore);
+ fs.writeFileSync(snapAsset,assetBackup);
+
+ // 3) 解除故障后重试：替换成功且活库恢复为快照内容、历史与附件完全一致
+ db.create({kind:'topic',parentId:folder.id,title:'PostSnapshotEdit'});
+ await restoreSnapshot(snap,live,async()=>{if(db.db.isOpen)db.close();});
+ const reopened=new Repository(live);
+ try {
+  assert.equal(reopened.getNode(folder.id).title,liveTitleBefore);
+  assert.equal(reopened.query("SELECT COUNT(*) AS n FROM nodes WHERE title='PostSnapshotEdit'").get().n,0);
+  assert.equal(reopened.query('SELECT COUNT(*) AS n FROM hist.review_log WHERE node_id=?').get(card.id).n,1);
+  assert.deepEqual(fs.readFileSync(join(reopened.dataDir,'assets',asset.relativePath)),bytes);
+ } finally {
+  reopened.close();
+ }
+});

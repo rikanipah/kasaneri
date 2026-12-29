@@ -6,20 +6,11 @@ const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 
 const REPO = process.env.T02_REPO_DIR || resolve(__dirname, '..');
-const { DatabaseClient, Repository, validateSnapshot, writeSnapshot } = require(join(REPO, 'dist', 'storage-test.cjs'));
+const { DatabaseClient, Repository, openLibraryV48, validateSnapshot, writeSnapshot } = require(join(REPO, 'dist', 'storage-test.cjs'));
 
-const DAY = 86400000;
-function studyDayAt(ts, dayStartHour, offsetDays) {
-  const d = new Date(ts);
-  if (d.getHours() < dayStartHour) d.setDate(d.getDate() - 1);
-  d.setHours(dayStartHour, 0, 0, 0);
-  d.setDate(d.getDate() + offsetDays);
-  return d.getTime();
-}
-
-async function startClient(root, name) {
+async function startClient(root, name, expectedSchema) {
   const worker = new Worker(join(REPO, 'dist', 'worker.cjs'), {
-    workerData: { libraryDir: join(root, name), trashDir: join(root, name + '-trash'), locale: 'zh-CN' },
+    workerData: { expectedSchema, libraryDir: join(root, name), trashDir: join(root, name + '-trash'), locale: 'zh-CN' },
   });
   const connection = new DatabaseClient(worker, () => {});
   await connection.ready;
@@ -39,7 +30,7 @@ function readState(libDir, nodeId) {
   }
 }
 
-test('T02-1: 待办会话中读 B 首次直接制卡，验明会话身份、留在 B、进入处理后待评价且不虚增评价', { timeout: 15000 }, async () => {
+test('T02-1: 待办会话中读 B 首次直接制卡，验明会话身份、留在 B、不改排程且不虚增评价', { timeout: 15000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 't02-case1-'));
   const libDir = join(root, 'library');
   const client = await startClient(root, 'library');
@@ -67,7 +58,7 @@ test('T02-1: 待办会话中读 B 首次直接制卡，验明会话身份、留�
       /会话|提交|Invalid/,
     );
 
-    const beforeNow = Date.now();
+    const originalDue = (await req("openCard",{id:cardB.id})).flags.dueAt;
     const createdC = await req('create', {
       parentId: cardB.id,
       sourceId: cardB.id,
@@ -77,7 +68,6 @@ test('T02-1: 待办会话中读 B 首次直接制卡，验明会话身份、留�
       revision: cardB.revision,
       readingSession: { sessionId, token },
     });
-    const afterNow = Date.now();
 
     // Session stays on B with same token, even after refresh!
     assert.ok(createdC.study, 'verified readingSession should return refreshed study snapshot');
@@ -88,23 +78,21 @@ test('T02-1: 待办会话中读 B 首次直接制卡，验明会话身份、留�
     assert.equal(refreshed.item?.id, cardB.id, 'refresh must keep B in hand despite future due_at');
     assert.equal(refreshed.item?.token, token);
 
-    const expectedMin = studyDayAt(beforeNow, 4, 1);
-    const expectedMax = studyDayAt(afterNow, 4, 1);
     await client.close();
     const st = readState(libDir, cardB.id);
     assert.equal(st.schema, 47);
     assert.equal(st.row.enabled, 1);
     assert.equal(st.row.reps, 0, 'must not fabricate reps');
     assert.equal(st.logs, 0, 'must not fabricate reading_log rows');
-    assert.equal(st.row.interval_ms, DAY);
-    assert.ok(st.row.due_at >= expectedMin && st.row.due_at <= expectedMax, `due_at ${st.row.due_at} should be next study day`);
+    assert.equal(st.pending,null);
+    assert.equal(st.row.due_at,originalDue);
   } finally {
     await client.close().catch(() => {});
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('T02-2: 同周期追加制卡 D 不推迟 B 到期日；正式评价后开启新周期可再触发', { timeout: 15000 }, async () => {
+test('T02-2: 同周期追加制卡 D 不推迟 B 到期日；正式评价后制卡保留评价', { timeout: 15000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 't02-case2-'));
   const libDir = join(root, 'library');
   const client = await startClient(root, 'library');
@@ -132,21 +120,20 @@ test('T02-2: 同周期追加制卡 D 不推迟 B 到期日；正式评价后开�
       action: 'read',
     });
 
-    // New cycle: excerpt E from B triggers pending-grade again (resets reps -> 0)
     await req('create', { parentId: cardB.id, sourceId: cardB.id, kind: 'material', from: 13, to: 18, revision: cardB.revision });
 
     await client.close();
     const st = readState(libDir, cardB.id);
     assert.equal(st.logs, 1, 'exactly 1 formal reading_log entry');
-    assert.equal(st.row.reps, 0, 'new cycle first excerpt resets reps to 0');
-    assert.ok(st.pending, 'pending grade marker should be active for new cycle');
+    assert.equal(st.row.reps, 1);
+    assert.equal(st.pending,null);
   } finally {
     await client.close().catch(() => {});
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('T02-3: 已完成卡 B (dismissed) 直接制卡自动重新激活，不沿用旧逾期率且保留历史与优先度', { timeout: 15000 }, async () => {
+test('T02-3: 已完成卡 B (dismissed) 直接制卡保持完成状态且保留历史与优先度', { timeout: 15000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 't02-case3-'));
   const libDir = join(root, 'library');
   const client = await startClient(root, 'library');
@@ -164,19 +151,18 @@ test('T02-3: 已完成卡 B (dismissed) 直接制卡自动重新激活，不沿�
     assert.equal(openedDismissed.flags.pushEnabled, false);
 
     // Direct excerpt from dismissed card B
-    const beforeNow = Date.now();
     await req('create', { parentId: cardB.id, sourceId: cardB.id, kind: 'material', from: 0, to: 9, revision: cardB.revision });
-    const afterNow = Date.now();
 
-    const openedReactivated = await req('openCard', { id: cardB.id });
-    assert.equal(openedReactivated.flags.dismissed, false, 'dismissed must become false after direct excerpt');
-    assert.equal(openedReactivated.flags.pushEnabled, true, 'reading_state.enabled must become 1');
-    assert.equal(openedReactivated.flags.priority, 7, 'manual priority must be preserved');
+    const afterCreation = await req('openCard', { id: cardB.id });
+    assert.equal(afterCreation.flags.dismissed,true);
+    assert.equal(afterCreation.flags.pushEnabled,false);
+    assert.equal(afterCreation.flags.dueAt,openedDismissed.flags.dueAt);
+    assert.equal(afterCreation.flags.priority, 7, 'manual priority must be preserved');
 
     await client.close();
     const st = readState(libDir, cardB.id);
     assert.equal(st.logs, 1, 'prior dismiss history preserved');
-    assert.ok(st.row.due_at >= studyDayAt(beforeNow, 4, 1) && st.row.due_at <= studyDayAt(afterNow, 4, 1), 'new due_at from excerpt day');
+    assert.equal(st.pending,null);
   } finally {
     await client.close().catch(() => {});
     rmSync(root, { recursive: true, force: true });
@@ -200,7 +186,7 @@ test('T02-4: undoCreation 原子恢复来源卡原排程与已完成态；主动
 
     // Excerpt C1 from dismissed card -> reactivates -> undoCreation -> restores dismissed=true, enabled=0
     const c1 = (await req('create', { parentId: cardDismissed.id, sourceId: cardDismissed.id, kind: 'material', from: 0, to: 4, revision: cardDismissed.revision })).node;
-    assert.equal((await req('openCard', { id: cardDismissed.id })).flags.dismissed, false);
+    assert.equal((await req('openCard', { id: cardDismissed.id })).flags.dismissed, true);
 
     await req('undoCreation', { id: c1.id });
     const afterUndo = await req('openCard', { id: cardDismissed.id });
@@ -234,13 +220,13 @@ test('T02-5: 冷重启持久化（同周期追加不推迟 + 重启后 undoCreat
     const f = await req('reviewFocus', { id: cardDismissed.id, mode: 'reading' });
     await req('reviewGrade', { sessionId: f.sessionId, token: f.item.token, revision: f.item.revision, action: 'dismiss' });
 
-    const t0 = Date.now();
+    const t0 = (await req("openCard",{id:cardActive.id})).flags.dueAt;
     await req('create', { parentId: cardActive.id, sourceId: cardActive.id, kind: 'material', from: 0, to: 7, revision: cardActive.revision });
     dueAfterFirst = (await req('openCard', { id: cardActive.id })).flags.dueAt;
-    assert.ok(dueAfterFirst >= studyDayAt(t0, 4, 1), 'first excerpt must schedule cardActive to next study day');
+    assert.equal(dueAfterFirst,t0);
 
     childDismissed = (await req('create', { parentId: cardDismissed.id, sourceId: cardDismissed.id, kind: 'material', from: 0, to: 7, revision: cardDismissed.revision })).node;
-    assert.equal((await req('openCard', { id: cardDismissed.id })).flags.dismissed, false, 'dismissed card must reactivate before restart');
+    assert.equal((await req('openCard', { id: cardDismissed.id })).flags.dismissed, true, 'dismissed card stays dismissed before restart');
     await client.close();
 
     // Cold restart worker on same library dir
@@ -274,7 +260,7 @@ test('T02-5: 冷重启持久化（同周期追加不推迟 + 重启后 undoCreat
   }
 });
 
-test('摘录后已留存或完成时拒绝旧撤销，重开后保留子卡和来源状态', { timeout: 60000 }, async () => {
+test('摘录后撤销子卡不改后续留存或完成状态', { timeout: 60000 }, async () => {
   for (const mode of ['hold', 'clear-hold', 'clear-convert-hold', 'clear-dismiss']) {
     const root = mkdtempSync(join(tmpdir(), 'excerpt-conflict-'));
     let client = await startClient(root, 'library');
@@ -299,24 +285,56 @@ test('摘录后已留存或完成时拒绝旧撤销，重开后保留子卡和�
         const { sessionId, item } = await req('reviewRefresh', { mode: 'reading' });
         await req('reviewGrade', { sessionId, token: item.token, revision: item.revision, action: 'dismiss' });
       }
-      await assert.rejects(req('undoCreation', { id: child.id }), /排程已变化/, mode);
+      await req('undoCreation', { id: child.id });
       await client.close();
       client = await startClient(root, 'library');
       const { flags } = await req('openCard', { id });
       assert.equal(flags.hold, hold);
       assert.equal(flags.dismissed, !hold);
       assert.equal(flags.pushEnabled, false);
-      assert.equal((await req('openCard', { id: child.id })).note.parentId, id);
+      assert.ok(!(await req('children', { parentId:id })).items.some(c=>c.id===child.id));
       assert.notEqual((await start()).item?.id, id);
       await client.close();
       const state = readState(join(root, 'library'), id);
       assert.equal(state.row.enabled, 0);
       assert.equal(state.logs, hold ? 0 : 1);
-      if (hold) assert.equal(state.pending.childId, child.id);
-      else assert.equal(state.pending, null);
+      assert.equal(state.pending, null);
     } finally {
       await client.close().catch(() => {});
       rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     }
+  }
+});
+
+test('v48 建立直属子卡不改变已完成来源排程，也不生成来源同步事件',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'kn-manual-source-'));
+  const dir=join(root,'library');
+  const {repository}=await openLibraryV48(dir);
+  repository.close();
+  const client=await startClient(root,'library',48);
+  t.after(async()=>{await client.close();rmSync(root,{recursive:true,force:true})});
+  const req=(key,data)=>client.request(key,data);
+  const folder=(await req('create',{kind:'folder',parentId:null,title:'test'})).node;
+  const {id}= (await req('create',{kind:'topic',parentId:folder.id,title:'source',content:'source'})).node;
+  const snap=await req('reviewStart',{folderId:folder.id,mode:'reading'});
+  assert.equal(snap.item.id,id);
+  await req('reviewGrade',{sessionId:snap.sessionId,token:snap.item.token,revision:snap.item.revision,action:'dismiss'});
+  const state=()=>{
+    const db=new Repository(dir);
+    try {
+      return {
+        row: db.query('SELECT * FROM reading_state WHERE node_id=?').get(id),
+        ops: db.query('SELECT * FROM hist.study_operations WHERE node_id=? ORDER BY rowid').all(id),
+        pending: db.getSetting('readingPendingGrade:'+id),
+      };
+    } finally {db.close()}
+  };
+  const before=state();
+  assert.equal(before.row.enabled,0);
+  assert.equal(before.pending,null);
+  for(const kind of ['material','cloze']){
+    const child=await req('createMemoryChild',{id,kind,title:'child '+kind});
+    assert.ok(child.node.id);
+    assert.deepEqual(state(),before);
   }
 });

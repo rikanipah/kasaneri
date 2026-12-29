@@ -6,7 +6,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { createHash } = require('node:crypto');
 const { Repository, StudyService } = require('../dist/storage-test.cjs');
-const cutoff = new Date(2026, 0, 2, 4).getTime();
+const cutoff = Date.UTC(2026, 0, 2, 4);
 const now = cutoff + 3 * 86400000;
 
 async function fixture(t, ignoreRevlogsBefore = '') {

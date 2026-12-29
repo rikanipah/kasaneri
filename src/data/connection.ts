@@ -1,9 +1,12 @@
-import { assertHistoryPair } from './history-pair';
+/** 管理资料库连接、附加数据库和事务。 */
+
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { t } from '../core/i18n';
 import { LIBRARY_SCHEMA_VERSION } from '../core/library-schema';
+import { assertHistoryPair, inconsistentHistory } from './history-pair';
+import { consumePendingLibrary } from './pending-library';
 
 /**
  * 预编译语句缓存的容量上限。
@@ -47,24 +50,48 @@ export class SqlCore {
     // 两次检查间另一连接可能完成建库。仅在两边状态矛盾时复查缺失的一侧。
     if (!hasContents(library) && hasContents(history) && !hasContents(library))
       throw Error(t('资料库完整性校验失败。'));
+    // 所有建库路径共用此连接。先消耗首次建库标记，避免中断后留下可复用的资格。
+    if (!existsSync(library)) consumePendingLibrary(dataDir);
+    // 带未合并 -wal 的错配样本若直接以读写方式打开再关闭，SQLite 会在 close 时触发 checkpoint 改写原件。
+    if (
+      hasContents(library) &&
+      hasContents(history) &&
+      (hasContents(`${library}-wal`) || hasContents(`${history}-wal`)) &&
+      inconsistentHistory(dataDir)
+    ) {
+      sleepSync(20);
+      if (inconsistentHistory(dataDir))
+        throw Error(t('资料库完整性校验失败，主库与算法历史库的版本不匹配，已阻止写入。'));
+    }
     this.db = new DatabaseSync(library, { timeout: 10000 });
     try {
+      // 必须先完成版本与主/历史配对校验，再执行会改写非 WAL 文件头的 PRAGMA journal_mode=WAL。
+      this.db.exec('PRAGMA busy_timeout=10000;');
       if (!existsSync(history)) {
-        const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-        if (version > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
-        if (version >= 45 && !existsSync(history)) throw Error(t('快照缺少历史日志库文件。'));
+        const initialVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
+        if (initialVersion > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
+        if (initialVersion >= 45 && !existsSync(history)) throw Error(t('快照缺少历史日志库文件。'));
       }
-      this.db.exec(
-        'PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-131072; PRAGMA mmap_size=1073741824; PRAGMA temp_store=MEMORY;',
-      );
       this.db.prepare('ATTACH DATABASE ? AS hist').run(history);
       this.db.exec('BEGIN IMMEDIATE');
-      if (Number(this.db.prepare('PRAGMA user_version').get()?.user_version) >= 45) assertHistoryPair(this.db);
+      const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
+      if (version > LIBRARY_SCHEMA_VERSION) throw Error(t('这个资料库来自更新版本，请先更新程序。'));
+      if (version >= 45) assertHistoryPair(this.db);
       this.db.exec('COMMIT');
+      this.db.exec(
+        'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-131072; PRAGMA mmap_size=1073741824; PRAGMA temp_store=MEMORY;',
+      );
       this.db.exec('PRAGMA hist.journal_mode=WAL; PRAGMA hist.synchronous=NORMAL; PRAGMA hist.cache_size=-32768;');
       this.db.exec(`ATTACH DATABASE '${join(dataDir, 'fts.sqlite').replaceAll("'", "''")}' AS fts`);
       this.db.exec('PRAGMA fts.journal_mode=WAL; PRAGMA fts.synchronous=NORMAL; PRAGMA fts.cache_size=-32768;');
     } catch (error) {
+      if (this.db.isTransaction) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // 事务可能已由 SQLite 自动回滚，保留原始异常向上抛出
+        }
+      }
       this.db.close();
       throw error;
     }

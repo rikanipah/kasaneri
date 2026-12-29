@@ -5,12 +5,11 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { Anchor, Asset, Material, NodeInput, NodeMetadata, Repository as Store, SaveInput } from '../core/model';
 import type { StudySettings } from '../core/settings';
 import { SqlCore, isTransientOpenError, sleepSync } from './connection';
+import { closeTreeStorage } from '../core/tree-storage-handle';
 import { flushFtsDirty } from './fts-sync';
 import { hasAscendingPriorityLayout, migrateLibrary } from './migrations';
 import {
-  installSnapshots,
-  listSnapshots,
-  restoreSnapshot,
+  fileSnapshots,
   AssetRepository,
   CatalogRepository,
   DeckSettingsSync,
@@ -59,7 +58,7 @@ export class Repository implements Store {
         this.nodes = new NodeRepository(core, () => this.ascendingTodoPriority);
         this.assets = new AssetRepository(core, this.dataDir, this.trashDir);
         migrateLibrary(this);
-        installSnapshots(core);
+        fileSnapshots.installSnapshots(core);
         this.ascendingTodoPriority = hasAscendingPriorityLayout(core.db);
         break;
       } catch (error) {
@@ -105,6 +104,7 @@ export class Repository implements Store {
   localSettingsDeviceId = (preferred?: string) => this.settings.localSettingsDeviceId(preferred);
   recordSyncedSettingChanges = (prev: StudySettings, next: StudySettings, now = Date.now(), deviceId?: string) =>
     this.settings.recordSyncedSettingChanges(prev, next, now, deviceId);
+  readGlobalSnapshot = (deviceId: string) => this.settings.readGlobalSnapshot(deviceId);
   exportSyncedSettings = (deviceId?: string) => this.settings.exportSyncedSettings(deviceId);
   receiveSyncedSettings = (incoming: unknown[], peer = '', deviceId?: string) =>
     this.settings.receiveSyncedSettings(incoming, peer, deviceId);
@@ -113,7 +113,6 @@ export class Repository implements Store {
     this.settings.resolveSettingsConflict(key, choice, now, deviceId);
 
   ensureDefaultFolder = (exclude?: string) => this.nodes.ensureDefaultFolder(exclude);
-  renameDefaultFolder = (name: string) => this.nodes.renameDefaultFolder(name);
   importData = (nodes: NodeInput[], origin: string) => this.nodes.importData(nodes, origin);
   children = (input: Parameters<NodeRepository['children']>[0]) => this.nodes.children(input);
   getNode = (id: string, includeDeleted = false) => this.nodes.getNode(id, includeDeleted);
@@ -132,11 +131,9 @@ export class Repository implements Store {
     this.nodes.writeSyncedNode(node, current, restore);
   resetStudyForKindChange = (id: string) => this.nodes.resetStudyForKindChange(id);
   setNodeMetadata = (id: string, patch: NodeMetadata) => this.nodes.setNodeMetadata(id, patch);
-  create = (input: Parameters<NodeRepository['create']>[0], onCreated?: (node: Material) => void) =>
-    this.nodes.create(input, onCreated);
+  create = (...args: Parameters<NodeRepository['create']>) => this.nodes.create(...args);
   createImageOcclusionCard = (source: Material, title: string, content: string, anchor: Anchor) =>
     this.nodes.createImageOcclusionCard(source, title, content, anchor);
-  uniqueCardTitle = (base: string, excludeId?: string) => this.nodes.uniqueCardTitle(base, excludeId);
   rename = (id: string, title: string) => this.nodes.rename(id, title);
   move = (...args: Parameters<NodeRepository['move']>) => this.nodes.move(...args);
   placeSiblings = (parentId: string | null, ids: string[], peerId: string, after: boolean) =>
@@ -148,13 +145,16 @@ export class Repository implements Store {
 
   removeSyncedNode = (node: Material) => this.trash.removeSyncedNode(node);
   remove = (id: string, mode?: 'single' | 'branch') => this.trash.remove(id, mode);
-  removeBatch = (ids: readonly string[], mode?: 'single' | 'branch') => this.trash.removeBatch(ids, mode);
+  clearFolder = (id: string) => this.trash.clearFolder(id);
+  removeBatch = (...args: Parameters<TrashStore['removeBatch']>) => this.trash.removeBatch(...args);
   trashGet = (id: string) => this.trash.get(id);
-  fileSnapshotList = (limit?: number) => listSnapshots(this.sql, limit);
-  fileSnapshotRestore = (input: Parameters<typeof restoreSnapshot>[1]) =>
-    restoreSnapshot(this.sql, input, this.save, this.assets);
+  fileSnapshotList = (limit?: number) => fileSnapshots.listSnapshots(this.sql, limit);
+  fileSnapshotCompare = (input: fileSnapshots.Selection) => fileSnapshots.compareFileSnapshot(this.sql, input);
+  fileSnapshotRestore = (input: fileSnapshots.Selection) =>
+    fileSnapshots.restoreSnapshot(this.sql, input, this.save, this.assets);
   trashList = (limit?: number) => this.trash.list(limit);
-  trashRestore = (id: string) => this.trash.restore(id);
+  trashRestore = (id: string, guard?: Parameters<TrashStore['restore']>[1]) => this.trash.restore(id, guard);
+  trashDeleteBranch: TrashStore['deleteBranch'] = (id, guard) => this.trash.deleteBranch(id, guard);
   trashPurge = (id: string) => this.trash.purge(id);
   trashCleanup = (now?: number, retentionDays?: number) => this.trash.cleanup(now, retentionDays);
 
@@ -169,8 +169,8 @@ export class Repository implements Store {
   trashedAssets = () => this.assets.trashedAssets();
   restoreAsset = (id: string) => this.assets.restoreAsset(id);
   purgeTrashedAsset = (id: string) => this.assets.purgeTrashedAsset(id);
-
   close(): void {
+    closeTreeStorage(this.dataDir);
     this.sql.close();
   }
 }

@@ -32,6 +32,7 @@ export interface ReadingSessionState {
   id: string;
   mode: 'reading';
   folderId: string | null;
+  selectedIds?: string[];
   queue: string[];
   deferred: Set<string>;
   current: string | null;

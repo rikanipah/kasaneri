@@ -13,7 +13,9 @@ const {
   collectSyncIds,
   applySyncOps,
   optimizationFingerprint,
+  appendSyncOp,
 } = require('../dist/storage-test.cjs');
+const { createHash } = require('node:crypto');
 
 const day = 86400000;
 const { DatabaseSync } = require('node:sqlite');
@@ -156,6 +158,24 @@ async function fixture(t, legacy = false) {
   return { repository, libraryDir, backupDir, root };
 }
 
+// 同步两端来自同一资料库。分别导入同一个 Anki 文件会产生两套独立的卡片 ID。
+async function syncedPair(t) {
+  const { repository, root, libraryDir, backupDir } = await fixture(t);
+  repository.close();
+  const peerRoot = mkdtempSync(join(tmpdir(), 'kn-anki-peer-'));
+  t.after(() => rmSync(peerRoot, { recursive: true, force: true }));
+  const peerDir = join(peerRoot, 'lib');
+  cpSync(libraryDir, peerDir, { recursive: true });
+  const open = async (dir, backup) => (await openLibraryV48(dir, backup, dayStart + 200 * day)).repository;
+  return {
+    root,
+    libraryDir,
+    backupDir,
+    source: await open(libraryDir, backupDir),
+    peer: await open(peerDir, join(peerRoot, 'backup')),
+  };
+}
+
 function options() {
   return {
     folderId: null,
@@ -168,54 +188,64 @@ function options() {
   };
 }
 
-test('增量导入无评分重置后，同一评分携带新边界，重复或乱序重放不恢复旧段', async context => {
-  const { repository: source, root } = await fixture(context);
-  const { repository: peer } = await fixture(context);
+test('后续追加无评分重置后，同一评分携带新边界，重复或乱序重放不恢复旧段', async context => {
+  const { source, peer, libraryDir, backupDir } = await syncedPair(context);
+  let active = source;
   try {
     const count = async db => (await optimizeParameters(db, options())).trainingItemCount;
     const schedule = () => peer.query('SELECT * FROM review_cards ORDER BY node_id').all();
     const before = schedule();
     const cid = 1700000001000;
     const latest = logsFor(0).at(-1).id;
-    const original = collectSyncOps(source, collectSyncIds(source, true)).find(op => op.reviewedAt === latest);
-    const append = logs => {
-      const cursor = source.sync.maxSyncOpSeq();
-      writeFileSync(join(root, 'manifest.json'), JSON.stringify({
-        cards: 12, reviews: logs.length, mediaNames: [], reconstructedMemoryStates: 0,
-      }));
-      writeFileSync(join(root, 'reviews.jsonl'), logs.map(row => JSON.stringify(row)).join('\n') + '\n');
-      importAnkiExport(source, root, join(root, 'media'), true);
-      const page = source.sync.syncOpWindow(cursor, 100, true);
-      return collectSyncOps(source, page.ids).filter(op => op.kind === 'fsrs');
+    const original = collectSyncOps(active, collectSyncIds(active, true)).find(op => op.reviewedAt === latest);
+    const append = async logs => {
+      const cursor = active.sync.maxSyncOpSeq();
+      const link = active.query('SELECT system, node_id FROM external_links WHERE external_id=?').get('card:' + cid);
+      const sourceKey = link.system, nodeId = link.node_id;
+      for (const row of logs) {
+        active.query(`INSERT INTO anki_review_log(source_key,review_id,card_id,node_id,reviewed_at,raw)
+          VALUES(?,?,?,?,?,?) ON CONFLICT(source_key,review_id) DO UPDATE SET node_id=COALESCE(anki_review_log.node_id,excluded.node_id)`)
+          .run(sourceKey, String(row.id), String(cid), nodeId, Number(row.id), JSON.stringify(row));
+        if (row.ease >= 1 && row.ease <= 4) {
+          const eventId = 'anki:' + createHash('sha256').update(`${sourceKey}:${nodeId}:${row.id}`).digest('hex');
+          const inserted = active.query(`INSERT OR IGNORE INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details)
+            VALUES(?,?,?,?,?,?,?,?)`).run(eventId, nodeId, Number(row.id), row.ease, 'anki:historical', 'null', 'null', JSON.stringify({ sourceKey, anki: row }));
+          if (inserted.changes) appendSyncOp(active, 'review', eventId);
+        }
+      }
+      active.query("DELETE FROM settings WHERE key='ankiTrainingContextV1'").run();
+      active.close();
+      active = (await openLibraryV48(libraryDir, backupDir, dayStart + 200 * day)).repository;
+      const page = active.sync.syncOpWindow(cursor, 100, true);
+      return collectSyncOps(active, page.ids).filter(op => op.kind === 'fsrs');
     };
     peer.db.exec('DELETE FROM anki_review_log');
     assert.equal(await count(peer), 89);
     const reset = event(latest + day, cid, 4, 0, 0);
-    const delta = append([reset]);
+    const delta = await append([reset]);
     assert.deepEqual(delta.map(op => op.id), [original.id]);
-    assert.equal(await count(source), 80);
+    assert.equal(await count(active), 80);
     assert.equal(applySyncOps(peer, delta).applied, 1);
     assert.equal(await count(peer), 80);
     const cursor = peer.sync.maxSyncOpSeq();
     assert.equal(applySyncOps(peer, [original, ...delta]).applied, 0);
     assert.equal(peer.sync.maxSyncOpSeq(), cursor);
-    assert.deepEqual(append([reset]), []);
-    assert.equal(optimizationFingerprint(source, options()), optimizationFingerprint(peer, options()));
-    const fresh = append([event(latest + 3 * day, cid, 1), event(latest + 2 * day, cid, 0)]);
+    assert.deepEqual(await append([reset]), []);
+    assert.equal(optimizationFingerprint(active, options()), optimizationFingerprint(peer, options()));
+    const fresh = await append([event(latest + 3 * day, cid, 1), event(latest + 2 * day, cid, 0)]);
     applySyncOps(peer, fresh.toReversed());
     applySyncOps(peer, delta);
-    assert.equal(await count(source), 81);
+    assert.equal(await count(active), 81);
     assert.equal(await count(peer), 81);
     assert.deepEqual(schedule(), before);
   } finally {
     peer.close();
-    source.close();
+    active.close();
   }
 });
 
 test('已有 Anki 评分只补缺失分段，重发不重复入账或改排程', async context => {
-  const { repository: source } = await fixture(context);
-  const { repository: peer } = await fixture(context);
+  const { source, peer } = await syncedPair(context);
   try {
     const collect = db => collectSyncOps(db, collectSyncIds(db, true)).filter(op => op.kind === 'fsrs');
     const wire = JSON.parse(JSON.stringify(collect(source)));

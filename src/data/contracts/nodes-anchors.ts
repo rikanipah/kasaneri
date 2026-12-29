@@ -10,6 +10,7 @@ import type {
   HighlightPasteInput,
   HighlightPasteResult,
   HighlightPasteUndo,
+  KindChangeUndoSnapshot,
   Material,
   SaveInput,
 } from '../../core/model';
@@ -158,6 +159,20 @@ export function readKindChange(input: unknown): { id: string; kind: CardKind } {
   return { id: id(value.id), kind: cardKind(value.kind) };
 }
 
+export function readKindChangeUndo(input: unknown): KindChangeUndoSnapshot {
+  const value = record(input);
+  const { id: nodeId, previousKind, afterKind, afterRevision } = value;
+  if (
+    typeof nodeId !== 'string' ||
+    !nodeId ||
+    (previousKind !== 'topic' && previousKind !== 'material' && previousKind !== 'cloze') ||
+    (afterKind !== 'topic' && afterKind !== 'material' && afterKind !== 'cloze') ||
+    !Number.isInteger(afterRevision)
+  )
+    invalid();
+  return input as KindChangeUndoSnapshot;
+}
+
 export function readHighlightConversion(input: unknown): ConvertHighlightInput {
   const value = record(input),
     { relation, directed } = value;
@@ -281,6 +296,10 @@ export function readCreateRequest(input: unknown): CreateInput {
       value.revision === undefined)
   )
     invalid();
+  const systemFolderId = optText(value.systemFolderId);
+  if (systemFolderId !== undefined && (kind !== 'material' || !validStudyId(systemFolderId))) invalid();
+  const reviewDeckId = optText(value.reviewDeckId);
+  if (reviewDeckId !== undefined && (kind !== 'cloze' || !validStudyId(reviewDeckId))) invalid();
   const wrapId = optText(value.wrapId);
   if (wrapId !== undefined && !wrapId.trim()) invalid();
   let readingSession: { sessionId: string; token: string } | undefined;
@@ -292,6 +311,8 @@ export function readCreateRequest(input: unknown): CreateInput {
   return {
     parentId,
     kind,
+    ...(systemFolderId === undefined ? {} : { systemFolderId }),
+    ...(reviewDeckId === undefined ? {} : { reviewDeckId }),
     ...(title === undefined ? {} : { title }),
     ...(content === undefined ? {} : { content }),
     ...(answer === undefined ? {} : { answer }),

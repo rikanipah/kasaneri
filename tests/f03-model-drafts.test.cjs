@@ -68,39 +68,29 @@ function mount(t, grouped, profile) {
 }
 
 for (const grouped of [false, true]) {
-  test((grouped ? '牌组' : '全局') + '打开已有 7 不改模型，来回切换保留文本，重开只用已保存参数', t => {
-    const initial = { ...DEFAULT_SETTINGS, fsrsVersion: 'FSRS-7', fsrsWeights: Array(34).fill(0.3) };
-    const profile = structuredClone(initial);
+  test((grouped ? '牌组' : '全局') + '仅提供 FSRS-6，拒绝未知选项，重开使用已保存参数', t => {
+    const profile = structuredClone(DEFAULT_SETTINGS);
     const ui = mount(t, grouped, profile);
-    assert.deepEqual(ui.model.children.map(n => n.value), ['FSRS-6', 'FSRS-7']);
-    assert.equal(ui.model.value, 'FSRS-7');
-    ui.collect();
-    assert.deepEqual(profile, initial);
-    ui.state.result = { weights: Array(34).fill(1) };
-    const seven = Array(34).fill(0.5).join('，');
-    ui.weights.value = seven;
-    ui.switchTo('FSRS-6');
-    assert.equal(ui.state.result, null);
-    assert.equal(ui.weights.value, '');
-    assert.match(ui.hint(), /一键层级优化全部/);
+    assert.deepEqual(ui.model.children.map(n => n.value), ['FSRS-6']);
+    assert.equal(ui.model.value, 'FSRS-6');
     const six = Array(21).fill(0.2).join(' ');
     ui.weights.value = six;
-    ui.switchTo('FSRS-7');
-    assert.equal(ui.weights.value, seven);
-    ui.switchTo('FSRS-6');
+    ui.switchTo('unknown');
+    assert.equal(profile.fsrsVersion, 'FSRS-6');
     assert.equal(ui.weights.value, six);
+    ui.switchTo('FSRS-6');
     ui.collect();
-    assert.deepEqual(profile, { ...DEFAULT_SETTINGS, fsrsVersion: 'FSRS-6', fsrsWeights: Array(21).fill(0.2) });
+    assert.deepEqual(profile.fsrsWeights, Array(21).fill(0.2));
+    ui.weights.value = '';
     const fresh = mount(t, grouped, structuredClone(profile));
-    fresh.switchTo('FSRS-7');
-    assert.equal(fresh.weights.value, '');
+    assert.equal(fresh.weights.value, Array(21).fill(0.2).join(', '));
   });
 }
 
-test('空参数切模型也阻止未保存的层级训练，英文提醒可见', t => {
+test('未保存的参数阻止层级训练，英文提醒可见', t => {
   setLocale('en');
   const ui = mount(t, false, structuredClone(DEFAULT_SETTINGS));
-  ui.switchTo('FSRS-7');
-  assert.match(ui.hint(), /Optimize each deck/);
+  ui.weights.value = Array(21).fill(0.2).join(' ');
+  assert.match(ui.hint(), /FSRS-6 defaults/);
   assert.throws(() => ui.batch(DEFAULT_SETTINGS), /save/i);
 });

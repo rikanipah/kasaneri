@@ -15,8 +15,14 @@ import { computeReviewDeckCounts, StudyAnalytics } from './analytics';
 import { StudyCacheHub } from './cache-bus';
 import { DeckSchedulerPool } from './deck-scheduler';
 import { type BuryChange, StudyLifecycle } from './lifecycle';
-import { StudyStore, hasHoldTag, inStudyTransaction, loadBalanceStamp } from './store';
-import { buildNodeState, ReviewSessionMachine, type ReviewSubmission, runSetCardTag } from './review-session';
+import { type FilteredClozeFilter, StudyStore, hasHoldTag, inStudyTransaction, loadBalanceStamp } from './store';
+import {
+  buildNodeState,
+  dispatchStudyUndo,
+  ReviewSessionMachine,
+  type ReviewSubmission,
+  runSetCardTag,
+} from './review-session';
 
 export type StudyMode = 'cards' | 'reading';
 
@@ -26,7 +32,7 @@ export interface ReadingMachinePort {
   evictCard(id: string, autoRefresh: boolean): void;
   dropIfOrphan(): void;
   stop(): boolean;
-  start(folderId: string | null): StudySnapshot;
+  start(folderId: string | null, cardIds?: readonly string[]): StudySnapshot;
   refresh(): StudySnapshot | null;
   refreshIfActive(id: string): StudySnapshot | null;
   focus(id: string): StudySnapshot;
@@ -148,17 +154,23 @@ export class StudyCoordinator {
     return group;
   }
 
-  setHoldBatch(ids: string[], hold: boolean, undoGroup?: string) {
+  setHoldBatch(ids: string[], hold: boolean, undoGroup?: string, check?: (committing?: boolean) => void) {
     const group = randomUUID();
     const uniqueIds = [...new Set(ids)];
     if (!uniqueIds.length) return;
     this.env.store.repository.transaction(() => {
+      check?.();
       const { cardIds, holdIds } = this.env.store.repository.directory.listActiveCardHoldState(uniqueIds);
       const kind = assertHoldBatchAllowed(cardIds, holdIds, hold ? 'hold' : 'unhold');
-      if (cardIds.length !== uniqueIds.length || (hold ? kind !== 'normal' : kind !== 'hold'))
+      if (cardIds.length !== uniqueIds.length || (hold ? kind !== 'normal' : !holdIds.size))
         throw Error(t('卡片状态已变化，请重新确认。'));
-      const undo = undoGroup ? holdUndoEvents(this.env.store.repository, uniqueIds, undoGroup, hold) : null;
-      for (const id of uniqueIds) this.env.lifecycle.setHold(id, hold, group, undo?.get(id), uniqueIds.length);
+      const targets = kind === 'mixed' ? cardIds.filter(id => holdIds.has(id)) : uniqueIds;
+      const undo = undoGroup ? holdUndoEvents(this.env.store.repository, targets, undoGroup, hold) : null;
+      for (const id of targets) {
+        check?.();
+        this.env.lifecycle.setHold(id, hold, group, undo?.get(id), targets.length);
+      }
+      check?.(true);
     });
     this.clearQueues();
     if (hold) {
@@ -242,9 +254,13 @@ export class StudyCoordinator {
     );
   }
 
-  start(folderId?: string | null, mode?: 'mixed' | 'reading' | 'cards'): StudySnapshot {
+  start(folderId?: string | null, mode?: 'mixed' | 'reading' | 'cards', cardIds?: readonly string[]): StudySnapshot {
     if (mode && !['mixed', 'reading', 'cards'].includes(mode)) throw Error(t('复习模式无效。'));
     const activeMode: StudyMode = mode === 'reading' ? 'reading' : 'cards';
+    if (activeMode === 'reading' && cardIds?.length) {
+      this.currentMode = 'reading';
+      return this.env.reading.start(null, cardIds);
+    }
     if (folderId && isReviewDeckId(folderId)) return this.startDeck(folderId, activeMode);
     this.currentMode = activeMode;
     return activeMode === 'reading' ? this.env.reading.start(null) : this.env.review.startAll();
@@ -260,6 +276,29 @@ export class StudyCoordinator {
     }
     this.currentMode = mode;
     return mode === 'reading' ? this.env.reading.start(folderId) : this.env.review.startDeck(folderId);
+  }
+
+  startFiltered(filter: FilteredClozeFilter = {}): StudySnapshot {
+    this.currentMode = 'cards';
+    return this.env.review.startFiltered(filter);
+  }
+
+  invalidateReviewQueue(): void {
+    this.env.cacheHub.invalidate();
+    this.env.review.clearQueue();
+  }
+
+  undo(requestedId?: string, sessionId?: string): StudySnapshot | null {
+    const selected = sessionId ? this.machineById(sessionId, true)! : (this.selectedMachine() ?? undefined);
+    return dispatchStudyUndo(
+      this.env.store.repository,
+      this.env.now,
+      this.env.review,
+      this.env.reading,
+      selected,
+      requestedId,
+      sessionId,
+    );
   }
 
   againDependents(input: ReviewSubmission) {

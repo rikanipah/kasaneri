@@ -8,10 +8,10 @@ import { live, type ShareMessage, stale } from './share-book';
 import type { RuntimeState } from './state-store';
 
 function connected(state: RuntimeState) {
-  return state.config.enabled && !!state.passphrase;
+  return state.config.enabled && !state.deps.isGlobalPaused?.();
 }
 function enabled(state: RuntimeState) {
-  return state.config.enabled && !!state.passphrase && (state.deps.isLibrarySyncEnabled?.() ?? true);
+  return state.config.enabled && (state.deps.isLibrarySyncEnabled?.() ?? true);
 }
 function paired(state: RuntimeState, id: string) {
   return state.devices.list().find(d => d.deviceId === id && !d.paused);
@@ -173,8 +173,14 @@ export function registerShareIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSta
     }
   }
   state.retryShares = flush;
+  state.resendPendingShares = (deviceId?: string) => {
+    if (signal.aborted || !connected(state)) return;
+    const names = new Map((host?.registry().libraries ?? []).map(e => [e.sharedId, e.displayName || e.name]));
+    book.requeuePendingOutgoing(deviceId, names);
+    void flush();
+  };
   const timer = setInterval(() => {
-    if (book.queued()) void flush();
+    if (book.queued() && connected(state)) void flush();
   }, 30000).unref();
   ipc.handle('sync:shares', async (event, cmd: ShareCommand) => {
     if (!state.deps.isSyncWindow?.(event.sender) || !host || !cmd) throw Error(t('无效请求。'));
@@ -186,14 +192,16 @@ export function registerShareIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSta
     }
     if (cmd.action === 'invite') {
       const entry = host.registry().libraries.find(e => e.sharedId === cmd.sharedId);
-      if (!entry || !paired(state, cmd.deviceId) || !connected(state))
+      // 全局或设备暂停时也允许先登记共享授权，投递由恢复同步后的队列完成。
+      const device = state.devices.list().find(d => d.deviceId === cmd.deviceId);
+      if (!entry || !device || !state.config.enabled)
         throw Error(t('请先启用当前库同步并设置两端相同的同步口令。'));
       if (cmd.expectVacant && book.pair(cmd.sharedId, cmd.deviceId)) return stale();
       if (entry.syncEnabled === false) {
         if (!cmd.activate || !cmd.expectVacant || !host.activate || book.byLibrary(entry.sharedId).some(live))
           return stale();
         try {
-          host.activate(entry, () => book.invite(entry.sharedId, cmd.deviceId, entry.name));
+          host.activate(entry, () => book.invite(entry.sharedId, cmd.deviceId, entry.displayName || entry.name));
         } catch (error) {
           const created = book.pair(entry.sharedId, cmd.deviceId);
           if (created) book.replace(created, 'revoked', false);
@@ -202,7 +210,7 @@ export function registerShareIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSta
       } else {
         if (cmd.activate) return stale();
         host.check(entry.id, entry.sharedId);
-        book.invite(entry.sharedId, cmd.deviceId, entry.name);
+        book.invite(entry.sharedId, cmd.deviceId, entry.displayName || entry.name);
       }
     } else if ('inviteId' in cmd) {
       const row = book.find(cmd.inviteId);
@@ -267,6 +275,7 @@ export function registerShareIpc(ipc: Pick<IpcMain, 'handle'>, state: RuntimeSta
     controller.abort();
     clearInterval(timer);
     state.retryShares = undefined;
+    state.resendPendingShares = undefined;
     await Promise.allSettled([sending, ...creating]);
   };
 }

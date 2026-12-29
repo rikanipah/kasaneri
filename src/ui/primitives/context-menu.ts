@@ -1,4 +1,5 @@
 /** 定位和显示上下文菜单，统一菜单语义样式。 */
+import { isProtectedTodoFolder } from '../../core/default-containers';
 import { t } from '../../core/i18n';
 import type { TreeNode } from '../../core/model';
 import { resolveEnrollmentMemory } from './enroll-choice';
@@ -61,9 +62,9 @@ export function showContextMenu(
   if (!node) {
     item('新建文件夹', () => void deps.nodes.newNode('folder', null));
   } else {
-    item(t('修改显示名'), () => void deps.nodes.rename(node), false, '修改显示名');
-
-    item('移至…', () => deps.nodes.showMovePicker(node));
+    const protectedFolder = isProtectedTodoFolder(node);
+    if (!protectedFolder) item(t('修改显示名'), () => void deps.nodes.rename(node), false, '修改显示名');
+    if (!protectedFolder) item('移至…', () => deps.nodes.showMovePicker(node));
 
     if (inBrowser && node.kind !== 'folder') {
       item(
@@ -108,19 +109,12 @@ export function showContextMenu(
     }
     if (node.kind === 'folder') {
       deps.nodes.setActiveFolder(node.id);
+      const create = (kind: 'topic' | 'material' | 'cloze', label: string) =>
+        item(label, () => void deps.nodes.newNode(kind, node.id, undefined, undefined, { stayInBrowser: inBrowser }));
       item('新建子文件夹', () => void deps.nodes.newNode('folder', node.id));
-      item(
-        '新建主题',
-        () => void deps.nodes.newNode('topic', node.id, undefined, undefined, { stayInBrowser: inBrowser }),
-      );
-      item(
-        '新建提取',
-        () => void deps.nodes.newNode('material', node.id, undefined, undefined, { stayInBrowser: inBrowser }),
-      );
-      item(
-        '新建检测卡',
-        () => void deps.nodes.newNode('cloze', node.id, undefined, undefined, { stayInBrowser: inBrowser }),
-      );
+      create('topic', '新建主题');
+      create('material', '新建提取');
+      create('cloze', '新建检测卡');
       item('待办统计', () => void deps.actions.openStatistics(node.id));
     } else {
       const submenu = (label: string, populate: () => void, tone?: MenuTone) => {
@@ -137,6 +131,7 @@ export function showContextMenu(
           tone,
         );
         button.setAttribute('aria-haspopup', 'menu');
+        return button;
       };
       const directions = [
         ['新建父卡片', 'parent'],
@@ -233,130 +228,141 @@ export function showContextMenu(
       item('卡片信息', () => void deps.actions.openCardInfo(node.id));
       const scheduleActions: HTMLButtonElement[] = [];
       if (node.kind === 'cloze') {
-        scheduleActions.push(item(
-          '记录一次遗忘',
-          () =>
-            void deps.services.enqueue(async () => {
-              await deps.services.save();
-              const eventId = await deps.services.studyRequest('recordForgotten', { id: node.id });
-              deps.services.recordUndo({
-                run: async applied => {
-                  await deps.services.save();
-                  deps.views.session.study = await deps.services.studyRequest('reviewUndo', { eventId });
-                  applied();
-                  if (deps.views.session.study) await deps.views.session.present();
-                  else await deps.refresh.counts();
-                  if (deps.views.browser.visible) void deps.views.browser.refresh();
-                },
-              });
-              if (deps.views.session.study) {
-                const previous = deps.views.session.study.item?.id;
-                const next = await deps.views.session.refreshSnapshot();
-                if (!next) await deps.refresh.counts();
-                else if (previous !== next.item?.id || (previous === node.id && deps.views.currentCardId() === node.id))
-                  await deps.views.session.present();
-                else deps.views.session.renderControls();
-              }
-              await deps.refresh.counts();
-              if (deps.views.browser.visible) void deps.views.browser.refresh();
-              deps.services.message(t('已记录一次遗忘，可按 Ctrl+Z 撤销。'));
-            }),
-        ));
+        scheduleActions.push(
+          item(
+            '记录一次遗忘',
+            () =>
+              void deps.services.enqueue(async () => {
+                await deps.services.save();
+                const eventId = await deps.services.studyRequest('recordForgotten', { id: node.id });
+                deps.services.recordUndo({
+                  run: async applied => {
+                    await deps.services.save();
+                    deps.views.session.study = await deps.services.studyRequest('reviewUndo', { eventId });
+                    applied();
+                    if (deps.views.session.study) await deps.views.session.present();
+                    else await deps.refresh.counts();
+                    if (deps.views.browser.visible) void deps.views.browser.refresh();
+                  },
+                });
+                if (deps.views.session.study) {
+                  const previous = deps.views.session.study.item?.id;
+                  const next = await deps.views.session.refreshSnapshot();
+                  if (!next) await deps.refresh.counts();
+                  else if (
+                    previous !== next.item?.id ||
+                    (previous === node.id && deps.views.currentCardId() === node.id)
+                  )
+                    await deps.views.session.present();
+                  else deps.views.session.renderControls();
+                }
+                await deps.refresh.counts();
+                if (deps.views.browser.visible) void deps.views.browser.refresh();
+                deps.services.message(t('已记录一次遗忘，可按 Ctrl+Z 撤销。'));
+              }),
+          ),
+        );
       }
       if (!inBrowser || node.kind === 'cloze') {
-        scheduleActions.push(item(
-          '重置卡片待办数据…',
-          () =>
-            void deps.services.enqueue(async () => {
-              const remember = await deps.services.confirmTodoReset(
-                false,
-                t('将「{0}」重置为新待办？保留优先度、历史记录与复习状态。', node.title),
-              );
-              if (!remember) return;
-              await deps.services.save();
-              const change = await deps.services.studyRequest('resetTodoMemory', { id: node.id });
-              const refresh = async () => {
-                if (deps.views.session.study) {
-                  deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
-                  await deps.views.session.present();
-                } else await deps.refresh.counts();
-                if (deps.views.browser.visible) void deps.views.browser.refresh();
-              };
-              deps.services.recordUndo({
-                cardId: node.id,
-                run: async applied => {
-                  await deps.services.save();
-                  await deps.services.studyRequest('restoreStudyEnabledBatch', { changes: [change] });
-                  applied();
-                  await refresh();
-                },
-              });
-              await refresh();
-              await remember();
-              deps.services.message(t('已重置卡片待办数据，可按 Ctrl+Z 撤销。'));
-            }),
-        ));
+        scheduleActions.push(
+          item(
+            '重置卡片待办数据…',
+            () =>
+              void deps.services.enqueue(async () => {
+                const remember = await deps.services.confirmTodoReset(
+                  false,
+                  t('将「{0}」重置为新待办？保留优先度、历史记录与复习状态。', node.title),
+                );
+                if (!remember) return;
+                await deps.services.save();
+                const change = await deps.services.studyRequest('resetTodoMemory', { id: node.id });
+                const refresh = async () => {
+                  if (deps.views.session.study) {
+                    deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
+                    await deps.views.session.present();
+                  } else await deps.refresh.counts();
+                  if (deps.views.browser.visible) void deps.views.browser.refresh();
+                };
+                deps.services.recordUndo({
+                  cardId: node.id,
+                  run: async applied => {
+                    await deps.services.save();
+                    await deps.services.studyRequest('restoreStudyEnabledBatch', { changes: [change] });
+                    applied();
+                    await refresh();
+                  },
+                });
+                await refresh();
+                await remember();
+                deps.services.message(t('已重置卡片待办数据，可按 Ctrl+Z 撤销。'));
+              }),
+          ),
+        );
       }
       if (node.kind === 'cloze') {
-        scheduleActions.push(item(
-          '重置卡片复习数据…',
-          () =>
-            void deps.services.enqueue(async () => {
-              if (
-                !(await deps.services.ask(
-                  t('重置卡片复习数据'),
-                  '',
-                  t('将「{0}」的复习数据重置为 FSRS 新卡？保留历史复习记录。', node.title),
-                  { acceptLabel: t('重置') },
-                ))
-              )
-                return;
-              await deps.services.save();
-              const change = await deps.services.studyRequest('resetMemory', { id: node.id });
-              const refresh = async () => {
+        scheduleActions.push(
+          item(
+            '重置卡片复习数据…',
+            () =>
+              void deps.services.enqueue(async () => {
+                if (
+                  !(await deps.services.ask(
+                    t('重置卡片复习数据'),
+                    '',
+                    t('将「{0}」的复习数据重置为 FSRS 新卡？保留历史复习记录。', node.title),
+                    { acceptLabel: t('重置') },
+                  ))
+                )
+                  return;
+                await deps.services.save();
+                const change = await deps.services.studyRequest('resetMemory', { id: node.id });
+                const refresh = async () => {
+                  if (deps.views.session.study) {
+                    deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
+                    await deps.views.session.present();
+                  } else await deps.refresh.counts();
+                  if (deps.views.browser.visible) void deps.views.browser.refresh();
+                };
+                deps.services.recordUndo({
+                  cardId: node.id,
+                  run: async applied => {
+                    await deps.services.save();
+                    await deps.services.studyRequest('restoreStudyEnabledBatch', { changes: [change] });
+                    applied();
+                    await refresh();
+                  },
+                });
+                await refresh();
+                deps.services.message(t('已重置卡片复习数据，可按 Ctrl+Z 撤销。'));
+              }),
+          ),
+        );
+        scheduleActions.push(
+          item(
+            '归零卡片所有算法历史…',
+            () =>
+              void deps.services.enqueue(async () => {
+                if (
+                  !(await deps.services.ask(
+                    t('归零卡片所有算法历史'),
+                    '',
+                    t('清除「{0}」的排程和历史记录，优先度恢复为默认值？此操作不能撤销。', node.title),
+                    { acceptLabel: t('归零') },
+                  ))
+                )
+                  return;
+                await deps.services.save();
+                await deps.services.studyRequest('clearMemoryHistory', { id: node.id });
+                deps.services.dropCardUndo?.(node.id);
                 if (deps.views.session.study) {
                   deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
                   await deps.views.session.present();
                 } else await deps.refresh.counts();
                 if (deps.views.browser.visible) void deps.views.browser.refresh();
-              };
-              deps.services.recordUndo({
-                cardId: node.id,
-                run: async applied => {
-                  await deps.services.save();
-                  await deps.services.studyRequest('restoreStudyEnabledBatch', { changes: [change] });
-                  applied();
-                  await refresh();
-                },
-              });
-              await refresh();
-              deps.services.message(t('已重置卡片复习数据，可按 Ctrl+Z 撤销。'));
-            }),
-        ));
-        scheduleActions.push(item(
-          '归零卡片所有算法历史…',
-          () =>
-            void deps.services.enqueue(async () => {
-              if (
-                !(await deps.services.ask(
-                  t('归零卡片所有算法历史'),
-                  '',
-                  t('清除「{0}」的排程和历史记录，优先度恢复为默认值？此操作不能撤销。', node.title),
-                  { acceptLabel: t('归零') },
-                ))
-              )
-                return;
-              await deps.services.save();
-              await deps.services.studyRequest('clearMemoryHistory', { id: node.id });
-              deps.services.dropCardUndo?.(node.id);
-              if (deps.views.session.study) {
-                deps.views.session.study = await deps.services.studyRequest('reviewRefresh');
-                await deps.views.session.present();
-              } else await deps.refresh.counts();
-              if (deps.views.browser.visible) void deps.views.browser.refresh();
-              deps.services.message(t('已归零卡片所有算法历史，这张卡按新卡重新开始。'));
-            }),
-        ));
+                deps.services.message(t('已归零卡片所有算法历史，这张卡按新卡重新开始。'));
+              }),
+          ),
+        );
       }
 
       const launchRun = item('运行启动命令', () => void deps.actions.launchCurrent(node.id));
@@ -421,47 +427,62 @@ export function showContextMenu(
       };
       const review = node.kind === 'cloze' ? item('加入复习', toggleReview, false, '加入／暂停复习') : null;
       if (review) review.disabled = true;
-      const burial = item('搁置', () => {
-        if (!state || burial.disabled || burial.hidden) return;
-        const previous = Boolean(state.buriedTodo ?? state.buried);
-        void deps.services.enqueue(async () => {
-          await deps.services.save();
-          const { eventId } = await deps.services.studyRequest('setTodoBuried', { id: node.id, buried: !previous });
-          deps.services.recordUndo({
-            cardId: node.id,
-            run: async applied => {
-              await deps.services.save();
-              await deps.services.studyRequest('setTodoBuried', { id: node.id, buried: previous, undoEventId: eventId });
-              applied();
-              await refreshSchedule();
-            },
+      const burial = item(
+        '搁置',
+        () => {
+          if (!state || burial.disabled || burial.hidden) return;
+          const previous = Boolean(state.buriedTodo ?? state.buried);
+          void deps.services.enqueue(async () => {
+            await deps.services.save();
+            const { eventId } = await deps.services.studyRequest('setTodoBuried', { id: node.id, buried: !previous });
+            deps.services.recordUndo({
+              cardId: node.id,
+              run: async applied => {
+                await deps.services.save();
+                await deps.services.studyRequest('setTodoBuried', {
+                  id: node.id,
+                  buried: previous,
+                  undoEventId: eventId,
+                });
+                applied();
+                await refreshSchedule();
+              },
+            });
+            await refreshSchedule();
           });
-          await refreshSchedule();
-        });
-      }, false, '搁置／取消搁置');
+        },
+        false,
+        '搁置／取消搁置',
+      );
       burial.disabled = true;
-      const grades = inBrowser ? [] : treeReadingButtons(deps.views, node, item);
+      const grades = treeReadingButtons(deps.views, node, item, menu, toggleReview);
       for (const action of scheduleActions) action.disabled = true;
-      void deps.services.studyRequest('nodeStudy', { id: node.id }).then(value => {
-        if (!value) return;
-        state = value;
-        for (const button of grades) button.disabled = !canGradeTreeReading(value);
-        for (const action of scheduleActions) action.disabled = Boolean(value.hold);
-        if (review) {
-          review.disabled = Boolean(value.hold);
-          review.textContent = value.reviewEnabled ? t('暂停复习') : t('加入复习');
-        }
-        burial.hidden = !value.pushEnabled || value.reviewEnabled || Boolean(value.dismissed);
-        burial.disabled = burial.hidden || Boolean(value.hold);
-        burial.textContent = (value.buriedTodo ?? value.buried) ? t('取消搁置') : t('搁置');
-      }).catch(error => deps.services.message(error instanceof Error ? error.message : String(error)));
+      void deps.services
+        .studyRequest('nodeStudy', { id: node.id })
+        .then(value => {
+          if (!value) return;
+          state = value;
+          for (const button of grades) button.disabled = !canGradeTreeReading(value);
+          for (const action of scheduleActions) action.disabled = Boolean(value.hold);
+          if (review) {
+            review.disabled = Boolean(value.hold);
+            review.textContent = value.reviewEnabled ? t('暂停复习') : t('加入复习');
+          }
+          burial.hidden = !value.pushEnabled || value.reviewEnabled || Boolean(value.dismissed);
+          burial.disabled = burial.hidden || Boolean(value.hold);
+          burial.textContent = (value.buriedTodo ?? value.buried) ? t('取消搁置') : t('搁置');
+        })
+        .catch(error => deps.services.message(error instanceof Error ? error.message : String(error)));
     }
 
     for (const [label, action] of extra) item(label, action);
     menu.append(document.createElement('hr'));
     if (node.kind === 'folder') {
-      if (node.id !== 'folder:unfiled') item('仅删除文件夹', () => void deps.nodes.remove(node, 'single'), true);
-      item('删除整个文件夹', () => void deps.nodes.remove(node), true);
+      if (isProtectedTodoFolder(node)) item('清空', () => void deps.nodes.clear(node), true);
+      else {
+        item('仅删除文件夹', () => void deps.nodes.remove(node, 'single'), true);
+        item('删除整个文件夹', () => void deps.nodes.remove(node), true);
+      }
     } else {
       item('仅删除此卡', () => void deps.nodes.remove(node, 'single'), true);
       item('删除全部卡片', () => void deps.nodes.remove(node), true);

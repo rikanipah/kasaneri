@@ -86,6 +86,21 @@ async function fixture(t, mode) {
   assert.equal(idle.enabled, true);
   let train = await call("start", idle);
   assert.equal(train.total, 4);
+  if (mode === 'resume') {
+    const core = require(path.join(root, 'dist/storage-test.cjs')).getRustCore();
+    const id = crypto.randomUUID(), flag = new Int32Array(new SharedArrayBuffer(4));
+    const previous = progress();
+    assert.equal(core.fsrs6BeginTask(id), true);
+    try {
+      Atomics.store(flag, 0, 1);
+      assert.equal(core.fsrs6CancelTask(id), true);
+      const stopped = await req('optimizeBatchDraft', { action:'step', token:train.token, trainingControl:{id,flag} });
+      assert.equal(stopped.token, train.token);
+      assert.equal(stopped.results.length, 0);
+      assert.equal(progress(), previous);
+      await unchanged();
+    } finally { assert.equal(core.fsrs6EndTask(id), true); }
+  }
   for (let i = 0; i < 4; i++) {
     const next = await call("step", train);
     assert.equal(next.results.length, i + 1);

@@ -73,6 +73,7 @@ export const importTrashContracts = {
   readFileSnapshotLimit: importTrash.readFileSnapshotLimit,
   readFileSnapshotRestore: importTrash.readFileSnapshotRestore,
   readTrashId: importTrash.readTrashId,
+  readTrashRestore: importTrash.readTrashRestore,
   readRemoval: importTrash.readRemoval,
   readRetentionDays: importTrash.readRetentionDays,
   validateAssetTrashEmpty: importTrash.validateAssetTrashEmpty,

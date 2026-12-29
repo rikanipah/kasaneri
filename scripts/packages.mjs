@@ -70,9 +70,7 @@ export const RAW_SQL_BUDGET = {};
 
 /** 词法级 `any` / `Record<string, unknown>` 配额，未登记文件默认 0，只准降不准升。 */
 export const ANY_BUDGET = {
-  'src/core/build-identity.ts': 1,
   'src/data/contracts/primitives.ts': 2,
-  'src/data/fts-sync.ts': 1,
   'src/sync/auth-transport/address-race.ts': 1,
   'src/sync/runtime/peer-protocol.ts': 1,
 };

@@ -74,7 +74,7 @@ export const COMMANDS: Array<{
   { id: 'blank', name: '新建直属子主题', key: 'Alt+A', scope: 'global' },
   { id: 'toggleReading', name: '进入／退出待办队列', key: 'Alt+L', scope: 'global' },
   { id: 'toggleDirectory', name: '收起／展开待办树', key: 'Ctrl+Shift+L', scope: 'global' },
-  { id: 'clearDirectorySelection', name: '取消待办树和记忆树选中', key: 'Alt+0', scope: 'global' },
+  { id: 'clearDirectorySelection', name: '取消待办树和关联树选中', key: 'Alt+0', scope: 'global' },
   { id: 'browse', name: '浏览卡片', key: 'Ctrl+Shift+B', scope: 'global' },
   { id: 'showAnswer', name: '显示答案', key: 'Space', scope: 'card' },
 
@@ -130,9 +130,9 @@ export const COMMANDS: Array<{
   { id: 'openInWindow', name: '在新窗口打开当前卡片', key: '', scope: 'global' },
   { id: 'recordForgotten', name: '记录遗忘（未到期，依赖调度预留）', key: '', scope: 'global' },
 
-  { id: 'parentTopic', name: '新建直属父主题', key: 'Alt+Q', scope: 'editor' },
-  { id: 'parentCloze', name: '新建直属父检测卡', key: 'Alt+W', scope: 'editor' },
-  { id: 'parentExtract', name: '新建直属父提取卡', key: 'Alt+E', scope: 'editor' },
+  { id: 'parentTopic', name: '新建直属父主题', key: '', scope: 'editor' },
+  { id: 'parentCloze', name: '新建直属父检测卡', key: '', scope: 'editor' },
+  { id: 'parentExtract', name: '新建直属父提取卡', key: '', scope: 'editor' },
 
   { id: 'relatedCard', name: '定向相关卡片', key: 'Alt+R', scope: 'editor' },
 ];
@@ -189,6 +189,18 @@ export function normalizeShortcuts(input: unknown, fromStorage = false): Shortcu
       ? new Map(Object.entries(input))
       : new Map<string, unknown>();
   if (fromStorage && source.get('cardTags') === undefined && source.get('search') === 'Ctrl+P') source.delete('search');
+  // 旧版保存全局设置时会连同整套默认键一起写入。只迁移未改过的完整组合。
+  if (
+    fromStorage &&
+    source.get('parentShortcutVersion') === undefined &&
+    source.get('parentTopic') === 'Alt+Q' &&
+    source.get('parentCloze') === 'Alt+W' &&
+    source.get('parentExtract') === 'Alt+E'
+  ) {
+    source.delete('parentTopic');
+    source.delete('parentCloze');
+    source.delete('parentExtract');
+  }
   const migrateCreationKeys = fromStorage && source.get('creationShortcutVersion') !== 1;
   if (migrateCreationKeys) {
     if (source.get('extract') === 'Alt+A') source.delete('extract');

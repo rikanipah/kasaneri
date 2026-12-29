@@ -1,4 +1,5 @@
 /** 将卡片状态与搜索条件编译为带参数的 SQL 条件。 */
+import { offsetStudyDayStart, propDueBounds } from '../core/study-day';
 import { t } from '../core/i18n';
 import { parseCardSearch, prefixClauses, escapeLikeText } from '../core/search-filter';
 import { isReviewDeckId, isSystemFolderId, type CatalogStatus, type NodeKind } from '../core/model';
@@ -59,22 +60,41 @@ export interface WhereContext {
   now(): number;
   blockedJson?: () => string;
 
-  dayStartNow(): number;
+  dayStartHour(actual?: boolean): number;
 }
 export interface WhereInput {
   query: string;
   kinds: NodeKind[];
   statuses: CatalogStatus[];
+  tags?: string[];
+  tagMode?: 'and' | 'or';
   folderId?: string | null;
   conflictIds: string[];
 }
+const escapeLike = (value: string) => '%' + escapeLikeText(value) + '%';
+
+/** 编译单个自由文本词：≥3 字符走 trigram FTS 候选与标签并集，短词走四列 LIKE 与标签并集。 */
+function compileFreeTextTerm(term: SearchTerm): { clause: string; values: string[] } | null {
+  const cleanTerm = term.value.replaceAll('\0', '');
+  if (!cleanTerm) return null;
+  const not = term.negated ? 'NOT ' : '';
+  const value = escapeLike(cleanTerm);
+  if (Array.from(cleanTerm).length >= 3) {
+    const ftsPhrase = '"' + cleanTerm.replaceAll('"', '""') + '"';
+    const candidateSql = `n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH ? UNION SELECT tn.rowid FROM node_tags t JOIN nodes tn ON tn.id=t.node_id WHERE t.tag LIKE ? ESCAPE '\\')`;
+    return { clause: `${not}(${candidateSql})`, values: [ftsPhrase, value] };
+  }
+  const like = `(n.title LIKE ? ESCAPE '\\' OR n.content LIKE ? ESCAPE '\\' OR n.answer LIKE ? ESCAPE '\\' OR n.id LIKE ? ESCAPE '\\')`;
+  const tagged = `EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`;
+  return { clause: `${not}(${like} OR ${tagged})`, values: [value, value, value, value, value] };
+}
+
 export function buildWhere(
   context: WhereContext,
   input: WhereInput,
 ): { where: string; args: Array<string | number | null> } {
   const conditions: string[] = [],
     args: Array<string | number | null> = [];
-  const escapeLike = (value: string) => '%' + escapeLikeText(value) + '%';
 
   const statusCondition = (status: CatalogStatus, values: typeof args): string => {
     if (status === 'conflict') {
@@ -105,6 +125,13 @@ export function buildWhere(
   if (input.kinds.length) {
     conditions.push(`n.kind IN (${input.kinds.map(() => '?').join(',')})`);
     args.push(...input.kinds);
+  }
+  if (input.tags?.length) {
+    const tagParts = input.tags.map(tag => {
+      args.push(tag, escapeLikeText(tag) + '::%', escapeLikeText(tag) + '/%');
+      return `EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND (t.tag=? OR t.tag LIKE ? ESCAPE '\\' OR t.tag LIKE ? ESCAPE '\\'))`;
+    });
+    conditions.push('(' + tagParts.join(input.tagMode === 'or' ? ' OR ' : ' AND ') + ')');
   }
 
   const prefix = parseCardSearch(input.query);
@@ -161,14 +188,46 @@ export function buildWhere(
           parts.push(`${not}EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`);
           values.push(escapeLike(term.value));
         } else if (term.field === 'is') {
-          parts.push(`${not}(${statusCondition(term.value as CatalogStatus, values)})`);
+          if (term.value === 'topic' || term.value === 'material' || term.value === 'cloze') {
+            parts.push(`${not}(n.kind=?)`);
+            values.push(term.value);
+          } else {
+            parts.push(`${not}(${statusCondition(term.value as CatalogStatus, values)})`);
+          }
         } else if (term.field === 'prop' && term.key) {
+          if (term.key === 'due') {
+            const guard = `NOT EXISTS(SELECT 1 FROM node_tags ht WHERE ht.node_id=n.id AND ht.tag='hold')
+              AND ((n.kind='cloze' AND r.enabled=1 AND r.due_at>0)
+                OR (n.kind<>'cloze' AND s.enabled=1 AND s.due_at>0))`;
+            const bounds = propDueBounds(context.now(), context.dayStartHour(), term.op ?? '=', Number(term.value));
+            if (bounds.kind === 'alwaysFalse') {
+              parts.push(`${not}(0)`);
+              continue;
+            }
+            if (bounds.kind === 'alwaysTrue') {
+              parts.push(`${not}(${guard})`);
+              continue;
+            }
+            if (bounds.kind === 'range') {
+              parts.push(`${not}(${guard} AND ${due}>=? AND ${due}<?)`);
+              values.push(bounds.minInclusive, bounds.maxExclusive);
+            } else if (bounds.kind === 'outsideRange') {
+              parts.push(`${not}(${guard} AND (${due}<? OR ${due}>=?))`);
+              values.push(bounds.minInclusive, bounds.maxExclusive);
+            } else if (bounds.kind === 'atLeast') {
+              parts.push(`${not}(${guard} AND ${due}>=?)`);
+              values.push(bounds.minInclusive);
+            } else {
+              parts.push(`${not}(${guard} AND ${due}<?)`);
+              values.push(bounds.maxExclusive);
+            }
+            continue;
+          }
           const column: Record<string, string> = {
             ivl: 'COALESCE(r.scheduled_days,0)',
             reps: 'COALESCE(r.reps,0)',
             lapses: 'COALESCE(r.lapses,0)',
             ease: 'COALESCE(r.difficulty,0)',
-            due: 'r.due_at',
           };
           const expr = column[term.key];
           if (expr) {
@@ -185,34 +244,25 @@ export function buildWhere(
           parts.push(
             `${not}EXISTS(SELECT 1 FROM review_log rl WHERE rl.node_id=n.id AND rl.undone_at IS NULL AND rl.reviewed_at>=?${rating ? ' AND rl.rating=?' : ''})`,
           );
-          values.push(context.dayStartNow() - (days - 1) * 86400000);
+          values.push(offsetStudyDayStart(context.now(), context.dayStartHour(), 1 - Math.min(days, 365000)));
           if (rating) values.push(rating);
         } else if (term.field === 'added' || term.field === 'edited') {
           const days = Math.max(1, Math.floor(Number(term.value) || 1));
           const column = term.field === 'added' ? 'n.created_at' : 'n.updated_at';
           parts.push(`${not}(${column}>=?)`);
-          values.push(new Date(context.dayStartNow() - (days - 1) * 86400000).toISOString());
+          values.push(
+            new Date(
+              offsetStudyDayStart(context.now(), context.dayStartHour(true), 1 - Math.min(days, 365000)),
+            ).toISOString(),
+          );
         }
       }
 
       for (const term of freeText) {
-        const cleanTerm = term.value.replaceAll('\0', '');
-        if (!cleanTerm) continue;
-        const not = term.negated ? 'NOT ' : '';
-        const characters = Array.from(cleanTerm);
-        const value = escapeLike(cleanTerm);
-        const like = `(n.title LIKE ? ESCAPE '\\' OR n.content LIKE ? ESCAPE '\\' OR n.answer LIKE ? ESCAPE '\\' OR n.id LIKE ? ESCAPE '\\')`;
-
-        const tagged = `EXISTS(SELECT 1 FROM node_tags t WHERE t.node_id=n.id AND t.tag LIKE ? ESCAPE '\\')`;
-        if (characters.length >= 3) {
-          const ftsPhrase = '"' + cleanTerm.replaceAll('"', '""') + '"';
-          const candidateSql = `n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH ? UNION SELECT tn.rowid FROM node_tags t JOIN nodes tn ON tn.id=t.node_id WHERE t.tag LIKE ? ESCAPE '\\')`;
-          parts.push(`${not}(${candidateSql})`);
-          values.push(ftsPhrase, value);
-          continue;
-        }
-        parts.push(`${not}(${like} OR ${tagged})`);
-        values.push(value, value, value, value, value);
+        const compiledTerm = compileFreeTextTerm(term);
+        if (!compiledTerm) continue;
+        parts.push(compiledTerm.clause);
+        values.push(...compiledTerm.values);
       }
       return { clause: parts.join(' AND '), values };
     })

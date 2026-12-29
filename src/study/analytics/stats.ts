@@ -15,6 +15,7 @@ import {
   type FolderCounts,
 } from '../../core/model';
 import { scheduledIntervalDays } from '../../core/study-day';
+import { simulateReviews, previewDecay } from './stats-simulation';
 import { replayCardHistory } from './card-replay';
 import { deckChain } from '../queue';
 import { unlockedFilter } from '../store';
@@ -276,6 +277,7 @@ export function cardInfo(context: StatsContext, input: CardInfoInput) {
     historyRows,
     aggregate,
     totalSeconds,
+    timedReviews,
     tags,
     timestamps,
   } = queryCardInfoRows(repository, node.id, studyChangeSession, offset, input.category);
@@ -396,6 +398,7 @@ export function cardInfo(context: StatsContext, input: CardInfoInput) {
           !learnedDates(rawState))));
   const state = invalidState ? null : rawState,
     curve: Array<{ days: number; probability: number }> = [];
+  let curvePreview: typeof curve = [];
   let retrievability: number | null = null;
   const memoryGap = invalidState
     ? 'history-gap'
@@ -418,6 +421,11 @@ export function cardInfo(context: StatsContext, input: CardInfoInput) {
       curve.push({ days, probability });
     }
     retrievability = curve[0].probability;
+    if (!offset && card.lastReviewAt) {
+      const elapsed = (now - card.lastReviewAt.getTime()) / 86400000;
+      const interval = (Number(r.due_at) - card.lastReviewAt.getTime()) / 86400000;
+      curvePreview = previewDecay(interval, elapsed, d => scheduler.model.forgettingCurve(card, d));
+    }
   }
 
   const liveCount = Number(aggregate.live || 0);
@@ -458,9 +466,12 @@ export function cardInfo(context: StatsContext, input: CardInfoInput) {
     intervalDays,
     elapsedDays,
     totalSeconds,
-    averageSeconds: liveCount && totalSeconds !== null ? totalSeconds / liveCount : null,
+    averageSeconds: timedReviews && totalSeconds !== null ? totalSeconds / timedReviews : null,
     memoryGap,
     retrievability,
+    simulation:
+      !offset && reviewDeckId ? simulateReviews(context.pool.schedulerForDeck(reviewDeckId).model) : undefined,
+    curvePreview,
     forecastAt: now,
     curve,
     ...(offset ? { curveHistory: [], curveCursor: null } : curvePage(reviewDeckId)),

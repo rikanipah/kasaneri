@@ -10,7 +10,7 @@ export function mountHScroll(scroller: HTMLElement, bar: HTMLElement): HScrollHa
 
   const sync = () => {
     const max = maxScroll();
-    if (max <= 1) {
+    if (max <= 4) {
       bar.hidden = true;
       return;
     }

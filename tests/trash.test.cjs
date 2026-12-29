@@ -54,7 +54,7 @@ test('删除进垃圾桶、可恢复、可彻底删除，清理按阶段收敛',
  }finally{db.close();}
 });
 
-test('默认文件夹删不掉：删除只是清空内容并重建空文件夹，恢复时整棵子树回来且不产生重名',()=>{
+test('默认文件夹不可删除：清空只保留默认文件夹与日记恢复空壳，内容同批进垃圾桶并原层级恢复',()=>{
  const db=repo();try{
   const defaultId=db.ensureDefaultFolder();
   const topic=db.create({parentId:defaultId,kind:'topic',title:'默认里的主题'}).node;
@@ -63,22 +63,25 @@ test('默认文件夹删不掉：删除只是清空内容并重建空文件夹�
   const sub=db.create({parentId:defaultId,kind:'folder',title:'默认里的子文件夹'}).node;
   const subCard=db.create({parentId:sub.id,kind:'cloze',title:'子文件夹里的卡片'}).node;
   db.save({id:subCard.id,revision:0,content:'问题',answer:'答案'});
-  const foldersBefore=Number(db.query("SELECT count(*) n FROM nodes WHERE kind='folder' AND deleted_at IS NULL").get().n);
+  assert.throws(()=>db.remove(defaultId),/默认文件夹不能删除/);
+  assert.throws(()=>db.remove(defaultId,'single'),/默认文件夹不能删除/);
 
-  db.remove(defaultId);
+  const result=db.clearFolder(defaultId);
+  assert.equal(result.cleared,4);
   const kept=db.getNode(defaultId);
-  assert.ok(kept,'默认文件夹删完立刻重建');
+  assert.ok(kept,'默认文件夹本体保留');
   assert.equal(kept.title,'默认');assert.equal(kept.position,-999999);
+  const shells=db.children({parentId:defaultId}).items;
+  assert.deepEqual(shells.map(item=>item.title).sort(),['恢复','日记'],'只保留两个附属默认文件夹空壳');
   for(const id of [topic.id,card.id,sub.id,subCard.id])assert.equal(db.getNode(id),null,'内容一起进垃圾桶');
-  assert.equal(db.children({parentId:defaultId}).items.length,0,'重建后的默认文件夹是空的');
-  assert.ok(db.trashGet(defaultId),'默认文件夹也留一条垃圾桶记录');
-  assert.equal(Number(db.query('SELECT count(*) n FROM trash WHERE parent_id=?').get(defaultId).n),4,'一起删掉的 4 项记在同一个批次里');
+  assert.ok(db.trashGet(defaultId),'默认文件夹留一条批次记录');
+  assert.equal(Number(db.query('SELECT count(*) n FROM trash WHERE parent_id=?').get(defaultId).n),4,'一起清空的 4 项记在同一个批次里');
 
   db.trashRestore(defaultId);
   assert.equal(db.getNode(topic.id).parentId,defaultId);assert.equal(db.getNode(card.id).parentId,topic.id);
   assert.equal(db.getNode(sub.id).parentId,defaultId);assert.equal(db.getNode(subCard.id).parentId,sub.id);
   assert.equal(db.getNode(card.id).folderId,defaultId);
-  assert.equal(Number(db.query("SELECT count(*) n FROM nodes WHERE kind='folder' AND deleted_at IS NULL").get().n),foldersBefore,'恢复不产生重名文件夹');
+  assert.equal(Number(db.query("SELECT count(*) n FROM nodes WHERE kind='folder' AND deleted_at IS NULL").get().n),4,'恢复不产生重名或多余文件夹');
   assert.equal(Number(db.query("SELECT count(*) n FROM nodes WHERE kind='folder' AND title='默认' AND deleted_at IS NULL").get().n),1);
   assert.equal(db.trashList().length,0);assert.deepEqual(db.query('PRAGMA foreign_key_check').all(),[]);
  }finally{db.close();}
@@ -88,7 +91,7 @@ test('过期清理只删除回收站卡片，保留默认文件夹和后来新�
  const db=repo();try{
   const defaultId=db.ensureDefaultFolder();
   const deleted=db.create({parentId:defaultId,kind:'topic',title:'已删除'}).node;
-  db.remove(defaultId);
+  db.clearFolder(defaultId);
   const active=db.create({parentId:defaultId,kind:'topic',title:'后来新建'}).node;
   assert.throws(()=>db.trashPurge(defaultId),/垃圾桶里没有这张卡片/);
   assert.throws(()=>db.trashPurge(active.id),/垃圾桶里没有这张卡片/);
@@ -223,10 +226,11 @@ test('仅删除文件夹：子级上移到同级，卡片落进「默认」，�
  }finally{db.close();}
 });
 
-test('「默认」文件夹不能只删文件夹',()=>{
+test('「默认」文件夹不能删除，只能清空',()=>{
  const db=repo();try{
   db.ensureDefaultFolder();
-  assert.throws(()=>db.remove('folder:unfiled','single'),/默认/);
+  assert.throws(()=>db.remove('folder:unfiled','single'),/默认文件夹不能删除/);
+  assert.throws(()=>db.remove('folder:unfiled','branch'),/默认文件夹不能删除/);
  }finally{db.close();}
 });
 
@@ -317,4 +321,23 @@ test('自动清理到期记录失败时保留回收站快照，解除阻塞后�
   assert.equal(db.trashCleanup(end).purged,1);
   assert.equal(files().length,0);
  }finally{db.close();}
+});
+
+test('跨批独立删除：恢复或清除父级都不影响先前删除的子树',()=>{
+ const db=repo();try{
+  const parent=db.create({kind:'folder',title:'上层'}).node;
+  const child=db.create({kind:'topic',parentId:parent.id,title:'独立子卡'}).node;
+  const leaf=db.create({kind:'topic',parentId:child.id,title:'后代'}).node;
+  db.remove(child.id);
+  db.remove(parent.id);
+  db.trashRestore(parent.id);
+  assert.equal(db.getNode(child.id),null);
+  db.remove(parent.id);db.trashPurge(parent.id);
+  assert.equal(db.trashList().some(item=>item.nodeId===child.id),true);
+  db.trashRestore(child.id);
+  assert.equal(db.getNode(db.getNode(child.id).parentId).title,'恢复');
+  assert.equal(db.getNode(leaf.id).parentId,child.id);
+  assert.equal(db.getNode(leaf.id).folderId,db.getNode(child.id).folderId);
+  assert.deepEqual(db.query('PRAGMA foreign_key_check').all(),[]);
+ }finally{db.close()}
 });

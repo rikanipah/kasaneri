@@ -9,6 +9,7 @@ import {
   type ServerDependencies,
 } from '../auth-transport';
 import { canTransfer, receiveShare } from './library-sharing';
+import { receivePairRequest } from './device-pairing';
 import { recordRestoreCheck } from './restore-checks';
 import { scheduleSync } from './round-scheduler';
 import { librarySyncAllowed, type RuntimeState, refreshPendingCounts, refreshSettingsConflicts } from './state-store';
@@ -53,10 +54,20 @@ export function serverOptions(state: RuntimeState): ServerDependencies {
     getBuild: deps.getBuild,
     deviceId: state.deviceId,
     promoteLegacyDecisions: () => state.conflicts!.promoteLegacyDecisions(),
-    writeConflicts: (conflicts, peer) => state.conflicts!.writeConflicts(conflicts, peer),
+    writeConflicts: (conflicts, peer, deviceId) => state.conflicts!.writeConflicts(conflicts, peer, deviceId),
     readRestore: deps.restore?.read,
     restoreChecked: (route, matched) => recordRestoreCheck(state, route.deviceId, route.inviteId, matched),
+    activity: state.status,
     peerSeen: info => handlePeerSeen(state, info),
+    peerContacted: (deviceId, remoteIp) => state.nudgeDeviceProbe?.(deviceId, remoteIp),
+    pendingSummary: () => {
+      if (!state.status.pendingCountsKnown || !state.status.pendingApplyKnown) return undefined;
+      return {
+        pendingSend: Math.max(0, Number(state.status.pendingCount) || 0),
+        pendingApply: Math.max(0, Number(state.status.pendingApply) || 0),
+      };
+    },
+    pairRequest: (payload, remoteIp) => receivePairRequest(state, payload, remoteIp),
     settingsChanged: () => {
       void refreshSettingsConflicts(state);
     },
@@ -150,9 +161,8 @@ export function handlePeerSeen(
 export function syncDiscoveryLifecycle(state: RuntimeState): void {
   const shouldRun =
     state.config.enabled &&
-    (librarySyncAllowed(state) || state.discoveryRequested) &&
-    Boolean(state.passphrase) &&
-    (state.config.peers.length > 0 || state.discoveryRequested);
+    !state.deps.isGlobalPaused?.() &&
+    (!state.deps.pauseOnOpen || librarySyncAllowed(state) || state.discoveryRequested);
   if (!shouldRun) {
     state.discovery?.close();
     state.discovery = undefined;
@@ -168,10 +178,20 @@ export function syncDiscoveryLifecycle(state: RuntimeState): void {
         localAddresses()
           .filter(item => !isVirtualInterface(item.kind))
           .map(item => item.address),
-      unicastTargets: () => state.config.peers.map(peer => peer.address.split(':')[0]).filter(Boolean),
+      unicastTargets: () => [
+        ...new Set(
+          [
+            ...state.config.peers.map(peer => peer.address.split(':')[0]),
+            ...state.devices
+              .list()
+              .flatMap(device => device.addresses.map(addr => addr.replace(/^https?:\/\//i, '').split(':')[0])),
+          ].filter(Boolean),
+        ),
+      ],
 
       cacheFile: join(state.deps.stateDir, 'sync-discovered.json'),
       onAnnounce: peer => {
+        state.nudgeDeviceProbe?.(peer.deviceId, peer.addresses[0]);
         const name =
           [...state.deviceIdByName.entries()].find(([, id]) => id === peer.deviceId)?.[0] ??
           state.config.peers.find(item => peer.addresses.includes(item.address.split(':')[0]))?.name;

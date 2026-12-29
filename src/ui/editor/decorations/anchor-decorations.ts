@@ -104,7 +104,13 @@ export function collectPlacedAnchors(input: AnchorPlacementInput): PlacedAnchor[
   return placed;
 }
 
-export function buildMathHighlight(placed: readonly PlacedAnchor[], from: number, to: number) {
+// 公式与锚点相交即可着色，整表底色只用于覆盖完整表格的锚点。
+export function buildWidgetHighlight(
+  placed: readonly PlacedAnchor[],
+  from: number,
+  to: number,
+  kind: 'math' | 'table' = 'math',
+) {
   if (!placed.length) return undefined;
   let lo = 0,
     hi = placed.length;
@@ -128,7 +134,8 @@ export function buildMathHighlight(placed: readonly PlacedAnchor[], from: number
   }
   const highlighted: PlacedAnchor[] = [];
   for (let i = startIdx; i < lo; i++) {
-    if (placed[i].to > from) highlighted.push(placed[i]);
+    const entry = placed[i];
+    if (kind === 'table' ? entry.from <= from && entry.to >= to : entry.to > from) highlighted.push(entry);
   }
   if (!highlighted.length) return undefined;
   return {
@@ -143,6 +150,8 @@ export function buildMathHighlight(placed: readonly PlacedAnchor[], from: number
       .join(' '),
   };
 }
+
+export { buildWidgetHighlight as buildMathHighlight };
 
 export function appendViewportAnchorHighlights(
   doc: Text,

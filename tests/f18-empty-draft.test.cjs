@@ -39,7 +39,7 @@ test('层级优化全部训练失败时直接完成，重启保留原因并允�
       "INSERT INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details) VALUES(?,?,?,3,'fixture',?,'null','{}')",
     );
     for (let i = 0; i <= 59; i++) {
-      write.run('log:' + i, card.id, new Date(2026, 0, i + 1, 4).getTime(), JSON.stringify({ state: i ? 2 : 0 }));
+      write.run('log:' + i, card.id, Date.UTC(2026, 0, i + 1, 4), JSON.stringify({ state: i ? 2 : 0 }));
     }
   } finally {
     db.close();

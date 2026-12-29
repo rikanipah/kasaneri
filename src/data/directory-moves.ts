@@ -1,10 +1,12 @@
 /** 校验目录写入请求，并在事务内移动卡片及恢复顺序。 */
 import { assertHoldBatchAllowed } from '../core/hold-guard';
 import { t } from '../core/i18n';
+import { readNameChange, restoreOptions, type NameChange } from './directory-move-names';
 import type { Repository } from './database';
 import { readAnchorSet, record, type AnchorSetRequest } from './contracts';
 import type { Anchor, RelationRole } from '../core/model';
 import { relatedSlot, recordMemoryEvent, recordRelatedRelation, saveRelatedHighlight } from '../sync/op-reducers';
+import { moveCancelCheck, type MoveCancelCheck } from './directory-moves-cancel';
 
 type ParentId = string | null;
 type Move = { id: string; parentId: ParentId };
@@ -31,7 +33,7 @@ type BatchMove = {
   afterPeer?: boolean;
 };
 type BatchUndo = {
-  previous: Move[];
+  previous: (Move & NameChange)[];
   expectedParentId: ParentId;
   order?: OrderChange[];
   converted?: ConvertedAnchorUndo[];
@@ -45,7 +47,7 @@ type ParentUndo = {
   converted?: ConvertedAnchorUndo[];
 };
 type DirectoryChange = { affectedParents: ParentId[]; converted?: ConvertedAnchorUndo[] };
-type BatchResult = DirectoryChange & { moved: Move[]; order: OrderChange[] };
+type BatchResult = DirectoryChange & { moved: (Move & NameChange)[]; order: OrderChange[] };
 
 type DirectAnchor = Pick<AnchorSetRequest, 'from' | 'to' | 'section' | 'sourceRevision'>;
 type AnchorState = { sourceId: string | null; anchor: string | null };
@@ -60,9 +62,9 @@ export interface DirectoryMoveActions {
     output: DirectoryChange & { undo: DirectUndo | null };
   };
   undoDirectCards: { input: DirectUndo; output: DirectoryChange };
-  move: { input: Move; output: DirectoryChange };
+  move: { input: Move; output: DirectoryChange & NameChange };
   restoreMove: {
-    input: Move & { expectedParentId: ParentId; converted?: ConvertedAnchorUndo[] };
+    input: Move & NameChange & { expectedParentId: ParentId; converted?: ConvertedAnchorUndo[] };
     output: DirectoryChange;
   };
   moveCards: { input: BatchMove; output: BatchResult };
@@ -116,9 +118,9 @@ function positionedMove(value: unknown): PositionedMove {
   const input = record(value);
   return { ...moveInput(input), position: position(input.position) };
 }
-function moves(value: unknown): Move[] {
+function moves(value: unknown): (Move & NameChange)[] {
   if (!Array.isArray(value)) invalid();
-  const rows = value.map(moveInput);
+  const rows = value.map(row => ({ ...moveInput(row), ...readNameChange(record(row).nameUndo) }));
   if (new Set(rows.map(row => row.id)).size !== rows.length) invalid();
   return rows;
 }
@@ -265,12 +267,12 @@ function restoreConvertedAnchors(repository: RestoreAccess, converted: Converted
   }
 }
 
-function moveBatch(repository: BatchWriter, input: BatchMove): BatchResult {
+function moveBatch(repository: BatchWriter, input: BatchMove, check?: MoveCancelCheck): BatchResult {
   const { cardIds, holdIds } = repository.directory.listActiveCardHoldState(input.ids);
   assertHoldBatchAllowed(cardIds, holdIds, 'move');
   const { parentId, peerId } = input,
     selection = new Set(input.ids);
-  const moved = [...selection].flatMap(id => {
+  const moved: BatchResult['moved'] = [...selection].flatMap(id => {
     const node = repository.getNode(id);
     if (!node || (node.kind === 'folder' && !input.includeFolders)) throw Error(t('选择中有不存在的卡片。'));
     if (repository.path(id).some(parent => parent.id !== id && selection.has(parent.id))) return [];
@@ -279,7 +281,9 @@ function moveBatch(repository: BatchWriter, input: BatchMove): BatchResult {
   });
   const converted: ConvertedAnchorUndo[] = [];
   for (const node of moved) {
-    repository.move(node.id, parentId, undefined, peerId, input.allowCardParent);
+    check?.();
+    const nameUndo = repository.move(node.id, parentId, undefined, peerId, input.allowCardParent);
+    if (nameUndo) node.nameUndo = nameUndo;
     const item = convertDirectAnchorOnDetach(repository, node.id, node.parentId, parentId);
     if (item) converted.push(item);
   }
@@ -292,6 +296,7 @@ function moveBatch(repository: BatchWriter, input: BatchMove): BatchResult {
           !!input.afterPeer,
         )
       : [];
+  check?.(true);
   return {
     moved,
     order,
@@ -302,7 +307,7 @@ function moveBatch(repository: BatchWriter, input: BatchMove): BatchResult {
 
 function restoreBatch(
   repository: BatchRestorer,
-  previous: Move[],
+  previous: BatchUndo['previous'],
   expectedParentId: ParentId,
   order: OrderChange[],
   converted: ConvertedAnchorUndo[] = [],
@@ -311,7 +316,7 @@ function restoreBatch(
     const row = repository.query(positionSql).get(id);
     if (!row || row.parent_id !== expectedParentId || row.position !== after) stale();
   }
-  for (const move of previous) repository.move(move.id, move.parentId, { expectedParentId });
+  for (const row of previous) repository.move(row.id, row.parentId, restoreOptions(expectedParentId, row.nameUndo));
   for (const { id, before } of order) repository.query(reorderSql).run(before, id);
   if (converted.length) restoreConvertedAnchors(repository, converted);
   return previous.length || order.length ? change(expectedParentId, ...previous.map(node => node.parentId)) : change();
@@ -321,6 +326,7 @@ export function writeDirectoryMove(
   repository: MoveWriter,
   action: DirectoryMoveAction,
   payload: unknown,
+  check?: MoveCancelCheck,
 ): DirectoryMoveActions[DirectoryMoveAction]['output'] {
   const input = record(payload);
   switch (action) {
@@ -400,20 +406,23 @@ export function writeDirectoryMove(
     case 'move':
     case 'restoreMove': {
       const move = moveInput(input);
-      const restore = action === 'restoreMove' ? { expectedParentId: parentId(input.expectedParentId) } : undefined;
+      const restore =
+        action === 'restoreMove' ? restoreOptions(parentId(input.expectedParentId), input.nameUndo) : undefined;
       const convertedInput = action === 'restoreMove' ? convertedAnchorsInput(input.converted) : [];
       return repository.transaction(() => {
         const node = repository.getNode(move.id);
         if (!node) throw Error(t('目标位置不存在。'));
         if (restore && node.parentId !== restore.expectedParentId) stale();
         if (node.parentId === move.parentId) return change();
-        repository.move(move.id, move.parentId, restore);
+        const nameUndo = repository.move(move.id, move.parentId, restore);
         if (restore) {
           if (convertedInput.length) restoreConvertedAnchors(repository, convertedInput);
           return change(node.parentId, move.parentId);
         }
         const converted = convertDirectAnchorOnDetach(repository, move.id, node.parentId, move.parentId);
-        return { ...change(node.parentId, move.parentId), ...(converted ? { converted: [converted] } : {}) };
+        const result = change(node.parentId, move.parentId);
+        if (converted) result.converted = [converted];
+        return nameUndo ? { ...result, nameUndo } : result;
       });
     }
     case 'moveCards': {
@@ -426,7 +435,7 @@ export function writeDirectoryMove(
         allowCardParent: flag(input.allowCardParent),
         afterPeer: flag(input.afterPeer),
       };
-      return repository.transaction(() => moveBatch(repository, move));
+      return repository.transaction(() => moveBatch(repository, move, check ?? moveCancelCheck(payload)));
     }
     case 'restoreMovedCards': {
       const previous = moves(input.previous),

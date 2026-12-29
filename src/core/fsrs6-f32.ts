@@ -1,5 +1,7 @@
-/** 与 Anki 原生一致的 FSRS-6 逐步单精度计算内核与调度器包装。 */
+/** 与 Anki 原生一致的 FSRS-6 逐步单精度计算内核与调度器包装（优先走共享 Rust 核心 core-rs）。 */
 import type { DefaultScheduler } from 'ts-fsrs';
+import { getRustCore } from './rust-core';
+import { studyDayInterval } from './study-day';
 
 export type Fsrs6MemoryState = { stability: number; difficulty: number };
 
@@ -21,20 +23,33 @@ function quantizeFloat32(value: number, scale: number, low: number, high: number
 
 /** 按交互落盘精度单精度量化稳定度（四位小数），不用于连续历史回放。 */
 export function fsrs6QuantizeStability(value: number): number {
+  const core = getRustCore();
+  if (core) return core.fsrs6QuantizeStability(value);
   return quantizeFloat32(value, 10000, S_MIN, S_MAX);
 }
 
 /** 按交互落盘精度单精度量化难度（三位小数），不用于连续历史回放。 */
 export function fsrs6QuantizeDifficulty(value: number): number {
+  const core = getRustCore();
+  if (core) return core.fsrs6QuantizeDifficulty(value);
   return quantizeFloat32(value, 1000, D_MIN, D_MAX);
 }
 
+let cachedDecayW20 = NaN;
+let cachedDecayVal = 0;
+let cachedFactorVal = 0;
+
 export function fsrs6Float32DecayFactor(w20: number): { decay: number; factor: number } {
-  const decay = q(-q(w20));
-  const factor = q(q(Math.exp(q(LN_0_9 / decay))) - 1);
-  return { decay, factor };
+  const w = q(w20);
+  if (w !== cachedDecayW20) {
+    cachedDecayW20 = w;
+    cachedDecayVal = q(-w);
+    cachedFactorVal = q(q(Math.exp(q(LN_0_9 / cachedDecayVal))) - 1);
+  }
+  return { decay: cachedDecayVal, factor: cachedFactorVal };
 }
 
+/** 与 Rust `kn_fsrs6::forgetting_curve` 逐位一致的单精度遗忘曲线，避免统计大循环跨 FFI/JNI 往返。 */
 export function fsrs6Float32ForgettingCurve(stability: number, elapsedDays: number, w20: number): number {
   const { decay, factor } = fsrs6Float32DecayFactor(w20);
   const ratio = q(q(elapsedDays) / q(stability));
@@ -55,6 +70,17 @@ export function fsrs6Float32Step(
   enableShortTerm = true,
   retrievability?: number,
 ): Fsrs6MemoryState {
+  const core = getRustCore();
+  if (core && weights.length === 21) {
+    return core.fsrs6Step(
+      Array.from(weights),
+      memory,
+      elapsedDays,
+      rating,
+      enableShortTerm,
+      typeof retrievability === 'number' && Number.isFinite(retrievability) ? retrievability : null,
+    );
+  }
   const w = weights.map(q);
   const initDifficulty = (grade: number) => q(q(w[4] - q(Math.exp(q(q(grade - 1) * w[5])))) + 1);
   if (!memory) {
@@ -101,25 +127,31 @@ export function fsrs6Float32Step(
 
 type Fsrs6SchedulerLike = Awaited<ReturnType<typeof DefaultScheduler>>;
 
-export function wrapFsrs6Scheduler<T extends Fsrs6SchedulerLike>(scheduler: T, weights?: readonly number[]): T {
+export function wrapFsrs6Scheduler<T extends Fsrs6SchedulerLike>(
+  scheduler: T,
+  weights?: readonly number[],
+  dayStartHour?: number,
+): T {
   const modelConfig = scheduler.model.config;
   const resolved = weights && weights.length === 21 ? weights : modelConfig?.weights;
   if (!Array.isArray(resolved) || resolved.length !== 21) return scheduler;
   const effectiveWeights = resolved.map(q);
   const enableShortTerm =
     modelConfig && 'enableShortTerm' in modelConfig ? modelConfig.enableShortTerm !== false : true;
+  const { decay: deckDecay, factor: deckFactor } = fsrs6Float32DecayFactor(effectiveWeights[20]);
+  const deckInvDecay = q(1 / deckDecay);
 
-  const forgettingCurve = (memoryState: Fsrs6MemoryState, elapsedDays: number): number =>
-    fsrs6Float32ForgettingCurve(memoryState.stability, elapsedDays, effectiveWeights[20]);
+  const forgettingCurve = (memoryState: Fsrs6MemoryState, elapsedDays: number): number => {
+    const ratio = q(q(elapsedDays) / q(memoryState.stability));
+    return q(Math.pow(q(1 + q(ratio * deckFactor)), deckDecay));
+  };
 
   const nextInterval = (memoryState: Fsrs6MemoryState, desiredRetention: number): number => {
     if (!Number.isFinite(desiredRetention) || desiredRetention <= 0 || desiredRetention > 1) {
       throw RangeError('Desired retention rate should be in the range (0,1]');
     }
-    return Math.max(
-      Math.round(fsrs6Float32NextInterval(memoryState.stability, desiredRetention, effectiveWeights[20])),
-      1,
-    );
+    const term = q(q(Math.pow(q(desiredRetention), deckInvDecay)) - 1);
+    return Math.max(Math.round(q(q(q(memoryState.stability) / deckFactor) * term)), 1);
   };
 
   const step = (input: {
@@ -164,5 +196,10 @@ export function wrapFsrs6Scheduler<T extends Fsrs6SchedulerLike>(scheduler: T, w
   };
 
   Object.assign(scheduler.model, { step, nextInterval, forgettingCurve, forward });
+  if (typeof dayStartHour === 'number' && Number.isInteger(dayStartHour) && dayStartHour >= 0 && dayStartHour <= 23) {
+    Object.assign(scheduler.chrono, {
+      difference: (from: Date, to: Date) => Math.max(0, studyDayInterval(from.getTime(), to.getTime(), dayStartHour)),
+    });
+  }
   return scheduler;
 }

@@ -140,7 +140,7 @@ test('文档过期和回收站仍能找到分支，禁止给出不可靠的坐�
 
 test('空白页后继续，损坏历史单列，游标和页大小严格校验',async t=>{
   const {a,list,id,history}=await fixture(t);
-  for(let i=0;i<66;i++)a.db.setSetting('cardReadingPoints:000'+i,[]);
+  for(let i=0;i<66;i++)a.db.setSetting('cardReadingPoints:0000-00000000-0000-7000-8000-'+String(i).padStart(12,'0'),[]);
   const blank=list(a.db);
   assert.deepEqual(blank.items,[]);
   assert.equal(blank.next.pointId,null);

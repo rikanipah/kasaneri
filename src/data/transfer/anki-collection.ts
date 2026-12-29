@@ -289,7 +289,7 @@ export function writeAnkiCollection(
     }
     if (memory) reviewHistory(db, out, ids);
     const config = {
-      creationOffset: new Date(created).getTimezoneOffset(),
+      creationOffset: 0,
       sched2021: true,
       curModel: now,
       curDeck: 1,

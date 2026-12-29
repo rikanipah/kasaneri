@@ -1,4 +1,5 @@
 /** Worker 导入导出、合库与回收站动作处理器。 */
+import { cancellableWrite } from './cancellable-write';
 import { t } from '../../core/i18n';
 import {
   flag,
@@ -12,6 +13,7 @@ import {
   readFileSnapshotLimit,
   readFileSnapshotRestore,
   readTrashId,
+  readTrashRestore,
 } from '../../data/contracts';
 import { withReadingPointSave } from '../../sync/content-sync';
 import type { WorkerAccess, WorkerActionHandler, WorkerHandlers } from '../context';
@@ -23,11 +25,13 @@ type TrashHandlers = WorkerHandlers<{
     study: 'hierarchyChanged';
   };
   remove: { repository: 'remove'; directory: 'invalidate'; study: 'hierarchyChanged' };
+  clearFolder: { repository: 'clearFolder'; directory: 'invalidate'; study: 'hierarchyChanged' };
   undoCreation: {
     repository: 'getNode' | 'transaction' | 'undoCreation';
     directory: 'invalidate';
     study: 'undoDirectExcerpt' | 'hierarchyChanged' | 'invalidate' | 'refresh';
   };
+  fileSnapshotCompare: { repository: 'fileSnapshotCompare' };
   fileSnapshotList: { repository: 'fileSnapshotList' };
   fileSnapshotRestore: {
     repository: 'fileSnapshotRestore' | 'getNode';
@@ -65,15 +69,18 @@ type TransferHandlers = {
 };
 
 export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
-  removeSelection: async (ctx, payload) => {
+  removeSelection: async (ctx, payload, body) => {
     const { selected, confirmed } = readRemovalSelection(payload);
     const expected = new Set(confirmed);
-    ctx.repository.transaction(() => {
-      const { roots, selected: count } = ctx.directory.removalRoots(selected);
-      if (count !== selected.length || roots.length !== expected.size || roots.some(n => !expected.has(n.id)))
-        throw Error(t('卡片状态已变化，请重新确认。'));
-      ctx.repository.removeBatch(selected);
-    });
+    const result = cancellableWrite(body.cancelBuffer, check =>
+      ctx.repository.transaction(() => {
+        const { roots, selected: count } = ctx.directory.removalRoots(selected);
+        if (count !== selected.length || roots.length !== expected.size || roots.some(n => !expected.has(n.id)))
+          throw Error(t('卡片状态已变化，请重新确认。'));
+        return ctx.repository.removeBatch(selected, 'branch', check);
+      }),
+    );
+    if (!result) return [];
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     return confirmed;
@@ -81,6 +88,12 @@ export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
   remove: async (ctx, payload) => {
     const { id: nodeId, mode } = readRemoval(payload);
     const result = ctx.repository.remove(nodeId, mode);
+    ctx.directory.invalidate();
+    await ctx.study.hierarchyChanged();
+    return result;
+  },
+  clearFolder: async (ctx, payload) => {
+    const result = ctx.repository.clearFolder(readTrashId(payload));
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     return result;
@@ -99,17 +112,23 @@ export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
     const study = ctx.study.refresh('reading') ?? undefined;
     return study ? { ...result, study } : result;
   },
-  importAnkiExport: async (ctx, payload) => {
+  importAnkiExport: async (ctx, payload, body) => {
     const input = readImportAnkiExport(payload);
-    const result = ctx.ops.importAnkiExport(input.bundle, input.media, true, input.adoptParameters);
+    const result = cancellableWrite(body.cancelBuffer, check =>
+      ctx.ops.importAnkiExport(input.bundle, input.media, true, input.adoptParameters, check),
+    );
+    if (!result) return { cancelled: true };
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     ctx.ops.scheduleFtsFlush(200);
     return result;
   },
-  importAnkiSource: async (ctx, payload) => {
+  importAnkiSource: async (ctx, payload, body) => {
     const input = readImportAnkiSource(payload);
-    const result = ctx.ops.importAnkiSource(input.sourcePath, input.adoptParameters);
+    const result = cancellableWrite(body.cancelBuffer, check =>
+      ctx.ops.importAnkiSource(input.sourcePath, input.adoptParameters, check),
+    );
+    if (!result) return { cancelled: true };
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     ctx.ops.scheduleFtsFlush(200);
@@ -204,14 +223,18 @@ export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
     ctx.ops.scheduleFtsFlush(200);
     return result;
   },
-  importMarkdownToSystem: async (ctx, payload) => {
+  importMarkdownToSystem: async (ctx, payload, body) => {
     const input = readImportSourcePath(payload);
-    const result = ctx.ops.importMarkdownToSystem(input.sourcePath);
+    const result = cancellableWrite(body.cancelBuffer, check =>
+      ctx.ops.importMarkdownToSystem(input.sourcePath, check),
+    );
+    if (!result) return { cancelled: true };
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     ctx.ops.scheduleFtsFlush(200);
     return result;
   },
+  fileSnapshotCompare: (ctx, payload) => ctx.repository.fileSnapshotCompare(readFileSnapshotRestore(payload)),
   fileSnapshotList: (ctx, payload) => ctx.repository.fileSnapshotList(readFileSnapshotLimit(payload)),
   fileSnapshotRestore: (ctx, payload) => {
     const input = readFileSnapshotRestore(payload);
@@ -226,7 +249,11 @@ export const TRANSFER_TRASH_HANDLERS: TrashHandlers & TransferHandlers = {
   },
   trashList: (ctx, _payload, body) => ctx.repository.trashList(Number(body.limit) || 200),
   trashRestore: async (ctx, payload) => {
-    const result = ctx.repository.trashRestore(readTrashId(payload));
+    const input = readTrashRestore(payload);
+    const result = ctx.repository.trashRestore(
+      input.id,
+      input.batchStamp === undefined ? undefined : { deletedAt: input.batchStamp, verify: () => {}, batchOnly: true },
+    );
     ctx.directory.invalidate();
     await ctx.study.hierarchyChanged();
     return result;

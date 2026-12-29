@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { loadRestoreChecks } from './restore-checks';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { normalizePeers } from '../auth-transport';
+import { defaultSyncPort, normalizePeers } from '../auth-transport';
 import { createConflictFiles } from '../conflicts';
 import {
   createRuntimeState,
@@ -63,16 +63,29 @@ export async function readSyncSettings(state: RuntimeState) {
   });
   const startEnabled = saved?.startEnabled ?? syncDefault.startEnabled;
   state.config = {
-    enabled: startEnabled,
+    // 已明确恢复的前台或后台库不再被旧的启动偏好挡住。
+    enabled:
+      startEnabled ||
+      (!!(state.deps.pauseOnOpen || state.deps.globalPauseOnOpen) &&
+        !state.deps.isGlobalPaused?.() &&
+        state.deps.isLibrarySyncEnabled?.() === true),
     startEnabled,
-    port: saved?.port || syncDefault.port,
+    port: saved?.port && saved.port !== syncDefault.port ? saved.port : defaultSyncPort(),
     peers: normalizePeers(saved?.peers),
   };
 
+  const profile = state.deps.deviceProfile?.read();
+  if (profile) {
+    state.config.port = profile.port;
+    state.deviceName = profile.name;
+    state.passphrase = profile.passphrase;
+    return;
+  }
   try {
     const savedName = await call<string | null>('settingGet', { key: 'syncDeviceName' });
     if (savedName) state.deviceName = String(savedName);
   } catch (error) {
+    if (state.deps.deviceProfile) throw error;
     writeLog('sync:load-device-name', error);
   }
 
@@ -80,6 +93,7 @@ export async function readSyncSettings(state: RuntimeState) {
     const secret = await call<{ pass?: string } | null>('settingGet', { key: 'syncSecret' });
     if (secret?.pass) state.passphrase = Buffer.from(secret.pass, 'base64').toString('utf8');
   } catch (error) {
+    if (state.deps.deviceProfile) throw error;
     writeLog('sync:load-secret', error);
   }
 }

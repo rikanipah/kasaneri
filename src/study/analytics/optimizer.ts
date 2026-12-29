@@ -1,4 +1,5 @@
-/** FSRS 一键参数优化与留存度测算（延迟加载原生 binding）。 */
+/** FSRS 一键参数优化与留存度测算（FSRS-6 优先走共享 Rust 核心 core-rs）。 */
+import { retentionBounds } from './retention-periods';
 import { createHash } from 'node:crypto';
 import { t } from '../../core/i18n';
 import {
@@ -7,12 +8,14 @@ import {
   type OptimizeResult,
   type OptimizationHealthStatus,
 } from '../../core/model';
+import { getRustCore } from '../../core/rust-core';
 import { buildOptimizeAssessment, FSRS6_DEFAULT_BASELINE_WEIGHTS } from './optimizer-health';
 import type { OptimizationCountReader, OptimizationDeckReader, RetentionReader, TrainingReader } from '../store';
 import { inReviewDeck, validRecall, reviewHistoryFrom, activeReviewHistory, trainingHistory } from '../store';
 import { queryOptimizationDecks, queryOptimizationGlobalCount, queryRetentionReportRows } from '../store';
 import { compareTrainingSamples } from './optimizer-comparison';
 import { type OptimizationInput, trainingInput } from './optimizer-input';
+import { createRustFsrs6Adapter, runRustRetentionReport } from './rust-optimizer-adapter';
 
 export const MIN_OPTIMIZATION_REVIEWS = 50;
 
@@ -45,9 +48,38 @@ export function optimizationGlobalSummary(
 }
 
 type NativeBinding = typeof import('@open-spaced-repetition/binding', { with: { 'resolution-mode': 'import' }});
+type BindingLike = Pick<
+  NativeBinding,
+  'convertCsvToFsrsItemsWithCardIds' | 'computeParameters' | 'evaluateWithTimeSeriesSplits' | 'FSRSBinding'
+>;
 type NativeTrainingConfig = NonNullable<
   NonNullable<Parameters<NativeBinding['computeParameters']>[1]>['trainingConfig']
 >;
+
+function isCreateRequireIntercepted(fn: ((filename: string) => unknown) & { mock?: unknown }): boolean {
+  if (!fn || fn.mock) return true;
+  if (fn.name !== 'createRequire') return true;
+  return !Function.prototype.toString.call(fn).startsWith('function createRequire(');
+}
+
+function resolveOptimizerBinding(modelVersion: 'FSRS-6' | 'FSRS-7', taskId?: string): BindingLike {
+  const nodeModule = require('node:module') as {
+    createRequire: ((filename: string) => (id: string) => NativeBinding) & { mock?: unknown };
+  };
+  if (modelVersion === 'FSRS-6' && !isCreateRequireIntercepted(nodeModule.createRequire)) {
+    const core = getRustCore();
+    if (core) return createRustFsrs6Adapter(core, taskId) as BindingLike;
+  }
+  try {
+    return nodeModule.createRequire(__filename)('@open-spaced-repetition/binding');
+  } catch {
+    if (modelVersion === 'FSRS-6') {
+      const core = getRustCore();
+      if (core) return createRustFsrs6Adapter(core, taskId) as BindingLike;
+    }
+    throw Error(t('未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。'));
+  }
+}
 
 export const FSRS6_ANKI_TRAINING_CONFIG: Readonly<NativeTrainingConfig> = {
   numEpochs: 8,
@@ -59,7 +91,7 @@ export const FSRS6_ANKI_TRAINING_CONFIG: Readonly<NativeTrainingConfig> = {
 };
 
 async function assessOptimization(
-  binding: NativeBinding,
+  binding: BindingLike,
   converted: Awaited<ReturnType<NativeBinding['convertCsvToFsrsItemsWithCardIds']>>,
   options: NonNullable<Parameters<NativeBinding['computeParameters']>[1]>,
   input: { modelVersion: 'FSRS-6' | 'FSRS-7'; currentWeights: number[] | null },
@@ -71,8 +103,8 @@ async function assessOptimization(
   let healthChecked = false;
   let candidateLogLoss: number | null = null;
   let baselineLogLoss: number | null = null;
-  // FSRS-6 只在有效训练样本超过 300 时做时间切分检查；其余模型不套用该阈值。
-  if (input.modelVersion === 'FSRS-6' && trainingItemCount > FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD) {
+  // FSRS-6 只在有效训练样本达到 300 时做时间切分检查；其余模型不套用该阈值。
+  if (input.modelVersion === 'FSRS-6' && trainingItemCount >= FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD) {
     healthChecked = true;
     try {
       const candidate = await binding.evaluateWithTimeSeriesSplits(converted.items, options);
@@ -138,16 +170,12 @@ export function optimizationFingerprint(repository: TrainingReader, options: Opt
 export async function optimizeParameters(
   repository: TrainingReader,
   input: OptimizationInput,
+  taskId?: string,
 ): Promise<OptimizeResult> {
   const begin = Date.now();
   if (!['FSRS-6', 'FSRS-7'].includes(input.modelVersion)) throw Error(t('FSRS 模型无效。'));
 
-  let binding: NativeBinding;
-  try {
-    binding = require('node:module').createRequire(__filename)('@open-spaced-repetition/binding');
-  } catch {
-    throw Error(t('未找到 FSRS 优化组件（@open-spaced-repetition/binding），请重新安装程序后再试。'));
-  }
+  const binding = resolveOptimizerBinding(input.modelVersion, taskId);
   const { lines, cardCount, reviewCount, startAt, tz } = trainingInput(repository, input);
   if (lines.length - 1 < MIN_OPTIMIZATION_REVIEWS)
     throw Error(t('可用复习记录太少（至少 {0} 条），暂不优化。', MIN_OPTIMIZATION_REVIEWS));
@@ -219,6 +247,7 @@ export interface RetentionReport {
 export function retentionReport(
   repository: RetentionReader,
   input: { folderId?: string | null; now?: number } = {},
+  hour = 4,
 ): RetentionReport {
   const begin = Date.now(),
     now = Number(input.now) || Date.now(),
@@ -232,19 +261,40 @@ export function retentionReport(
 
   const rows = queryRetentionReportRows(repository, reviewHistoryFrom, conditions, args);
 
-  const startOfDay = (daysAgo: number) => {
-    const date = new Date(now);
-    date.setHours(0, 0, 0, 0);
-    date.setDate(date.getDate() - daysAgo);
-    return date.getTime();
-  };
-  const todayStart = startOfDay(0);
+  const bounds = retentionBounds(now, hour);
+  const core = getRustCore();
+  if (core) {
+    const out = runRustRetentionReport(core, rows, now, bounds);
+    const labels: Record<string, string> = {
+      all: t('全部'),
+      today: t('今天'),
+      yesterday: t('昨天'),
+      lastWeek: t('上周'),
+      lastMonth: t('上个月'),
+      lastYear: t('近一年'),
+      hard: t('欠熟练（难度>5）'),
+      easy: t('已熟练（难度≤5）'),
+      young: t('年轻卡（间隔<21 天）'),
+      mature: t('成熟卡（间隔≥21 天）'),
+    };
+    const labelOf = (bucket: Omit<RetentionRow, 'label'>): RetentionRow => ({
+      ...bucket,
+      label: labels[bucket.key] ?? bucket.key,
+    });
+    return {
+      overall: labelOf(out.overall),
+      periods: out.periods.map(labelOf),
+      byDifficulty: { hard: labelOf(out.hard), easy: labelOf(out.easy) },
+      byInterval: { young: labelOf(out.young), mature: labelOf(out.mature) },
+      durationMs: Date.now() - begin,
+    };
+  }
   const buckets: { [key: string]: { min: number; max: number; label: string } } = {
-    today: { min: todayStart, max: startOfDay(-1), label: t('今天') },
-    yesterday: { min: startOfDay(1), max: todayStart, label: t('昨天') },
-    lastWeek: { min: startOfDay(14), max: startOfDay(7), label: t('上周') },
-    lastMonth: { min: now - 30 * day, max: now, label: t('上个月') },
-    lastYear: { min: now - 365 * day, max: now, label: t('近一年') },
+    today: { min: bounds.todayStart, max: bounds.tomorrowStart, label: t('今天') },
+    yesterday: { min: bounds.yesterdayStart, max: bounds.todayStart, label: t('昨天') },
+    lastWeek: { min: bounds.lastWeekStart, max: bounds.lastWeekEnd, label: t('上周') },
+    lastMonth: { min: bounds.lastMonthStart, max: now + 1, label: t('上个月') },
+    lastYear: { min: bounds.lastYearStart, max: now + 1, label: t('近一年') },
     all: { min: 0, max: Number.MAX_SAFE_INTEGER, label: t('全部') },
   };
   const acc: Record<string, { pass: number; total: number }> = {};
@@ -332,6 +382,15 @@ export function computeMinimumRecommendedRetention(
   weights?: number[] | null,
   options: { maximumInterval?: number; horizonDays?: number } = {},
 ): CmrrResult {
+  const core = getRustCore();
+  if (core) {
+    const raw = core.computeCmrrJson(
+      Array.isArray(weights) ? weights : null,
+      options.maximumInterval ? Math.max(30, Math.round(Number(options.maximumInterval))) : null,
+      options.horizonDays ? Math.max(90, Math.min(1825, Math.round(Number(options.horizonDays)))) : null,
+    );
+    return JSON.parse(raw) as CmrrResult;
+  }
   const w = Array.isArray(weights) && weights.length >= 17 ? weights : DEFAULT_FSRS6_WEIGHTS;
   const maxIvl = Math.max(30, Number(options.maximumInterval) || 36500);
   const horizon = Math.max(90, Math.min(1825, Number(options.horizonDays) || 365));

@@ -14,7 +14,9 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { extname, join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { callRustDomain } from '../../core/rust-core';
+import { buildAssetRelativePath, isValidAssetRelativePath } from '../../core/asset-path';
 import type { Asset } from '../../core/model';
 import type { Repository } from '../../core/model';
 import { isVersionId } from './content-versions';
@@ -23,16 +25,29 @@ export const CONTENT_ASSET_PATH = '/sync/content/asset';
 
 export const CONTENT_ASSET_CHUNK = 256 * 1024;
 const chunkSize = CONTENT_ASSET_CHUNK;
-const mimePattern = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu;
-
-const partialRetentionMs = 7 * 24 * 60 * 60 * 1000;
 
 type AssetChunk = Pick<Asset, 'filename' | 'mime' | 'size'> & { offset: number; data: string };
 type Transfer = { metadata: Omit<AssetChunk, 'offset' | 'data'>; path: string; offset: number; hash: Hash | null };
 type PartialMeta = { filename: string; mime: string; size: number; offset: number; updatedAt: number };
+type AssetResumePlan =
+  | { action: 'none' }
+  | { action: 'clear' }
+  | { action: 'hash' }
+  | { action: 'resume'; offset: number; size: number };
+type AssetReceivePlan =
+  | { ok: false; reason: 'invalidChunk' | 'badLength' | 'changed'; clear: boolean }
+  | {
+      ok: true;
+      action: 'start' | 'resume' | 'append';
+      nextOffset: number;
+      done: boolean;
+      verify: 'digest' | 'file' | null;
+    };
+type AssetReadPlan = { ok: true; length: number } | { ok: false };
+type AssetVerifyPlan = { ok: boolean };
 
 function safeRelativePath(id: string, path: string): boolean {
-  return path === id || (path.startsWith(id) && /^\.[a-z0-9.]{1,11}$/u.test(path.slice(id.length)));
+  return isValidAssetRelativePath(id, path);
 }
 
 type AssetReader = Readonly<Pick<Repository, 'dataDir' | 'getAsset'>>;
@@ -92,35 +107,42 @@ export class ContentAssets {
       // 续传元信息文件可能已不存在
     }
   }
+  private verifyDigest(id: string, digest: string): boolean {
+    return callRustDomain<AssetVerifyPlan>('planContentAssetVerify', { id, digest }).ok;
+  }
 
   resume(id: string): { offset: number; size: number } | null {
     if (!isVersionId(id)) return null;
     const meta = this.readMeta(id);
-    if (!meta) return null;
-    if (Date.now() - (Number(meta.updatedAt) || 0) > partialRetentionMs) {
-      this.clearPartial(id);
-      return null;
-    }
+    let file: { isFile: boolean; size: number } | null = null;
     try {
-      const file = lstatSync(this.partialPath(id), { throwIfNoEntry: false });
-      if (!file?.isFile()) {
-        this.clearPartial(id);
-        return null;
-      }
-      if (file.size === meta.size) {
-        if (this.hashFile(this.partialPath(id)) === id) this.finalize(id, meta, this.partialPath(id));
-        else this.clearPartial(id);
-        return null;
-      }
-      if (file.size !== meta.offset || file.size > meta.size) {
-        this.clearPartial(id);
-        return null;
-      }
-      return { offset: Number(meta.offset) || 0, size: Number(meta.size) || 0 };
+      const stat = lstatSync(this.partialPath(id), { throwIfNoEntry: false });
+      if (stat?.isFile()) file = { isFile: true, size: stat.size };
     } catch {
+      file = null;
+    }
+    const plan = callRustDomain<AssetResumePlan>('planContentAssetResume', {
+      id,
+      now: Date.now(),
+      meta,
+      file,
+    });
+    if (plan.action === 'clear') {
       this.clearPartial(id);
       return null;
     }
+    if (plan.action === 'hash') {
+      try {
+        const digest = this.hashFile(this.partialPath(id));
+        if (this.verifyDigest(id, digest)) this.finalize(id, meta as PartialMeta, this.partialPath(id));
+        else this.clearPartial(id);
+      } catch {
+        this.clearPartial(id);
+      }
+      return null;
+    }
+    if (plan.action === 'resume') return { offset: plan.offset, size: plan.size };
+    return null;
   }
 
   read(id: string, offset: number): AssetChunk | null {
@@ -130,7 +152,8 @@ export class ContentAssets {
       asset: { filename, mime, size },
       path,
     } = local;
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset > size) throw Error(t('附件读取位置无效。'));
+    const plan = callRustDomain<AssetReadPlan>('planContentAssetRead', { id, offset, size });
+    if (!plan.ok) throw Error(t('附件读取位置无效。'));
     const buffer = Buffer.alloc(Math.min(chunkSize, size - offset));
     const file = openSync(path, 'r');
     try {
@@ -147,97 +170,73 @@ export class ContentAssets {
   }
 
   receive(id: string, chunk: AssetChunk): { nextOffset: number; done: boolean } {
-    if (
-      !isVersionId(id) ||
-      !chunk ||
-      typeof chunk.filename !== 'string' ||
-      !chunk.filename ||
-      /[\x00-\x1f\x7f/\\]/u.test(chunk.filename) ||
-      chunk.filename.length > 255 ||
-      typeof chunk.mime !== 'string' ||
-      chunk.mime.length > 127 ||
-      !mimePattern.test(chunk.mime) ||
-      !Number.isSafeInteger(chunk.size) ||
-      chunk.size < 0 ||
-      !Number.isSafeInteger(chunk.offset) ||
-      chunk.offset < 0 ||
-      chunk.offset > chunk.size ||
-      typeof chunk.data !== 'string' ||
-      chunk.data.length > Math.ceil(chunkSize / 3) * 4
-    ) {
-      throw Error(t('收到无效的附件分片。'));
+    const transfer = this.transfers.get(id);
+    const validId = isVersionId(id);
+    const meta = !transfer && validId ? this.readMeta(id) : null;
+    const partialExists = !transfer && validId ? existsSync(this.partialPath(id)) : false;
+    const plan = callRustDomain<AssetReceivePlan>('planContentAssetReceive', {
+      id,
+      chunk,
+      transfer: transfer
+        ? {
+            offset: transfer.offset,
+            size: transfer.metadata.size,
+            filename: transfer.metadata.filename,
+            mime: transfer.metadata.mime,
+            hasHash: transfer.hash !== null,
+          }
+        : null,
+      meta,
+      partialExists,
+    });
+    if (!plan.ok) {
+      if (plan.reason === 'changed') {
+        if (plan.clear) this.clearPartial(id);
+        throw Error(t('附件分片位置或信息发生变化。'));
+      }
+      throw Error(t(plan.reason === 'badLength' ? '附件分片长度或编码不符。' : '收到无效的附件分片。'));
     }
     const { filename, mime, size, offset, data } = chunk;
     const bytes = Buffer.from(data, 'base64');
-    if (
-      bytes.length !== Math.min(chunkSize, size - offset) ||
-      bytes.toString('base64') !== data ||
-      (!bytes.length && size !== 0)
-    )
-      throw Error(t('附件分片长度或编码不符。'));
-    let transfer = this.transfers.get(id);
-    if (!transfer) {
+    let current = transfer;
+    if (!current) {
       mkdirSync(this.directory, { recursive: true });
       const path = this.partialPath(id);
-      const meta = this.readMeta(id);
-      const resuming =
-        offset > 0 &&
-        meta &&
-        meta.offset === offset &&
-        meta.size === size &&
-        meta.filename === filename &&
-        meta.mime === mime &&
-        existsSync(path);
-      if (offset !== 0 && !resuming) {
-        this.clearPartial(id);
-        throw Error(t('附件分片位置或信息发生变化。'));
-      }
-      if (!resuming) {
-        writeFileSync(path, '', { flag: 'w' });
-      }
-      transfer = {
+      if (plan.action === 'start') writeFileSync(path, '', { flag: 'w' });
+      current = {
         metadata: { filename, mime, size },
         path,
-        offset: resuming ? offset : 0,
-        hash: resuming ? null : createHash('sha256'),
+        offset: plan.action === 'resume' ? offset : 0,
+        hash: plan.action === 'start' ? createHash('sha256') : null,
       };
-      this.transfers.set(id, transfer);
+      this.transfers.set(id, current);
     }
-    if (
-      transfer.offset !== offset ||
-      transfer.metadata.size !== size ||
-      transfer.metadata.filename !== filename ||
-      transfer.metadata.mime !== mime
-    ) {
-      throw Error(t('附件分片位置或信息发生变化。'));
-    }
-    appendFileSync(transfer.path, bytes);
-    transfer.hash?.update(bytes);
-    const nextOffset = (transfer.offset += bytes.length);
-    this.writeMeta(id, { ...transfer.metadata, offset: nextOffset, updatedAt: Date.now() });
-    if (nextOffset < size) return { nextOffset, done: false };
+    appendFileSync(current.path, bytes);
+    current.hash?.update(bytes);
+    const nextOffset = (current.offset = plan.nextOffset);
+    this.writeMeta(id, { ...current.metadata, offset: nextOffset, updatedAt: Date.now() });
+    if (!plan.done) return { nextOffset, done: false };
 
-    const digest = transfer.hash ? transfer.hash.digest('hex') : this.hashFile(transfer.path);
-    if (digest !== id) {
+    const digest = plan.verify === 'digest' && current.hash ? current.hash.digest('hex') : this.hashFile(current.path);
+    if (!this.verifyDigest(id, digest)) {
       this.clearPartial(id);
       this.transfers.delete(id);
       throw Error(t('附件 SHA-256 校验失败。'));
     }
-    this.finalize(id, transfer.metadata, transfer.path);
+    this.finalize(id, current.metadata, current.path);
     this.transfers.delete(id);
     return { nextOffset, done: true };
   }
 
   private finalize(id: string, meta: { filename: string; mime: string; size: number }, path: string): void {
     const existing = this.repository.getAsset(id);
-    const extension = extname(meta.filename)
-      .toLowerCase()
-      .replace(/[^a-z0-9.]/gu, '')
-      .slice(0, 12);
     const relativePath =
-      existing && safeRelativePath(id, existing.relativePath) ? existing.relativePath : id + extension;
-    mkdirSync(this.directory, { recursive: true });
-    renameSync(path, join(this.directory, relativePath));
+      existing && safeRelativePath(id, existing.relativePath)
+        ? existing.relativePath
+        : buildAssetRelativePath(id, meta.filename);
+    const target = join(this.directory, ...relativePath.split('/'));
+    mkdirSync(dirname(target), { recursive: true });
+    renameSync(path, target);
     try {
       rmSync(this.metaPath(id), { force: true });
     } catch {

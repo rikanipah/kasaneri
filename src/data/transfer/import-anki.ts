@@ -1,11 +1,13 @@
+import { importCardIds } from '../card-ids';
 /** 导入 Anki 卡片、牌组参数、媒体和复习历史。 */
 import { t } from '../../core/i18n';
-import { createTitleAllocator } from '../../core/card';
-import { readFileSync, existsSync, realpathSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, realpathSync } from 'node:fs';
 import { resolve, join, relative, isAbsolute } from 'node:path';
 import type { Repository } from '../database';
+import { uniqueName } from '../repositories';
 import { bindAnkiExport } from './anki-import-target';
-import { createHash } from 'node:crypto';
+import { rollbackCopiedAssets } from './import-vault';
+import { createHash, randomBytes } from 'node:crypto';
 import { isAnkiRating } from './import-anki-revlog';
 import { DEFAULT_REVIEW_DECK_ID } from '../../core/model';
 import type { SQLOutputValue } from 'node:sqlite';
@@ -30,8 +32,9 @@ export function importExportDirectory(
   mediaRoot: string,
   incremental = false,
   adoptParameters?: boolean,
+  check?: (committing?: boolean) => void,
 ): AnkiImportReport {
-  return importAnkiExport(bindAnkiExport(repository), bundle, mediaRoot, incremental, adoptParameters);
+  return importAnkiExport(bindAnkiExport(repository), bundle, mediaRoot, incremental, adoptParameters, check);
 }
 
 export function importAnkiExport(
@@ -40,23 +43,20 @@ export function importAnkiExport(
   mediaRoot: string,
   incremental = false,
   adoptParameters?: boolean,
+  check?: (committing?: boolean) => void,
 ): AnkiImportReport {
+  check?.();
   const objects = JSON.parse(readFileSync(join(bundle, 'objects.json'), 'utf8')),
     manifest = JSON.parse(readFileSync(join(bundle, 'manifest.json'), 'utf8'));
-  const sourceKey = 'anki:' + objects.collectionCreatedAt + ':' + objects.profile;
-  const previous = repository.source().get(sourceKey);
-  const prior = previous ? JSON.parse(String(previous.details)) : null;
-  if (prior && !incremental) return { ...prior.report, skipped: true };
-  const existing = new Map(
-    repository
-      .links()
-      .all(sourceKey)
-      .map(row => [String(row.external_id), String(row.node_id)]),
-  );
+  const batchToken = randomBytes(6).toString('hex');
+  const sourceKey = 'anki:' + objects.collectionCreatedAt + ':' + objects.profile + ':' + batchToken;
   const cards = readFileSync(join(bundle, 'cards.jsonl'), 'utf8')
     .split('\n')
     .filter(Boolean)
-    .map(line => JSON.parse(line));
+    .map(line => {
+      check?.();
+      return JSON.parse(line);
+    });
   if (cards.length !== manifest.cards) throw Error(t('Anki 导出卡片数量不一致。'));
   const reviews = readFileSync(join(bundle, 'reviews.jsonl'), 'utf8').split('\n').filter(Boolean);
   if (reviews.length !== manifest.reviews) throw Error(t('Anki 导出历史数量不一致。'));
@@ -65,6 +65,7 @@ export function importAnkiExport(
     media = new Map<string, string>(),
     missingMedia: string[] = [];
   for (const name of manifest.mediaNames as string[]) {
+    check?.();
     let decoded = name;
     try {
       decoded = decodeURIComponent(name);
@@ -102,6 +103,7 @@ export function importAnkiExport(
     today = Number(objects.today);
   const lastReview = new Map<string, number>();
   for (const line of reviews) {
+    check?.();
     const row = JSON.parse(line);
     if (!isAnkiRating(row)) continue;
     const cid = String(row.cid);
@@ -113,7 +115,7 @@ export function importAnkiExport(
   const folderIds = new Map<string, string>(),
     deckNames = new Map<string, Row>();
   for (const deck of decks) {
-    folderIds.set(String(deck.id), existing.get('deck:' + deck.id) || '810' + String(deck.id));
+    check?.();
     deckNames.set(String(deck.name), deck);
   }
   const report: AnkiImportReport = {
@@ -131,22 +133,25 @@ export function importAnkiExport(
   let position = Number(repository.lastPosition().get()!.p) + 1;
   const add = repository.addNode();
   const link = repository.addLink();
+  const nextCardId = importCardIds();
   const cardIds = new Map<string, string>(),
     copiedFiles = new Set<string>();
   const reviewDeckIds = new Map<string, string>();
   const reviewDeckId = (folderId: string) => 'review-deck:anki:' + folderId;
-  const allocateTitle = createTitleAllocator(
-    (
-      repository.titles().all() as Array<{
-        title: string;
-      }>
-    ).map(row => row.title),
-  );
   try {
     repository.transaction(() => {
-      for (const [name, path] of mediaPaths) media.set(name, repository.media(path, copiedFiles));
+      check?.();
+      for (const deck of decks) {
+        check?.();
+        const base = '810' + String(deck.id);
+        folderIds.set(String(deck.id), repository.position().get(base) ? `${base}:${batchToken}` : base);
+      }
+      for (const [name, path] of mediaPaths) {
+        check?.();
+        media.set(name, repository.media(path, copiedFiles));
+      }
       report.media = new Set(media.values()).size;
-      if (!prior) repository.addSource().run(sourceKey, now, JSON.stringify({ objects, report }));
+      repository.addSource().run(sourceKey, now, JSON.stringify({ objects, report }));
       const ordered = decks
         .slice()
         .sort(
@@ -155,31 +160,33 @@ export function importAnkiExport(
             String(a.name).localeCompare(String(b.name)),
         );
       for (const deck of ordered) {
+        check?.();
         const id = folderIds.get(String(deck.id))!,
           parts = String(deck.name).split('::'),
           title = parts.pop()!,
           parent = parts.length ? deckNames.get(parts.join('::')) : null;
         if (parts.length && !parent) throw Error(t('Anki 子牌组缺少父级。'));
         const parentFolderId = parent ? folderIds.get(String(parent.id))! : null;
-        const folderExists = existing.has('deck:' + deck.id);
-        if (!folderExists) {
-          add.run(
-            id,
-            parentFolderId,
-            'folder',
-            title,
-            '',
-            '',
-            position++,
-            JSON.stringify({ anki: { sourceKey, deck } }),
-            iso,
-            iso,
-            null,
-            0,
-          );
-          repository.index(id);
-          link.run(id, sourceKey, 'deck:' + deck.id, JSON.stringify({ deckId: String(deck.id) }));
-        }
+        const folderTitle = uniqueName(
+          title,
+          repository.folderTitles(parentFolderId).map(row => String(row.title)),
+        );
+        add.run(
+          id,
+          parentFolderId,
+          'folder',
+          folderTitle,
+          '',
+          '',
+          position++,
+          JSON.stringify({ anki: { sourceKey, deck } }),
+          iso,
+          iso,
+          null,
+          0,
+        );
+        repository.index(id);
+        link.run(id, sourceKey, 'deck:' + deck.id, JSON.stringify({ deckId: String(deck.id) }));
         const reviewId = reviewDeckId(id);
         const current = repository.deck().get(reviewId);
         const config = configs.get(String(deck.conf ?? '1'));
@@ -191,7 +198,11 @@ export function importAnkiExport(
         }
         const folderPosition = Number(repository.position().get(id)!.position);
         const parentId = parentFolderId ? (reviewDeckIds.get(parentFolderId) ?? null) : null;
-        repository.addDeck().run(reviewId, parentId, title, folderPosition, now, now);
+        const deckTitle = uniqueName(
+          title,
+          repository.deckTitles(parentId).map(row => String(row.title)),
+        );
+        repository.addDeck().run(reviewId, parentId, deckTitle, folderPosition, now, now);
         reviewDeckIds.set(id, reviewId);
         repository.record(
           {
@@ -199,7 +210,7 @@ export function importAnkiExport(
             a: reviewId,
             b: '__container__',
             state: 'on',
-            payload: { title, parentId, position: folderPosition },
+            payload: { title: deckTitle, parentId, position: folderPosition },
           },
           now,
         );
@@ -210,35 +221,13 @@ export function importAnkiExport(
         }
         const legacy = config ?? configs.get('1');
         if (!legacy) throw Error(t('Anki 牌组缺少选项预设。'));
-        const stored =
-          folderExists && !repository.ascendingTodoPriority ? repository.overrides().get(id)?.overrides : null;
-        if (typeof stored === 'string') {
-          repository.addPreset().run(reviewId, stored, now);
-        } else {
-          repository.parameters(reviewId, legacy, deck.desiredRetention, now, true);
-          if (!repository.ascendingTodoPriority && !folderExists)
-            repository.parameters(id, legacy, deck.desiredRetention, now, true);
-        }
+        repository.parameters(reviewId, legacy, deck.desiredRetention, now, true);
+        if (!repository.ascendingTodoPriority) repository.parameters(id, legacy, deck.desiredRetention, now, true);
       }
       for (const item of cards) {
-        const mapped = existing.get('card:' + item.card.id);
-        if (mapped) {
-          cardIds.set(String(item.card.id), mapped);
-          const note = repository.getNode(mapped);
-          if (!note || note.kind === 'folder') continue;
-          const repair = (text: string) =>
-            text.replace(/\[缺失附件：([^\]\r\n]+)\]/g, (marker, name: string) => {
-              const asset = media.get(name);
-              return asset ? '![[asset:' + asset + ']]' : marker;
-            });
-          const content = repair(note.content),
-            answer = repair(note.answer);
-          if (content !== note.content || answer !== note.answer)
-            repository.repairMedia(mapped, note.revision, content, answer);
-          continue;
-        }
+        check?.();
         const c = item.card,
-          id = '820' + String(c.id),
+          id = nextCardId(),
           folderId = folderIds.get(String(c.odid || c.did));
         if (!folderId) throw Error(t('Anki 卡片缺少牌组。'));
         cardIds.set(String(c.id), id);
@@ -249,9 +238,7 @@ export function importAnkiExport(
           id,
           folderId,
           'cloze',
-          allocateTitle(
-            repository.ascendingTodoPriority && !String(item.title ?? '').trim() ? repository.blankTitle() : item.title,
-          ),
+          repository.ascendingTodoPriority && !String(item.title ?? '').trim() ? repository.blankTitle() : item.title,
           content,
           answer,
           position++,
@@ -337,18 +324,15 @@ export function importAnkiExport(
       const log = repository.reviewLog();
       const affectedNodes = new Set<string>();
       for (const line of reviews) {
+        check?.();
         const row = JSON.parse(line),
-          nodeId = cardIds.get(String(row.cid)) || existing.get('card:' + row.cid) || null;
+          nodeId = cardIds.get(String(row.cid)) || null;
         rawLog.run(sourceKey, String(row.id), String(row.cid), nodeId, Number(row.id), line);
         if (nodeId) {
           affectedNodes.add(nodeId);
           report.linkedHistory++;
           if (row.ease >= 1 && row.ease <= 4) {
-            const eventId =
-              'anki:' +
-              createHash('sha256')
-                .update(sourceKey + ':' + row.id)
-                .digest('hex');
+            const eventId = 'anki:' + createHash('sha256').update(`${sourceKey}:${nodeId}:${row.id}`).digest('hex');
             if (
               log.run(
                 eventId,
@@ -371,33 +355,12 @@ export function importAnkiExport(
       repository.addReading().run(now, sourceKey);
       repository
         .updateSource()
-        .run(
-          JSON.stringify({ objects, report, mediaNames: { ...prior?.mediaNames, ...Object.fromEntries(media) } }),
-          sourceKey,
-        );
+        .run(JSON.stringify({ objects, report, mediaNames: Object.fromEntries(media) }), sourceKey);
       repository.markSeeded();
+      check?.(true);
     });
   } catch (error) {
-    if (copiedFiles.size) {
-      const cleanupErrors: unknown[] = [];
-      try {
-        repository.transaction(() => {
-          const registered = repository.registeredAsset();
-          for (const path of copiedFiles) {
-            if (registered.get(path)) continue;
-            try {
-              rmSync(join(repository.dataDir, 'assets', path), { force: true });
-            } catch (cleanupError) {
-              cleanupErrors.push(cleanupError);
-            }
-          }
-        });
-      } catch (cleanupError) {
-        cleanupErrors.push(cleanupError);
-      }
-      if (cleanupErrors.length) throw Error([error, ...cleanupErrors].map(String).join('\n'), { cause: error });
-    }
-    throw error;
+    rollbackCopiedAssets(repository, copiedFiles, error, true);
   }
   return report;
 }

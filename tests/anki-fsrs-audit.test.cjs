@@ -28,7 +28,7 @@ function makeCloze(db, service, parentId, title) {
 
 test('Anki 对齐①：复习态 Hard < Good < Easy 严格单调（含 fuzz/负载均衡），毕业 Easy > Good', async () => {
   await withRepo(async db => {
-    const now = new Date(2026, 11, 5, 12, 0, 0).getTime();
+    const now = new Date(Date.UTC(2026, 11, 5, 12, 0, 0)).getTime();
     const service = await StudyService.create(db, () => now);
     const cfg = service.config();
     await service.saveConfig({
@@ -61,7 +61,7 @@ test('Anki 对齐①：复习态 Hard < Good < Easy 严格单调（含 fuzz/负�
 
 test('Anki 对齐②：retrievability / relative 排序按 lastReviewAt 与真实 FSRS 遗忘曲线计算', async () => {
   await withRepo(async db => {
-    const now = new Date(2026, 11, 20, 12, 0, 0).getTime();
+    const now = new Date(Date.UTC(2026, 11, 20, 12, 0, 0)).getTime();
     const service = await StudyService.create(db, () => now);
     const folder = db.create({ kind: 'folder', title: '遗忘排序' }).node;
     await service.hierarchyChanged();
@@ -96,7 +96,7 @@ test('Anki 对齐②：retrievability / relative 排序按 lastReviewAt 与真�
 test('Anki 对齐③：跨天学习步保持 learning 状态，日内步 fuzz 不越过学习日边界，单步 Hard 封顶', async () => {
   await withRepo(async db => {
     // 1) ['10m', '1d']：新卡评 Good 后应进入第 2 步（1d），仍为 stage=1, day_learning=1（不提前毕业）
-    const noon = new Date(2026, 11, 5, 12, 0, 0).getTime();
+    const noon = new Date(Date.UTC(2026, 11, 5, 12, 0, 0)).getTime();
     let now = noon;
     const service = await StudyService.create(db, () => now);
     const cfg = service.config();
@@ -115,8 +115,8 @@ test('Anki 对齐③：跨天学习步保持 learning 状态，日内步 fuzz �
     assert.equal(row1.learning_step, 1);
 
     // 2) 03:52 评 5m 日内步 + fuzz=true：base=5m < 8m，fuzz 不得推过 04:00 边界
-    now = new Date(2026, 11, 6, 3, 52, 0).getTime();
-    const nextDayAt = new Date(2026, 11, 6, 4, 0, 0).getTime();
+    now = new Date(Date.UTC(2026, 11, 6, 3, 52, 0)).getTime();
+    const nextDayAt = new Date(Date.UTC(2026, 11, 6, 4, 0, 0)).getTime();
     await service.saveConfig({
       settings: { ...cfg.settings, enableShortTerm: true, learningSteps: ['5m', '6m'], learningStepFuzz: true, dayStartHour: 4 },
       shortcuts: cfg.shortcuts,
@@ -142,14 +142,14 @@ test('Anki 对齐③：跨天学习步保持 learning 状态，日内步 fuzz �
     const c3 = makeCloze(db, service, f3.id, '单步三日卡');
     const s3 = service.startDeck(f3.id, 'cards');
     const hardPreview = s3.item.preview.find(e => e.rating === 2);
-    const expectedHardDue = new Date(2026, 11, 9, 4, 0, 0).getTime();
+    const expectedHardDue = new Date(Date.UTC(2026, 11, 9, 4, 0, 0)).getTime();
     assert.equal(hardPreview.dueAt, expectedHardDue, '单步 3d 的 Hard 应封顶为 4 天（min(4.5d, 4d) = 4d 对齐到 12/9 04:00）');
   });
 });
 
 test('Anki 对齐④：newCardsIgnoreReviewLimit=false 联动扣减新卡，跨天学习步受复习额度约束', async () => {
   await withRepo(async db => {
-    const now = new Date(2026, 11, 5, 12, 0, 0).getTime();
+    const now = new Date(Date.UTC(2026, 11, 5, 12, 0, 0)).getTime();
     const service = await StudyService.create(db, () => now);
     const cfg = service.config();
     await service.saveConfig({
@@ -193,8 +193,8 @@ test('Anki 对齐④：newCardsIgnoreReviewLimit=false 联动扣减新卡，跨�
 
 test('Anki 对齐⑤：跨 04:00 学习日切换时，活跃会话自动换日重建队列', async () => {
   await withRepo(async db => {
-    let now = new Date(2026, 11, 5, 3, 55, 0).getTime();
-    const fourAm = new Date(2026, 11, 5, 4, 0, 0).getTime();
+    let now = new Date(Date.UTC(2026, 11, 5, 3, 55, 0)).getTime();
+    const fourAm = new Date(Date.UTC(2026, 11, 5, 4, 0, 0)).getTime();
     const service = await StudyService.create(db, () => now);
     const folder = db.create({ kind: 'folder', title: '跨日会话' }).node;
     await service.hierarchyChanged();
@@ -203,7 +203,7 @@ test('Anki 对齐⑤：跨 04:00 学习日切换时，活跃会话自动换日�
     service.invalidate();
     const before = service.startDeck(folder.id, 'cards');
     assert.equal(before.item, null, '03:55 尚未到 04:00');
-    now = new Date(2026, 11, 5, 4, 5, 0).getTime();
+    now = new Date(Date.UTC(2026, 11, 5, 4, 5, 0)).getTime();
     const after = service.refresh('cards');
     assert.equal(after.item?.id, card.id, '04:05 自动检测跨日并重建队列出卡');
   });
@@ -211,7 +211,7 @@ test('Anki 对齐⑤：跨 04:00 学习日切换时，活跃会话自动换日�
 
 test('待办修复：23:00 时 pushPreview.laterDays / readDays 按学习日口径精确展示且 read 对齐学习日', async () => {
   await withRepo(async db => {
-    const lateNight = new Date(2026, 11, 5, 23, 0, 0).getTime();
+    const lateNight = new Date(Date.UTC(2026, 11, 5, 23, 0, 0)).getTime();
     const service = await StudyService.create(db, () => lateNight);
     const cfg = service.config();
     await service.saveConfig({
@@ -226,7 +226,7 @@ test('待办修复：23:00 时 pushPreview.laterDays / readDays 按学习日口�
     assert.equal(snap.item.pushPreview.laterDays, 2, '23:00 推迟 2 个学习日，按钮天数应显示 2 天而非 1 天');
     assert.equal(snap.item.pushPreview.readDays, 1, '首读 1 天应显示 1 天');
     service.grade({ sessionId: snap.sessionId, token: snap.item.token, revision: snap.item.revision, action: 'read' });
-    const expectedDue = new Date(2026, 11, 6, 4, 0, 0).getTime();
+    const expectedDue = new Date(Date.UTC(2026, 11, 6, 4, 0, 0)).getTime();
     const row = db.query('SELECT due_at FROM reading_state WHERE node_id=?').get(topic.id);
     assert.equal(row.due_at, expectedDue, 'read >= 1 天应对齐到次日 04:00 学习日边界');
   });
@@ -234,7 +234,7 @@ test('待办修复：23:00 时 pushPreview.laterDays / readDays 按学习日口�
 
 test('收尾回归：存量非检测卡先修边在 list/prerequisites/blocked 中一致忽略，选卡器 cardKind=cloze 只列检测卡，跨天步下 Easy > Good', async () => {
   await withRepo(async db => {
-    const now = new Date(2026, 11, 5, 12, 0, 0).getTime();
+    const now = new Date(Date.UTC(2026, 11, 5, 12, 0, 0)).getTime();
     const service = await StudyService.create(db, () => now);
     const cfg = service.config();
     await service.saveConfig({

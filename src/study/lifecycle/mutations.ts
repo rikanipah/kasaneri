@@ -86,6 +86,7 @@ export function changeCardKind(
   ctx.store.repository.transaction(() => {
     const repo = ctx.store.repository;
     const beforeSchedule = readSchedule(repo, id);
+    if (repo.ascendingTodoPriority && beforeSchedule?.hold) throw Error(t('处于留存判断的卡片不提供此操作。'));
     if (node.anchor) updateNodeAnchorHighlight(repo, id, highlightOfKind(kind));
     const leavingCloze = previousKind === 'cloze' && (kind === 'topic' || kind === 'material');
     const returning = leavingCloze && beforeSchedule?.review?.enabled && !beforeSchedule.hold;

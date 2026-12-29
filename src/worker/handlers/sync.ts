@@ -1,6 +1,8 @@
 /** Worker 同步事件流、内容版本、附件分块与冲突裁决动作处理器。 */
 import { t } from '../../core/i18n';
 import { LEGACY_TODO_PRIORITY_SCALE, ASCENDING_TODO_PRIORITY_SCALE } from '../../core/priority-queue';
+import { callRustDomain } from '../../core/rust-core';
+import type { SyncRepository } from '../../data/repositories';
 import {
   readClearRatingChoice,
   readSyncArchiveConflict,
@@ -10,7 +12,6 @@ import {
   readSyncRememberConflict,
   readSyncResolveConflict,
   readSyncResolveStructure,
-  readSyncSettingsResolve,
   readSyncSettingsSave,
 } from '../../data/contracts';
 import { hasLegacyPriorityLayout, hasAscendingPriorityLayout } from '../../data/migrations';
@@ -28,18 +29,11 @@ import {
   syncDecisionDispute,
   syncDecisionFor,
 } from '../../sync/conflicts';
-import {
-  listClearRatings,
-  collectMemoryGarbage,
-  collectSyncOps,
-  maxSyncOpSeq,
-  readSyncOpCursor,
-  readSyncOpIndexId,
-  syncOpIndexId,
-  syncOpWindow,
-  writeSyncOpCursor,
-} from '../../sync/op-reducers';
+import { listClearRatings, collectMemoryGarbage, collectSyncOps } from '../../sync/op-reducers';
+import { BRANCH_HANDLERS } from './sync-branch';
 import { READING_POINT_HANDLERS } from './reading-points';
+import { STRUCTURE_HANDLERS } from './sync-structure';
+import { SETTINGS_HANDLERS } from './sync-settings-actions';
 import type { WorkerActionHandler, WorkerHandlers, WorkerAccess } from '../context';
 
 // 版本读取、裁决和附件分块不共用整份日志服务。
@@ -55,14 +49,28 @@ type Replay = WorkerAccess<{ study: 'invalidate' | 'hierarchyChanged'; directory
 // 同步存储函数要求的仓储参数保留在各自入口，避免给其他动作附带授权。
 type StoredAction<R, Extra = unknown> = WorkerActionHandler<Extra & { readonly repository: R }>;
 type SyncConfiguration = ReturnType<typeof readSyncSettingsSave>;
+type SyncOpIndexPlan = { indexId: string | null; persist: boolean };
+type SyncOpStreamPlan = {
+  indexId: string;
+  persistIndex: boolean;
+  ops: unknown[];
+  nextSeq: number;
+  more: boolean;
+  reset?: boolean;
+};
+type SyncOpCursorPlan = { seq: number | null; write: boolean; storedSeq: number; now: number };
+type IndexSettings = {
+  getSetting(key: 'syncOpIndexId'): unknown;
+  setSetting(key: 'syncOpIndexId', value: string): void;
+};
+const readOpIndex = (raw: unknown): string | null => (typeof raw === 'string' && raw ? raw : null);
 type SyncHandlers = typeof READING_POINT_HANDLERS &
+  typeof STRUCTURE_HANDLERS &
+  typeof SETTINGS_HANDLERS &
+  typeof BRANCH_HANDLERS &
   WorkerHandlers<{
     syncCacheCandidates: { repository: 'cacheCandidates' };
     syncIdsAll: { ops: 'getEventIndex' };
-    syncSettingsExport: { repository: 'exportSyncedSettings'; deckSync: 'snapshots' };
-    syncSettingsReceive: { repository: 'receiveSyncedSettings'; deckSync: 'receive'; study: 'applySyncedSettings' };
-    syncSettingsConflicts: { repository: 'listSettingsConflicts' };
-    syncSettingsResolve: { repository: 'resolveSettingsConflict'; study: 'applySyncedSettings' };
     syncPendingCounts: { syncData: 'pendingSyncCounts' };
     syncLegacyDecisions: { syncData: 'listLegacyDecisions' };
   }> & {
@@ -77,12 +85,10 @@ type SyncHandlers = typeof READING_POINT_HANDLERS &
       getSetting(key: 'localRestoreGeneration'): unknown;
       readonly db: Parameters<typeof hasAscendingPriorityLayout>[0] & Parameters<typeof hasLegacyPriorityLayout>[0];
     }>;
-    syncOpIndex: StoredAction<Parameters<typeof syncOpIndexId>[0]>;
-    syncOpsStreamMax: StoredAction<Parameters<typeof maxSyncOpSeq>[0]>;
-    syncOpsStream: StoredAction<
-      Parameters<typeof syncOpWindow>[0] & Parameters<typeof syncOpIndexId>[0] & Parameters<typeof collectSyncOps>[0]
-    >;
-    syncOpCursor: StoredAction<Parameters<typeof writeSyncOpCursor>[0] & Parameters<typeof readSyncOpCursor>[0]>;
+    syncOpIndex: StoredAction<IndexSettings>;
+    syncOpsStreamMax: StoredAction<{ readonly sync: Pick<SyncRepository, 'readSyncOpMaxSeq'> }>;
+    syncOpsStream: StoredAction<IndexSettings & { readonly sync: Pick<SyncRepository, 'planSyncOpsStreamInput'> }>;
+    syncOpCursor: StoredAction<{ readonly sync: Pick<SyncRepository, 'readSyncOpCursor' | 'writeSyncOpCursor'> }>;
     syncApplyOps: WorkerActionHandler<Replay & WorkerAccess<{ ops: 'applyIncomingOps' }>>;
     syncReplayPending: WorkerActionHandler<Replay & WorkerAccess<{ ops: 'replayPending' }>>;
     syncContentList: JournalAction<
@@ -128,6 +134,8 @@ type SyncHandlers = typeof READING_POINT_HANDLERS &
 
 export const SYNC_HANDLERS: SyncHandlers = {
   ...READING_POINT_HANDLERS,
+  ...STRUCTURE_HANDLERS,
+  ...SETTINGS_HANDLERS,
   syncSaveSettings: (ctx, payload) => {
     const input = readSyncSettingsSave(payload);
     ctx.repository.transaction(() => {
@@ -160,37 +168,48 @@ export const SYNC_HANDLERS: SyncHandlers = {
     if (typeof generation !== 'string' || !/^[a-f0-9]{64}$/.test(generation)) throw Error(t('资料库完整性校验失败。'));
     return { scale, generation };
   },
-  syncOpIndex: (ctx, _payload, body) =>
-    body.readOnly === true ? readSyncOpIndexId(ctx.repository) : syncOpIndexId(ctx.repository),
-  syncOpsStreamMax: ctx => maxSyncOpSeq(ctx.repository),
+  syncOpIndex: (ctx, _payload, body) => {
+    const plan = callRustDomain<SyncOpIndexPlan>('planSyncIndex', {
+      existingIndexId: readOpIndex(ctx.repository.getSetting('syncOpIndexId')),
+      readOnly: body.readOnly === true,
+    });
+    if (plan.persist && plan.indexId !== null) ctx.repository.setSetting('syncOpIndexId', plan.indexId);
+    return plan.indexId;
+  },
+  syncOpsStreamMax: ctx =>
+    callRustDomain<number>('planSyncOpsStreamMax', { maxSeq: ctx.repository.sync.readSyncOpMaxSeq() }),
   syncOpsStream: (ctx, _payload, body) => {
-    const sinceSeq = Number(body.sinceSeq);
-    const limit = Number(body.limit);
-    const indexId = String(body.indexId ?? '');
-    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || !Number.isSafeInteger(limit) || limit < 1)
-      throw Error(t('同步游标无效。'));
-    const streamIndex = syncOpIndexId(ctx.repository);
-    if (indexId && indexId !== streamIndex)
-      return { indexId: streamIndex, ops: [], nextSeq: 0, reset: true, more: false };
-    const window = syncOpWindow(ctx.repository, sinceSeq, Math.min(limit, 5000), body.studyChanges === 1);
-    return {
-      indexId: streamIndex,
-      ops: collectSyncOps(ctx.repository, window.ids),
-      nextSeq: window.nextSeq,
-      more: window.more,
-    };
+    const input = ctx.repository.sync.planSyncOpsStreamInput({
+      existingIndexId: readOpIndex(ctx.repository.getSetting('syncOpIndexId')),
+      sinceSeq: Number(body.sinceSeq),
+      limit: Number(body.limit),
+      indexId: String(body.indexId ?? ''),
+      studyChanges: body.studyChanges === 1,
+    });
+    const plan = callRustDomain<SyncOpStreamPlan>('planSyncOpsStream', input);
+    if (plan.persistIndex) ctx.repository.setSetting('syncOpIndexId', plan.indexId);
+    return plan.reset === true
+      ? { indexId: plan.indexId, ops: [], nextSeq: 0, reset: true, more: false }
+      : { indexId: plan.indexId, ops: plan.ops, nextSeq: plan.nextSeq, more: plan.more };
   },
   syncOpCursor: (ctx, _payload, body) => {
     const deviceId = String(body.deviceId ?? '');
     const indexId = String(body.indexId ?? '');
-    if (!deviceId || !indexId) throw Error(t('同步游标无效。'));
-    if (body.seq === undefined) return readSyncOpCursor(ctx.repository, deviceId, indexId);
-    writeSyncOpCursor(ctx.repository, deviceId, indexId, Number(body.seq));
-    return Number(body.seq);
+    const plan = callRustDomain<SyncOpCursorPlan>('planSyncCursor', {
+      deviceId,
+      indexId,
+      hasSeq: body.seq !== undefined,
+      seq: body.seq === undefined ? null : Number(body.seq),
+      currentSeq: deviceId && indexId ? ctx.repository.sync.readSyncOpCursor(deviceId, indexId) : 0,
+      now: Date.now(),
+    });
+    if (plan.write) ctx.repository.sync.writeSyncOpCursor(deviceId, indexId, plan.storedSeq, plan.now);
+    return plan.seq;
   },
   syncApplyOps: async (ctx, _payload, body) => {
     const incoming = Array.isArray(body.ops) ? (body.ops as Parameters<typeof ctx.ops.applyIncomingOps>[0]) : [];
-    const applied = ctx.ops.applyIncomingOps(incoming);
+    if (body.cursor !== undefined && !Array.isArray(body.ops)) throw Error(t('同步数据无效。'));
+    const applied = ctx.ops.applyIncomingOps(incoming, body.cursor, typeof body.peer === 'string' ? body.peer : '');
     if (applied.zonesChanged) {
       ctx.directory.invalidate();
       await ctx.study.hierarchyChanged();
@@ -204,30 +223,6 @@ export const SYNC_HANDLERS: SyncHandlers = {
       await ctx.study.hierarchyChanged();
     } else ctx.study.invalidate();
     return replayed;
-  },
-  syncSettingsExport: (ctx, _payload, body) =>
-    body.deckSettings === 1
-      ? ctx.repository.deckSync.snapshots(body.deviceId ? String(body.deviceId) : undefined)
-      : ctx.repository.exportSyncedSettings(body.deviceId ? String(body.deviceId) : undefined),
-  syncSettingsReceive: async (ctx, _payload, body) =>
-    ctx.study.applySyncedSettings(
-      () =>
-        (body.deckSettings === 1
-          ? ctx.repository.deckSync.receive.bind(ctx.repository.deckSync)
-          : ctx.repository.receiveSyncedSettings)(
-          Array.isArray(body.snapshots) ? body.snapshots : [],
-          String(body.peer || ''),
-          body.deviceId ? String(body.deviceId) : undefined,
-        ),
-      received => received.applied.length > 0,
-    ),
-  syncSettingsConflicts: ctx => ctx.repository.listSettingsConflicts(),
-  syncSettingsResolve: async (ctx, payload) => {
-    const input = readSyncSettingsResolve(payload);
-    return ctx.study.applySyncedSettings(
-      () => ctx.repository.resolveSettingsConflict(input.key, input.choice, Date.now(), input.deviceId),
-      () => true,
-    );
   },
   syncContentList: (ctx, _payload, body) => {
     const content = ctx.ops.contentJournal();
@@ -277,6 +272,7 @@ export const SYNC_HANDLERS: SyncHandlers = {
     ctx.ops.contentJournal().receive(body.versions as Parameters<ContentJournal['receive']>[0]);
     return true;
   },
+  ...BRANCH_HANDLERS,
   syncContentDelete: async (ctx, _payload, body) => {
     const report = ctx.ops
       .contentJournal()
@@ -302,8 +298,8 @@ export const SYNC_HANDLERS: SyncHandlers = {
   syncChooseContent: async (ctx, payload) => {
     const { nodeId, heads, selected } = readSyncChooseContent(payload);
     const journal = ctx.ops.contentJournal();
-    journal.choose(nodeId, heads, selected);
-    const outcome = journal.apply(nodeId);
+    const decision = journal.choose(nodeId, heads, selected);
+    const outcome = journal.apply(nodeId, false, decision.value === null ? decision.id : undefined);
     if (outcome.status === 'applied') {
       ctx.directory.invalidate();
       ctx.study.register(nodeId);
@@ -392,7 +388,11 @@ export const SYNC_HANDLERS: SyncHandlers = {
   syncConflictRecords: (ctx, _payload, body) => {
     const diskFiles = new Set(Array.isArray(body.diskFiles) ? body.diskFiles : []);
     return storedScheduleConflicts(ctx.repository).flatMap(record => {
-      if (body.includeArchived || !record.archived || syncDecisionDispute(ctx.repository, record.detail))
+      if (
+        body.includeArchived ||
+        !record.archived ||
+        (record.reason !== 'content-deletion' && syncDecisionDispute(ctx.repository, record.detail))
+      )
         return [record];
       // 仅带回磁盘上仍有同名文件的历史，供列表核对身份，不重新打开已归档项。
       return diskFiles.has(record.file) ? [{ ...record, referenceOnly: true }] : [];
@@ -400,7 +400,7 @@ export const SYNC_HANDLERS: SyncHandlers = {
   },
   syncRememberConflict: (ctx, payload) => {
     const input = readSyncRememberConflict(payload);
-    rememberScheduleConflict(ctx.repository, input.detail, input.peer, input.file);
+    rememberScheduleConflict(ctx.repository, input.detail, input.peer, input.file, input.peerDeviceId);
     return true;
   },
   syncArchiveConflict: (ctx, payload) => {

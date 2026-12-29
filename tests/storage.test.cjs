@@ -118,8 +118,11 @@ test('folder grouping, child-topic naming and cascading soft deletion of folders
   assert.equal(db.trashList().length,0);assert.deepEqual(db.query('PRAGMA foreign_key_check').all(),[]);
   // 删除单张卡片仍然只影响它自己
   db.remove(child.id);assert.equal(db.getNode(child.id),null);assert.ok(db.getNode(root.id));
-  // 彻底删除文件夹：一起删掉的整棵子树也一并清掉，不留悬空 parent_id
+  // 先前单独删除的两批不能因清除文件夹而丢失。再逐项清除，不留悬空引用。
   db.remove(root.id);db.remove(folder.id);db.trashPurge(folder.id);
+  assert.deepEqual(new Set(db.trashList().map(row=>row.nodeId)),new Set([root.id,child.id]));
+  assert.deepEqual(db.query('PRAGMA foreign_key_check').all(),[]);
+  db.trashPurge(root.id);assert.ok(db.trashGet(child.id));db.trashPurge(child.id);
   assert.equal(db.query('SELECT count(*) n FROM nodes WHERE id IN (?,?,?)').get(folder.id,root.id,child.id).n,0);
   assert.equal(db.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.query('PRAGMA foreign_key_check').all(),[]);
@@ -203,20 +206,19 @@ test('backup retention sorts legacy and current names by snapshot time and skips
  assert.deepEqual(snapshotsToPrune([oldest],1),[]);
 });
 
-test('默认文件夹叫「默认」：可按设置创建/改名，旧「未归类」自动迁移，手动改名不被覆盖',()=>{
+test('默认文件夹叫「默认」：忽略旧设置且无改名通道，旧「未归类」自动迁移，手动改名不被覆盖',()=>{
  const db=new Repository(join(mkdtempSync(join(os.tmpdir(),'default-name-')),'library'));
  try{
   db.setSetting('studySettings',{defaultFolderName:'收件箱'});
   assert.equal(db.ensureDefaultFolder(),'folder:unfiled');
-  assert.equal(db.getNode('folder:unfiled').title,'收件箱');
+  assert.equal(db.getNode('folder:unfiled').title,'默认');
   db.query("UPDATE nodes SET title='未归类' WHERE id='folder:unfiled'").run();
   db.ensureDefaultFolder();
-  assert.equal(db.getNode('folder:unfiled').title,'收件箱','旧「未归类」按设置迁移');
+  assert.equal(db.getNode('folder:unfiled').title,'默认','旧「未归类」迁移至固定名称');
   db.query("UPDATE nodes SET title='我自己改的' WHERE id='folder:unfiled'").run();
   db.ensureDefaultFolder();
   assert.equal(db.getNode('folder:unfiled').title,'我自己改的','手动改名保留');
-  db.renameDefaultFolder('默认');
-  assert.equal(db.getNode('folder:unfiled').title,'默认');
+  assert.equal(db.renameDefaultFolder,undefined);
  }finally{db.close();}
 });
 

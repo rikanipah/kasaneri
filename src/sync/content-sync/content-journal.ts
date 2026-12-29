@@ -1,53 +1,52 @@
 /** 记录内容版本、接收进度和回执，应用版本并回收孤儿历史。 */
+import { callRustDomain } from '../../core/rust-core';
 import { applyDeletion, deletionRequest } from './content-deletion';
-import { rememberEditChoice } from './content-edit-choice';
+import { branchGuard } from './branch-restore';
 import { removeStructureTarget } from './content-promotion';
-import { fromRow, versionIdBatch } from './content-rows';
-import { captureAdjustment } from './content-adjustment';
-import { captureTodoStart, captureTransition, localClearId } from '../op-reducers';
+import { inspectStoredVersions, fromRow } from './content-rows';
+import { localClearId } from '../op-reducers';
 import { t } from '../../core/i18n';
 import { randomUUID } from 'node:crypto';
 import type {
   Repository,
-  Anchor,
-  NodeKind,
   SyncConflictItem,
   SyncStructureConflict,
   SyncStructureResolutionInput,
 } from '../../core/model';
-import { projectStoredDocuments, type StoredDocuments } from '../../content/document';
 import { localContentAsset } from './content-assets';
 import {
   applyContentNode,
   applyPendingContentNodes,
   applyVersion,
-  collectJournalGarbage,
   placement,
+  planContentAssetIds,
   type ApplyContentResult,
   type ContentJournalApplyHost,
 } from './content-journal-apply';
 import { buildStructureConflict } from './content-journal-conflicts';
+import { applyContentReceiveWrites, planContentReceive } from './content-journal-receive-plan';
 import {
-  CONTENT_BATCH_SIZE,
-  assertConflictHeads,
-  capturePriorityForScale,
-  contentVersionCandidates,
-  inspectVersionGraph,
-  isVersionId,
-  makeContentVersion,
-  matchesCapturedContent,
-  pickConflictHead,
-  validateContentVersion,
-  type CardContent,
-  type ContentVersion,
-  type VersionTopology,
-} from './content-versions';
+  planContentListSince,
+  planContentMissing,
+  planContentPeerSeq,
+  planContentReadVersions,
+  planContentSavePeerSeq,
+  planContentVersionIds,
+  writeContentPeerSeq,
+} from './content-journal-plan';
 import {
-  deleteAllPeerSeq,
+  acknowledgeContent,
+  applyContentWrites,
+  planContentCapture,
+  planContentEnqueue,
+  planContentGarbage,
+  planContentPrepare,
+} from './content-journal-write-plan';
+import { CONTENT_BATCH_SIZE, type ContentVersion } from './content-versions';
+import {
+  archiveDeletedCardConflicts,
   deleteDirtyNode,
   deletePendingNode,
-  enqueueUntrackedDirty,
-  findMissingVersionIds,
   hasAnyDirtyNode,
   hasContentVersion,
   hasPendingNode,
@@ -55,34 +54,44 @@ import {
   insertPendingNode,
   isDirtyNode,
   isPurgedNode,
-  publishConfirmedVersions,
-  queueAllActiveDirty,
-  readAckReceipts,
   readDirtyNodeIds,
   readLocalVersionRow,
   readMaxContentSeq,
-  readNodeContentRow,
   readPendingNodeIds,
-  readPeerSeqRow,
-  readVersionGraph,
-  readVersionIdsAfter,
-  readVersionsByIds,
-  readVersionsSince,
-  updateAppliedVersion,
   writeLocalVersion,
-  writePeerSeq,
 } from '../store';
 
-type ContentRow = StoredDocuments & {
-  kind: NodeKind;
-  parent_id: string | null;
-  source_id: string | null;
-  title: string;
-  anchor: string | null;
-  position: number;
-  priority: number | null;
-  deleted_at: string | null;
-};
+type ChoosePlan =
+  | { decision: 'error'; message: string }
+  | {
+      decision: 'ok';
+      version: ContentVersion;
+      editChoice: {
+        nodeId: string;
+        deletionId: string;
+        editId: string;
+        selectedId: string;
+        headId: string;
+        start: string | null;
+        seq: number;
+        indexId: string;
+      } | null;
+    };
+
+type DiscardPlan =
+  | { decision: 'error'; message: string }
+  | { decision: 'result'; result: ApplyContentResult }
+  | { decision: 'apply'; version: ContentVersion };
+
+type StructureResolvePlan =
+  | { decision: 'error'; message: string }
+  | {
+      decision: 'restore-keep-deleted' | 'restore-recreate' | 'local' | 'remove';
+      version: ContentVersion;
+      archive: 'none' | 'after-insert' | 'before-insert';
+      title: string;
+      removal: 'incoming' | 'delete-subtree' | null;
+    };
 
 export class ContentJournal {
   constructor(private repository: Repository) {
@@ -112,6 +121,7 @@ export class ContentJournal {
         JSON.stringify(value),
         version.createdAt ?? Date.now(),
         seq,
+        version.originDeviceName,
       );
       this.repository.setSetting('syncContentSequence', seq);
       return true;
@@ -137,43 +147,26 @@ export class ContentJournal {
   }
 
   private capture(nodeId: string, published: boolean): ContentVersion | null {
-    const db = this.repository;
-    const row = readNodeContentRow<ContentRow>(db, nodeId);
-    const value: CardContent | null =
-      row && !row.deleted_at
-        ? {
-            kind: row.kind,
-            parentId: row.parent_id,
-            sourceId: row.source_id,
-            title: row.title,
-            ...projectStoredDocuments(row),
-            anchor: row.anchor ? (JSON.parse(row.anchor) as Anchor) : null,
-            position: row.position,
-            ...capturePriorityForScale(row.priority, db.ascendingTodoPriority),
-            ...captureAdjustment(db, nodeId, row.priority),
-            ...(row.kind === 'folder' ? {} : captureTodoStart(db, nodeId)),
-            ...captureTransition(db, nodeId, row.kind),
-          }
-        : null;
-    const before = this.localVersion(nodeId);
-    if (before && matchesCapturedContent(nodeId, before, value)) {
-      deleteDirtyNode(db, nodeId);
-      if (published) updateAppliedVersion(db, nodeId, before.id);
-      return null;
-    }
-    const version = makeContentVersion(nodeId, before ? [before.id] : [], value, Date.now());
-    this.insert(version);
-    this.setLocalVersion(version, published || !before);
-    return version;
+    return this.repository.transaction(() => {
+      const plan = planContentCapture(this.repository, [nodeId], published);
+      applyContentWrites(this.repository, plan.writes);
+      return plan.versions[0] ?? null;
+    });
   }
 
   enqueueUntracked(): number {
-    return this.repository.transaction(() => enqueueUntrackedDirty(this.repository));
+    const writes = planContentEnqueue();
+    return this.repository.transaction(() => applyContentWrites(this.repository, writes).changes);
   }
 
   prepareFullSync(): { queued: number; captured: number; peerCursors: number } {
-    const queued = this.repository.transaction(() => queueAllActiveDirty(this.repository));
-    const peerCursors = this.repository.transaction(() => deleteAllPeerSeq(this.repository));
+    let queued = 0;
+    let peerCursors = 0;
+    for (const write of planContentPrepare()) {
+      const result = this.repository.transaction(() => applyContentWrites(this.repository, [write]));
+      if (write.type === 'queueAllActiveDirty') queued = result.changes;
+      else if (write.type === 'deleteAllPeerSeq') peerCursors = result.changes;
+    }
     let captured = 0;
     while (hasAnyDirtyNode(this.repository)) {
       captured += this.captureDirty().length;
@@ -186,18 +179,28 @@ export class ContentJournal {
     versions: number;
     skipped: string;
   } {
-    return collectJournalGarbage(this.applyHost(), options);
+    return planContentGarbage(this.repository, options, () => this.indexId());
   }
 
   captureDirty(limit = 500): ContentVersion[] {
     return this.repository.transaction(() => {
-      const changed: ContentVersion[] = [];
-      for (const row of readDirtyNodeIds(this.repository, limit)) {
-        const version = this.capture(String(row.node_id), false);
-        if (version) changed.push(version);
-      }
-      return changed;
+      const nodeIds = readDirtyNodeIds(this.repository, limit).map(row => String(row.node_id));
+      if (!nodeIds.length) return [];
+      const plan = planContentCapture(this.repository, nodeIds);
+      applyContentWrites(this.repository, plan.writes);
+      return plan.versions;
     });
+  }
+
+  branchGuard(items: unknown, protectedIds: unknown) {
+    return branchGuard(
+      this.repository,
+      items,
+      protectedIds,
+      id => this.inspect(id),
+      id => this.readVersions([id])[0],
+      (id, publish) => this.capture(id, publish),
+    );
   }
 
   receiveDeletion(raw: unknown, restore: unknown, protectedIds?: unknown, historyDigest?: unknown) {
@@ -221,21 +224,12 @@ export class ContentJournal {
 
   receive(versions: readonly ContentVersion[]) {
     this.repository.transaction(() => {
-      for (const version of versions) {
-        validateContentVersion(version);
-        if (!contentVersionCandidates(version.nodeId, version.parents, version.value).includes(version.id))
-          throw Error(t('卡片版本与校验值不一致。'));
-        if (this.insert(version)) this.queue(version.nodeId);
-      }
+      applyContentReceiveWrites(this.repository, planContentReceive(this.repository, versions));
     });
   }
 
   listVersionIds(after: string | null = null, limit = CONTENT_BATCH_SIZE): { ids: string[]; nextAfter: string | null } {
-    if ((after !== null && !isVersionId(after)) || !Number.isInteger(limit) || limit < 1 || limit > CONTENT_BATCH_SIZE)
-      throw Error(t('卡片版本分页参数无效。'));
-    const rows = readVersionIdsAfter(this.repository, after ?? '', limit + 1);
-    const ids = rows.slice(0, limit).map(row => String(row.version_id));
-    return { ids, nextAfter: rows.length > limit ? ids[ids.length - 1] : null };
+    return planContentVersionIds(this.repository, after, limit);
   }
 
   indexId(): string {
@@ -251,92 +245,31 @@ export class ContentJournal {
     since: number,
     limit = CONTENT_BATCH_SIZE,
   ): { entries: Array<{ id: string; seq: number }>; more: boolean; lastSeq: number } {
-    const floor = Number.isSafeInteger(since) && since > 0 ? since : 0;
-    if (!Number.isInteger(limit) || limit < 1 || limit > CONTENT_BATCH_SIZE) throw Error(t('卡片版本分页参数无效。'));
-    const rows = readVersionsSince(this.repository, floor, limit + 1);
-    const entries = rows.slice(0, limit).map(row => ({ id: String(row.version_id), seq: Number(row.seq) }));
-    return { entries, more: rows.length > limit, lastSeq: entries.length ? entries[entries.length - 1].seq : floor };
+    return planContentListSince(this.repository, since, limit);
   }
 
   peerSeq(deviceId: string, indexId: string): number {
-    const row = readPeerSeqRow(this.repository, deviceId);
-    return row && String(row.index_id) === indexId ? Number(row.seq) || 0 : 0;
+    return planContentPeerSeq(this.repository, deviceId, indexId);
   }
 
   savePeerSeq(deviceId: string, indexId: string, seq: number): void {
-    if (!deviceId || !indexId || !Number.isSafeInteger(seq) || seq < 0) return;
-    writePeerSeq(this.repository, deviceId, indexId, seq);
+    writeContentPeerSeq(this.repository, planContentSavePeerSeq(deviceId, indexId, seq));
   }
 
   acknowledge(deviceId: string, indexId: string, seq: number): boolean {
-    if (
-      !deviceId ||
-      deviceId.length > 200 ||
-      indexId !== this.indexId() ||
-      !Number.isSafeInteger(seq) ||
-      seq < 0 ||
-      seq > Number(this.repository.getSetting('syncContentSequence'))
-    )
-      return false;
-    const key = 'syncContentAck:' + deviceId;
-    const previous = this.repository.getSetting(key) as { indexId?: string; seq?: number } | null;
-    if (!(previous?.indexId === indexId && Number(previous.seq) >= seq))
-      this.repository.setSetting(key, { indexId, seq });
-    this.confirmPublished();
-    return true;
-  }
-
-  private confirmPublished() {
-    const indexId = this.indexId();
-    const rows = readAckReceipts(this.repository);
-    if (!rows.length) return;
-    let confirmed = Number.POSITIVE_INFINITY;
-    for (const row of rows) {
-      let receipt: { indexId?: string; seq?: number } | null = null;
-      try {
-        receipt = JSON.parse(String(row.value));
-      } catch {
-        receipt = null;
-      }
-      if (!receipt || receipt.indexId !== indexId || !Number.isSafeInteger(receipt.seq)) return;
-      confirmed = Math.min(confirmed, Number(receipt.seq));
-    }
-    if (!Number.isFinite(confirmed) || confirmed <= 0) return;
-    publishConfirmedVersions(this.repository, confirmed);
+    return acknowledgeContent(this.repository, deviceId, indexId, seq, () => this.indexId());
   }
 
   missingVersionIds(ids: readonly string[]): string[] {
-    return findMissingVersionIds(this.repository, versionIdBatch(ids)).map(row => String(row.id));
+    return planContentMissing(this.repository, ids);
   }
 
   readVersions(ids: readonly string[]): ContentVersion[] {
-    return readVersionsByIds(this.repository, versionIdBatch(ids)).map(fromRow);
-  }
-
-  private versionGraph(nodeId: string): VersionTopology[] {
-    return readVersionGraph(this.repository, nodeId).map(row => ({
-      id: String(row.version_id),
-      nodeId: String(row.node_id),
-      parents: JSON.parse(String(row.parents || '[]')) as string[],
-      createdAt: Number(row.created_at),
-    }));
+    return planContentReadVersions(this.repository, ids);
   }
 
   inspect(nodeId: string) {
-    const { missing, headIds } = inspectVersionGraph(nodeId, this.versionGraph(nodeId));
-    const heads = this.readVersions(headIds)
-      .map(version => {
-        const expected = makeContentVersion(nodeId, version.parents, version.value, version.createdAt);
-
-        if (
-          expected.id !== version.id &&
-          !contentVersionCandidates(nodeId, version.parents, version.value).includes(version.id)
-        )
-          throw Error(t('卡片版本与校验值不一致。'));
-        return expected.id === version.id ? expected : { ...expected, id: version.id };
-      })
-      .sort((left, right) => left.id.localeCompare(right.id));
-    return { missing, heads };
+    return inspectStoredVersions(this.repository, nodeId);
   }
 
   listConflicts(includeStructure = false): SyncConflictItem[] {
@@ -374,48 +307,53 @@ export class ContentJournal {
       const { heads, missing } = this.inspect(nodeId);
       const conflict =
         !missing.length && heads.length === 1 && heads[0].id === headId ? this.structureConflict(heads[0]) : null;
-      if (!conflict) throw Error(t('结构冲突已变化，请刷新后再试。'));
-      if (conflict.reason === 'restore') {
-        if (childIds.length || (choice !== 'keep-deleted' && choice !== 'recreate')) throw Error(t('无效的冲突选择。'));
-        if (choice === 'recreate') {
-          const outcome = this.applyVersion(nodeId, false, undefined, undefined, true);
-          if (outcome.status === 'pending') return outcome;
-          if (outcome.status !== 'applied') throw Error(t('结构冲突已变化，请刷新后再试。'));
-        }
-        const version = makeContentVersion(nodeId, [headId], choice === 'recreate' ? heads[0].value : null);
-        this.insert(version);
-        this.setLocalVersion(version, true);
-        deletePendingNode(this.repository, nodeId);
-        return { status: 'applied' as const, versionId: version.id, title: conflict.title };
+      const plan = callRustDomain<StructureResolvePlan>('planContentStructureResolve', {
+        nodeId,
+        headId,
+        childIds,
+        choice,
+        conflict: conflict
+          ? {
+              reason: conflict.reason,
+              ids: conflict.ids,
+              canKeepLocal: conflict.canKeepLocal,
+              title: conflict.title,
+            }
+          : null,
+        headValue: conflict ? (heads[0].value ?? null) : null,
+        localValue:
+          conflict && conflict.reason !== 'restore' && conflict.canKeepLocal && choice === 'local'
+            ? (this.localVersion(nodeId)?.value ?? null)
+            : null,
+      });
+      if (plan.decision === 'error') throw Error(t(plan.message));
+      if (plan.decision === 'restore-recreate') {
+        const outcome = this.applyVersion(nodeId, false, undefined, undefined, true);
+        if (outcome.status === 'pending') return outcome;
+        if (outcome.status !== 'applied') throw Error(t('结构冲突已变化，请刷新后再试。'));
       }
-      if (!conflict.canKeepLocal || (choice !== 'local' && choice !== 'incoming' && choice !== 'delete-subtree'))
-        throw Error(t('无效的冲突选择。'));
-      let value: CardContent | null = null;
+      if (plan.decision === 'restore-keep-deleted' || plan.decision === 'restore-recreate') {
+        this.insert(plan.version);
+        if (plan.decision === 'restore-keep-deleted') archiveDeletedCardConflicts(this.repository, nodeId);
+        this.setLocalVersion(plan.version, true);
+        deletePendingNode(this.repository, nodeId);
+        return { status: 'applied' as const, versionId: plan.version.id, title: plan.title };
+      }
       let removal: ReturnType<Repository['remove']> | undefined;
-      if (choice === 'local') {
-        value = this.localVersion(nodeId)?.value ?? null;
-        if (!value) throw Error(t('结构冲突已变化，请刷新后再试。'));
-      } else {
-        const expected = new Set(childIds);
-        if (
-          conflict.reason !== 'children' ||
-          expected.size !== conflict.ids.length ||
-          conflict.ids.some(id => !expected.has(id))
-        )
-          throw Error(t('结构冲突已变化，请刷新后再试。'));
+      if (plan.decision === 'remove' && conflict) {
         removal = removeStructureTarget(
           this.repository,
           heads[0],
           conflict.ids,
-          choice,
+          plan.removal === 'delete-subtree' ? 'delete-subtree' : 'incoming',
           id => this.capture(id, false) ?? this.localVersion(id),
         );
+        archiveDeletedCardConflicts(this.repository, nodeId);
       }
-      const version = makeContentVersion(nodeId, [headId], value);
-      this.insert(version);
-      this.setLocalVersion(version, true);
+      this.insert(plan.version);
+      this.setLocalVersion(plan.version, true);
       deletePendingNode(this.repository, nodeId);
-      return { status: 'applied' as const, versionId: version.id, title: conflict.title, removal };
+      return { status: 'applied' as const, versionId: plan.version.id, title: plan.title, removal };
     });
   }
 
@@ -425,11 +363,23 @@ export class ContentJournal {
     return this.repository.transaction(() => {
       this.captureIfDirty(nodeId);
       const { missing, heads } = this.inspect(nodeId);
-      const selected = pickConflictHead(heads, missing, expectedHeads, choice);
-      const version = makeContentVersion(nodeId, heads.map(head => head.id).sort(), selected.value);
-      if (this.insert(version)) rememberEditChoice(this.repository, heads, version, selected.id);
+      const plan = callRustDomain<ChoosePlan>('planContentChoose', {
+        nodeId,
+        expectedHeads,
+        choice,
+        heads,
+        missing,
+        deviceName: this.repository.getSetting('syncDeviceName') ?? null,
+        indexId: this.repository.getSetting('syncContentIndexId') ?? null,
+        seq: this.repository.getSetting('syncContentSequence') ?? null,
+      });
+      if (plan.decision === 'error') throw Error(t(plan.message));
+      if (this.insert(plan.version) && plan.editChoice) {
+        const seq = Number(this.repository.getSetting('syncContentSequence'));
+        this.repository.setSetting(`syncContentEditChoice:${nodeId}`, { ...plan.editChoice, seq });
+      }
       this.queue(nodeId);
-      return version;
+      return plan.version;
     });
   }
 
@@ -438,32 +388,24 @@ export class ContentJournal {
     return this.repository.transaction(() => {
       this.captureIfDirty(nodeId);
       const { heads, missing } = this.inspect(nodeId);
-      if (expectedHeads || heads.length > 1) assertConflictHeads(heads, missing, expectedHeads ?? []);
-      if (missing.length) return { status: 'pending', reason: 'history', ids: missing };
-      if (!heads.length) return { status: 'empty' };
-      const current = this.repository.getNode(nodeId);
-      if (nodeId === 'folder:unfiled' || current?.hasChildren)
-        return { status: 'pending', reason: 'children', ids: [] };
-      this.insert(
-        makeContentVersion(
-          nodeId,
-          heads.map(head => head.id),
-          null,
-          Date.now(),
-        ),
-      );
+      const current = heads.length && !missing.length ? this.repository.getNode(nodeId) : null;
+      const plan = callRustDomain<DiscardPlan>('planContentDiscard', {
+        nodeId,
+        expectedHeads: expectedHeads ?? null,
+        heads,
+        missing,
+        current: current ? { hasChildren: current.hasChildren } : null,
+        now: Date.now(),
+      });
+      if (plan.decision === 'error') throw Error(t(plan.message));
+      if (plan.decision === 'result') return plan.result;
+      this.insert(plan.version);
       return this.apply(nodeId);
     });
   }
 
   private missingAttachments(content: string, answer: string): string[] {
-    const ids = new Set(
-      [
-        ...content.matchAll(/\[\[asset:([a-f0-9]{64})(?=\||\]\])/gu),
-        ...answer.matchAll(/\[\[asset:([a-f0-9]{64})(?=\||\]\])/gu),
-      ].map(match => match[1]),
-    );
-    return [...ids].filter(id => !localContentAsset(this.repository, id)).sort();
+    return planContentAssetIds(content, answer).filter(id => !localContentAsset(this.repository, id));
   }
 
   private applyHost(): ContentJournalApplyHost {
@@ -471,6 +413,7 @@ export class ContentJournal {
       repository: this.repository,
       indexId: () => this.indexId(),
       captureIfDirty: nodeId => this.captureIfDirty(nodeId),
+      insert: version => this.insert(version),
       inspect: nodeId => this.inspect(nodeId),
       localVersion: nodeId => this.localVersion(nodeId),
       setLocalVersion: (version, confirmed = false) => this.setLocalVersion(version, confirmed),
@@ -478,8 +421,8 @@ export class ContentJournal {
     };
   }
 
-  apply(nodeId: string, editing = false): ApplyContentResult {
-    return applyContentNode(this.applyHost(), nodeId, editing);
+  apply(nodeId: string, editing = false, chosenDeletion?: string): ApplyContentResult {
+    return applyContentNode(this.applyHost(), nodeId, editing, chosenDeletion);
   }
 
   applyPending(protectedIds: ReadonlySet<string> = new Set()): Array<{ nodeId: string; result: ApplyContentResult }> {

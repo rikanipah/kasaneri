@@ -77,12 +77,13 @@ test('F08 实际设置按钮区分历史与估算、全局与牌组、模型与�
     reply = () => mixed;
     await Promise.all([button.onclick(), button.onclick()]);
     assert.deepEqual(calls.splice(0), [{ action: 'simulateWorkload', input: { folderId } }]);
-    assert.equal(status.all().filter(n=>n.tag==='td').length,60);
-    assert.equal(status.all().filter(n=>n.tag==='span' && n.style.height==='42px').length,60);
-    assert.match(status.textContent, /FSRS-6.*2\/3.*2\.0.*FSRS-7.*1\/4.*1\.0/);
-    assert.match(status.textContent, en ? /Missing fast track/ : /缺少快轨/);
+    assert.equal(status.all().filter(n=>n.tag==='td').length,30);
+    assert.equal(status.all().filter(n=>n.tag==='span' && n.style.height==='42px').length,30);
+    assert.match(status.textContent, /FSRS-6.*2\/3.*2\.0/);
+    assert.doesNotMatch(status.textContent, /FSRS-7/);
+    assert.doesNotMatch(status.textContent, en ? /Missing fast track/ : /缺少快轨/);
     assert.match(status.textContent, en ? /Incomplete history/ : /历史不完整/);
-    assert.match(status.textContent, en ? /assumed Good without history 1/ : /无样本按“良好”估算 1 张/);
+    assert.doesNotMatch(status.textContent, en ? /assumed Good without history 1/ : /无样本按“良好”估算 1 张/);
     if (en) assert.doesNotMatch(panel.textContent, /\p{Script=Han}/u);
     reply = () => ({ ...mixed, simulated: 0, results: [], models: [{ ...mixed.models[1], simulated: 0, results: [] }] });
     await button.onclick();
@@ -116,14 +117,14 @@ test('F08 单配置最低建议留存率独立于历史和工作量，拒绝无�
   } } };
   for (const [locale, folderId, version, source] of [
     ['zh-CN', null, 'FSRS-6', 'default'],
-    ['zh-CN', 'inherited', 'FSRS-7', 'default'],
-    ['en', 'custom', 'FSRS-7', 'custom'],
+    ['zh-CN', 'inherited', 'FSRS-6', 'default'],
+    ['en', 'custom', 'FSRS-6', 'custom'],
   ]) {
     const en = locale === 'en';
     setLocale(locale);
     const state = { result: null, note: 'history', busy: false, pendingWeights: null };
     const host = new Element('main');
-    const profile = { ...structuredClone(DEFAULT_SETTINGS), fsrsVersion: version === 'FSRS-7' ? 'FSRS-6' : 'FSRS-7' };
+    const profile = { ...structuredClone(DEFAULT_SETTINGS), fsrsVersion: 'FSRS-6' };
     const deck = folderId ? { folderId, effective: profile, inherited: DEFAULT_SETTINGS } : null;
     renderReviewSettings(state, { deck, profile, inherit: folderId === 'inherited', container: () => host, section: () => host,
       field() {}, limitField() {}, hint() {}, breakInherit: assert.fail, collect: assert.fail, rerender: assert.fail });
@@ -139,11 +140,12 @@ test('F08 单配置最低建议留存率独立于历史和工作量，拒绝无�
     assert.match(panel.textContent, en ? /Experimental.*excluding subdecks/ : folderId ? /本牌组.*不合并子牌组/ : /全局默认配置/);
     assert.match(panel.textContent, en ? /historical pass rate/ : /历史评价通过率/);
     assert.ok(status.textContent.includes(version));
-    assert.ok(!status.textContent.includes(profile.fsrsVersion));
+    assert.doesNotMatch(status.textContent,/FSRS-7/);
     assert.match(status.textContent, en ? /Custom model parameters/ : /模型默认参数/);
     assert.match(status.textContent, /86%.*100.*365.*1\.2346.*70%.*97%/);
     if (en) assert.doesNotMatch(panel.textContent, /\p{Script=Han}/u);
     for (const patch of [
+      { version:'unsupported' },
       { reason: 'missing', recommendedRetention: null, minWorkloadIndex: null },
       { recommendedRetention: NaN }, { minWorkloadIndex: Infinity }, { samples: 0 },
     ]) {
@@ -218,10 +220,11 @@ test('F08 模型重绘、关窗重入和真实层级优化锁均拒绝旧回执'
   };
   open();
   const swapped = start();
-  page.model.value = 'FSRS-7';
-  page.model.onchange();
-  assert.equal(page.model.value, 'FSRS-7');
+  profile.fsrsVersion = 'invalid';
+  render();
   await swapped();
+  profile.fsrsVersion = 'FSRS-6';
+  render();
   const closed = start();
   shown = false;
   await closed();

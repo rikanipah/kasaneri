@@ -14,6 +14,9 @@ const {
 const conflict = /原卡片未删除|original cards were not removed|No originals were removed/i;
 const row = (db,sql,...bind) => db.query(sql).get(...bind);
 const count = (db,table,...bind) => row(db,'SELECT count(*) AS n FROM '+table,...bind).n;
+
+// 旧库允许改名默认体系文件夹；迁移用例直接写入旧数据模拟历史库，当前界面与仓储已禁止改名。
+const legacySystemDefaultTitle=(db,title)=>db.query("UPDATE system_folders SET title=?,updated_at=? WHERE id='system-folder:default'").run(title,Date.now());
 function fixture(t) {
   const temp=realpathSync(tmpdir()),root=mkdtempSync(join(temp,'kn-learning-transfer-'));
   const repos=[];
@@ -48,7 +51,12 @@ function verify(db) {
 }
 
 const finish=(db,report)=>remove(db,report.exportedCardIds,report.removableFolderIds,report.move);
-const idByTitle=(db,title)=>row(db,'SELECT id FROM nodes WHERE title=? AND deleted_at IS NULL',title).id;
+const nodeIds=db=>new Set(db.query('SELECT id FROM nodes').all().map(r=>r.id));
+const freshCard=(db,before,title)=>{
+  const rows=db.query("SELECT id FROM nodes WHERE deleted_at IS NULL AND kind<>'folder' AND title=?").all(title).filter(r=>!before.has(r.id));
+  assert.equal(rows.length,1,title);
+  return rows[0].id;
+};
 const pathOf=(db,id)=>db.zones.path('system',id).map(n=>n.title);
 const ops=db=>collectSyncOps(db,syncOpWindow(db,0,5000,true).ids);
 
@@ -76,7 +84,7 @@ test('保留包只带所选体系及祖先，合并后双向先修、同级边�
   const {a,b,c,d,ids,anchor}=hierarchy(f);
   const report=stage(db,[...ids,b],stageDir,null);
   assert.equal(report.cards,4);
-  const pkg=join(root,'roundtrip.kasaneri');
+  const pkg=join(root,'roundtrip.kn');
   await exportLibraryPackage(stageDir,'课程',pkg);
   const ext=await extractLibraryPackage(pkg);
   try{
@@ -92,12 +100,14 @@ test('保留包只带所选体系及祖先，合并后双向先修、同级边�
       verify(exported);
     }finally{exported.close()}
     const target=open('target');
-    for(const suffix of ['', '(2)']) {
+    for(const folderTitle of ['(课程)','(课程)(2)']) {
+      const before=nodeIds(target);
       const result=merge(target,ext.libraryDir,'课程');
+      assert.equal(result.folderTitle,folderTitle);
       assert.equal(result.cards,4);
-      const [x,y,u,v]=['甲','乙','丙','丁'].map(n=>idByTitle(target,n+suffix));
+      const [x,y,u,v]=['甲','乙','丙','丁'].map(n=>freshCard(target,before,n));
       assert.notEqual(x,a);
-      assert.deepEqual(pathOf(target,y),['科学','化学','甲'+suffix,'乙'+suffix]);
+      assert.deepEqual(pathOf(target,y),['科学','化学','甲','乙']);
       const rel=row(target,"SELECT * FROM card_relations WHERE kind='related' AND source_id=?",x);
       assert.equal(rel.related_role,rel.parent_id===x?'parent':'child');
       assert.equal(JSON.parse(rel.anchor).quote,'正文');
@@ -180,9 +190,10 @@ test('外链与 Anki 源冲突时分开映射，原始评语和第三方标识�
   target.query("INSERT INTO external_links VALUES(?,'vendor','item:1','old')").run(prior);
   const systems=new Set(['anki:sample']);
   const vendors=new Set(['vendor']);
-  for(const suffix of ['','(2)']){
+  for(let batch=0;batch<2;batch++){
+    const before=nodeIds(target);
     merge(target,stageDir,'导入');
-    const mapped=idByTitle(target,'导入卡'+suffix);
+    const mapped=freshCard(target,before,'导入卡');
     const entry=row(target,"SELECT * FROM external_links WHERE node_id=? AND external_id='card:55'",mapped);
     assert.ok(entry&&!systems.has(entry.system));
     systems.add(entry.system);
@@ -212,8 +223,9 @@ test('整库合入已有同名来源时，外链、历史与来源保持一一�
   const id=add('独立导入卡','cloze'),target=open('target');
   const original=target.create({kind:'cloze',parentId:target.ensureDefaultFolder(),title:'已有'}).node.id;
   link(db,id);link(target,original,'anki:sample','旧');
+  const before=nodeIds(target);
   merge(target,db.dataDir,'冲突来源');
-  const mapped=idByTitle(target,'独立导入卡');
+  const mapped=freshCard(target,before,'独立导入卡');
   const details=JSON.parse(row(target,'SELECT details FROM hist.review_log WHERE node_id=?',mapped).details);
   assert.notEqual(details.sourceKey,'anki:sample');
   assert.equal(count(target,'external_links WHERE node_id=? AND system=?',mapped,details.sourceKey),1);
@@ -242,9 +254,10 @@ test('阅读和学习快照在两次合入后各自可撤销，保留位置、�
   target.query("INSERT INTO hist.reading_log VALUES(?,?,123,'read','{}','{}',NULL)").run(event,priorId);
   target.sync.appendSyncOp('reading',event);
   const seen=new Set([event]);
-  for(const suffix of ['','(2)']) {
+  for(let batch=0;batch<2;batch++) {
+    const before=nodeIds(target);
     merge(target,stageDir,'阅读');
-    const next=idByTitle(target,'阅读'+suffix),mapped=target.getNode(next);
+    const next=freshCard(target,before,'阅读'),mapped=target.getNode(next);
     const state=row(target,'SELECT * FROM reading_state WHERE node_id=?',next);
     assert.equal(state.interval_ms,0);
     assert.equal(state.last_read_at,original.last_read_at);
@@ -287,11 +300,11 @@ test('已撤销阅读的排程快照仍指向同一合并事件；真实启用�
   service.grade({sessionId:review.sessionId,token:review.item.token,revision:review.item.revision,rating:3});
   service.undo(review.item.token);
   stage(db,[id,card],stageDir);
-  const target=open('target');
+  const target=open('target'),before=nodeIds(target);
   merge(target,stageDir,'撤销');
   const stream=ops(target);
   for(const [kind,table,title] of [['fsrs','review_log','待评'],['reading','reading_log','撤销阅读']]){
-    const mapped=idByTitle(target,title);
+    const mapped=freshCard(target,before,title);
     const sync=stream.filter(o=>o.nodeId===mapped);
     const log=row(target,'SELECT * FROM hist.'+table+' WHERE node_id=?',mapped);
     assert.ok(log.undone_at);
@@ -427,9 +440,9 @@ test('合入阅读增量在离线同伴上重放一次，再次收到不重复�
   const id=add('原读物','topic');
   await read(f,id,'read');
   stage(db,[id],stageDir);
-  const target=open('target');
+  const target=open('target'),before=nodeIds(target);
   merge(target,stageDir,'阅读');
-  const mapped=idByTitle(target,'原读物');
+  const mapped=freshCard(target,before,'原读物');
   const peer=open('peer'),folder=peer.ensureDefaultFolder();
   peer.writeSyncedNode({...target.getNode(mapped),folderId:folder,parentId:folder},null);
   const service=await StudyService.create(peer);
@@ -448,13 +461,13 @@ test('独立导出包保留重命名的默认体系文件夹，目标库已有�
   const id = add('默认提取卡'), custom = db.zones.createContainer('system','另一个分类');
   const other = add('其他提取卡');
   db.zones.moveCards('system',[other],custom);
-  db.zones.renameContainer('system','system-folder:default','自定义默认分类');
+  legacySystemDefaultTitle(db,'自定义默认分类');
   stage(db,[id],stageDir,null);
   const exported = open('stage');
   assert.deepEqual(pathOf(exported,id),['自定义默认分类','默认提取卡']);
   assert.equal(count(exported,"system_folders WHERE title='另一个分类'"),0);
   const target = open('target');
-  target.zones.renameContainer('system','system-folder:default','接收库分类');
+  legacySystemDefaultTitle(target,'接收库分类');
   merge(target,stageDir,'资料');
   assert.equal(row(target,"SELECT title FROM system_folders WHERE id='system-folder:default'").title,'接收库分类');
   assert.deepEqual(pathOf(db,id),['自定义默认分类','默认提取卡']);
@@ -465,7 +478,7 @@ test('独立导出包保留重命名的默认体系文件夹，目标库已有�
 test('默认分类只允许在刚刚创建的独立包中初始化；已有目录、已有资料库或重复目标均不改写',t=>{
   const {db,root,add,open,stageDir} = fixture(t);
   const id = add('新卡'), pinned='system-folder:default';
-  db.zones.renameContainer('system',pinned,'来源名称');
+  legacySystemDefaultTitle(db,'来源名称');
   const occupied = join(root,'occupied');
   mkdirSync(occupied);
   writeFileSync(join(occupied,'proof'),'unchanged');
@@ -481,7 +494,7 @@ test('默认分类只允许在刚刚创建的独立包中初始化；已有目�
   stage(db,[id],stageDir,null);
   const first = open('stage');
   assert.deepEqual(pathOf(first,id),['来源名称','新卡']);
-  db.zones.renameContainer('system',pinned,'后来名称');
+  legacySystemDefaultTitle(db,'后来名称');
   assert.throws(()=>stage(db,[id],stageDir,null));
   assert.deepEqual(pathOf(first,id),['来源名称','新卡']);
   assert.ok(db.getNode(id));

@@ -19,6 +19,8 @@ export interface LibraryEntry {
   name: string;
   path?: string;
   syncEnabled?: boolean;
+  /** 本机同步界面中的可选资料库分组，各设备独立保存。 */
+  syncGroup?: string;
   createdAt: string;
 }
 

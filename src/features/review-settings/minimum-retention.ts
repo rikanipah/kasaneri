@@ -14,6 +14,7 @@ type MinimumRetentionReport = {
 
 function result(report: MinimumRetentionReport, preferenceHint: EstimateView['preferenceHint']): HTMLElement[] {
   const { version, source, recommendedRetention, minWorkloadIndex, horizonDays, samples, reason } = report;
+  if (version !== 'FSRS-6') return [preferenceHint(t('最低建议留存率暂不可用。{0}', ''))];
   const parameterSource = source === 'custom' ? t('自定义模型参数') : t('模型默认参数');
   const label = preferenceHint(t('{0} · {1}', version, parameterSource));
   if (

@@ -3,7 +3,8 @@ import { mountSyncWindow } from '../ui/preferences';
 import { t } from '../core/i18n';
 import { connectionTest, createConflictManager, renderSync, SyncPanelState } from '../features/sync';
 
-mountSyncWindow({ connectionTest, createConflictManager });
+let updateControls: ReturnType<typeof renderSync>;
+mountSyncWindow({ connectionTest, createConflictManager }, state => updateControls?.(state));
 async function openConfiguration() {
   const dialog = document.querySelector<HTMLDialogElement>('#configuration')!;
   if (dialog.open) return;
@@ -12,7 +13,7 @@ async function openConfiguration() {
   const controls = window.syncControls!;
   const render = () => {
     body.replaceChildren();
-    renderSync(body, state, {
+    updateControls = renderSync(body, state, {
       hint(text) {
         const p = document.createElement('p');
         p.textContent = text;
@@ -31,6 +32,13 @@ async function openConfiguration() {
   const loading = document.createElement('p');
   loading.textContent = t('正在核对…');
   body.replaceChildren(loading);
+  dialog.addEventListener(
+    'close',
+    () => {
+      updateControls = undefined;
+    },
+    { once: true },
+  );
   dialog.showModal();
   try {
     const snapshot = await controls.syncStatus();

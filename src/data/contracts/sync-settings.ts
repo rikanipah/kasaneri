@@ -103,6 +103,7 @@ export interface SyncRememberConflictInput {
   detail: SyncConflict;
   peer: string;
   file?: string;
+  peerDeviceId?: string;
 }
 
 export interface SyncArchiveConflictInput {
@@ -234,7 +235,7 @@ export function readSyncSettingsResolve(input: unknown): SyncSettingsResolveInpu
     { key, choice } = value;
   if (
     typeof key !== 'string' ||
-    !/^(settingChoice|deckChoice):[a-f0-9]{64}$/.test(key) ||
+    !/^(?:(?:settingChoice|deckChoice|wholeChoice):[a-f0-9]{64}|globalSettings)$/.test(key) ||
     (choice !== 'local' && choice !== 'remote')
   )
     invalid();
@@ -248,7 +249,16 @@ export function readSyncRememberConflict(input: unknown): SyncRememberConflictIn
   const peer = value.peer === undefined ? '' : value.peer;
   if (typeof peer !== 'string' || peer.length > 200 || (value.file !== undefined && !isConflictFile(value.file)))
     invalid();
-  return value.file === undefined ? { detail, peer } : { detail, peer, file: value.file };
+  const rawDevice = value.peerDeviceId;
+  if (rawDevice !== undefined && typeof rawDevice !== 'string') invalid();
+  const peerDeviceId = typeof rawDevice === 'string' ? rawDevice.trim().toLowerCase() : '';
+  if (peerDeviceId && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(peerDeviceId)) invalid();
+  return {
+    detail,
+    peer,
+    ...(value.file === undefined ? {} : { file: value.file }),
+    ...(peerDeviceId ? { peerDeviceId } : {}),
+  };
 }
 
 export function readSyncArchiveConflict(input: unknown): SyncArchiveConflictInput {

@@ -2,7 +2,7 @@ import { t } from '../../core/i18n';
 import type { Material } from '../../core/model';
 
 /**
- * 「多张卡片压在同一处」时的一行卡片选项：左侧类型色块（记忆树同款、不带字母）+ 类型 · 标题。
+ * 「多张卡片压在同一处」时的一行卡片选项：左侧类型色块（关联树同款、不带字母）+ 类型 · 标题。
  * Ctrl+点高亮的 #link-picker 与高亮右键的多卡菜单共用，保证两处长得一样。
  */
 export type CardChoiceKind = 'topic' | 'extract' | 'cloze' | 'related' | 'prerequisite';

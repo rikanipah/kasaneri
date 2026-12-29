@@ -3,8 +3,12 @@ const fs=require('node:fs'),{join}=require('node:path');
 const source=fs.readFileSync(join(__dirname,'../src/sync/runtime/worker-pool.ts'),'utf8');
 const js=require('esbuild').transformSync(source,{format:'cjs',loader:'ts'}).code;
 const mod={};
+const countsSource=fs.readFileSync(join(__dirname,'../src/core/sync-conflict-counts.ts'),'utf8');
+const countsMod={exports:{}};
+Function('module','exports','require',require('esbuild').transformSync(countsSource,{format:'cjs',loader:'ts'}).code)(countsMod,countsMod.exports,id=>{throw Error(id)});
 Function('module','exports','require',js)(mod,{},id=>{
   if(id.endsWith('/i18n'))return {t:v=>v};
+  if(id==='../../core/sync-conflict-counts')return countsMod.exports;
   if(id==='./state-store')return {refreshSettingsConflicts:async()=>{}};
   if(id==='./session-data')return {createSessionState:deps=>({state:{deps,config:{enabled:true},passphrase:'local'},conflicts:{listScheduleConflicts:async()=>[]}}),syncPaths:()=>({}),readSyncSettings:async()=>{}};
   throw Error(id);

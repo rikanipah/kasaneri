@@ -1,30 +1,31 @@
 /** 解析卡片文本分隔、来源锚点及默认标题。 */
 import { t } from './i18n';
 import type { Anchor } from './model';
+import { callRustDomain } from './rust-core';
 
 export const CARD_START = '<!-- irtree-card -->\n';
 export const CARD_DIVIDER = '\n\n<!-- irtree-answer -->\n';
 
 export function titleFrom(text: string, limit = 40): string {
-  return Array.from(text.replace(/\s+/gu, ' ').trim()).slice(0, limit).join('') || t('未命名');
+  return (
+    Array.from(
+      text
+        .trim()
+        .split(/[\r\n]/u, 1)[0]
+        .replace(/\s+/gu, ' ')
+        .trim(),
+    )
+      .slice(0, limit)
+      .join('') || t('未命名')
+  );
 }
 
-/** 按 `名称` → `名称(2)` → `名称(3)` 顺延生成不重复的卡片标题。 */
-export function nextUniqueTitle(base: string, isTaken: (candidate: string) => boolean): string {
-  if (!isTaken(base)) return base;
-  let index = 2;
-  while (isTaken(`${base}(${index})`)) index += 1;
-  return `${base}(${index})`;
-}
-
-/** 在批量导入或合并时按 `名称` → `名称(2)` → `名称(3)` 分配不重复标题。 */
-export function createTitleAllocator(existing: Iterable<string>): (base: string) => string {
-  const used = new Set(existing);
-  return base => {
-    const resolved = nextUniqueTitle(base, candidate => used.has(candidate));
-    used.add(resolved);
-    return resolved;
-  };
+/**
+ * 统一重名规则（`md/对齐/00-总则与术语.md` 第 0.1 节第 10 项）：目标范围内未重名就保留名称；
+ * 重名时先占用者保留原名，后操作者从 `(2)` 起取首个可用编号，已有数字后缀则从下一号继续。
+ */
+export function nextUniqueName(desired: string, existing: Iterable<string>): string {
+  return callRustDomain<string>('uniqueName', { desired, existing: [...existing] });
 }
 
 export function cardParts(body: string): { content: string; answer: string } {

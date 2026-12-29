@@ -1,52 +1,43 @@
-/** 卡片学习登记、启停队列、搁置、留存判定与标签写库事务。 */
+/** 卡片学习登记、队列启停与批量恢复事务。 */
 import { randomUUID } from 'node:crypto';
-import {todoOrigin} from '../../core/todo-cycle';
+import { resetDefaults, type ResetDefaults } from './todo-defaults';
+import { callRustDomain } from '../../core/rust-core';
 import { t } from '../../core/i18n';
-import { DEFAULT_REVIEW_DECK_ID, type Material } from '../../core/model';
-import { nextDayStartMs, offsetStudyDayStart } from '../../core/study-day';
+import { DEFAULT_REVIEW_DECK_ID } from '../../core/model';
+import { offsetStudyDayStart } from '../../core/study-day';
+import { todoOrigin } from '../../core/todo-cycle';
 import {
-  latestZoneMembership,
-  rememberTodoStart,
-  localScheduleEvent,
-  parseSchedule,
-  takeTodoSnapshot,
   clearTodoExtras,
+  latestZoneMembership,
   readSchedule,
   recordMemoryEvent,
+  recordScheduleUndo,
   recordStudyChange,
-  sameScheduleStrict,
+  rememberTodoStart,
   type Schedule,
+  sameScheduleStrict,
+  scheduleUndoStatus,
+  takeTodoSnapshot,
   writeSchedule,
 } from '../../sync/op-reducers';
-import { scheduleUndoStatus, recordScheduleUndo } from '../../sync/op-reducers';
 import {
   clearCardBuriedUntil,
-  deleteBuriedTagAndClear,
   disableReadingState,
-  expireBuriedStateForNode,
   getActiveNodeKind,
   hasActiveReviewDeck,
-  hasBuriedTag,
   hasHoldTag,
   hasReviewCardRow,
   insertReadingStateIfMissing,
-  isSelectedChildInParentShortTerm,
   insertReviewCardIfMissing,
   isReviewCardEnabledFlag,
-  listDirectPrerequisiteParentsToBury,
-  listExpiredBuriedNodeIds,
-  queryPreHoldRestoreState,
   markClozeStudyEnabled,
   resetReadingStateForPause,
   resetReviewCardToNew,
-  setCardBuriedRows,
-  setCardHoldRows,
   setScheduleTableEnabled,
   updateReviewDeckIfChanged,
 } from '../store';
 import type { LifecycleEnv } from './env';
 
-export type BuryChange = { id: string; before: Schedule; after: Schedule; eventId?: string };
 export type EnrollmentPreview = {
   total: number;
   direct: number;
@@ -62,9 +53,11 @@ export function newReadingDueAt(now: number, settings: { newCardWaitDays?: numbe
 
 function hasContinuableMemory(stateJson: unknown): boolean {
   try {
-    const state = JSON.parse(String(stateJson ?? '{}')) as
-      | { lastReviewAt?: unknown; reps?: unknown; stability?: unknown }
-      | null;
+    const state = JSON.parse(String(stateJson ?? '{}')) as {
+      lastReviewAt?: unknown;
+      reps?: unknown;
+      stability?: unknown;
+    } | null;
     if (!state || typeof state !== 'object') return false;
     return state.lastReviewAt != null || Number(state.reps) > 0 || Number(state.stability) > 0;
   } catch {
@@ -72,33 +65,49 @@ function hasContinuableMemory(stateJson: unknown): boolean {
   }
 }
 
-function needsMemoryChoice(ctx: LifecycleEnv, id: string): boolean {
-  if (getActiveNodeKind(ctx.store.repository, id) !== 'cloze') return false;
-  const review = ctx.store.getRawReviewCardRow(id);
-  if (!review || Number(review.enabled) === 1 || !hasContinuableMemory(review.state)) return false;
-  const reading = ctx.store.getRawReadingStateRow(id);
-  if (!reading || Number(reading.enabled) === 1) return true;
-  // 双队列均关闭时，仅已完成且未进入留存判断的检测卡可选择如何延续记忆。
-  return !hasHoldTag(ctx.store.repository, id) && ctx.store.isReadingDismissed(id);
-}
-
+/** 全局去重后按输入顺序分批，限制单次跨桥数据量而不限制用户选择数量。 */
 export function previewEnrollment(ctx: LifecycleEnv, ids: string[]): EnrollmentPreview {
-  ids = [...new Set(ids)];
+  const unique = [...new Set(ids)];
   const choiceIds: string[] = [];
-  for (const id of ids) {
-    const node = ctx.store.repository.getNode(id);
-    if (!node || node.kind === 'folder') throw Error(t('卡片不存在。'));
-    if (needsMemoryChoice(ctx, id)) choiceIds.push(id);
+  for (let start = 0; start < unique.length; start += 4096) {
+    choiceIds.push(...previewBatch(ctx, unique.slice(start, start + 4096)).choiceIds);
   }
-  return {
-    total: ids.length,
-    direct: ids.length - choiceIds.length,
-    needChoice: choiceIds.length,
-    choiceIds,
-  };
+  return { total: unique.length, direct: unique.length - choiceIds.length, needChoice: choiceIds.length, choiceIds };
 }
 
-export function registerStudyCard(ctx: LifecycleEnv, id: string, reviewDeckId?: string): void {
+function enrollmentCards(ctx: LifecycleEnv, unique: string[]) {
+  const repo = ctx.store.repository;
+  const cards: Record<string, object> = Object.create(null);
+  for (const id of unique) {
+    const kind = getActiveNodeKind(repo, id);
+    if (!kind || kind === 'folder') throw Error(t('卡片不存在。'));
+    const review = ctx.store.getRawReviewCardRow(id);
+    const reading = ctx.store.getRawReadingStateRow(id);
+    cards[id] = {
+      kind,
+      held: hasHoldTag(repo, id),
+      dismissed: ctx.store.isReadingDismissed(id),
+      review: review ? { enabled: review.enabled, state: review.state } : undefined,
+      reading: reading ? { enabled: reading.enabled } : undefined,
+    };
+  }
+  return cards;
+}
+
+function previewBatch(ctx: LifecycleEnv, ids: string[]): EnrollmentPreview {
+  return callRustDomain<EnrollmentPreview>('lifecyclePlan', {
+    op: 'previewEnrollment',
+    ids,
+    cards: enrollmentCards(ctx, ids),
+  });
+}
+
+export function registerStudyCard(
+  ctx: LifecycleEnv,
+  id: string,
+  reviewDeckId?: string,
+  defaults?: { reading: { due_at: number }; origin: ReturnType<typeof todoOrigin> },
+): void {
   const kind = getActiveNodeKind(ctx.store.repository, id);
   if (!kind || kind === 'folder') return;
   const now = ctx.now();
@@ -143,9 +152,9 @@ export function registerStudyCard(ctx: LifecycleEnv, id: string, reviewDeckId?: 
   }
   const active = kind === 'cloze' && isReviewCardEnabledFlag(ctx.store.repository, id);
   const settings = ctx.pool.getSettings();
-  const dueAt = settings.newCardWaitDays > 0 ? newReadingDueAt(now, settings) : now;
+  const dueAt = settings.newCardWaitDays > 0 ? (defaults?.reading.due_at ?? newReadingDueAt(now, settings)) : now;
   if (insertReadingStateIfMissing(ctx.store.repository, id, dueAt, active ? 0 : 1))
-    rememberTodoStart(ctx.store.repository, id, dueAt, todoOrigin(settings));
+    rememberTodoStart(ctx.store.repository, id, dueAt, defaults?.origin ?? todoOrigin(settings));
   ctx.cacheHub.invalidate();
 }
 
@@ -155,6 +164,7 @@ export function setCardEnabled(
   enabled: boolean,
   memoryMode: EnrollmentMemoryMode = 'preserve',
   batch?: { id: string; size: number },
+  plan?: { now: number; defaults: ResetDefaults; learned: Set<string> },
 ) {
   if (memoryMode !== 'preserve' && memoryMode !== 'new') throw Error(t('复习模式无效。'));
   if (memoryMode === 'new' && !enabled) throw Error(t('复习模式无效。'));
@@ -164,12 +174,12 @@ export function setCardEnabled(
   if (hasHoldTag(ctx.store.repository, id)) {
     throw Error(t('已加入留存判定：先放进暂存点，之后可在浏览卡片里取消或删除。'));
   }
-  registerStudyCard(ctx, id);
+  registerStudyCard(ctx, id, undefined, plan?.defaults);
   const table = node.kind === 'cloze' ? 'review_cards' : 'reading_state';
   const change = ctx.store.repository.transaction(() => {
     const before = readSchedule(ctx.store.repository, id)!;
     if ((node.kind === 'cloze' ? before.review?.enabled : before.reading.enabled) === Number(enabled)) return null;
-    const now = ctx.now();
+    const now = plan?.now ?? ctx.now();
     const todoBefore = node.kind === 'cloze' ? takeTodoSnapshot(ctx.store.repository, id) : undefined;
     if (todoBefore) clearTodoExtras(ctx.store.repository, id);
     setScheduleTableEnabled(ctx.store.repository, table, id, enabled);
@@ -178,11 +188,19 @@ export function setCardEnabled(
         disableReadingState(ctx.store.repository, id);
         markClozeStudyEnabled(ctx.store.repository, id);
       } else {
-        resetReadingStateForPause(ctx.store.repository, id, newReadingDueAt(now, ctx.pool.getSettings()));
-        if(ctx.store.repository.ascendingTodoPriority)ctx.store.repository.setSetting('todoOrigin:'+id,todoOrigin(ctx.pool.getSettings(),true));
+        resetReadingStateForPause(
+          ctx.store.repository,
+          id,
+          plan?.defaults.reading.due_at ?? newReadingDueAt(now, ctx.pool.getSettings()),
+        );
+        if (ctx.store.repository.ascendingTodoPriority)
+          ctx.store.repository.setSetting(
+            'todoOrigin:' + id,
+            plan?.defaults.pausedOrigin ?? todoOrigin(ctx.pool.getSettings(), true),
+          );
       }
     }
-    const learned = hasContinuableMemory(before.review?.state);
+    const learned = plan ? plan.learned.has(id) : hasContinuableMemory(before.review?.state);
     let eventId: string | null;
     const groupId = batch?.id ?? (enabled ? randomUUID() : undefined);
     if (node.kind === 'cloze' && enabled && before.review?.enabled === 0 && (!learned || memoryMode === 'new')) {
@@ -202,23 +220,50 @@ export function setCardEnabled(
       if (enabled) {
         const resetChosen = Boolean(learned && memoryMode === 'new');
         if (resetChosen)
-          recordStudyChange(ctx.store.repository, id, now, before, after, undefined, {
-            category: 'operation',
-            operation: 'reset-review-data',
+          recordStudyChange(
+            ctx.store.repository,
+            id,
+            now,
+            before,
+            after,
+            undefined,
+            {
+              category: 'operation',
+              operation: 'reset-review-data',
+              groupId,
+            },
+            { batch },
+          );
+        eventId = recordStudyChange(
+          ctx.store.repository,
+          id,
+          now,
+          before,
+          after,
+          undefined,
+          {
+            category: 'review',
+            operation: 'enroll-review',
+            ...(resetChosen ? { reset: true } : {}),
             groupId,
-          }, { batch });
-        eventId = recordStudyChange(ctx.store.repository, id, now, before, after, undefined, {
-          category: 'review',
-          operation: 'enroll-review',
-          ...(resetChosen ? { reset: true } : {}),
-          groupId,
-        }, { batch, todoBefore });
+          },
+          { batch, todoBefore },
+        );
       } else {
-        eventId = recordStudyChange(ctx.store.repository, id, now, before, after, undefined, {
-          category: 'review',
-          operation: 'pause-todo',
-          groupId,
-        }, { batch, todoBefore });
+        eventId = recordStudyChange(
+          ctx.store.repository,
+          id,
+          now,
+          before,
+          after,
+          undefined,
+          {
+            category: 'review',
+            operation: 'pause-todo',
+            groupId,
+          },
+          { batch, todoBefore },
+        );
       }
     } else eventId = recordStudyChange(ctx.store.repository, id, now, before, after, undefined, { groupId }, { batch });
     return { id, before, after, eventId: eventId ?? undefined };
@@ -233,33 +278,38 @@ export function setCardEnabledBatch(
   ids: string[],
   enabled: boolean,
   decisions?: Record<string, EnrollmentMemoryMode>,
+  check?: (committing?: boolean) => void,
 ) {
   if (decisions !== undefined && (!decisions || typeof decisions !== 'object' || Array.isArray(decisions)))
     throw Error(t('复习模式无效。'));
   return ctx.store.repository.transaction(() => {
     const unique = [...new Set(ids)];
+    const now = ctx.now();
+    const plan = { now, defaults: resetDefaults(ctx, now), learned: new Set<string>() };
     let size = 0;
-    for (const id of unique) {
-      const node = ctx.store.repository.getNode(id);
-      if (!node || node.kind === 'folder') throw Error(t('卡片不存在。'));
-      const active = node.kind === 'cloze'
-        ? isReviewCardEnabledFlag(ctx.store.repository, id)
-        : Number(ctx.store.getRawReadingStateRow(id)?.enabled ?? 1) === 1;
-      if (active !== enabled) size++;
-      const decision = decisions?.[id];
-      if (decision !== undefined && (!enabled || node.kind !== 'cloze' || !['preserve', 'new'].includes(decision)))
-        throw Error(t('复习模式无效。'));
-      if (enabled && needsMemoryChoice(ctx, id)) {
-        const mode = decisions?.[id];
-        if (mode !== 'preserve' && mode !== 'new') throw Error(t('卡片状态已变化，请重新确认。'));
-      }
+    for (let start = 0; start < unique.length; start += 4096) {
+      check?.();
+      const ids = unique.slice(start, start + 4096);
+      const result = callRustDomain<{ size: number; learnedIds: string[] }>('lifecyclePlan', {
+        op: 'setEnabledBatch',
+        compact: true,
+        enabled,
+        ids,
+        cards: enrollmentCards(ctx, ids),
+        decisions:
+          decisions && Object.fromEntries(ids.filter(id => decisions[id] !== undefined).map(id => [id, decisions[id]])),
+      });
+      size += result.size;
+      for (const id of result.learnedIds) plan.learned.add(id);
     }
     const batch = { id: randomUUID(), size };
     const changes = unique.flatMap(id => {
+      check?.();
       const decision = enabled ? decisions?.[id] : undefined;
-      return setCardEnabled(ctx, id, enabled, decision ?? 'preserve', batch) ?? [];
+      return setCardEnabled(ctx, id, enabled, decision ?? 'preserve', batch, plan) ?? [];
     });
     if (changes.length !== size) throw Error(t('卡片状态已变化，请重新确认。'));
+    check?.(true);
     return changes;
   });
 }
@@ -306,7 +356,8 @@ export function restoreEnabledBatch(
       prior.eventId !== change.eventId ||
       !sameScheduleStrict(prior.before, change.before) ||
       !sameScheduleStrict(prior.after, change.after)
-    ) ambiguous.add(change.id);
+    )
+      ambiguous.add(change.id);
   }
   ctx.store.repository.transaction(() => {
     const priorities = new Map<string, number | null>();
@@ -335,8 +386,7 @@ export function restoreEnabledBatch(
       });
     }
     if (conflicts) throw batchConflictError(t('卡片的排程已变化，无法撤销。'), conflicts);
-    if (!batches.size && unique.size > 1)
-      throw batchConflictError(t('卡片的排程已变化，无法撤销。'), unique.size);
+    if (!batches.size && unique.size > 1) throw batchConflictError(t('卡片的排程已变化，无法撤销。'), unique.size);
     if (batches.size) {
       let mismatch = unique.size;
       for (const { size, count } of batches.values())
@@ -353,141 +403,4 @@ export function restoreEnabledBatch(
   });
   ctx.cacheHub.bus.emit('queue');
   ctx.cacheHub.invalidate();
-}
-
-export function setCardHold(ctx: LifecycleEnv, id: string, hold: boolean, groupId?: string, undoId?: string, size = 1): void {
-  const node = ctx.store.repository.getNode(id);
-  if (!node || node.kind === 'folder') throw Error(t('卡片不存在。'));
-  ctx.store.repository.transaction(() => {
-    if (hasHoldTag(ctx.store.repository, id) === hold) {
-      if (undoId) throw Error(t('卡片的排程已变化，无法撤销。'));
-      return;
-    }
-    if (hold) registerStudyCard(ctx, id);
-    const restore = hold ? undefined : queryPreHoldRestoreState(ctx.store.repository, id);
-    const before = readSchedule(ctx.store.repository, id)!;
-    const db = ctx.store.repository;
-    // 撤销转换后取消留存，旧到期日与原初值必须一起回退，且不可覆盖后续操作。
-    if (db.ascendingTodoPriority && hold && undoId) {
-      const row = localScheduleEvent(db, id, undoId);
-      if (row && JSON.parse(row.after_state).todoBefore) {
-        const prior = parseSchedule(row.before_state);
-        const status = scheduleUndoStatus(db, id, undoId, prior, before);
-        if (!prior.hold || typeof status === 'string') throw Error(t('卡片的排程已变化，无法撤销。'));
-        writeSchedule(db, id, prior);
-        recordScheduleUndo(db, id, ctx.now(), before, prior, undoId);
-        return;
-      }
-    }
-    let todoBefore: unknown[] | undefined;
-    // 留存期间改为主题或提取卡后，原复习身份只能转入新待办。
-    if (restore?.reviewEnabled && node.kind !== 'cloze') {
-      const settings = ctx.pool.getSettings();
-      if (db.ascendingTodoPriority) {
-        todoBefore = takeTodoSnapshot(db, id);
-        clearTodoExtras(db, id);
-        db.setSetting('todoOrigin:' + id, todoOrigin(settings));
-      }
-      setCardHoldRows(db, id, { reviewEnabled: false, pushEnabled: false });
-      resetReadingStateForPause(db, id, newReadingDueAt(ctx.now(), settings));
-    } else {
-      setCardHoldRows(db, id, restore ?? 'hold');
-    }
-    const after = readSchedule(ctx.store.repository, id)!;
-    if (undoId) recordScheduleUndo(ctx.store.repository, id, ctx.now(), before, after, undoId);
-    else recordStudyChange(ctx.store.repository, id, ctx.now(), before, after, undefined, {
-      groupId,
-      operation: hold && !before.reading.enabled && !before.review?.enabled ? 'hold-disabled' : 'schedule',
-    }, { ...(groupId ? { batch: { id: groupId, size } } : {}), ...(todoBefore ? { todoBefore } : {}) });
-  });
-  ctx.cacheHub.bus.emit('queue');
-  ctx.cacheHub.invalidate();
-}
-
-export function buryCardRecord(ctx: LifecycleEnv, id: string): BuryChange {
-  const node = ctx.store.repository.getNode(id);
-  if (!node || node.kind === 'folder') throw Error(t('卡片不存在。'));
-  registerStudyCard(ctx, id);
-  return ctx.store.repository.transaction(() => {
-    const before = readSchedule(ctx.store.repository, id)!;
-    const now = ctx.now();
-    const until = nextDayStartMs(now, ctx.pool.getSettings().dayStartHour);
-    setCardBuriedRows(ctx.store.repository, id, until);
-    const after = readSchedule(ctx.store.repository, id)!;
-    const eventId = recordStudyChange(ctx.store.repository, id, now, before, after);
-    return { id, before, after, eventId: eventId ?? undefined };
-  });
-}
-
-export function unburyCard(ctx: LifecycleEnv, id: string) {
-  const node = ctx.store.repository.getNode(id);
-  if (!node || node.kind === 'folder') throw Error(t('卡片不存在。'));
-  registerStudyCard(ctx, id);
-  const change = ctx.store.repository.transaction(() => {
-    if (!hasBuriedTag(ctx.store.repository, id)) return null;
-    const before = readSchedule(ctx.store.repository, id)!;
-    const now = ctx.now();
-    // 解除搁置只移除搁置限制，不改写原到期日与算法排程（待办、复习一致）。
-    deleteBuriedTagAndClear(ctx.store.repository, id);
-    const after = readSchedule(ctx.store.repository, id)!;
-    const eventId = recordStudyChange(ctx.store.repository, id, now, before, after);
-    return { id, before, after, eventId: eventId ?? undefined };
-  });
-  ctx.cacheHub.bus.emit('queue');
-  ctx.cacheHub.invalidate();
-  return change;
-}
-
-export function buryRelatedCards(
-  ctx: LifecycleEnv,
-  node: Material,
-  now: number,
-  exceptParentId?: string,
-): Array<{ id: string; revision: number; dueAt: number; buriedAt: number }> {
-  const settings = ctx.pool.getSettings();
-  if (!settings.buryNew && !settings.buryReview && !settings.buryLearning) return [];
-  // 三项开关为全局设置，且只作用于已达标先修子卡的直接手动先修父卡；未达标由先修父卡锁定处理。
-  ctx.cacheHub.dependencies.invalidate();
-  if (!ctx.cacheHub.dependencies.mastered(node.id)) return [];
-  const limit = nextDayStartMs(now, settings.dayStartHour);
-  const rows = listDirectPrerequisiteParentsToBury(ctx.store.repository, node.id, limit, now);
-  if (!rows.length) return [];
-  const blocked = ctx.cacheHub.blockedIds();
-  const buried: Array<{ id: string; revision: number; dueAt: number; buriedAt: number }> = [];
-  for (const row of rows) {
-    const stage = Number(row.stage);
-    const enabled =
-      stage === 0 ? settings.buryNew : stage === 2 ? settings.buryReview : settings.buryLearning;
-    if (!enabled || (stage !== 0 && stage !== 1 && stage !== 2 && stage !== 3)) continue;
-    const id = String(row.id);
-    if (id === exceptParentId || blocked.has(id)) continue;
-    // 同一整体短期闭环内（父卡重来时勾选本子卡）先修父卡不被联动搁置挡到下一学习日。
-    if (isSelectedChildInParentShortTerm(ctx.store.repository, node.id, id)) continue;
-    const before = readSchedule(ctx.store.repository, id);
-    if (!before || before.buried) continue;
-    setCardBuriedRows(ctx.store.repository, id, limit);
-    const after = readSchedule(ctx.store.repository, id);
-    if (before && after)
-      recordStudyChange(ctx.store.repository, id, now, before, after, { id: randomUUID(), kind: 'fsrs', at: now });
-    buried.push({ id, revision: Number(row.revision), dueAt: Number(row.dueAt), buriedAt: limit });
-  }
-  return buried;
-}
-
-export function cleanupExpiredBuriedTags(ctx: LifecycleEnv, now: number): void {
-  const ids = listExpiredBuriedNodeIds(ctx.store.repository, now);
-  if (!ids.length) return;
-  ctx.store.repository.transaction(() => {
-    for (const id of ids) {
-      const before = readSchedule(ctx.store.repository, id);
-      expireBuriedStateForNode(ctx.store.repository, id, now);
-      const after = readSchedule(ctx.store.repository, id);
-      if (before && after)
-        recordStudyChange(ctx.store.repository, id, now, before, after, {
-          id: 'unbury-rollover-' + id + '-' + now,
-          kind: 'fsrs',
-          at: now,
-        });
-    }
-  });
 }

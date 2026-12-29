@@ -167,3 +167,75 @@ test('满额后待办树菜单、快捷键与实际 Worker 不启动推送，保
     reopened.close();
   }
 });
+
+test('修改显示名快捷键不触发默认待办文件夹、直属日记和恢复，普通同名文件夹可以', async t => {
+  const { bindAppShortcuts } = await ui();
+  mock(t);
+  const handlers = [];
+  document.addEventListener = (name, fn) => {
+    if (name === 'keydown') handlers.push(fn);
+  };
+  document.querySelector = () => null;
+  const nodes = {
+    defaultTodo: { id: 'folder:unfiled', parentId: null, kind: 'folder', title: '默认' },
+    diary: { id: 'attached-diary', parentId: 'folder:unfiled', kind: 'folder', title: '日记' },
+    restore: { id: 'attached-restore', parentId: 'folder:unfiled', kind: 'folder', title: '恢复' },
+    rootDiary: { id: 'root-diary', parentId: null, kind: 'folder', title: '日记' },
+    otherRestore: { id: 'other-restore', parentId: 'other-folder', kind: 'folder', title: '恢复' },
+  };
+  let selected = nodes.defaultTodo;
+  const renamed = [];
+  bindAppShortcuts({
+    state: {
+      getState: () => ({
+        study: null,
+        editing: false,
+        answerShown: false,
+        currentCardId: null,
+        hasTaggableCard: false,
+        mode: 'main',
+        soloWindow: false,
+        browserVisible: false,
+      }),
+      getConfiguration: () => ({ shortcuts: { rename: 'F2' } }),
+      getCurrentDraft: () => null,
+      getSelectedNode: () => selected,
+      getDirectoryCollapsed: () => false,
+      getZone: () => null,
+    },
+    ui: { ignoreKeysOn: () => null, session: {} },
+    services: {},
+    cards: {},
+    navigation: {},
+    actions: { renameNode: node => renamed.push(node) },
+  });
+  const pressRename = () => {
+    let prevented = 0;
+    for (const fn of handlers)
+      fn({
+        key: 'F2',
+        code: 'F2',
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+        isComposing: false,
+        repeat: false,
+        target: { closest: () => null },
+        preventDefault: () => prevented++,
+        stopImmediatePropagation: () => {},
+      });
+    return prevented;
+  };
+  for (const key of ['defaultTodo', 'diary', 'restore']) {
+    selected = nodes[key];
+    pressRename();
+    assert.deepEqual(renamed, [], key + ' 不应触发 renameNode');
+  }
+  for (const key of ['rootDiary', 'otherRestore']) {
+    selected = nodes[key];
+    pressRename();
+    assert.equal(renamed.length, 1, key + ' 应触发 renameNode');
+    assert.equal(renamed.pop(), nodes[key]);
+  }
+});

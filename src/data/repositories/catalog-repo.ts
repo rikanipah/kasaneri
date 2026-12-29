@@ -8,6 +8,7 @@ type CatalogCount =
 type CatalogRows =
   | `SELECT n.id AS id${string}`
   | `SELECT n.id,n.title,n.kind,n.folder_id AS folderId,${string}`
+  | `SELECT t.tag AS tag,COUNT(*) AS count FROM node_tags t${string}`
   | `WITH RECURSIVE hits(id) AS (${string} ORDER BY n.position,n.id`;
 
 interface CatalogQuery {
@@ -18,6 +19,14 @@ interface CatalogQuery {
 export class CatalogRepository {
   blockedJson?: () => string;
   constructor(private readonly query: CatalogQuery) {}
+
+  allTags(): Array<{ tag: string; count: number }> {
+    const rows = this.query(
+      `SELECT t.tag AS tag,COUNT(*) AS count FROM node_tags t JOIN nodes n ON n.id=t.node_id
+      WHERE n.deleted_at IS NULL AND n.kind!='folder' GROUP BY t.tag ORDER BY t.tag`,
+    ).all() as Array<{ tag: string; count: number }>;
+    return rows.map(row => ({ tag: String(row.tag), count: Number(row.count) }));
+  }
 
   materializedCount(kinds: string[], folderId?: string | null, containerIdsSql?: string): number {
     const kindSql = kinds.length ? ` AND t.kind IN(${kinds.map(() => '?').join(',')})` : '';

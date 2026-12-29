@@ -4,13 +4,16 @@ import { lstat, mkdir, open, readdir, rename, rm, stat, type FileHandle } from '
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { Writable } from 'node:stream';
 import { createDeflateRaw, createInflateRaw } from 'node:zlib';
+import { zipEntries } from './zip-directory';
 import { t } from '../core/i18n';
 
 const CHUNK_SIZE = 65536;
 const ZIP32_MAX_SIZE = 0xffffffffn;
 const ZIP32_SAFE_LOCAL = 0xfff00000n;
 const ZIP32_MAX_ENTRIES = 0xffffn;
-const ALREADY_COMPRESSED = /\.(?:png|jpe?g|webp|gif|avif|mp3|m4a|ogg|opus|mp4|webm|zip|gz|zst)$/i;
+const ALREADY_COMPRESSED = /\.(?:png|jpe?g|webp|gif|avif|pdf|mp3|m4a|ogg|opus|mp4|webm|zip|gz|zst)$/i;
+
+export type ZipProgress = { doneBytes: number; totalBytes: number; doneFiles: number; totalFiles: number };
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -58,19 +61,6 @@ async function writeFull(handle: FileHandle, buf: Buffer, pos?: number): Promise
   }
 }
 
-async function readExact(handle: FileHandle, pos: bigint, length: number): Promise<Buffer> {
-  const buf = Buffer.allocUnsafe(length);
-  let offset = 0;
-  let cursor = Number(pos);
-  while (offset < length) {
-    const { bytesRead } = await handle.read(buf, offset, length - offset, cursor);
-    if (bytesRead <= 0) throw Error(t('资料库文件结构损坏。'));
-    offset += bytesRead;
-    cursor += bytesRead;
-  }
-  return buf;
-}
-
 async function* walkFiles(root: string, current = root): AsyncGenerator<{ rel: string; full: string }> {
   for (const entry of await readdir(current, { withFileTypes: true })) {
     const full = join(current, entry.name);
@@ -88,6 +78,7 @@ async function streamFileData(
   target: FileHandle,
   startPos: bigint,
   compress: boolean,
+  onChunk?: (bytes: number) => void,
 ): Promise<{ crc: number; compSize: bigint; uncompSize: bigint }> {
   let crc = 0xffffffff;
   let uncompSize = 0n;
@@ -103,6 +94,7 @@ async function streamFileData(
       await writeFull(target, chunk, writePos);
       writePos += chunk.length;
       compSize += BigInt(chunk.length);
+      onChunk?.(chunk.length);
     }
     return { crc: finishCrc32(crc), compSize, uncompSize };
   }
@@ -115,6 +107,7 @@ async function streamFileData(
         const chunk = raw as Buffer;
         crc = updateCrc32(crc, chunk);
         uncompSize += BigInt(chunk.length);
+        onChunk?.(chunk.length);
         if (!deflate.write(chunk)) await waitDrain(deflate);
       }
       deflate.end();
@@ -213,7 +206,11 @@ function buildCentralHeader(
 export async function packDirectoryToZipStream(
   sourceDir: string,
   targetFile: string,
-  options?: { forceZip64?: boolean; beforePublish?: (file: BigIntStats) => Promise<void> },
+  options?: {
+    forceZip64?: boolean;
+    beforePublish?: (file: BigIntStats) => Promise<void>;
+    onProgress?: (progress: ZipProgress) => void;
+  },
 ): Promise<void> {
   const out = resolve(targetFile);
   await mkdir(dirname(out), { recursive: true });
@@ -221,18 +218,39 @@ export async function packDirectoryToZipStream(
   const tmp = `${out}.${stamp}.tmp`;
   const cdTmp = `${out}.${stamp}.cd.tmp`;
   const forceZip64 = Boolean(options?.forceZip64);
+  const onProgress = options?.onProgress;
 
   let outHandle: FileHandle | null = null;
   let cdHandle: FileHandle | null = null;
   try {
+    const files: Array<{ rel: string; full: string; size: bigint }> = [];
+    let totalBytes = 0;
+    for await (const item of walkFiles(sourceDir)) {
+      const size = BigInt((await stat(item.full)).size);
+      files.push({ ...item, size });
+      totalBytes += Number(size);
+    }
+    const totalFiles = files.length;
+    let doneBytes = 0;
+    let doneFiles = 0;
+    let lastEmit = 0;
+    const emit = (force = false) => {
+      if (!onProgress) return;
+      const now = Date.now();
+      if (force || now - lastEmit >= 80) {
+        lastEmit = now;
+        onProgress({ doneBytes, totalBytes, doneFiles, totalFiles });
+      }
+    };
+    emit(true);
+
     outHandle = await open(tmp, 'w+');
     cdHandle = await open(cdTmp, 'w+');
     let offset = 0n;
     let cdSize = 0n;
     let entryCount = 0n;
 
-    for await (const { rel, full } of walkFiles(sourceDir)) {
-      const declaredSize = BigInt((await stat(full)).size);
+    for (const { rel, full, size: declaredSize } of files) {
       const nameBuf = Buffer.from(rel, 'utf8');
       const alreadyCompressed = ALREADY_COMPRESSED.test(rel);
       const method = alreadyCompressed ? 0 : 8;
@@ -242,7 +260,16 @@ export async function packDirectoryToZipStream(
       const placeholder = buildLocalHeader(nameBuf, method, 0, 0n, declaredSize, useZip64Local);
       await writeFull(outHandle, placeholder, Number(localOffset));
       const dataStart = localOffset + BigInt(placeholder.length);
-      const { crc, compSize, uncompSize } = await streamFileData(full, outHandle, dataStart, !alreadyCompressed);
+      const { crc, compSize, uncompSize } = await streamFileData(
+        full,
+        outHandle,
+        dataStart,
+        !alreadyCompressed,
+        bytes => {
+          doneBytes += bytes;
+          emit(false);
+        },
+      );
       await writeFull(
         outHandle,
         buildLocalHeader(nameBuf, method, crc, compSize, uncompSize, useZip64Local),
@@ -254,6 +281,8 @@ export async function packDirectoryToZipStream(
       await writeFull(cdHandle, central, Number(cdSize));
       cdSize += BigInt(central.length);
       entryCount++;
+      doneFiles++;
+      emit(doneFiles === totalFiles);
     }
 
     const cdOffset = offset;
@@ -309,7 +338,7 @@ export async function packDirectoryToZipStream(
     if (options?.beforePublish && identity) {
       const file = await lstat(tmp, { bigint: true });
       if (!file.isFile() || identity.dev !== file.dev || identity.ino !== file.ino || identity.size !== file.size)
-        throw Error(t('移除导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
+        throw Error(t('剪切导出期间资料已变化或附件不完整，原卡片未删除。请核对源库和目标。'));
       await options.beforePublish(file);
     }
     await rename(tmp, out);
@@ -320,35 +349,6 @@ export async function packDirectoryToZipStream(
     await rm(tmp, { force: true }).catch(() => {});
     throw err;
   }
-}
-
-function parseZip64Extra(extra: Buffer, uncomp32: number, comp32: number, offset32: number) {
-  let uncompSize = BigInt(uncomp32);
-  let compSize = BigInt(comp32);
-  let localOffset = BigInt(offset32);
-  let pos = 0;
-  while (pos + 4 <= extra.length) {
-    const tag = extra.readUInt16LE(pos);
-    const size = extra.readUInt16LE(pos + 2);
-    pos += 4;
-    if (pos + size > extra.length) break;
-    if (tag === 0x0001) {
-      let cur = pos;
-      const end = pos + size;
-      if (uncomp32 === 0xffffffff && cur + 8 <= end) {
-        uncompSize = extra.readBigUInt64LE(cur);
-        cur += 8;
-      }
-      if (comp32 === 0xffffffff && cur + 8 <= end) {
-        compSize = extra.readBigUInt64LE(cur);
-        cur += 8;
-      }
-      if (offset32 === 0xffffffff && cur + 8 <= end) localOffset = extra.readBigUInt64LE(cur);
-      break;
-    }
-    pos += size;
-  }
-  return { uncompSize, compSize, localOffset };
 }
 
 async function extractEntryStream(
@@ -369,6 +369,7 @@ async function extractEntryStream(
   const writeChunk = async (chunk: Buffer) => {
     crc = updateCrc32(crc, chunk);
     written += BigInt(chunk.length);
+    if (written > uncompSize) throw Error(t('资料库文件校验失败。'));
     if (!out.write(chunk)) await waitDrain(out);
   };
 
@@ -424,75 +425,40 @@ async function extractEntryStream(
   }
 }
 
-export async function unpackZipToDirectoryStream(zipFile: string, targetDir: string): Promise<void> {
+export async function unpackZipToDirectoryStream(
+  zipFile: string,
+  targetDir: string,
+  checkEntry?: (name: string, size: bigint) => void,
+  onProgress?: (progress: ZipProgress) => void,
+): Promise<void> {
   const handle = await open(zipFile, 'r');
   try {
     const fileSize = BigInt((await handle.stat()).size);
     if (fileSize < 22n) throw Error(t('资料库文件格式无效。'));
-    const tailLen = Number(fileSize < 65557n ? fileSize : 65557n);
-    const tailStart = fileSize - BigInt(tailLen);
-    const tail = await readExact(handle, tailStart, tailLen);
-
-    let eocdInTail = -1;
-    for (let i = tail.length - 22; i >= 0; i--) {
-      if (tail.readUInt32LE(i) === 0x06054b50) {
-        eocdInTail = i;
-        break;
-      }
-    }
-    if (eocdInTail < 0) throw Error(t('资料库文件格式无效。'));
-    const eocdPos = tailStart + BigInt(eocdInTail);
-    let entryCount = BigInt(tail.readUInt16LE(eocdInTail + 10));
-    let cdOffset = BigInt(tail.readUInt32LE(eocdInTail + 16));
-
-    if (eocdPos >= 20n) {
-      const locator = await readExact(handle, eocdPos - 20n, 20);
-      if (locator.readUInt32LE(0) === 0x07064b50) {
-        const z64Offset = locator.readBigUInt64LE(8);
-        if (z64Offset + 56n > fileSize) throw Error(t('资料库文件结构损坏。'));
-        const z64 = await readExact(handle, z64Offset, 56);
-        if (z64.readUInt32LE(0) !== 0x06064b50) throw Error(t('资料库文件结构损坏。'));
-        entryCount = z64.readBigUInt64LE(32);
-        cdOffset = z64.readBigUInt64LE(48);
-      }
-    }
-
     const root = resolve(targetDir);
     await mkdir(root, { recursive: true });
-    let pos = cdOffset;
-    for (let i = 0n; i < entryCount; i++) {
-      if (pos + 46n > fileSize) throw Error(t('资料库文件结构损坏。'));
-      const cd = await readExact(handle, pos, 46);
-      if (cd.readUInt32LE(0) !== 0x02014b50) throw Error(t('资料库文件结构损坏。'));
-      const method = cd.readUInt16LE(10);
-      const expectedCrc = cd.readUInt32LE(16);
-      const comp32 = cd.readUInt32LE(20);
-      const uncomp32 = cd.readUInt32LE(24);
-      const nameLen = cd.readUInt16LE(28);
-      const extraLen = cd.readUInt16LE(30);
-      const commentLen = cd.readUInt16LE(32);
-      const offset32 = cd.readUInt32LE(42);
-      const variableLen = nameLen + extraLen + commentLen;
-      if (pos + 46n + BigInt(variableLen) > fileSize) throw Error(t('资料库文件结构损坏。'));
-      const varBuf = variableLen ? await readExact(handle, pos + 46n, variableLen) : Buffer.alloc(0);
-      const relName = varBuf.subarray(0, nameLen).toString('utf8');
-      const extra = varBuf.subarray(nameLen, nameLen + extraLen);
-      pos += 46n + BigInt(variableLen);
-
-      if (!relName || relName.endsWith('/')) continue;
-      if (relName.includes('\0')) throw Error(t('资料库文件路径非法。'));
+    let doneBytes = 0;
+    let doneFiles = 0;
+    let lastEmit = 0;
+    const totalBytes = Number(fileSize);
+    for await (const { relName, dataStart, compSize, uncompSize, method, expectedCrc } of zipEntries(
+      handle,
+      fileSize,
+    )) {
+      checkEntry?.(relName, uncompSize);
       const dest = resolve(root, relName);
       if (!dest.startsWith(root + sep) && dest !== root) throw Error(t('资料库文件路径非法。'));
 
-      const { uncompSize, compSize, localOffset } = parseZip64Extra(extra, uncomp32, comp32, offset32);
-      if (localOffset + 30n > fileSize) throw Error(t('资料库文件数据块损坏。'));
-      const local = await readExact(handle, localOffset, 30);
-      if (local.readUInt32LE(0) !== 0x04034b50) throw Error(t('资料库文件数据块损坏。'));
-      const dataStart = localOffset + 30n + BigInt(local.readUInt16LE(26) + local.readUInt16LE(28));
-      if (dataStart + compSize > fileSize) throw Error(t('资料库文件数据块损坏。'));
-
       await extractEntryStream(handle, dataStart, compSize, uncompSize, method, expectedCrc, dest);
+      doneBytes += Number(compSize);
+      doneFiles++;
+      const now = Date.now();
+      if (onProgress && now - lastEmit >= 80) {
+        lastEmit = now;
+        onProgress({ doneBytes: Math.min(doneBytes, totalBytes), totalBytes, doneFiles, totalFiles: doneFiles });
+      }
     }
+    onProgress?.({ doneBytes: totalBytes, totalBytes, doneFiles, totalFiles: doneFiles });
   } finally {
     await handle.close().catch(() => {});
   }

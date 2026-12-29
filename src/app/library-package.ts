@@ -1,7 +1,8 @@
+import { extractAndroid } from './android-package';
 import { archiveRoot, transferVersions } from './archive-store';
-/** 资料库单文件包（.kasaneri）打包、解包、导出与导入为独立新库。 */
+/** 资料库单文件包（.kn）打包、解包、导出与导入为独立新库。 */
 import { type BigIntStats, existsSync, statSync } from 'node:fs';
-import { cp, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import { t } from '../core/i18n';
@@ -11,9 +12,16 @@ import type { LibraryEntry, LibraryRegistry } from '../core/model';
 import { omitPackageParameters, setNewLibraryParameters } from '../data/transfer';
 import { prepareIndependentLibrary } from '../data/backup-state';
 import { omitPackageEditChoices } from '../data/snapshot-io';
-import { managedLibraryParent, prepareLibraryDirectory, readLibraryRegistry, saveEntry } from './libraries';
-import { numberedLibraryName, readDirectoryIdentity, validLibraryName } from './library-identity';
+import {
+  dedupeLibraryLabel,
+  managedLibraryParent,
+  prepareLibraryDirectory,
+  readLibraryRegistry,
+  saveEntry,
+} from './libraries';
+import { readDirectoryIdentity, requireLibraryName, validLibraryName } from './library-identity';
 import { validateSnapshot, writeSnapshot } from './snapshot';
+import { zipEntries } from './zip-directory';
 import { packDirectoryToZipStream, unpackZipToDirectoryStream } from './zip-stream';
 
 interface PackageManifest {
@@ -68,6 +76,8 @@ export interface ExtractedLibraryPackage {
   rootDir: string;
   libraryDir: string;
   libraryName: string;
+  android?: boolean;
+  archiveTime?: number;
   backupTime?: number;
   extraFiles?: number;
   archiveHash?: string;
@@ -88,7 +98,36 @@ function snapshotTime(manifest: PackageManifest) {
   return undefined;
 }
 
-export async function extractLibraryPackage(sourcePath: string): Promise<ExtractedLibraryPackage> {
+async function isAndroidPackage(filePath: string): Promise<boolean> {
+  const handle = await open(filePath, 'r');
+  try {
+    const first = Buffer.alloc(1);
+    const { bytesRead } = await handle.read(first, 0, 1, 0);
+    if (bytesRead > 0 && first[0] === 123) {
+      throw Error(t('这是安卓工作目录文件。请在安卓资料库管理中导出含附件的备份，再导入。'));
+    }
+    const fileSize = BigInt((await handle.stat()).size);
+    if (fileSize < 22n) return false;
+    let hasManifest = false;
+    let hasSnapshot = false;
+    let hasReviews = false;
+    let hasPcDb = false;
+    for await (const { relName } of zipEntries(handle, fileSize)) {
+      if (relName === 'manifest.json') hasManifest = true;
+      else if (relName === 'snapshot.json') hasSnapshot = true;
+      else if (relName === 'reviews.json') hasReviews = true;
+      else if (relName === 'library/library.sqlite') hasPcDb = true;
+    }
+    return hasManifest && hasSnapshot && hasReviews && !hasPcDb;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+export async function extractLibraryPackage(
+  sourcePath: string,
+  _independent = false,
+): Promise<ExtractedLibraryPackage> {
   const full = resolve(sourcePath);
   if (!existsSync(full)) throw Error(t('找不到指定的资料库文件。'));
   const stat = statSync(full);
@@ -112,6 +151,18 @@ export async function extractLibraryPackage(sourcePath: string): Promise<Extract
   }
   const stage = await mkdtemp(join(tmpdir(), 'kn-lib-import-'));
   try {
+    if (await isAndroidPackage(full)) {
+      const imported = await extractAndroid(full, stage);
+      return {
+        rootDir: stage,
+        libraryDir: join(stage, 'library'),
+        ...imported,
+        android: true,
+        cleanup: async () => {
+          await rm(stage, { recursive: true, force: true }).catch(() => {});
+        },
+      };
+    }
     await unpackZipToDirectory(full, stage);
     const libDir = await validateSnapshot(stage);
     const manifest = JSON.parse(await readFile(join(stage, 'manifest.json'), 'utf8')) as PackageManifest;
@@ -145,7 +196,7 @@ export async function importLibraryAsNew(
   customName?: string,
   adoptParameters?: boolean,
 ): Promise<{ registry: LibraryRegistry; created: LibraryEntry }> {
-  const extracted = await extractLibraryPackage(sourcePath);
+  const extracted = await extractLibraryPackage(sourcePath, true);
   try {
     return await importExtractedLibrary(stateDir, dataDir, extracted, customName, adoptParameters);
   } finally {
@@ -176,13 +227,8 @@ export async function importExtractedLibrary(
   const base = validLibraryName(extracted.libraryName) ? extracted.libraryName : 'Imported';
   const existing = readLibraryRegistry(stateDir);
   const parent = managedLibraryParent(dataDir, existing);
-  const names = new Set(existing.libraries.map(entry => entry.name.toLowerCase()));
-  let targetName = customName ?? base;
-  if (!customName) {
-    for (let i = 2; names.has(targetName.toLowerCase()) || existsSync(join(parent, targetName)); i++) {
-      targetName = numberedLibraryName(base, i);
-    }
-  }
+  const desired = customName === undefined ? base : requireLibraryName(customName);
+  const targetName = dedupeLibraryLabel(existing, desired, undefined, parent, true);
   const { created } = prepareLibraryDirectory(stateDir, dataDir, targetName);
   const root = created.path!;
   const library = join(root, 'library');
@@ -196,11 +242,13 @@ export async function importExtractedLibrary(
     }
     await importRetainedSnapshots(extracted, root);
     if (extracted.archiveHash !== undefined) {
-      if (!extracted.backupTime) throw Error(t('资料库完整性校验失败。'));
+      // 安卓单文件历史已在入库时续计，存档单独计算跨端存放时长。
+      const archiveTime = extracted.archiveTime ?? extracted.backupTime;
+      if (!archiveTime) throw Error(t('资料库完整性校验失败。'));
       await transferVersions(
         join(extracted.rootDir, 'archives'),
         archiveRoot(library),
-        Math.max(0, Date.now() - extracted.backupTime),
+        Math.max(0, Date.now() - archiveTime),
         extracted.archiveHash,
       );
     }
@@ -209,6 +257,7 @@ export async function importExtractedLibrary(
       if (restored !== extracted.extraFiles) throw Error(t('资料库完整性校验失败。'));
     }
     prepareIndependentLibrary(database, extracted.backupTime);
+    if (extracted.android && !customName) created.displayName = dedupeLibraryLabel(existing, extracted.libraryName);
     created.syncEnabled = false;
     const { registry } = saveEntry(stateDir, readLibraryRegistry(stateDir), created);
     return { registry, created };

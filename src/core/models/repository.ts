@@ -79,13 +79,13 @@ export interface Repository {
   folders(): Array<{ id: string; title: string; parentId: string | null }>;
   resetStudyForKindChange(id: string): void;
   remove(id: string, mode?: 'single' | 'branch'): unknown;
+  clearFolder(id: string): { cleared: number; deletedAt: number | null };
   path(id: string): TreeNode[];
   anchors(id: string): Array<{ id: string; anchor: Anchor }>;
   save(input: SaveInput): { revision: number };
   writeSyncedNode(node: NodeInput, current: Material | null, restore?: boolean): void;
   removeSyncedNode(node: Material): void;
   ensureDefaultFolder(exclude?: string): string;
-  renameDefaultFolder(name: string): void;
   reviewDecks(): Array<{ id: string; title: string; parentId: string | null }>;
   getAsset(id: string): Asset | null;
   localSettingsDeviceId(preferred?: string): string;
@@ -136,6 +136,7 @@ export interface Repository {
       now: number,
       eventId: string,
       undo: boolean,
+      restore?: string,
     ): void;
     isPendingExcerptGrade(nodeId: string): boolean;
     clearPendingExcerptGrade(nodeId: string): void;
@@ -150,6 +151,7 @@ export interface Repository {
   };
   readonly catalog: {
     blockedJson?: () => string;
+    allTags(): Array<{ tag: string; count: number }>;
     materializedCount(kinds: string[], folderId?: string | null, containerIdsSql?: string): number;
     boundedCount(where: string, joins: string, args: unknown[], limit: number): number;
     listIds(input: {
@@ -248,6 +250,7 @@ export interface Repository {
       },
       peer?: string,
       file?: string,
+      peerDeviceId?: string,
     ): void;
     getReviewSchedule(nodeId: string): { state: string; due_at: number; stage: number } | undefined;
     updateReviewSchedule(input: {

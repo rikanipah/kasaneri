@@ -11,9 +11,9 @@ DEFAULT_SETTINGS.learnAheadMinutes=0;DEFAULT_SETTINGS.directoryDispersion=false;
 const roots=[];
 test.after(()=>{for(const dir of roots)try{rmSync(dir,{recursive:true,force:true});}catch{}});
 function repo(){const dir=mkdtempSync(join(os.tmpdir(),'kasaneri-r01-'));roots.push(dir);return new Repository(dir);}
-const base=new Date(2026,11,15,12,0,0).getTime();
-function dayStart(ms,hour=4){const d=new Date(ms);if(d.getHours()<hour)d.setDate(d.getDate()-1);d.setHours(hour,0,0,0);return d.getTime();}
-function studyDay(ms,hour,days){const d=new Date(dayStart(ms,hour));d.setDate(d.getDate()+days);d.setHours(hour,0,0,0);return d.getTime();}
+const base=Date.UTC(2026,11,15,12,0,0);
+function dayStart(ms,hour=4){const d=new Date(ms);if(d.getUTCHours()<hour)d.setUTCDate(d.getUTCDate()-1);d.setUTCHours(hour,0,0,0);return d.getTime();}
+function studyDay(ms,hour,days){const d=new Date(dayStart(ms,hour));d.setUTCDate(d.getUTCDate()+days);d.setUTCHours(hour,0,0,0);return d.getTime();}
 async function serviceOf(db,now,settings={}){
  const service=await StudyService.create(db,()=>now());
  const config=service.config();
@@ -197,12 +197,11 @@ test('R01-3 100/30/10 批量：只分类一次、弹窗数量准确、取消零�
   // 取消：前端不提交即零写入（以下是取消时不调用后端的等价状态）
   for(const id of ids)assert.deepEqual(minimal(db,id),before.get(id));
 
-  // 写前复核身份：缺少待选决定时整批拒绝且零写入
-  assert.throws(()=>service.setEnabledBatch(ids,true,{}),/重新确认|状态已变化/);
+  // 加入复习直接保留原有记忆数据，不再要求决定；非法决定仍整批拒绝。
+  assert.throws(()=>service.setEnabledBatch(ids,true,{[memoryIds[0]]:'invalid'}),/复习模式无效/);
   for(const id of ids)assert.deepEqual(minimal(db,id),before.get(id),'拒绝后零写入');
 
   const decisions={};
-  for(const id of memoryIds)decisions[id]='preserve';
   const changes=service.setEnabledBatch(ids,true,decisions);
   assert.equal(changes.length,100);
   for(const id of ids){
@@ -463,15 +462,15 @@ test('R01-9 Worker 校验：分类动作、缺少决定拒绝且零写入、显�
   await client.request('setStudyEnabled',{id:card.id,enabled:false});
   assert.equal((await state()).reviewEnabled,false);
   assert.equal((await state()).pushEnabled,true);
-  const preview=await client.request('previewStudyEnrollment',{ids:[card.id]});
-  assert.equal(preview.needChoice,1);
   const before=await client.request('cardInfo',{id:card.id});
-  await assert.rejects(client.request('setStudyEnabled',{id:card.id,enabled:true}));
-  await assert.rejects(client.request('setStudyEnabledBatch',{ids:[card.id],enabled:true}));
+  // 加入复习直接保留原有记忆数据，不再要求调用方选择；非法决定仍拒绝。
   await assert.rejects(client.request('setStudyEnabledBatch',{ids:[card.id],enabled:true,decisions:{[card.id]:'invalid'}}));
-  assert.equal((await state()).reviewEnabled,false,'拒绝后零写入');
-  assert.equal((await client.request('cardInfo',{id:card.id})).reviewEnabled,before.reviewEnabled);
-  const batch=await client.request('setStudyEnabledBatch',{ids:[card.id],enabled:true,decisions:{[card.id]:'preserve'}});
+  await client.request('setStudyEnabled',{id:card.id,enabled:true});
+  assert.equal((await state()).reviewEnabled,true);
+  assert.equal((await client.request('cardInfo',{id:card.id})).reviewDueAt,before.reviewDueAt);
+  await client.request('setStudyEnabled',{id:card.id,enabled:false});
+  assert.equal((await state()).reviewEnabled,false);
+  const batch=await client.request('setStudyEnabledBatch',{ids:[card.id],enabled:true});
   assert.equal(batch.length,1);
   assert.equal((await state()).reviewEnabled,true);
   await client.request('restoreStudyEnabledBatch',{changes:batch});

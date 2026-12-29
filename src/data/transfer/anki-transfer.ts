@@ -131,7 +131,9 @@ const allHistory = `${rawFields}anki_review_log` as const;
 const pickedHistory = `${rawFields}hist.anki_review_log${selectedNodes}` as const;
 type ExternalSource = {
   prepare(sql: typeof sourceTables | typeof missingKey): Pick<StatementSync, 'get'>;
-  prepare(sql: typeof allSources | typeof selectedAnkiSources | typeof allLinks | typeof pickedLinks): Pick<StatementSync, 'iterate'>;
+  prepare(
+    sql: typeof allSources | typeof selectedAnkiSources | typeof allLinks | typeof pickedLinks,
+  ): Pick<StatementSync, 'iterate'>;
 };
 type AnkiHistory = {
   prepare(sql: typeof findHistory): Pick<StatementSync, 'get'>;

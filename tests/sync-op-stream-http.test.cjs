@@ -9,7 +9,7 @@ const {
   DatabaseClient,
   Repository,
   StudyService,
-  applySyncOps,
+  bindRepositoryOperations,
   collectSyncOps,
   createEventIndexReader,
   createSyncHttpServer,
@@ -22,6 +22,10 @@ const {
   syncOpWindow,
   syncPeerPost,
   writeSyncOpCursor,
+  collectTrees,
+  exchangeTrees,
+  listTreeConflicts,
+  resolveTreeConflict,
 } = require('../dist/storage-test.cjs');
 
 const SECRET = 'op-stream-http-secret';
@@ -56,9 +60,17 @@ function makeDispatcher(db) {
         return Number(payload.seq);
       }
       case 'syncApplyOps':
-        return applySyncOps(db, Array.isArray(payload.ops) ? payload.ops : []);
+        return bindRepositoryOperations(db).applyIncomingOps(payload.ops, payload.cursor, payload.peer);
       case 'syncReplayPending':
         return replayPendingSyncOps(db);
+      case 'syncStructureCollect':
+        return collectTrees(db);
+      case 'syncStructureExchange':
+        return exchangeTrees(db, String(payload.peerDeviceId ?? ''), payload.trees);
+      case 'syncStructureConflicts':
+        return listTreeConflicts(db);
+      case 'syncStructureResolve':
+        return resolveTreeConflict(db, String(payload.peerDeviceId ?? ''), payload.partition, payload.choice);
       case 'syncDecisions':
         return [];
       case 'syncApplyDecisions':
@@ -392,8 +404,23 @@ test('惰性 EventIndexReader：打开资料库不预挂临时触发器，Worker
     const idx = await client.request('syncOpIndex');
     assert.equal(typeof idx, 'string');
     assert.ok(idx.length > 0);
+    assert.equal(await client.request('syncOpIndex', { readOnly: true }), idx);
     const maxSeq = await client.request('syncOpsStreamMax');
     assert.equal(typeof maxSeq, 'number');
+    assert.equal(maxSeq, 0);
+    const empty = await client.request('syncOpsStream', { sinceSeq: 0, limit: 10, studyChanges: 1 });
+    assert.deepEqual(empty, { indexId: idx, ops: [], nextSeq: 0, more: false });
+    const reset = await client.request('syncOpsStream', { sinceSeq: 0, limit: 10, indexId: 'stale', studyChanges: 1 });
+    assert.deepEqual(reset, { indexId: idx, ops: [], nextSeq: 0, reset: true, more: false });
+    await assert.rejects(
+      () => client.request('syncOpsStream', { sinceSeq: -1, limit: 10 }),
+      /同步游标无效/,
+    );
+    await assert.rejects(() => client.request('syncOpsStream', { sinceSeq: 0, limit: 0 }), /同步游标无效/);
+    assert.equal(await client.request('syncOpCursor', { deviceId: 'dev-a', indexId: idx }), 0);
+    assert.equal(await client.request('syncOpCursor', { deviceId: 'dev-a', indexId: idx, seq: 5 }), 5);
+    assert.equal(await client.request('syncOpCursor', { deviceId: 'dev-a', indexId: idx, seq: 3 }), 3);
+    assert.equal(await client.request('syncOpCursor', { deviceId: 'dev-a', indexId: idx }), 5, '对端游标只增不减');
     const ids = await client.request('syncIdsAll', { studyChanges: 1 });
     assert.ok(Array.isArray(ids), '兼容旧端的 syncIdsAll 按需触发时仍正常工作');
   } finally {
@@ -405,4 +432,62 @@ test('惰性 EventIndexReader：打开资料库不预挂临时触发器，Worker
   const workerSource = fs.readFileSync(resolve('src/worker/worker.ts'), 'utf8');
   const calls = workerSource.match(/createEventIndexReader\(/g) || [];
   assert.equal(calls.length, 1, 'worker.ts 中仅应有一处惰性调用 createEventIndexReader');
+});
+
+
+test('HTTP 非法事件页不能被当作空页提交，合法过滤空页可推进游标', async () => {
+  const peer = await createPeer('page-guard');
+  try {
+    const post = syncPeerPost(peer.base, SECRET);
+    const page = { deviceId: 'sender', opIndex: 'idx', opSeq: 7, ops: [] };
+    for (const patch of [{ ops: null }, { ops: [null] }, { opSeq: '7' }, { opIndex: '' }, { deviceId: '' }]) {
+      await assert.rejects(post('/sync/push', { ...page, ...patch }));
+      assert.equal(readSyncOpCursor(peer.db, 'sender', 'idx'), 0);
+    }
+    await post('/sync/push', page);
+    assert.equal(readSyncOpCursor(peer.db, 'sender', 'idx'), 7);
+  } finally { await peer.close(); }
+});
+
+
+test('桌面游标落盘失败整页回滚，重试只登记一次，冲突与来源同事务保留', async () => {
+  const a = await createPeer('atomic-source');
+  const b = await createPeer('atomic-target');
+  try {
+    const folder = a.db.create({ kind: 'folder', title: 'Atomic' }).node;
+    const card = createCard(a, folder.id, 'atomic');
+    mirrorNode(a, b, folder.id);
+    mirrorNode(a, b, card.id);
+    const { eventId } = reviewCard(a, folder.id, 3);
+    const ops = collectSyncOps(a.db, [eventId]);
+    const cursor = { deviceId: 'sender', indexId: 'idx', seq: 7 };
+    const apply = bindRepositoryOperations(b.db).applyIncomingOps;
+    const count = () => b.db.query('SELECT count(*) n FROM review_log WHERE event_id=?').get(eventId).n;
+    const state = () => b.db.query('SELECT state,due_at,reps FROM review_cards WHERE node_id=?').get(card.id);
+    const before = state();
+    const fail = () => b.db.db.exec("CREATE TEMP TRIGGER fail_cursor BEFORE INSERT ON sync_op_peer_cursor BEGIN SELECT RAISE(ABORT,'cursor rejected'); END");
+    fail();
+    assert.throws(() => apply(ops, cursor, 'source'), /cursor rejected/);
+    assert.equal(count(), 0);
+    assert.deepEqual(state(), before);
+    assert.equal(readSyncOpCursor(b.db, 'sender', 'idx'), 0);
+    b.db.db.exec('DROP TRIGGER fail_cursor');
+    assert.equal(apply(ops, cursor, 'source').savedSeq, 7);
+    assert.equal(apply(ops, cursor, 'source').applied, 0);
+    assert.equal(count(), 1);
+    const rival = [{ ...ops[0], id: 'rival-event-123', reviewedAt: ops[0].reviewedAt + 1, rating: 1 }];
+    const next = { ...cursor, seq: 8 };
+    const records = () => b.db.query("SELECT value FROM settings WHERE key GLOB 'syncConflictRecord:*'").all();
+    fail();
+    assert.throws(() => apply(rival, next, 'source'), /cursor rejected/);
+    assert.equal(records().length, 0);
+    assert.equal(readSyncOpCursor(b.db, 'sender', 'idx'), 7);
+    b.db.db.exec('DROP TRIGGER fail_cursor');
+    const result = apply(rival, next, 'source');
+    assert.equal(result.conflicts.length, 1);
+    assert.equal(result.savedSeq, 8);
+    const [record] = records().map(row => JSON.parse(row.value));
+    assert.equal(record.peerDeviceId, 'sender');
+    assert.equal(record.peer, 'source');
+  } finally { await a.close(); await b.close(); }
 });

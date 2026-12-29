@@ -1,7 +1,10 @@
 /** IPC 动作名唯一清单与核心强类型请求契约。 */
+import type { AnkiImportResult, MarkdownImportResult } from './models';
+import type { ZoneNameUndo } from './zone-name-undo';
 import type {
   Anchor,
   Asset,
+  FileSnapshotContracts,
   CardRelation,
   CardRelationCandidate,
   CardRelationKey,
@@ -92,6 +95,7 @@ export const ACTION_NAMES = [
   'move',
   'restoreMove',
   'remove',
+  'clearFolder',
   'removeSelection',
   'simulateWorkload',
   'minimumRetention',
@@ -132,6 +136,7 @@ export const ACTION_NAMES = [
   'undoImageOcclusion',
   'undoCreation',
   'cardTags',
+  'allTags',
   'leechCount',
   'laterCount',
   'addCardTag',
@@ -195,6 +200,7 @@ export const ACTION_NAMES = [
   'optimizeBatch',
   'optimizeDeckApply',
   'fileSnapshotList',
+  'fileSnapshotCompare',
   'fileSnapshotRestore',
   'trashList',
   'trashRestore',
@@ -255,10 +261,17 @@ export interface NodeActionContracts {
   };
   zoneRenameContainer: { input: { zone: ZoneKind; id: string; title: string }; output: boolean };
   zoneMoveContainer: {
-    input: { zone: ZoneKind; id: string; parentId: string | null; position?: number };
-    output: boolean;
+    input: { zone: ZoneKind; id: string; parentId: string | null; position?: number } & {
+      peerId?: string | null;
+      after?: boolean;
+      nameUndo?: ZoneNameUndo;
+    };
+    output: ZoneNameUndo | undefined;
   };
-  zoneRemoveContainer: { input: { zone: ZoneKind; id: string }; output: ZoneContainerRemoval | null };
+  zoneRemoveContainer: {
+    input: { zone: ZoneKind; id: string; single?: boolean; onlyIfEmpty?: boolean };
+    output: ZoneContainerRemoval | null;
+  };
   zoneRestoreContainer: {
     input: { zone: ZoneKind; snapshot: ZoneContainerRemoval };
     output: undefined;
@@ -270,7 +283,7 @@ export interface NodeActionContracts {
   get: { input: { id: string }; output: Material | null };
   removalRoots: { input: { ids: string[] }; output: { selected: number; roots: TreeNode[] } };
   path: { input: { id: string }; output: TreeNode[] };
-  save: { input: SaveInput; output: { revision: number } };
+  save: { input: SaveInput; output: { revision: number; pointNames?: string[] } };
   openDiary: { input: undefined; output: { node: Material; created: boolean; folderCreated: boolean } };
   create: { input: CreateInput; output: { node: Material; undoable: boolean } };
   rename: { input: { id: string; title: string }; output: unknown };
@@ -278,6 +291,7 @@ export interface NodeActionContracts {
   restoreMove: { input: unknown; output: unknown };
   removeSelection: { input: { ids: string[]; roots: string[] }; output: string[] };
   remove: { input: { id: string; mode?: 'single' | 'branch' }; output: { destinationId: string | null } | unknown };
+  clearFolder: { input: { id: string }; output: { cleared: number; deletedAt: number | null } };
   moveCards: {
     input: { ids: string[]; parentId: string | null; position?: number };
     output: unknown;
@@ -295,6 +309,7 @@ export interface NodeActionContracts {
     output: { parentId: string | null; anchor: Anchor | null };
   };
   cardTags: { input: { id: string }; output: string[] };
+  allTags: { input: undefined; output: Array<{ tag: string; count: number }> };
   leechCount: { input: { id: string }; output: number };
   laterCount: { input: { id: string }; output: number };
   addCardTag: { input: { id: string; tag: string }; output: number };
@@ -394,8 +409,7 @@ export type SyncOpAction = keyof SyncActionContracts;
 
 // 这些动作已完成输入和输出收口，不能再通过宽泛重载跳过调用检查。
 export type StrictAction =
-  | 'fileSnapshotList'
-  | 'fileSnapshotRestore'
+  | keyof FileSnapshotContracts
   | SyncOpAction
   | 'openDiary'
   | 'zoneRestoreContainer'
@@ -417,7 +431,9 @@ export interface SyncOpRequest {
   ): Promise<SyncActionContracts[K]['output']>;
 }
 
-export interface HostActionContracts {
+import type { TrashActionContracts } from './action-contracts-trash';
+
+export interface HostActionContracts extends FileSnapshotContracts, TrashActionContracts {
   info: { input: undefined; output: unknown };
   settingGet: { input: { key: string }; output: unknown };
   settingSet: { input: { key: string; value: unknown }; output: unknown };
@@ -430,18 +446,6 @@ export interface HostActionContracts {
   assetTrashList: { input: undefined; output: Array<Asset & { deletedAt: number }> };
   assetRestore: { input: { id: string }; output: boolean };
   assetPurge: { input: { id: string }; output: boolean };
-  fileSnapshotList: {
-    input: { limit?: number } | undefined;
-    output: Array<{ id: string; nodeId: string; title: string; preview: string; createdAt: number; revision: number }>;
-  };
-  fileSnapshotRestore: { input: { id: string; nodeId: string; revision: number }; output: { changed: boolean } };
-  trashList: {
-    input: { limit?: number } | undefined;
-    output: Array<{ id: string; title: string; kind: NodeKind; deletedAt: number }>;
-  };
-  trashRestore: { input: { id: string }; output: { parentId: string | null; title: string } | null };
-  trashPurge: { input: { id: string }; output: boolean };
-  trashCleanup: { input: { retentionDays?: number } | undefined; output: number };
   cardWindow: { input: { id: string }; output: unknown };
   openPath: { input: { path: string }; output: unknown };
   pickFileLink: { input: undefined; output: { name: string; url: string } | null };
@@ -449,17 +453,10 @@ export interface HostActionContracts {
   openImageAsset: { input: { id: string }; output: unknown };
   copyImageAsset: { input: { id: string }; output: unknown };
   revealAttachment: { input: { id: string }; output: unknown };
-  importAnkiBundle: { input: unknown; output: unknown };
+  importAnkiBundle: HostActionContracts['importAnkiPackage'];
   importAnkiPackage: {
-    input: undefined;
-    output: {
-      cards: number;
-      skippedCards: number;
-      decks: number;
-      history: number;
-      media: number;
-      missingMedia: string[];
-    } | null;
+    input: { taskId: string } | undefined;
+    output: AnkiImportResult | { cancelled: true } | null;
   };
   importAnkiDirectory: HostActionContracts['importAnkiPackage'];
   exportStudyFiles: {
@@ -467,11 +464,10 @@ export interface HostActionContracts {
     output: { path: string; cards: number; media: number } | null;
   };
   importMarkdownSystem: {
-    input: undefined;
-    output: { folders: number; cards: number; skippedCards: number; media: number; missingMedia: string[] } | null;
+    input: { taskId: string } | undefined;
+    output: MarkdownImportResult | { cancelled: true } | null;
   };
 }
-
 export interface CoreActionContracts
   extends NodeActionContracts,
     AnchorActionContracts,

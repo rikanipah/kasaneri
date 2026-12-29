@@ -11,8 +11,9 @@ export interface TrashActions {
     input: { id: string; mode?: Parameters<Repository['remove']>[1] };
     output: ReturnType<Repository['remove']>;
   };
+  clearFolder: { input: { id: string }; output: ReturnType<Repository['clearFolder']> };
   undoCreation: { input: { id: string }; output: ReturnType<Repository['undoCreation']> };
-  trashRestore: { input: { id: string }; output: ReturnType<Repository['trashRestore']> };
+  trashRestore: { input: { id: string; batchStamp?: number }; output: ReturnType<Repository['trashRestore']> };
   trashPurge: { input: { id: string }; output: true };
   trashCleanup: { input: { retentionDays?: number } | undefined; output: ReturnType<Repository['trashCleanup']> };
 }
@@ -24,12 +25,13 @@ export type TrashRequest = <K extends keyof TrashActions>(
     : [payload: TrashActions[K]['input']]
 ) => Promise<TrashActions[K]['output']>;
 
-export function readFileSnapshotLimit(input: unknown): number {
-  if (input === undefined) return 300;
+export function readFileSnapshotLimit(input: unknown): number | undefined {
+  if (input === undefined) return undefined;
   const value = record(input);
   if (Object.keys(value).some(key => key !== 'limit')) invalid();
-  const { limit = 300 } = value;
-  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 300) invalid();
+  const { limit } = value;
+  if (limit === undefined) return undefined;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) invalid();
   return limit;
 }
 
@@ -43,6 +45,17 @@ export function readFileSnapshotRestore(input: unknown) {
 
 export function readTrashId(input: unknown): string {
   return id(record(input).id);
+}
+
+export function readTrashRestore(input: unknown): TrashActions['trashRestore']['input'] {
+  const value = record(input),
+    { batchStamp } = value;
+  if (
+    batchStamp !== undefined &&
+    (typeof batchStamp !== 'number' || !Number.isSafeInteger(batchStamp) || batchStamp < 0)
+  )
+    invalid();
+  return batchStamp === undefined ? { id: id(value.id) } : { id: id(value.id), batchStamp };
 }
 
 export function readRemovalSelection(input: unknown) {

@@ -88,12 +88,7 @@ export interface OptimizeRequest {
 /** FSRS-6 时间切分健康检查启动门槛：按原生转换后的有效训练样本数判断。 */
 export const FSRS_HEALTH_CHECK_SAMPLE_THRESHOLD = 300;
 
-export type OptimizationHealthStatus =
-  | 'passed'
-  | 'failed'
-  | 'skipped-low-samples'
-  | 'unsupported-model'
-  | 'error';
+export type OptimizationHealthStatus = 'passed' | 'failed' | 'skipped-low-samples' | 'unsupported-model' | 'error';
 
 export type OptimizeEligibility = 'adoptable' | 'confirm-required' | 'blocked';
 

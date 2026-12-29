@@ -54,7 +54,7 @@ function matchesStop(db: Store, id: string, s: Schedule) {
 }
 export function holdEvidence(db: Store, id: string, held: boolean): HoldEvidence {
   const current = db
-    .query(`SELECT n.kind,s.enabled AS push,r.enabled AS review FROM nodes n
+    .query(`SELECT n.kind,s.enabled AS push,s.last_read_at,r.enabled AS review FROM nodes n
    LEFT JOIN reading_state s ON s.node_id=n.id LEFT JOIN review_cards r ON r.node_id=n.id WHERE n.id=?`)
     .get(id);
   if (!current || current.push !== 0 || current.review === 1) return { status: 'conflict' };
@@ -150,5 +150,25 @@ export function holdEvidence(db: Store, id: string, held: boolean): HoldEvidence
       return { status: 'invalid', event };
     }
   }
-  return { status: 'missing' };
+  // 仅在没有有效的本库队列切换时读取导入起点。后续重新留存始终优先采用最新操作。
+  const baseline = held ? db.getSetting('importedHold:' + id) : null;
+  if (!baseline) return { status: 'missing' };
+  if (
+    typeof baseline !== 'object' ||
+    !('status' in baseline) ||
+    !('event' in baseline) ||
+    typeof baseline.event !== 'string' ||
+    !baseline.event
+  )
+    return { status: 'conflict' };
+  const { status, event } = baseline;
+  if (!db.query("SELECT 1 FROM node_tags WHERE node_id=? AND tag='hold'").get(id)) return { status: 'conflict' };
+  if (status === 'completed') {
+    if (log?.action !== 'dismiss' || log.reviewed_at !== current.last_read_at) return { status: 'conflict' };
+  } else if (status === 'review' || status === 'disabled') {
+    if (current.review !== 0) return { status: 'conflict' };
+  } else if (status !== 'todo' || (log?.action === 'dismiss' && log.reviewed_at === current.last_read_at)) {
+    return { status: 'conflict' };
+  }
+  return { status, event };
 }

@@ -98,3 +98,83 @@ test('体系树 Markdown 附件回读及 Anki 记忆、媒体独立导出', asyn
       }
     }
 });
+
+test('集合包回读保留学习步、换日点、中文图片和历史，重开后再次导入新建一批卡片', async context => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kn-collection-roundtrip-'));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
+  const open = async name => (await openLibraryV48(path.join(root, name), path.join(root, 'backup'))).repository;
+  const source = await open('source');
+  const settings = { dayStartHour: 9, enableShortTerm: true, learningSteps: ['1m', '10m'], reviewFuzz: false };
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvZAAAAAElFTkSuQmCC','base64');
+  const read = db => db.query('SELECT stage,learning_step,due_at,reps FROM review_cards ORDER BY stage').all();
+  let original;
+  try {
+    const input = path.join(root, 'input');
+    fs.mkdirSync(input);
+    fs.writeFileSync(path.join(input, '正文.md'), '图片\n![[共享.png]]');
+    fs.writeFileSync(path.join(input, '共享.png'), png);
+    importMarkdownToSystem(source, input);
+    const text = source.query("SELECT content FROM nodes WHERE kind='material'").get().content;
+    const now = Date.UTC(2026, 2, 5, 12);
+    const study = await StudyService.create(source, () => now);
+    const config = study.config();
+    await study.saveConfig({ settings: { ...config.settings, ...settings }, shortcuts: config.shortcuts });
+    for (const rating of [3, 4]) {
+      const parentId = source.create({ kind: 'folder', title: '题组' + rating }).node.id;
+      await study.hierarchyChanged();
+      const id = source.create({ parentId, kind: 'cloze', title: '问题' + rating }).node.id;
+      source.save({ id, revision: 0, content: text, answer: '答案' + rating });
+      study.register(id);
+      study.setEnabled(id, true);
+      study.invalidate();
+      const { sessionId, item } = study.startDeck(parentId, 'cards');
+      study.grade({ sessionId, token: item.token, revision: item.revision, rating });
+      study.stop('cards');
+    }
+    original = read(source);
+    assert.deepEqual(original.map(r => [r.stage, r.learning_step]), [[1, 1], [2, 0]]);
+    assert.equal(new Date(original[1].due_at).getUTCHours(), 9);
+  } finally {
+    source.close();
+  }
+  const directory = path.join(root, 'out');
+  const file = directory + '.colpkg';
+  writeStudyFiles(path.join(root, 'source'), { directory, format: 'anki', memory: true, media: true });
+  await packDirectoryToZipStream(directory, file);
+  const target = await open('target');
+  try {
+    target.setSetting('studySettings', settings);
+    const report = importAnkiSource(target, file, false);
+    assert.deepEqual([report.cards, report.media, report.history, report.missingMedia], [2, 1, 2, []]);
+  } finally {
+    target.close();
+  }
+  const again = await open('target');
+  try {
+    original[0].due_at = Math.floor(original[0].due_at / 1000) * 1000;
+    assert.deepEqual(read(again), original);
+    const asset = again.query('SELECT relative_path FROM assets').get();
+    assert.deepEqual(fs.readFileSync(path.join(root, 'target', 'assets', asset.relative_path)), png);
+    const firstStates = again
+      .query('SELECT node_id, stage, learning_step, due_at, reps FROM review_cards ORDER BY node_id')
+      .all();
+    const repeat = importAnkiSource(again, file, true);
+    assert.deepEqual([repeat.cards, repeat.skippedCards, repeat.history], [2, 0, 2]);
+    const allStates = again
+      .query('SELECT node_id, stage, learning_step, due_at, reps FROM review_cards ORDER BY node_id')
+      .all();
+    assert.equal(allStates.length, 4);
+    assert.deepEqual(
+      allStates.filter(row => firstStates.some(first => first.node_id === row.node_id)),
+      firstStates,
+    );
+    const newStates = allStates.filter(row => !firstStates.some(first => first.node_id === row.node_id));
+    assert.equal(newStates.length, 2);
+    for (const row of newStates) assert.match(row.node_id, /^0000-[0-9a-f]{8}-[0-9a-f]{4}-7/);
+    const shape = rows => rows.map(row => [row.stage, row.learning_step, row.due_at, row.reps]).sort();
+    assert.deepEqual(shape(newStates), shape(firstStates));
+    assert.deepEqual(shape(firstStates), shape(original));
+  } finally {
+    again.close();
+  }
+});

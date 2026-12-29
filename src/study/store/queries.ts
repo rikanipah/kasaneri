@@ -244,6 +244,10 @@ const relatedSql = `WITH cards(id) AS MATERIALIZED (SELECT value FROM json_each(
       SELECT c.id,e.child_id FROM cards c CROSS JOIN card_relations e WHERE e.parent_id=c.id
       UNION
       SELECT c.id,e.parent_id FROM cards c CROSS JOIN card_relations e WHERE e.child_id=c.id
+      UNION SELECT c.id,n.parent_id FROM cards c CROSS JOIN nodes n WHERE n.id=c.id AND n.deleted_at IS NULL
+      UNION SELECT c.id,n.id FROM cards c CROSS JOIN nodes n WHERE n.parent_id=c.id AND n.deleted_at IS NULL
+      UNION SELECT c.id,p.prerequisite_id FROM cards c CROSS JOIN card_dependency_overrides p WHERE p.dependent_id=c.id AND p.mode='require'
+      UNION SELECT c.id,p.dependent_id FROM cards c CROSS JOIN card_dependency_overrides p WHERE p.prerequisite_id=c.id AND p.mode='require'
     )
     SELECT e.owner,r.node_id AS id,r.due_at AS dueAt
     FROM edges e CROSS JOIN review_cards r
@@ -272,6 +276,10 @@ function relatedOffsetsSql(planned: boolean) {
            SELECT child_id FROM card_relations WHERE parent_id=?
            UNION
            SELECT parent_id FROM card_relations WHERE child_id=?
+           UNION SELECT parent_id FROM nodes WHERE id=? AND deleted_at IS NULL
+           UNION SELECT id FROM nodes WHERE parent_id=? AND deleted_at IS NULL
+           UNION SELECT prerequisite_id FROM card_dependency_overrides WHERE dependent_id=? AND mode='require'
+           UNION SELECT dependent_id FROM card_dependency_overrides WHERE prerequisite_id=? AND mode='require'
          )` as const;
 }
 
@@ -288,7 +296,10 @@ export function queryRelatedDueOffsets(
     related ??
     (repository
       .query(relatedOffsetsSql(Boolean(planned)))
-      .all(...(planned ? [] : [startMs, endMs]), nodeId, nodeId) as Array<{ dueAt: number; id: string }>);
+      .all(...(planned ? [] : [startMs, endMs]), nodeId, nodeId, nodeId, nodeId, nodeId, nodeId) as Array<{
+      dueAt: number;
+      id: string;
+    }>);
   // 已定关联卡可能从窗口外移入。只读计划须先覆盖旧日期，再按窗口筛选。
   return rows
     .filter(row => !pending?.has(row.id))

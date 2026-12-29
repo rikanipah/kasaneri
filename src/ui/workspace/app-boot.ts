@@ -113,20 +113,161 @@ export function bindAppChromeAndBoot(groupedDeps: AppBootDeps): void {
     true,
   );
 
+  // 右下角缩放数值浮标（目录树 / 文本编辑区共用，缩放后自动淡出）
+  const zoomHud = document.createElement('div');
+  zoomHud.id = 'zoom-hud';
+  zoomHud.setAttribute('aria-live', 'polite');
+  document.body.appendChild(zoomHud);
+  let zoomHudTimer = 0;
+  const showZoomHud = (label: string): void => {
+    zoomHud.textContent = label;
+    const rect = $('workspace')?.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0) {
+      zoomHud.style.right = `${Math.max(12, Math.round(window.innerWidth - rect.right + 14))}px`;
+      zoomHud.style.bottom = `${Math.max(12, Math.round(window.innerHeight - rect.bottom + 12))}px`;
+    } else {
+      zoomHud.style.right = '16px';
+      zoomHud.style.bottom = '14px';
+    }
+    zoomHud.classList.add('is-visible');
+    if (zoomHudTimer) window.clearTimeout(zoomHudTimer);
+    zoomHudTimer = window.setTimeout(() => {
+      zoomHud.classList.remove('is-visible');
+      zoomHudTimer = 0;
+    }, 1500);
+  };
+
+  const setEditorFontSize = (next: number, origin?: MouseEvent): void => {
+    const clamped = Math.max(10, Math.min(48, next));
+    const cur = deps.getFontSize();
+    if (clamped !== cur) {
+      deps.applyEditorFontSize(clamped, origin);
+      deps.getConfiguration().settings.fontSize = clamped;
+      void deps.request('settingSet', { key: 'fontSize', value: clamped }).catch(error => deps.message(String(error)));
+    }
+    showZoomHud(`${Math.round((clamped / 16) * 100)}% · ${clamped}px`);
+  };
+
   $('workspace').addEventListener(
     'wheel',
     event => {
       if (!event.ctrlKey || !event.deltaY) return;
       event.preventDefault();
       event.stopPropagation();
-      const cur = deps.getFontSize();
-      const next = Math.max(10, Math.min(48, cur + (event.deltaY < 0 ? 1 : -1)));
-      if (next === cur) return;
-      deps.applyEditorFontSize(next, event);
-      deps.getConfiguration().settings.fontSize = next;
-      void deps.request('settingSet', { key: 'fontSize', value: next }).catch(error => deps.message(String(error)));
+      setEditorFontSize(deps.getFontSize() + (event.deltaY < 0 ? 1 : -1), event);
     },
     { passive: false, capture: true },
+  );
+
+  // 右侧目录树与关联树分别独立缩放：目录树默认/最大 1.00（可在外观设置微调上下限），关联树保持默认/最大 1.0；支持 Ctrl+滚轮 与 Ctrl+±/0，不弹出缩放浮标
+  const TREE_ZOOM_BOUNDS_KEY = 'kn.dirTreeZoomBounds.v1';
+  const readDirZoomBounds = (): { min: number; max: number } => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(TREE_ZOOM_BOUNDS_KEY) || 'null');
+      const max = Math.max(0.6, Math.min(1.2, Math.round((Number(raw?.max) || 1) * 100) / 100));
+      const min = Math.max(0.35, Math.min(max, Math.round((Number(raw?.min) || 0.55) * 100) / 100));
+      return { min, max };
+    } catch {
+      return { min: 0.55, max: 1 };
+    }
+  };
+  const createTreeZoom = (
+    paneId: string,
+    getTargets: () => HTMLElement[],
+    storageKey: string,
+    getBounds: () => { min: number; max: number },
+  ) => {
+    const clamp = (z: number): number => {
+      const { min, max } = getBounds();
+      return Math.max(min, Math.min(max, Math.round(z * 100) / 100));
+    };
+    let zoom = clamp(Number(localStorage.getItem(storageKey)) || getBounds().max);
+    let hovered = false;
+    const apply = (next: number): void => {
+      const { max } = getBounds();
+      const val = clamp(next);
+      zoom = val;
+      const zoomStr = val === 1 ? '' : String(val);
+      for (const el of getTargets()) el.style.zoom = zoomStr;
+      try {
+        if (val === max) localStorage.removeItem(storageKey);
+        else localStorage.setItem(storageKey, String(val));
+      } catch {}
+    };
+    apply(zoom);
+    const pane = document.getElementById(paneId);
+    if (pane) {
+      pane.addEventListener(
+        'pointerenter',
+        () => {
+          hovered = true;
+        },
+        { passive: true },
+      );
+      pane.addEventListener(
+        'pointerleave',
+        () => {
+          hovered = false;
+        },
+        { passive: true },
+      );
+      pane.addEventListener(
+        'wheel',
+        event => {
+          if (!(event.ctrlKey || event.metaKey) || !event.deltaY) return;
+          event.preventDefault();
+          event.stopPropagation();
+          apply(zoom + (event.deltaY < 0 ? 0.05 : -0.05));
+        },
+        { passive: false, capture: true },
+      );
+    }
+    return {
+      isActive: (active: HTMLElement | null) => hovered || Boolean(pane && active?.closest(`#${paneId}`)),
+      step: (delta: number) => apply(zoom + delta),
+      reset: () => apply(getBounds().max),
+      syncBounds: () => apply(zoom),
+    };
+  };
+  const dirTreeZoom = createTreeZoom(
+    'directory-tree-pane',
+    () => Array.from(document.querySelectorAll<HTMLElement>('#tree > .tree-layer, #tree > .tree-spacer')),
+    'kn.dirTreeZoom.v1',
+    readDirZoomBounds,
+  );
+  const memTreeZoom = createTreeZoom(
+    'card-relations',
+    () => {
+      const el = document.getElementById('memory-tree');
+      return el ? [el] : [];
+    },
+    'kn.memTreeZoom.v1',
+    () => ({ min: 0.55, max: 1 }),
+  );
+  window.addEventListener('kn-tree-zoom-bounds', () => dirTreeZoom.reset());
+
+  document.addEventListener(
+    'keydown',
+    event => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const isIn = event.key === '+' || event.key === '=' || event.code === 'NumpadAdd';
+      const isOut = event.key === '-' || event.key === '_' || event.code === 'NumpadSubtract';
+      const isReset = event.key === '0' || event.code === 'Numpad0';
+      if (!isIn && !isOut && !isReset) return;
+      const active = document.activeElement as HTMLElement | null;
+      const treeTarget = dirTreeZoom.isActive(active) ? dirTreeZoom : memTreeZoom.isActive(active) ? memTreeZoom : null;
+      if (treeTarget) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (isReset) treeTarget.reset();
+        else treeTarget.step(isIn ? 0.05 : -0.05);
+      } else if (!document.querySelector('dialog[open]')) {
+        event.preventDefault();
+        event.stopPropagation();
+        setEditorFontSize(isReset ? 16 : deps.getFontSize() + (isIn ? 1 : -1));
+      }
+    },
+    true,
   );
 
   $('resize').onpointerdown = event => {
@@ -309,7 +450,6 @@ export function bindAppChromeAndBoot(groupedDeps: AppBootDeps): void {
     deps.setDirectoryCollapsed(!!collapsed);
     deps.applyDirectory();
     if (size) deps.applyEditorFontSize(Math.max(10, Math.min(48, size)));
-    document.documentElement.dataset.theme = 'dark';
     if (width) document.documentElement.style.setProperty('--sidebar-width', width + 'px');
     if (deps.hasZoneTree) {
       await deps.tree.initialize();

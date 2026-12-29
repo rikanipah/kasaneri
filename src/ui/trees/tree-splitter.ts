@@ -1,4 +1,4 @@
-/** 待办树与记忆树上下分栏拖拽及比例持久化。 */
+/** 待办树与关联树上下分栏拖拽及比例持久化。 */
 
 export function clampTreeSplit(value: number): number {
   return Math.round(Math.max(15, Math.min(85, value)));

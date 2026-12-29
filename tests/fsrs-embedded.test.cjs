@@ -13,7 +13,7 @@ function compareScheduler(version,enableShortTerm,customWeights=false){
   return async()=>{
       const directory=mkdtempSync(join(tmpdir(),'kasaneri-fsrs-'));
       const repository=new Repository(directory);
-      let now=new Date(2026,9,12,12).getTime();
+      let now=new Date(Date.UTC(2026,9,12,12)).getTime();
       try{
         const service=await StudyService.create(repository,()=>now);
         const config=service.config();
@@ -41,7 +41,7 @@ function compareScheduler(version,enableShortTerm,customWeights=false){
           relearningSteps:enableShortTerm?settings.relearningSteps:[],
           maximumInterval:settings.maximumInterval,enableFuzz:false,allowModelOverride:false,
         });
-        const scheduler=version==='FSRS-6'?wrapFsrs6Scheduler(rawScheduler):rawScheduler;
+        const scheduler=version==='FSRS-6'?wrapFsrs6Scheduler(rawScheduler,undefined,settings.dayStartHour):rawScheduler;
         const read=()=>repository.query('SELECT state,due_at,stage FROM review_cards WHERE node_id=?').get(node.id);
         for(const rating of [1,2,3,3,4,2,1,3,4,1,2,4]){
           const before=JSON.parse(read().state);
@@ -65,13 +65,13 @@ function compareScheduler(version,enableShortTerm,customWeights=false){
           assert.ok(Number.isFinite(actual.finalIntervalDays));
           if(actual.state===2){
             const due=new Date(row.due_at),start=new Date(now);
-            start.setHours(settings.dayStartHour,0,0,0);
-            if(start.getTime()>now)start.setDate(start.getDate()-1);
-            const days=(Date.UTC(due.getFullYear(),due.getMonth(),due.getDate())-
-              Date.UTC(start.getFullYear(),start.getMonth(),start.getDate()))/86400000;
+            start.setUTCHours(settings.dayStartHour,0,0,0);
+            if(start.getTime()>now)start.setUTCDate(start.getUTCDate()-1);
+            const days=(Date.UTC(due.getUTCFullYear(),due.getUTCMonth(),due.getUTCDate())-
+              Date.UTC(start.getUTCFullYear(),start.getUTCMonth(),start.getUTCDate()))/86400000;
             assert.equal(actual.finalIntervalDays,days,'final interval follows calendar study days');
-            assert.equal(due.getHours(),settings.dayStartHour);
-            assert.equal(due.getMinutes(),0);
+            assert.equal(due.getUTCHours(),settings.dayStartHour);
+            assert.equal(due.getUTCMinutes(),0);
             assert.ok(Number.isInteger(actual.finalIntervalDays));
           }
           assert.ok([0,1].includes(actual.dayLearning));
@@ -100,7 +100,7 @@ test('custom FSRS-7 weights match the installed scheduler',compareScheduler('FSR
 test('learned cards follow the selected model across FSRS-6 and FSRS-7 switches and undo',async()=>{
   const directory=mkdtempSync(join(tmpdir(),'kasaneri-fsrs-switch-'));
   const repository=new Repository(directory);
-  let now=new Date(2026,11,1,12).getTime();
+  let now=new Date(Date.UTC(2026,11,1,12)).getTime();
   try{
     const service=await StudyService.create(repository,()=>now);
     const config=service.config();
@@ -118,7 +118,7 @@ test('learned cards follow the selected model across FSRS-6 and FSRS-7 switches 
       const rawReference=await DefaultScheduler({version,desiredRetention:config.settings.desiredRetention,
         maximumInterval:config.settings.maximumInterval,enableShortTerm:false,enableFuzz:false,
         learningSteps:[],relearningSteps:[],allowModelOverride:false});
-      const reference=version==='FSRS-6'?wrapFsrs6Scheduler(rawReference):rawReference;
+      const reference=version==='FSRS-6'?wrapFsrs6Scheduler(rawReference,undefined,config.settings.dayStartHour):rawReference;
       const card={...raw,stabilityFast:raw.stabilityFast??raw.stability,dueAt:new Date(raw.dueAt),
         lastReviewAt:raw.lastReviewAt?new Date(raw.lastReviewAt):null};
       const expected=reference.review({card,grade:rating,now:new Date(now)}).card;

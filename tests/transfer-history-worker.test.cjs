@@ -9,6 +9,9 @@ const {CardDependencies,CardRelations,exportSelectedCardsToDirectory,mergeLibrar
   Repository,DatabaseClient,StudyService,writeSnapshot,validateSnapshot,restoreSnapshot}=require('../dist/storage-test.cjs');
 
 const count=(db,table,...bind)=>db.query('SELECT count(*) AS n FROM '+table).get(...bind).n;
+
+// 旧库允许改名默认体系文件夹；迁移用例直接写入旧数据模拟历史库，当前界面与仓储已禁止改名。
+const legacySystemDefaultTitle=(db,title)=>db.query("UPDATE system_folders SET title=?,updated_at=? WHERE id='system-folder:default'").run(title,Date.now());
 const mismatch=/核验范围|checks have changed/i;
 
 async function fixture(t) {
@@ -187,12 +190,21 @@ test('合入两份父卡重来记录，撤销只能触及同一容器的子卡�
   service.grade({...repeat,rating:1,againChildren:[{id:selected.id,revision:selected.revision}]});
   const stage = join(base,'transfer');
   assert.equal(exportSelectedCardsToDirectory(source,[parent.id,child.id],stage).reviews,4);
-  const batches = [];
-  for(const suffix of ['','(2)']){
-    assert.equal(mergeLibraryIntoRepository(target,stage,'课程').reviews,4);
+  const batches = [], folderTitles = [];
+  for(const _ of [0,1]){
+    const before = new Set(target.query('SELECT id FROM nodes').all().map(row=>row.id));
+    const report = mergeLibraryIntoRepository(target,stage,'课程');
+    assert.equal(report.reviews,4);
+    folderTitles.push(report.folderTitle);
+    const created = target.query('SELECT id,title FROM nodes').all().filter(row=>!before.has(row.id));
+    const cardId = title => {
+      const rows = created.filter(row=>row.title===title);
+      assert.equal(rows.length,1);
+      return rows[0].id;
+    };
     const read = title => target.query(
-      'SELECT r.* FROM hist.review_log r JOIN nodes n ON r.node_id=n.id WHERE n.title=? AND r.reviewed_at=?'
-    ).get(title+suffix,now);
+      'SELECT r.* FROM hist.review_log r WHERE r.node_id=? AND r.reviewed_at=?'
+    ).get(cardId(title),now);
     const p = read('问题'), c = read('关联题');
     assert.equal(JSON.parse(c.details).parentEventId,p.event_id);
     const sub = target.query('SELECT * FROM hist.study_operations WHERE event_id=?').get(c.event_id);
@@ -201,6 +213,9 @@ test('合入两份父卡重来记录，撤销只能触及同一容器的子卡�
     assert.equal(JSON.parse(sub.after_state).node_id,c.node_id);
     batches.push([p.event_id,c.event_id]);
   }
+  assert.deepEqual(folderTitles,['(课程)','(课程)(2)']);
+  assert.equal(count(target,"nodes WHERE kind='folder' AND title='课程'"),2);
+  for(const title of ['问题','关联题']) assert.equal(count(target,'nodes WHERE title=?',title),2);
   assert.equal(new Set(batches.flat()).size,4);
   const merged = await StudyService.create(target,()=>now);
   merged.undo(batches[0][0]);
@@ -306,12 +321,12 @@ for (const kind of ['different','pending','same','plain','other','keep']) {
     const original = open(source), receiver = open(target);
     for(const db of [original,receiver]) db.setSetting('seedLibraryV2',true);
     const id = original.create({kind:'material',title:'提取',content:'阅读',parentId:original.ensureDefaultFolder()}).node.id;
-    if(kind!=='plain' && kind!=='pending') original.zones.renameContainer('system',pinned,'本地分类');
+    if(kind!=='plain' && kind!=='pending') legacySystemDefaultTitle(original,'本地分类');
     if(kind==='other'){
       const other = original.zones.createContainer('system','正常分类');
       original.zones.moveCards('system',[id],other);
     }
-    if(kind==='same'||kind==='plain') receiver.zones.renameContainer('system',pinned,kind==='same'?'本地分类':'接收分类');
+    if(kind==='same'||kind==='plain') legacySystemDefaultTitle(receiver,kind==='same'?'本地分类':'接收分类');
     const name = db => db.query('SELECT title FROM system_folders WHERE id=?').get(pinned).title;
     const priorTitle = name(receiver);
     if(kind==='pending')
@@ -342,7 +357,7 @@ for (const kind of ['different','pending','same','plain','other','keep']) {
       oldReceipt = stamp(right,'moveReceipt:*');
       assert.ok(oldPending&&oldReceipt);
       left.db.exec('DROP TRIGGER busy');
-      left.zones.renameContainer('system',pinned,'本地分类');
+      legacySystemDefaultTitle(left,'本地分类');
       left.close();
       right.close();
     }
@@ -376,7 +391,7 @@ test('两次导出同时争用新暂存目录，仅首次独占创建者能写�
     const dir=join(root,'library-'+i),db=new Repository(dir);
     db.setSetting('seedLibraryV2',true);
     ids.push(db.create({kind:'material',title:'来源卡'+i,parentId:db.ensureDefaultFolder()}).node.id);
-    db.zones.renameContainer('system','system-folder:default','专属分类'+i);
+    legacySystemDefaultTitle(db,'专属分类'+i);
     db.close();
     const client=new DatabaseClient(new Worker(join(__dirname,'../dist/worker.cjs'),
       {workerData:{libraryDir:dir,trashDir:join(root,'trash-'+i),locale:'en'}}),()=>{});

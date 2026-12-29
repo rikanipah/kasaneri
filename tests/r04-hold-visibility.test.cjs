@@ -303,13 +303,12 @@ test('R04-3: 多选三分支（混选整批零写入法定原文拦截 / 全留�
     study.setHold(hold1.id, true);
     study.setHold(hold2.id, true);
 
-    // 1. 混选（normal1 + hold1）：批量启停、批量取消留存、批量改型、批量移动、批量删除均抛出法定原文且整批零写入
+    // 1. 混选（normal1 + hold1）：批量启停、批量改型、批量移动均抛出法定原文且整批零写入
     const beforeNormal1 = snapshotCard(db, study, normal1.id);
     const beforeHold1 = snapshotCard(db, study, hold1.id);
 
     assert.throws(() => study.setEnabledBatch([normal1.id, hold1.id], false), err => err.message === MIXED_MSG);
     assert.throws(() => study.setEnabledBatch([normal1.id, hold1.id], true), err => err.message === MIXED_MSG);
-    assert.throws(() => study.setHoldBatch([normal1.id, hold1.id], false), err => err.message === MIXED_MSG);
     assert.throws(() => study.changeKindBatch([normal1.id, hold1.id], 'topic'), err => err.message === MIXED_MSG);
     assert.throws(
       () => writeDirectoryMove(db, 'moveCards', { ids: [normal1.id, hold1.id], parentId: folder2.id }),
@@ -319,12 +318,22 @@ test('R04-3: 多选三分支（混选整批零写入法定原文拦截 / 全留�
       () => db.zones.moveCards('review', [normal1.id, hold1.id], deck2),
       err => err.message === MIXED_MSG,
     );
-    assert.throws(() => directory.removalRoots([normal1.id, hold1.id]), err => err.message === MIXED_MSG);
-    assert.throws(() => db.removeBatch([normal1.id, hold1.id]), err => err.message === MIXED_MSG);
 
     // 确认整批零写入
     assert.deepEqual(snapshotCard(db, study, normal1.id), beforeNormal1, '混选拦截后普通卡不得有任何写入');
     assert.deepEqual(snapshotCard(db, study, hold1.id), beforeHold1, '混选拦截后留存卡不得有任何写入');
+
+    study.setHoldBatch([normal1.id, hold1.id], false);
+    assert.deepEqual(snapshotCard(db, study, normal1.id), beforeNormal1);
+    assert.equal(study.nodeState(hold1.id).reviewEnabled, true);
+    study.setHold(hold1.id, true);
+    const extra = makeCard(db, study, folder1.id, 'topic', '混选删除');
+    const extraHeld = makeCard(db, study, folder1.id, 'topic', '混选删除留存');
+    study.setHold(extraHeld.id, true);
+    const removeIds = [extra.id, extraHeld.id];
+    assert.equal(directory.removalRoots(removeIds).selected, 2);
+    db.removeBatch(removeIds);
+    for (const id of removeIds) assert.equal(db.getNode(id), null);
 
     // 2. 全留存判断（hold1 + hold2）：禁止启停/改型/移动，允许批量取消留存与批量删除，不触发混选提示
     assert.throws(
@@ -467,8 +476,8 @@ test('留存中的复习卡改型后以新待办恢复，保留复习牌组、�
       assert.equal(after.rev.enabled, 0);
       assert.equal(after.read.enabled, 1);
       const due = new Date(now);
-      if (due.getHours() < 4) due.setDate(due.getDate() - 1);
-      assert.equal(after.read.due_at, due.setHours(4, 0, 0, 0));
+      if (due.getUTCHours() < 4) due.setUTCDate(due.getUTCDate() - 1);
+      assert.equal(after.read.due_at, due.setUTCHours(4, 0, 0, 0));
       assert.equal(after.read.reps, 0);
       assert.equal(after.read.interval_ms, 0);
       assert.equal(after.priority, before.priority);

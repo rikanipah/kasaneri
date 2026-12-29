@@ -23,10 +23,57 @@ export async function mobileCacheCheck(payload: SyncRequest, secret: string, cal
 }
 
 export const mobileAttachmentPath = '/sync/content/mobile-attachment';
+export const mobileTextPath = '/sync/content/mobile-text';
 type Call = <T = unknown>(action: string, input: unknown) => Promise<T>;
 type Text = { title: string; content: string; answer: string };
 const same = (a: Text, b: Text) => a?.title === b.title && a.content === b.content && a.answer === b.answer;
 const limit = 200 * 1024 * 1024;
+
+function assetRefs(text: string): string[] | null {
+  const pattern = /!\[\[asset:([a-f0-9]{64})(?:\|[^\]\r\n]*)?\]\]/gu;
+  if (text.replace(pattern, '').includes('asset:')) return null;
+  return Array.from(text.matchAll(pattern), m => m[0]);
+}
+
+/** 手机在已确认版本上修订标题、正文或答案；若桌面已先行改动则拒绝覆写，交由冲突流程处理。 */
+export async function receiveMobileText(input: SyncRequest, call: Call) {
+  const { node, parent, title, content, answer } = input;
+  if (
+    typeof node !== 'string' ||
+    !node ||
+    !isVersionId(parent) ||
+    typeof title !== 'string' ||
+    typeof content !== 'string' ||
+    typeof answer !== 'string'
+  )
+    return null;
+  const [base] = await call<ContentVersion[]>('syncContentRead', { ids: [parent] });
+  if (
+    !base?.value ||
+    base.nodeId !== node ||
+    base.id !== parent ||
+    base.value.kind === 'folder' ||
+    base.value.sourceId ||
+    base.value.anchor
+  )
+    return null;
+  if (title === base.value.title && content === base.value.content && answer === base.value.answer) return null;
+  if (title.includes('asset:')) return null;
+  const oldFront = assetRefs(base.value.content);
+  const newFront = assetRefs(content);
+  const oldBack = assetRefs(base.value.answer);
+  const newBack = assetRefs(answer);
+  if (!oldFront || !newFront || !oldBack || !newBack) return null;
+  const knownAssets = new Set([...oldFront, ...oldBack]);
+  if ([...newFront, ...newBack].some(ref => !knownAssets.has(ref))) return null;
+  const current = () => call<Text>('get', { id: node });
+  if (!same(await current(), base.value)) return null;
+  const value = { ...base.value, title, content, answer };
+  const version = makeContentVersion(node, [parent], value, Date.now());
+  await call('syncContentReceive', { versions: [version] });
+  await call('syncContentApply', {});
+  return same(await current(), value) ? { id: version.id } : null;
+}
 
 function additions(before: string, after: string) {
   const pattern = /!\[\[asset:([a-f0-9]{64})(?:\|[^\]\r\n]*)?\]\]/gu;

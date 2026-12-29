@@ -2,7 +2,7 @@
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const {mkdtempSync,rmSync}=require('node:fs'),{tmpdir}=require('node:os'),{join}=require('node:path');
 const {Repository,StudyService,migrateNodePriorityV48}=require('../dist/storage-test.cjs');
-const day=86400000,start=+new Date(2026,0,1,4);
+const day=86400000,start=Date.UTC(2026,0,1,4);
 async function fixture(t){
  const dir=mkdtempSync(join(tmpdir(),'todo22-'));let db=new Repository(dir);
  migrateNodePriorityV48(db);db.close();db=new Repository(dir);

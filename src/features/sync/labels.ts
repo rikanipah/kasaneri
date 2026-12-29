@@ -1,3 +1,4 @@
+import { cutoffLabel } from '../../core/day-cutoff';
 import { t } from '../../core/i18n';
 
 /** 同步设置的中文名，顺序与 SYNC_SETTING_KEYS 对应。 */
@@ -12,8 +13,8 @@ export const SYNC_SETTING_LABELS: Record<string, string> = {
   laterThreshold: '稍后累计阈值',
   laterAction: '达到稍后阈值时',
   laterFolders: '文件夹待办设置',
-  leechThreshold: '记忆难点（leech）阈值',
-  leechAction: '记忆难点（leech）处理',
+  leechThreshold: 'leech 阈值',
+  leechAction: 'leech 处理',
   buryNew: '搁置新卡阶段的直接先修父卡至下一学习日',
   buryReview: '搁置复习阶段的直接先修父卡至下一学习日',
   buryLearning: '搁置学习中的直接先修父卡至下一学习日',
@@ -22,6 +23,7 @@ export const SYNC_SETTING_LABELS: Record<string, string> = {
   reviewPerDay: '每天最多复习',
   readingPerDay: '每天最多待办',
   dayStartHour: '待办和记忆的学习日',
+  actualDayStartHour: '实际日开始时间（时）',
   readingInitialDays: '首次阅读间隔（天）',
   readingLaterDays: '「稍后」固定延期（天）',
   readingPendingDays: '处理后待评价初始间隔（天）',
@@ -45,7 +47,8 @@ export const SYNC_SETTING_LABELS: Record<string, string> = {
   interdayLearningMix: '跨日学习与复习的混合',
 };
 
-export function formatSyncedSettingValue(value: unknown): string {
+export function formatSyncedSettingValue(value: unknown, key?: string): string {
+  if ((key === 'dayStartHour' || key === 'actualDayStartHour') && typeof value === 'number') return cutoffLabel(value);
   if (value === null) return t('不限');
   if (typeof value === 'boolean') return value ? t('开启') : t('关闭');
   if (Array.isArray(value)) return value.length ? value.join(', ') : t('（默认）');

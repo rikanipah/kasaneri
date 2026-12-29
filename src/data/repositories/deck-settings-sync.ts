@@ -1,83 +1,85 @@
-/** 新布局按复习牌组同步显式覆盖。null 表示恢复继承，未配置过的牌组不广播空值。 */
-import { isDeepStrictEqual } from 'node:util';
-import { createHash } from 'node:crypto';
+/** 牌组设置同步薄壳：读取本库状态单批交给共享 Rust 计划，再应用返回写入。 */
+import { callRustDomain } from '../../core/rust-core';
 import { t } from '../../core/i18n';
-import {
-  isReviewDeckId,
-  type Repository,
-  type SettingsConflict,
-  type SettingsSnapshot,
-  type SettingsReceiveResult,
+import type {
+  Repository,
+  SettingsConflict,
+  SettingsReceiveResult,
+  SettingsSnapshot,
 } from '../../core/model';
-import {
-  DEFAULT_SETTINGS,
-  isLegacyDeckSetting,
-  normalizeReviewOverrides,
-  isCompatibleFsrsPair,
-  type ReviewSettings,
-} from '../../core/settings';
 
 const META = 'deckSyncMeta:';
 const WAIT = 'deckSyncConflict:';
 const RESET = 'deckSyncReset:';
 const KEY = 'deckOverrides:';
-const MAX_SETTINGS_ANCESTORS = 32;
-const settingsHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-// 牌组之间即使设备、时间和值相同仍有不同祖先，避免跨组误认快进。
-const settingVersionId = (s: SettingsSnapshot) => settingsHash([s.key, s.deviceId, s.updatedAt, s.valueHash]);
-const mergeAncestors = (...chains: string[][]) => [...new Set(chains.flat())].slice(0, MAX_SETTINGS_ANCESTORS);
-const token = (local: SettingsSnapshot, remote: SettingsSnapshot) =>
-  'deckChoice:' + settingsHash([local.key, settingVersionId(local), settingVersionId(remote)]);
+const DECKS_SQL = `SELECT d.id,d.parent_id,d.title,s.folder_id AS setting_id,s.overrides AS overrides
+FROM review_decks d LEFT JOIN deck_settings s ON s.folder_id=d.id
+WHERE d.deleted_at IS NULL ORDER BY d.id`;
+const GLOB_SQL = 'SELECT key,value FROM settings WHERE key GLOB ?';
+const DECK_WRITE_SQL = `INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)
+ON CONFLICT(folder_id) DO UPDATE SET overrides=excluded.overrides,updated_at=excluded.updated_at`;
+const ERROR_KEYS = [
+  '牌组设置冲突分支过多，无法一次裁决。',
+  '牌组复习设置无效。',
+  '同步设置批次无效。',
+  '牌组目录包含循环。',
+  'FSRS 参数无效。',
+  '设置冲突不存在或已解决。',
+  '牌组设置冲突无法安全裁决，请稍后重试。',
+  '学习步骤无效。',
+  'FSRS 模型无效。',
+  'FSRS 模型版本无效。',
+  '难记卡片处理方式无效。',
+  '搁置设置无效。',
+  '学习步骤设置无效。',
+  '无效请求。',
+] as const;
 
-function normalized(value: unknown) {
-  const fields = normalizeReviewOverrides(value);
-  if (
-    !isDeepStrictEqual(fields, value) ||
-    (fields?.fsrsWeights?.length &&
-      !(fields.fsrsVersion
-        ? isCompatibleFsrsPair(fields.fsrsVersion, fields.fsrsWeights)
-        : isCompatibleFsrsPair('FSRS-6', fields.fsrsWeights) || isCompatibleFsrsPair('FSRS-7', fields.fsrsWeights)))
-  )
-    throw Error(t('牌组复习设置无效。'));
-  return fields;
-}
+type DeckSyncDeckRow = {
+  id: unknown;
+  parent_id: unknown;
+  title: unknown;
+  setting_id: unknown;
+  overrides: unknown;
+};
+type DeckSyncSettingRow = { key: unknown; value: unknown };
+type DeckSyncDeck = { id: string; parentId: string | null; title: string | null; overrides: string | null };
+type DeckSyncSetting = { key: string; value: string };
+type DeckSyncState = {
+  ascendingTodoPriority: boolean;
+  decks: DeckSyncDeck[];
+  meta: DeckSyncSetting[];
+  resets: DeckSyncSetting[];
+  conflicts: DeckSyncSetting[];
+  existingDeviceId: string;
+  fsrsVersion: string;
+  now: number;
+};
+type DeckSyncWrites = {
+  metaWrites: SettingsSnapshot[];
+  resetDeletes: string[];
+  deckWrites: Array<{ id: string; value: unknown; updatedAt: number }>;
+  conflictWrites: Array<{ key: string; value: SettingsConflict }>;
+  conflictDeletes: string[];
+  deviceIdToPersist: string | null;
+};
+type SnapshotsPlan = DeckSyncWrites & { snapshots: SettingsSnapshot[] };
+type ReceivePlan = DeckSyncWrites & {
+  applied: string[];
+  conflicts: SettingsConflict[];
+  skipped: number;
+  rejected: number;
+};
+type ListPlan = DeckSyncWrites & { conflicts: SettingsConflict[] };
+type ResolvePlan = DeckSyncWrites & { resolved: SettingsSnapshot };
 
-/** 仅兼容本机旧行。全局待办额度和搁置开关不属于牌组，传入快照仍须逐字段严格校验。 */
-function storedOverrides(text: string, first: boolean) {
-  const value: unknown = JSON.parse(text);
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(t('牌组复习设置无效。'));
-  const entries = Object.entries(value);
-  const active = entries.filter(([key]) => !isLegacyDeckSetting(key));
-  // 仅有废弃键的旧行没有可同步的覆盖，不把它解释为用户显式清空。
-  if (first && entries.length && !active.length) return undefined;
-  return normalized(Object.fromEntries(active));
-}
-
-function checked(raw: unknown): SettingsSnapshot {
-  const snap = raw as SettingsSnapshot;
-  if (
-    !snap ||
-    typeof snap.key !== 'string' ||
-    !snap.key.startsWith(KEY) ||
-    snap.key.length > 230 ||
-    !isReviewDeckId(snap.key.slice(KEY.length)) ||
-    !Number.isSafeInteger(snap.updatedAt) ||
-    snap.updatedAt < 1 ||
-    snap.updatedAt > Number.MAX_SAFE_INTEGER - 2 ||
-    typeof snap.deviceId !== 'string' ||
-    !snap.deviceId.trim() ||
-    snap.deviceId.length > 128 ||
-    !Array.isArray(snap.ancestors) ||
-    snap.ancestors.length > MAX_SETTINGS_ANCESTORS ||
-    snap.ancestors.some(item => typeof item !== 'string' || !/^[0-9a-f]{64}$/.test(item)) ||
-    mergeAncestors(snap.ancestors).length !== snap.ancestors.length
-  )
-    throw Error(t('同步设置批次无效。'));
-  const value = normalized(snap.value);
-  if (settingsHash(value) !== snap.valueHash || snap.ancestors.includes(settingVersionId(snap)))
-    throw Error(t('同步设置批次无效。'));
-  const { key, updatedAt, deviceId, valueHash, ancestors } = snap;
-  return { key, value, updatedAt, deviceId, valueHash, ancestors };
+function deckSyncError(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  const key = ERROR_KEYS.find(entry => message.includes(entry));
+  if (key) return Error(t(key));
+  const range = /设置数值超出范围：(.+)$/u.exec(message);
+  if (range) return Error(t('设置数值超出范围：{0}', range[1]));
+  return error instanceof Error ? error : Error(message);
 }
 
 export class DeckSettingsSync {
@@ -86,234 +88,108 @@ export class DeckSettingsSync {
   /** 只覆盖权重的牌组沿父链查生效模型。父级切换和取消覆盖也须检查其后代。 */
   assertCompatibleWeights() {
     if (!this.db.ascendingTodoPriority) return;
-    const rows = this.db
-      .query(`SELECT d.id,d.parent_id,s.overrides
-      FROM review_decks d LEFT JOIN deck_settings s ON s.folder_id=d.id WHERE d.deleted_at IS NULL`)
-      .all();
-    const settings = this.db.getSetting('studySettings') as Partial<ReviewSettings> | null;
-    const decks = new Map(
-      rows.map(
-        row =>
-          [
-            String(row.id),
-            {
-              parentId: row.parent_id ? String(row.parent_id) : null,
-              overrides: row.overrides ? normalizeReviewOverrides(JSON.parse(String(row.overrides))) : null,
-            },
-          ] as const,
-      ),
-    );
-    for (const [id, { overrides }] of decks) {
-      if (!overrides?.fsrsWeights?.length) continue;
-      const seen = new Set<string>();
-      let cursor: string | null = id;
-      let version = settings?.fsrsVersion ?? DEFAULT_SETTINGS.fsrsVersion;
-      while (cursor) {
-        if (seen.has(cursor)) throw Error(t('牌组目录包含循环。'));
-        seen.add(cursor);
-        const current = decks.get(cursor);
-        if (current?.overrides?.fsrsVersion) {
-          version = current.overrides.fsrsVersion;
-          break;
-        }
-        cursor = current?.parentId ?? null;
-      }
-      if (!isCompatibleFsrsPair(version, overrides.fsrsWeights)) throw Error(t('FSRS 参数无效。'));
-    }
-  }
-
-  private live(id: string) {
-    return (
-      this.db.ascendingTodoPriority &&
-      isReviewDeckId(id) &&
-      !!this.db.query('SELECT 1 FROM review_decks WHERE id=? AND deleted_at IS NULL').get(id)
-    );
-  }
-
-  private save(snapshot: SettingsSnapshot, apply: boolean) {
-    const id = snapshot.key.slice(KEY.length);
-    if (apply) {
-      if (snapshot.value === null) this.db.query('DELETE FROM deck_settings WHERE folder_id=?').run(id);
-      else
-        this.db
-          .query(`INSERT INTO deck_settings(folder_id,overrides,updated_at) VALUES(?,?,?)
-        ON CONFLICT(folder_id) DO UPDATE SET overrides=excluded.overrides,updated_at=excluded.updated_at`)
-          .run(id, JSON.stringify(snapshot.value), snapshot.updatedAt);
-    }
-    this.db.setSetting(META + id, snapshot);
-    this.db.query('DELETE FROM settings WHERE key=?').run(RESET + id);
-  }
-
-  private capture(id: string, deviceId?: string): SettingsSnapshot | null {
-    const row = this.db.query('SELECT overrides FROM deck_settings WHERE folder_id=?').get(id);
-    const raw = this.db.getSetting(META + id);
-    const prev = raw === null ? null : checked(raw);
-    if (prev && prev.key !== KEY + id) throw Error(t('牌组复习设置无效。'));
-    if (!row && !prev && !this.db.getSetting(RESET + id)) return null;
-    const value = row ? storedOverrides(String(row.overrides), !prev) : null;
-    if (value === undefined) return null;
-    const valueHash = settingsHash(value);
-    if (prev?.valueHash === valueHash) return prev;
-    const next: SettingsSnapshot = {
-      key: KEY + id,
-      value,
-      valueHash,
-      deviceId: this.db.localSettingsDeviceId(deviceId),
-      updatedAt: Math.max(Date.now(), (prev?.updatedAt ?? 0) + 1),
-      ancestors: prev ? mergeAncestors([settingVersionId(prev)], prev.ancestors) : [],
-    };
-    this.save(next, false);
-    return next;
+    const state = this.state(Date.now());
+    this.call<null>('planDeckSyncAssertWeights', { decks: state.decks, fsrsVersion: state.fsrsVersion });
   }
 
   snapshots(deviceId?: string): SettingsSnapshot[] {
     if (!this.db.ascendingTodoPriority) return [];
     return this.db.transaction(() => {
-      const decks = this.db
-        .query(`SELECT id FROM review_decks WHERE deleted_at IS NULL AND
-        (id IN (SELECT folder_id FROM deck_settings) OR EXISTS
-        (SELECT 1 FROM settings WHERE key IN (?||review_decks.id,?||review_decks.id))) ORDER BY id`)
-        .all(META, RESET);
-      return decks.flatMap(({ id }) => {
-        if (!isReviewDeckId(String(id))) return [];
-        const snap = this.capture(String(id), deviceId);
-        return snap ? [snap] : [];
+      const state = this.state(Date.now());
+      const plan = this.call<SnapshotsPlan>('planDeckSyncExport', {
+        ...state,
+        preferredDeviceId: deviceId ?? null,
       });
+      this.apply(plan);
+      return plan.snapshots;
     });
   }
 
-  private pending(id: string): SettingsConflict[] {
-    const prefix = WAIT + settingsHash(id) + ':';
-    return this.db
-      .query('SELECT value FROM settings WHERE key GLOB ? ORDER BY key')
-      .all(prefix + '*')
-      .map(row => JSON.parse(String(row.value)) as SettingsConflict);
-  }
-
-  private address(remote: SettingsSnapshot) {
-    return WAIT + settingsHash(remote.key.slice(KEY.length)) + ':' + settingsHash(settingVersionId(remote));
-  }
-
-  private forget(remote: SettingsSnapshot) {
-    this.db.query('DELETE FROM settings WHERE key=?').run(this.address(remote));
-  }
-
   receive(items: unknown[], peer = '', deviceId?: string): SettingsReceiveResult {
-    if (!Array.isArray(items) || items.length > 256) throw Error(t('同步设置批次无效。'));
-    const result: SettingsReceiveResult = { applied: [], conflicts: [], skipped: 0, rejected: 0 };
-    const incoming = new Map<string, SettingsSnapshot>();
-    for (const item of items) {
-      let remote: SettingsSnapshot;
-      try {
-        remote = checked(item);
-      } catch {
-        result.rejected++;
-        continue;
-      }
-      if (incoming.has(remote.key)) throw Error(t('同步设置批次无效。'));
-      incoming.set(remote.key, remote);
-    }
     return this.db.transaction(() => {
-      for (const remote of incoming.values()) {
-        const id = remote.key.slice(KEY.length);
-        if (!this.live(id)) {
-          result.skipped++;
-          continue;
-        }
-        const local = this.capture(id, deviceId);
-        const rid = settingVersionId(remote);
-        if (!local) {
-          this.save(remote, true);
-          result.applied.push(remote.key);
-          continue;
-        }
-        const lid = settingVersionId(local);
-        if (local.ancestors.includes(rid) || lid === rid) {
-          result.skipped++;
-          continue;
-        }
-        const disputes = this.pending(id);
-        if (disputes.some(item => item.remote.ancestors.includes(rid))) {
-          result.skipped++;
-          continue;
-        }
-        for (const item of disputes)
-          if (remote.ancestors.includes(settingVersionId(item.remote))) this.forget(item.remote);
-        if (remote.ancestors.includes(lid)) {
-          this.save(remote, true);
-          result.applied.push(remote.key);
-          continue;
-        }
-        if (local.valueHash === remote.valueHash) {
-          this.save(
-            {
-              ...local,
-              ancestors: mergeAncestors([rid], local.ancestors, remote.ancestors).filter(ancestor => ancestor !== lid),
-            },
-            false,
-          );
-          this.forget(remote);
-          result.skipped++;
-          continue;
-        }
-        const prior = disputes.find(item => settingVersionId(item.remote) === rid);
-        const conflict = {
-          key: token(local, remote),
-          local,
-          remote,
-          peer,
-          detectedAt: prior?.detectedAt ?? Date.now(),
-        };
-        this.db.setSetting(this.address(remote), conflict);
-        result.conflicts.push(conflict);
-      }
-      if (result.applied.length) this.assertCompatibleWeights();
-      return result;
+      const state = this.state(Date.now());
+      const plan = this.call<ReceivePlan>('planDeckSyncReceive', {
+        ...state,
+        items,
+        peer,
+        preferredDeviceId: deviceId ?? null,
+      });
+      this.apply(plan);
+      return { applied: plan.applied, conflicts: plan.conflicts, skipped: plan.skipped, rejected: plan.rejected };
     });
   }
 
   list(): SettingsConflict[] {
     if (!this.db.ascendingTodoPriority) return [];
     return this.db.transaction(() => {
-      const list: SettingsConflict[] = [];
-      for (const row of this.db.query('SELECT value FROM settings WHERE key GLOB ?').all(WAIT + '*')) {
-        const stored = JSON.parse(String(row.value)) as SettingsConflict;
-        const remote = checked(stored.remote);
-        const id = remote.key.slice(KEY.length);
-        if (!this.live(id)) continue;
-        const local = this.capture(id);
-        if (
-          !local ||
-          local.ancestors.includes(settingVersionId(remote)) ||
-          settingVersionId(local) === settingVersionId(remote)
-        )
-          continue;
-        const deckTitle = String(this.db.query('SELECT title FROM review_decks WHERE id=?').get(id)?.title ?? id);
-        list.push({ ...stored, local, remote, deckTitle, key: token(local, remote) });
-      }
-      return list;
+      const state = this.state(Date.now());
+      const plan = this.call<ListPlan>('planDeckSyncList', state);
+      this.apply(plan);
+      return plan.conflicts;
     });
   }
 
-  resolve(key: string, choice: 'local' | 'remote', now: number, deviceId?: string) {
+  resolve(key: string, choice: 'local' | 'remote', now: number, deviceId?: string): SettingsSnapshot {
     return this.db.transaction(() => {
-      const conflict = this.list().find(item => item.key === key);
-      if (!conflict || (choice !== 'local' && choice !== 'remote')) throw Error(t('设置冲突不存在或已解决。'));
-      const { local, remote } = conflict;
-      const next: SettingsSnapshot = {
-        ...conflict[choice],
-        deviceId: this.db.localSettingsDeviceId(deviceId),
-        updatedAt: Math.max(now, local.updatedAt + 1, remote.updatedAt + 1),
-        ancestors: mergeAncestors(
-          [settingVersionId(local), settingVersionId(remote)],
-          local.ancestors,
-          remote.ancestors,
-        ),
-      };
-      this.save(next, choice === 'remote');
-      if (choice === 'remote') this.assertCompatibleWeights();
-      this.forget(remote);
-      return next;
+      const state = this.state(Date.now());
+      const plan = this.call<ResolvePlan>('planDeckSyncResolve', {
+        ...state,
+        key,
+        choice,
+        resolveNow: now,
+        preferredDeviceId: deviceId ?? null,
+      });
+      this.apply(plan);
+      return plan.resolved;
     });
+  }
+
+  private call<T>(op: string, args: object): T {
+    try {
+      return callRustDomain<T>(op, args);
+    } catch (error) {
+      throw deckSyncError(error);
+    }
+  }
+
+  private state(now: number): DeckSyncState {
+    const decks = (this.db.query(DECKS_SQL).all() as DeckSyncDeckRow[]).map(row => ({
+      id: String(row.id),
+      parentId: row.parent_id === null || row.parent_id === undefined ? null : String(row.parent_id),
+      title: row.title === null || row.title === undefined ? null : String(row.title),
+      overrides: row.setting_id === null || row.setting_id === undefined ? null : String(row.overrides),
+    }));
+    const rows = (pattern: string): DeckSyncSetting[] =>
+      (this.db.query(GLOB_SQL).all(pattern) as DeckSyncSettingRow[]).map(row => ({
+        key: String(row.key),
+        value: String(row.value),
+      }));
+    const stored = this.db.getSetting('settingsLocalDeviceId');
+    const settings = this.db.getSetting('studySettings') as { fsrsVersion?: unknown } | null;
+    const rawVersion =
+      settings && typeof settings === 'object' && !Array.isArray(settings) ? settings.fsrsVersion : undefined;
+    return {
+      ascendingTodoPriority: this.db.ascendingTodoPriority,
+      decks,
+      meta: rows(META + '*'),
+      resets: rows(RESET + '*'),
+      conflicts: rows(WAIT + '*'),
+      existingDeviceId: stored ? String(stored) : '',
+      fsrsVersion: rawVersion == null ? 'FSRS-6' : typeof rawVersion === 'string' ? rawVersion : String(rawVersion),
+      now,
+    };
+  }
+
+  private apply(plan: DeckSyncWrites): void {
+    const db = this.db;
+    if (plan.deviceIdToPersist) db.setSetting('settingsLocalDeviceId', plan.deviceIdToPersist);
+    for (const snap of plan.metaWrites) db.setSetting(META + snap.key.slice(KEY.length), snap);
+    for (const id of plan.resetDeletes) db.query('DELETE FROM settings WHERE key=?').run(RESET + id);
+    for (const write of plan.deckWrites) {
+      if (write.value === null) db.query('DELETE FROM deck_settings WHERE folder_id=?').run(write.id);
+      else db.query(DECK_WRITE_SQL).run(write.id, JSON.stringify(write.value), write.updatedAt);
+    }
+    for (const write of plan.conflictWrites) db.setSetting(write.key, write.value);
+    for (const key of plan.conflictDeletes) db.query('DELETE FROM settings WHERE key=?').run(key);
   }
 }

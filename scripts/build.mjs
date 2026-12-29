@@ -127,4 +127,6 @@ copyTree('node_modules/katex/dist/katex.min.css', 'dist/katex/katex.min.css');
 copyTree('node_modules/katex/dist/fonts', 'dist/katex/fonts');
 mkdirSync('dist/xterm', { recursive: true });
 copyTree('node_modules/@xterm/xterm/css/xterm.css', 'dist/xterm/xterm.css');
+if (statSync('assets/icon.png', { throwIfNoEntry: false })?.isFile()) copyTree('assets/icon.png', 'dist/icon.png');
+if (statSync('assets/icon.ico', { throwIfNoEntry: false })?.isFile()) copyTree('assets/icon.ico', 'dist/icon.ico');
 console.log('Built desktop main, database worker, preload and editor.');

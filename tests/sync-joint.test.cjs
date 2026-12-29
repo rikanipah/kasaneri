@@ -69,11 +69,11 @@ run('复习批次提交后回执丢失，重启重放不重复，撤销后双端
   const committed = performance.now();
   let lost = 0,
     retried = 0;
-  const committedBatches = new Set();
+  const committedBatches = new Map();
   const batchKey = ops => createHash('sha256').update(JSON.stringify(ops)).digest('hex');
   b.hook.after = (action, payload) => {
     if (action === 'syncApplyOps' && payload.ops.length) {
-      committedBatches.add(batchKey(payload.ops));
+      committedBatches.set(batchKey(payload.ops), payload);
       lost++;
       throw Error('合成测试：数据库已提交，回执未送达');
     }
@@ -87,16 +87,24 @@ run('复习批次提交后回执丢失，重启重放不重复，撤销后双端
   );
   assert.equal(facts(b).length, count);
   await b.stop();
-  b.hook.after = (action, payload, result) => {
-    if (action === 'syncApplyOps' && committedBatches.has(batchKey(payload.ops))) {
-      assert.equal(result.applied, 0);
-      retried += payload.ops.length;
-    }
-  };
+  delete b.hook.after;
   await b.start();
+  for (const payload of committedBatches.values()) {
+    const { deviceId, indexId, seq } = payload.cursor;
+    assert.equal(await b.request('syncOpCursor', { deviceId, indexId }), seq, '回执丢失后游标必须随评分落盘');
+    const replay = await b.request('syncApplyOps', payload);
+    assert.equal(replay.applied, 0);
+    assert.equal(replay.savedSeq, seq);
+    retried += payload.ops.length;
+  }
+  assert.ok(retried >= count, '未确认同一批次重放');
+  b.hook.after = (action, payload) => {
+    if (action === 'syncApplyOps' && committedBatches.has(batchKey(payload.ops))) retried += payload.ops.length;
+  };
+  const beforeResume = retried;
   await settle(a, b);
   delete b.hook.after;
-  assert.ok(retried >= count, '未确认同一批次重放');
+  assert.equal(retried, beforeResume, '自动续传不应重发已提交页');
   const replayed = performance.now();
   assert.deepEqual(facts(b), facts(a));
   assert.deepEqual(states(b), states(a));

@@ -120,7 +120,7 @@ test('关联与先修会同步过去：交换事件后两端一致，重复应�
     const cards=seed(a);importInto(b,copy(a,[cards.folder.id,cards.a.id,cards.b.id,cards.c.id]));
     const relA=new CardRelations(a);
     relA.addRelated(cards.a.id,cards.b.id);
-    relA.addMemoryChild(cards.a.id,cards.c.id,false);   // 记忆树父子（不是先修）
+    relA.addMemoryChild(cards.a.id,cards.c.id,false);   // 关联树父子（不是先修）
     // 先修只在手动加时出现
     new CardDependencies(a).setOverride(cards.a.id,cards.c.id,'require',null);
 

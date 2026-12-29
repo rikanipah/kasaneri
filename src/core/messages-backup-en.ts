@@ -1,5 +1,82 @@
 /** 备份、快照与回收站的英文文案。 */
 export const backupEnglish: Readonly<Record<string, string>> = {
+  '无法确认本机与原基准一致，请在强制同步中核对后再覆盖。': 'Local data may differ from the baseline. Review Force Sync before overwriting.',
+  '取消备份': 'Cancel backup',
+  '正在复制。取消将停止本次备份并清理临时文件，已有备份不受影响。':
+    'Copying. Cancelling stops this backup and removes temporary files. Existing backups are unaffected.',
+  '正在打包并校验，需等待打包完成，暂时无法取消。':
+    'Packing and verifying the backup. Cancellation is unavailable until packing finishes.',
+  '正在写入最终备份文件，无法取消。': 'Writing the final backup file. This step cannot be cancelled.',
+  '正在取消，等待临时文件清理完成…': 'Cancelling and removing temporary files…',
+  '备份已停止，临时文件清理结果待核实。': 'Backup stopped. Temporary file cleanup could not be confirmed.',
+  '{0} 于 {1} 做过强制同步，请选择以哪一端为准。': '{0} performed a force sync at {1}. Choose which device to follow.',
+  '{0} 做过强制同步（时间未知），请选择以哪一端为准。':
+    '{0} performed a force sync (time unknown). Choose which device to follow.',
+  '以此端为准：用本机当前数据覆盖 {0}，本机将重新加载；未连接设备将在下次连接时优先同步。':
+    "Use this device: overwrite {0} with this device's current data and reload this app; offline devices will sync this baseline first when they reconnect.",
+  '以对端为准：下载 {0} 的强制同步数据替换本机当前资料库。':
+    "Use the peer: download {0}'s force-sync data to replace the library on this device.",
+  '无论选择哪一方，覆盖前都会自动存档。': 'Whichever side you choose, each device auto-archives before overwriting.',
+  '当前处于全局暂停：以此端为准将先记录本次强制同步基准，点击「恢复同步」后生效；以对端为准需先点击「恢复同步」。':
+    'Sync is globally paused: using this device records this force-sync baseline and applies it after you click Resume Sync; using the peer requires clicking Resume Sync first.',
+  '以此端为准': 'Use this device',
+  '以对端为准': 'Use the peer',
+  '强制同步历史': 'Force sync history',
+  '暂无强制同步历史。': 'No force sync history yet.',
+  '前往确认': 'Go to confirm',
+  '待确认强制同步': 'Force sync awaiting confirmation',
+  '{0} 于 {1} 进行过一次强制同步，请前往强制同步界面确认。':
+    '{0} performed a force sync at {1}. Go to the force sync dialog to confirm.',
+  '{0} 进行过强制同步（时间未知），请前往强制同步界面确认。':
+    '{0} performed a force sync (time unknown). Go to the force sync dialog to confirm.',
+  '整库恢复记录不一致，请前往强制同步界面核对。':
+    'Whole-library restore records do not match. Check in the force sync dialog.',
+  '基准发起记录': 'Baseline origin',
+  '存档：{0}': 'Archive: {0}',
+  '对端仍在旧基准，选择对端将回退本机数据。': 'This peer has an older baseline. Choosing it will roll back local data.',
+  '本机 → {0}': 'This device → {0}',
+  '{0} → 本机': '{0} → This device',
+  '已生成强制同步基准': 'Force sync baseline created',
+  '已覆盖本机': 'This device overwritten',
+  '强制同步失败。': 'Force sync failed.',
+  '比较并恢复': 'Compare and restore',
+  '确认恢复正文和答案': 'Restore text and answer',
+  '（内容为空）': '(empty)',
+  '文件夹稍后规则': 'Folder deferral rules',
+  '回收站保留时间（天）': 'Trash retention (days)',
+  '学习步骤抖动': 'Learning step fuzz',
+  '忽略此前的复习记录': 'Ignore review records before',
+  '复习间隔抖动': 'Review interval fuzz',
+  '追加额度生效日': 'Extra allowance date',
+  '界面主题': 'Interface theme',
+  '附件文件名': 'Attachment filename',
+  '文件类型': 'File type',
+  '文件大小（字节）': 'File size (bytes)',
+  '附件相对路径': 'Relative attachment path',
+  '已关闭此项': 'Off',
+  '回溯后恢复引用': 'Restore reference',
+  '回溯后移除引用': 'Remove reference on restore',
+  '此版本没有这条引用': 'No reference in this version',
+  '此版本保留这条引用': 'Referenced in this version',
+  '评分 {0}（{1}）': 'Rating {0} ({1})',
+  '未撤销': 'Not undone',
+  '已撤销于 {0}': 'Undone at {0}',
+  '此版本中不存在': 'Absent from this version',
+  '操作前到期时间 {0}': 'Due before action: {0}',
+  '操作后到期时间 {0}': 'Due after action: {0}',
+  '上级卡片或文件夹': 'Parent card or folder',
+  '所属文件夹': 'Containing folder',
+  '来源卡片': 'Source card',
+  '排序位置': 'Sort position',
+  '删除时间': 'Deleted at',
+  '正文对象': 'Body objects',
+  '答案对象': 'Answer objects',
+  '原始记录差异': 'Raw record differences',
+  '全部变化': 'All changes',
+  '回溯后新增': 'Added by restore',
+  '回溯后移除': 'Removed by restore',
+  '回溯后修改': 'Modified by restore',
+  '第 {0}–{1} 项，共 {2} 项': 'Items {0}–{1} of {2}',
   '两端都发起过强制同步，已阻止覆盖。请在要保留的设备上重新确认强制同步。':
     'Both devices initiated a forced sync. Replacement was blocked. Confirm forced sync again on the device you want to keep.',
   '当前库没有已接受共享的设备。': 'No device has accepted sharing for this library.',
@@ -24,6 +101,10 @@ export const backupEnglish: Readonly<Record<string, string>> = {
   '迁移或恢复整库请使用备份包。请勿直接复制或覆盖资料库目录。':
     'Use a backup package to transfer or restore a library. Do not copy or overwrite the library folder directly.',
   '存档': 'Archives',
+  '存档日分界时间': 'Archive day starts at',
+  '已保存存档日分界时间。': 'Archive day start saved.',
+  '按设置的存档日分组。最近 24 小时的存档全部保留，此后每天保留最后一份日常存档。此设置不影响学习日。':
+    'Grouped by the configured archive day. All archives from the last 24 hours are kept. For older daily autosaves, only the last one per day is kept. This does not change the study day.',
   '日常自动存档': 'Daily autosave',
   '手动存档': 'Manual archive',
   '回溯前': 'Before restore',
@@ -39,8 +120,12 @@ export const backupEnglish: Readonly<Record<string, string>> = {
   '所选版本': 'Selected version',
   '还没有存档。': 'No archives yet.',
   '共 {0} 项变化': '{0} changes',
-  '手动存档永久保留，自动存档保留 7 天。':
-    'Manual archives are kept until deleted. Automatic archives are kept for 7 days.',
+  '手动存档永久保留。保留期每天按 24 小时计算，与学习日无关。缩短保留范围后，下次清理将删除过期历史。':
+    'Manual archives are kept until deleted. Each retention day is 24 hours, independent of study days. Shorter retention periods remove expired history at the next cleanup.',
+  '单文件快照保留小时数': 'File snapshot retention (hours)',
+  '自动存档保留天数': 'Automatic archive retention (days)',
+  '操作前存档最少保留份数': 'Minimum pre-operation archives to keep',
+  '保留范围已保存。': 'Retention settings saved.',
   '请在主窗口打开这座库后回溯。': 'Open this library in the main window to restore it.',
   '只读恢复': 'Read-only recovery',
   '查看可读内容': 'View readable data',
@@ -50,17 +135,25 @@ export const backupEnglish: Readonly<Record<string, string>> = {
   '已恢复到独立资料库，请重新打开。': 'Restored to an independent library. Please reopen it.',
   '资料库完整性校验失败，主库与算法历史库的版本不匹配，已阻止写入。':
     'Library and learning history versions do not match. Writes have been blocked.',
-  '将暂停本库同步，在库目录旁的 pre-restore 文件夹保存当前快照，再替换本机资料库并重启。本机同步和备份设置保留。已共享的兼容电脑重连后也会先备份再自动回溯，快照之后的旧改动将被替换。恢复记录分叉时暂停同步。继续选择快照？':
+  '将暂停本库同步，在库目录旁的 pre-restore 文件夹保存当前快照，再替换本机资料库并重启。本机同步和备份设置保留。已共享的兼容电脑重连后也会先存档再自动回溯，快照之后的旧改动将被替换。恢复记录分叉时暂停同步。继续选择快照？':
     'Sync will pause while a snapshot is saved in pre-restore beside the library directory. The local library will be replaced and the app will restart. Local sync and backup settings stay in place. Compatible shared computers will back up and automatically restore on reconnect, replacing previous changes made after the snapshot. Sync pauses if restore histories diverge. Choose a snapshot?',
   '无法在「{0}」保存回溯前快照，已停止恢复。请检查磁盘空间和目录权限。':
     'Restore stopped because a snapshot could not be saved in “{0}”. Check free space and folder permissions.',
   '快照与回收站': 'Snapshots & Trash',
   '导入 Anki': 'Import from Anki',
   '导入 Markdown': 'Import Markdown',
-  '导入到复习区，保留牌组层级，重复的卡片自动跳过。':
-    'Import into Review. Deck hierarchy is kept and duplicates are skipped.',
-  '文件夹对应体系文件夹，Markdown 文件作为提取卡导入体系树，重复的文件自动跳过。':
-    'Import Markdown files as extracts in the System tree. Folders are preserved and duplicate files are skipped.',
+  '每次导入都新建一批检测卡，保留原牌组层级和卡片标题。':
+    'Each import creates new review cards and preserves the original deck hierarchy and card titles.',
+  '已有导入任务正在进行。': 'An import is already in progress.',
+  '正在导入。取消将回滚本批卡片、牌组、附件及复习记录，原文件不变。':
+    'Importing. Cancelling rolls back this batch of cards, decks, attachments and review logs. Source files stay unchanged.',
+  '每次导入都新建一批体系文件夹和提取卡，同名卡片保留原名。':
+    'Each import creates new System folders and extract cards. Cards with matching titles keep their names.',
+  '取消导入': 'Cancel import',
+  '正在导入。取消将回滚本批卡片、文件夹和新复制的附件，原文件不变。':
+    'Importing. Cancelling removes the cards, folders and new attachments from this batch. Source files stay unchanged.',
+  '正在取消，等待本批导入回滚…': 'Cancelling and rolling back this batch…',
+  '正在提交本批导入，无法取消。': 'Committing this import. It can no longer be cancelled.',
   '导出 Anki 集合包（.colpkg）': 'Export Anki collection (.colpkg)',
   '导出 Markdown 文件夹': 'Export Markdown folder',
   '导出复习牌组中的检测卡。在 Anki 中恢复会替换目标集合。仅保留兼容的复习数据，取消勾选后按新卡导出。待办算法和记录请用整库备份保存。':
@@ -92,9 +185,8 @@ export const backupEnglish: Readonly<Record<string, string>> = {
   '备份包含资料库、附件和保留的历史版本。备份后本库同步保持暂停。导入时新建独立资料库，原库不变。':
     'Backups include the library, attachments and retained versions. Sync stays paused after backup. Import creates a separate library and leaves the original unchanged.',
   '单文件快照': 'File snapshots',
-  '仅在本机保留最近 24 小时的正文和答案，最多列出最新 300 份。':
-    'Text and answers from the last 24 hours stay on this device. Up to 300 recent snapshots are shown.',
-  '最近 24 小时没有可恢复的快照。': 'No snapshots available from the last 24 hours.',
+  '正文和答案快照仅保留在本机。': 'Text and answer snapshots stay on this device.',
+  '保留期内没有可恢复的快照。': 'No snapshots are available within the retention period.',
   '恢复「{0}」在 {1} 的正文和答案？其他卡片和学习进度保持不变。':
     'Restore the text and answer of “{0}” from {1}? Other cards and study progress will stay unchanged.',
   '已恢复正文和答案。': 'Text and answer restored.',
@@ -134,4 +226,13 @@ export const backupEnglish: Readonly<Record<string, string>> = {
   '清理完成：永久删除 {0} 项。': 'Cleanup complete. Permanently deleted items: {0}.',
   '「撤销删除」在正文没有可撤销编辑时可用 Ctrl+Z，或在垃圾桶里手动恢复。彻底删除会连同复习记录一起删除，不可恢复。':
     'When the editor has no text edits to undo, Ctrl+Z restores the last deleted item. Items can also be restored from Trash. Permanent deletion includes the item’s review history.',
+  '备份目录': 'Backup folder',
+  '所选版本与当前版本在此分类下没有差异。':
+    'No differences in this category between the selected and current versions.',
+  '全部附件': 'All attachments',
+  '没有匹配的垃圾桶项目。': 'No matching items in Trash.',
+  '搜索标题、正文或原位置…': 'Search title, content, or original folder…',
+  '搜索卡片标题或快照内容…': 'Search card title or snapshot content…',
+  '没有匹配的快照记录。': 'No matching snapshots.',
+  '共 {0} 份': '{0} total',
 };

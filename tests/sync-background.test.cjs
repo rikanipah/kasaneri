@@ -56,8 +56,12 @@ async function fixture(t,observe) {
     const port=probe.address().port;
     await new Promise(done=>probe.close(done));
     const open=new Set(), duplicates=[], rounds=[], logs=[];
-    let peak=0;
-    const sharing=createSharingHost({stateDir,dataDir,baseDir,pick:async()=>parent,isBusy:()=>false});
+    let peak=0, picked=0;
+    const sharing=createSharingHost({stateDir,dataDir,baseDir,pick:async()=>{
+      const dir=join(parent,'accepted-'+(++picked));
+      fs.mkdirSync(dir,{recursive:true});
+      return dir;
+    },isBusy:()=>false});
     const openBackground=sharing.background.open;
     sharing.background.idleMs=320;
     sharing.background.open=entry=>{
@@ -333,4 +337,61 @@ test('后台清除状态随入站更新，读失败保持未知，重扫恢复�
   const restored=await scan();
   assert.equal(restored.clearCountsUnknown,false);
   for(const key of Object.keys(zero))assert.equal(restored[key],0);
+});
+
+test('整库导出等已受理的前台和后台入站写入结束，暂停后拒绝新请求',{timeout:45000},async t=>{
+  const {syncPeerPost}=require('../dist/storage-test.cjs');
+  const make=await fixture(t),secret=randomUUID();
+  const h=await make('hub',secret,'Alpha'),b=await make('peer',secret);
+  const target=h.current(),spare=await h.create('Spare',secret,'Other');
+  await h.pair(b);await b.pair(h);
+  const dest=await h.grant(target,b,'Received');
+  await b.switchTo(dest);
+  const inv=(await h.invoke('shares',{action:'list'})).find(s=>s.sharedId===target.sharedId);
+  const share={deviceId:b.device.deviceId,targetId:h.device.deviceId,sharedId:target.sharedId,inviteId:inv.inviteId};
+  const send=syncPeerPost(h.device.addresses[0],secret);
+  const list=await h.request('syncContentList',{since:0});
+  const data={deviceId:b.device.deviceId,indexId:list.indexId,seq:list.lastSeq};
+  const post=()=>send('/sync/content/ack',{share,data});
+  await b.stop();
+  const request=DatabaseClient.prototype.request;
+  let gate;
+  t.mock.method(DatabaseClient.prototype,'request',async function(action,input,...rest){
+    if(action!=='syncContentAcknowledge'||input?.deviceId!==data.deviceId||!gate)
+      return request.call(this,action,input,...rest);
+    const g=gate;
+    const result=await request.call(this,action,input,...rest);
+    g.accepted=result;
+    g.enter.resolve();
+    await g.release.promise;
+    g.done=true;
+    return result;
+  });
+  for(const background of [false,true]){
+    if(background){
+      await h.switchTo(spare);
+      await h.manage('resume',target);
+      await until(()=>h.row(target),row=>row?.phase==='offline'||row?.phase==='failed','background ready');
+    }
+    gate={enter:Promise.withResolvers(),release:Promise.withResolvers(),done:false};
+    const pending=post().catch(e=>e);
+    let began=false,finished=false;
+    try{
+      await Promise.race([gate.enter.promise,pending.then(x=>assert.fail('未调度写入 '+String(x)))]);
+      assert.equal(gate.accepted,true);
+      // 等待中的确认只属于目标库，另一座库的备份无需等待。
+      if(!background)await h.service.withPausedLibrary(spare.id,async()=>assert.equal(gate.done,false));
+      const exporting=h.service.withPausedLibrary(target.id,async()=>{began=true;finished=gate.done});
+      await h.phase(target,'paused');
+      await assert.rejects(post(),{status:403});
+      await delay(80);
+      const early=began;
+      gate.release.resolve();
+      const [reply]=await Promise.all([pending,exporting]);
+      assert.ok(reply instanceof Error);
+      assert.equal(early,false,background?'后台提前导出':'前台提前导出');
+      assert.equal(finished,true);
+      assert.equal((await h.row(target)).phase,'paused');
+    }finally{gate.release.resolve()}
+  }
 });

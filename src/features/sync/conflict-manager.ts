@@ -1,20 +1,22 @@
 /** 协调同步冲突弹窗、裁决和历史读取。 */
 import { createConflictList } from './conflicts';
+import { type ConflictCounts, countConflictItems, createStructurePanel, splitConflictItems } from './conflict-sections';
+import { countSettingsConflicts } from '../../core/sync-conflict-counts';
 import { SyncPanelState } from './panel-state';
 import type { LibraryConflicts } from '../../core/model';
 import { clearRatingPanel } from './clear-ratings';
-import { readingPointIssues } from './point-issues';
 import { getLocale, t } from '../../core/i18n';
 import { errorText } from '../../core/errors';
 import { preferenceHint } from '../../ui/preference-hint';
-import type { SyncConflictHistory, SyncConflictItem, SyncPendingItem, SyncStructureConflict } from '../../core/model';
+import type { SettingsConflict, SyncConflictHistory, SyncConflictItem, SyncPendingItem } from '../../core/model';
 
 export type ConflictManagerHosts = {
   content: HTMLElement;
+  /** 旧调用方可不传，此时结构冲突渲染在管理器自身容器内。 */
+  structure?: HTMLElement;
   schedule: HTMLElement;
-  points: HTMLElement;
   settings: HTMLElement;
-  onCounts?: (counts: { content: number; schedule: number; settings: number }) => void;
+  onCounts?: (counts: ConflictCounts) => void;
 };
 
 export type ConflictManagerDeps = {
@@ -77,17 +79,19 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
   const contentHistoryHost = document.createElement('div');
   const scheduleHistoryHost = document.createElement('div');
   const clearHost = document.createElement('div');
-  const pointsSection = readingPointIssues(api);
   const refreshClearRatings = clearRatingPanel(clearHost, status, api);
-  const counts = { content: 0, schedule: 0, settings: 0 };
+  const counts: ConflictCounts = { content: 0, structure: 0, schedule: 0, settings: 0 };
   const publishCounts = () => deps.hosts?.onCounts?.({ ...counts });
+  let settingsItems: SettingsConflict[] = [];
 
   if (deps.hosts) {
-    deps.hosts.content.append(contentHost, structureHost, waitingHost, contentHistoryHost);
+    deps.hosts.content.append(contentHost, waitingHost, contentHistoryHost);
     deps.hosts.schedule.append(clearHost, scheduleHost, scheduleHistoryHost);
-    deps.hosts.points.append(pointsSection);
+    // 旧调用方没有结构宿主时退回管理器容器，避免结构冲突数据丢失。
+    if (deps.hosts.structure) deps.hosts.structure.append(structureHost);
+    else host.append(structureHost);
   } else {
-    host.append(pointsSection, clearHost, contentHost, scheduleHost, structureHost, waitingHost, contentHistoryHost);
+    host.append(clearHost, contentHost, structureHost, scheduleHost, waitingHost, contentHistoryHost);
   }
 
   if (deps.controls) {
@@ -104,6 +108,16 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     settingsList.className = 'conflict-list';
     settingsCard.append(settingsBar, settingsList, settingsEmpty);
     settingsContainer.append(settingsCard);
+    // 设置按全局设置整套与每个复习牌组各算一个对象，按对象数刷新分类计数。
+    const applySettings = (result: SettingsConflict[] | { items: SettingsConflict[]; count: number }) => {
+      const items = Array.isArray(result) ? result : result.items;
+      settingsItems = items;
+      counts.settings = Array.isArray(result) ? countSettingsConflicts(items) : result.count;
+      settingsTitle.textContent = t('设置冲突 · {0} 项', counts.settings);
+      settingsEmpty.hidden = items.length > 0;
+      settings.render(items);
+      publishCounts();
+    };
     const settings = createConflictList({
       state: new SyncPanelState(),
       section() {
@@ -113,24 +127,13 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
         try {
           await api.syncResolveSettingsConflict(key, choice);
         } finally {
-          const next = await api.syncSettingsConflicts();
-          counts.settings = next.length;
-          settingsTitle.textContent = t('设置冲突 · {0} 项', next.length);
-          settingsEmpty.hidden = next.length > 0;
-          settings.render(next);
-          publishCounts();
+          applySettings(await api.syncSettingsConflicts(true));
         }
       },
     });
     void api
-      .syncSettingsConflicts()
-      .then(items => {
-        counts.settings = items.length;
-        settingsTitle.textContent = t('设置冲突 · {0} 项', items.length);
-        settingsEmpty.hidden = items.length > 0;
-        settings.render(items);
-        publishCounts();
-      })
+      .syncSettingsConflicts(true)
+      .then(applySettings)
       .catch(error => {
         status.textContent = errorText(error);
       });
@@ -233,34 +236,13 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     return row;
   };
 
-  const renderStructure = (items: SyncStructureConflict[]) => {
-    structureHost.replaceChildren();
-    const box = document.createElement('div');
-    box.className = 'conflict-group';
-    const title = document.createElement('div');
-    title.className = 'sync-topbar';
-    const heading = document.createElement('strong');
-    heading.textContent = t('结构冲突 · {0} 条', items.length);
-    title.append(heading);
-    box.append(title);
-    if (!items.length) {
-      box.append(preferenceHint(t('没有待处理的结构冲突。')));
-      structureHost.append(box);
-      return;
-    }
-    const list = document.createElement('div');
-    list.className = 'conflict-list';
-    for (const item of items) {
-      const subs: Array<{ text: string; warn?: boolean }> = [{ text: reasonText(item.reason) }];
-      if (item.reason === 'children' && item.ids.length) {
-        const names = item.blockingCards?.map(card => card.title || card.id) ?? item.ids.slice(0, 5);
-        subs.push({ text: t('阻止删除的子卡（{0} 张）：{1}', item.ids.length, names.join('、')), warn: true });
-      }
-      list.append(makeRow(item.title || item.nodeId, subs, () => deps.openConflicts(item.nodeId)));
-    }
-    box.append(list);
-    structureHost.append(box);
-  };
+  const structurePanel = createStructurePanel({
+    host: structureHost,
+    hint: preferenceHint,
+    makeRow,
+    reasonText,
+    openConflicts: nodeId => deps.openConflicts(nodeId),
+  });
   const isStructure = (item: SyncPendingItem) =>
     item.reason === 'children' || item.reason === 'structure' || item.reason === 'cycle' || item.reason === 'restore';
   let pendingSignature = '[]';
@@ -278,17 +260,20 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     renderWaiting(waitingHost, t('待写回 · {0} 张', waiting.length), waiting);
   };
 
+  const batchStatus = deps.hosts ? (status.cloneNode(false) as HTMLElement) : status;
+  deps.hosts?.schedule.append(batchStatus);
+  const selectable = (item: ScheduleItem) => item.selectable && !item.sourceMismatch;
   let resolving = false;
   const batchSchedule = async (items: ScheduleItem[], choice: 'local' | 'incoming') => {
     if (resolving) return;
     resolving = true;
-    status.classList.remove('error');
-    status.textContent = t('批量处理中…');
+    batchStatus.classList.remove('error');
+    batchStatus.textContent = t('批量处理中…');
     const completed = new Set<string>();
     let failure = '';
     try {
       for (const item of items) {
-        if (!item.selectable) continue;
+        if (!selectable(item)) continue;
         await api.syncResolveConflict(item.file, choice);
         completed.add(item.file);
       }
@@ -301,8 +286,8 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
       if (completed.size) renderSchedule(items.filter(item => !completed.has(item.file)));
       const refreshError = await reload();
       const message = failure || refreshError;
-      if (message) status.classList.add('error');
-      status.textContent = [t('已处理 {0} 项。', completed.size), message].filter(Boolean).join(' ');
+      if (message) batchStatus.classList.add('error');
+      batchStatus.textContent = [t('已处理 {0} 项。', completed.size), message].filter(Boolean).join(' ');
     } finally {
       resolving = false;
     }
@@ -354,12 +339,12 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     const applyLocal = document.createElement('button');
     applyLocal.type = 'button';
     applyLocal.textContent = t('全部采用本机排程');
-    applyLocal.disabled = !items.some(item => item.selectable);
+    applyLocal.disabled = !items.some(selectable);
     applyLocal.onclick = () => void batchSchedule(items, 'local');
     const applyRemote = document.createElement('button');
     applyRemote.type = 'button';
     applyRemote.textContent = t('全部采用对端排程');
-    applyRemote.disabled = !items.some(item => item.selectable);
+    applyRemote.disabled = !items.some(selectable);
     applyRemote.onclick = () => void batchSchedule(items, 'incoming');
     title.append(heading, applyLocal, applyRemote);
     box.append(title);
@@ -467,14 +452,11 @@ export function createConflictManager(deps: ConflictManagerDeps): ConflictManage
     try {
       const [conflicts, history] = await Promise.all([api.syncConflicts(), api.syncConflictHistory()]);
       if (version !== refreshVersion) return;
-      const content = conflicts.items.filter((item): item is ContentItem => item.kind === 'content');
-      const schedule = conflicts.items.filter((item): item is ScheduleItem => item.kind === 'schedule');
-      const structure = conflicts.items.filter((item): item is SyncStructureConflict => item.kind === 'structure');
-      counts.content = content.length + structure.length;
-      counts.schedule = schedule.length;
+      const { content, structure, schedule } = splitConflictItems(conflicts.items);
+      Object.assign(counts, conflicts.counts ?? countConflictItems(conflicts.items, settingsItems));
       renderContent(content);
+      structurePanel.render(structure);
       renderSchedule(schedule);
-      renderStructure(structure);
       renderHistory(history);
       publishCounts();
     } catch (reason) {

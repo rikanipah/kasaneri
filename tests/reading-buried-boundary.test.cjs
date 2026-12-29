@@ -12,7 +12,7 @@ async function fixture(t) {
     db.close();
     rmSync(root, { recursive: true, force: true });
   });
-  let now = new Date(2026, 5, 10, 12).getTime();
+  let now = Date.UTC(2026, 5, 10, 12);
   const parent = db.create({ kind: 'folder', title: '父目录' }).node.id;
   const child = db.create({ kind: 'folder', parentId: parent, title: '子目录' }).node.id;
   const other = db.create({ kind: 'folder', title: '旁支' }).node.id;
@@ -82,8 +82,8 @@ test('手动搁置、撤销与跨学习日解禁不会改写待办原到期或�
   assert.equal(restored.nextDueAt, due);
   const second = bury(restored);
   const day = new Date(now);
-  day.setDate(day.getDate() + 1);
-  day.setHours(study.config().settings.dayStartHour, 0, 0, 0);
+  day.setUTCDate(day.getUTCDate() + 1);
+  day.setUTCHours(study.config().settings.dayStartHour, 0, 0, 0);
   assert.equal(second.study.nextDueAt, day.getTime());
   at(day.getTime() - 1);
   assert.equal(study.refresh('reading').item, null);

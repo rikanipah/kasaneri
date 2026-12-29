@@ -1,8 +1,9 @@
 /** 垃圾桶与附件管理分区：保留天数、垃圾桶清理及附件回收站弹窗。 */
-import { getLocale, t } from '../../core/i18n';
+
 import { errorText } from '../../core/errors';
-import { TRASH_RETENTION_RANGE, type StudySettings } from '../../core/settings';
+import { getLocale, t } from '../../core/i18n';
 import type { AssetTrashRequest, TrashRequest } from '../../core/model';
+import { type StudySettings, TRASH_RETENTION_RANGE } from '../../core/settings';
 import { preferenceHint } from '../../ui/preference-hint';
 
 export const manifest = {
@@ -85,23 +86,30 @@ export async function openAttachmentManager(): Promise<void> {
     const title = document.createElement('h3');
     title.textContent = t('附件管理');
     body.append(title);
-    const note = document.createElement('p');
-    note.className = 'preference-hint';
-    note.textContent = t(
-      '附件 {0} 个 · 占用 {1}；未被正文引用 {2} 个（{3}）；回收站 {4} 个',
-      usage.count,
-      formatBytes(usage.bytes),
-      usage.unused,
-      formatBytes(usage.unusedBytes),
-      trashed.length,
+    const stats = document.createElement('div');
+    stats.className = 'asset-stats-grid';
+    const statCell = (label: string, val: string) => {
+      const card = document.createElement('div');
+      card.className = 'asset-stat-card';
+      const l = document.createElement('span');
+      l.textContent = label;
+      const v = document.createElement('strong');
+      v.textContent = val;
+      card.append(l, v);
+      return card;
+    };
+    stats.append(
+      statCell(t('全部附件'), usage.count + ' · ' + formatBytes(usage.bytes)),
+      statCell(t('未引用附件'), usage.unused + ' · ' + formatBytes(usage.unusedBytes)),
+      statCell(t('附件回收站'), String(trashed.length)),
     );
-    body.append(note);
+    body.append(stats);
     const unusedTitle = document.createElement('h4');
     unusedTitle.textContent = t('未引用附件');
     body.append(unusedTitle);
     if (!usage.items.length) {
-      const empty = document.createElement('p');
-      empty.className = 'preference-hint';
+      const empty = document.createElement('div');
+      empty.className = 'ui-empty-box';
       empty.textContent = t('没有未引用附件。');
       body.append(empty);
     } else {
@@ -123,6 +131,7 @@ export async function openAttachmentManager(): Promise<void> {
       actions.className = 'dialog-actions';
       const clean = document.createElement('button');
       clean.type = 'button';
+      clean.className = 'ui-btn-warn';
       clean.textContent = t('全部移入附件回收站');
       writeButton(clean);
       clean.onclick = () => {
@@ -146,8 +155,8 @@ export async function openAttachmentManager(): Promise<void> {
     trashTitle.textContent = t('附件回收站');
     body.append(trashTitle);
     if (!trashed.length) {
-      const empty = document.createElement('p');
-      empty.className = 'preference-hint';
+      const empty = document.createElement('div');
+      empty.className = 'ui-empty-box';
       empty.textContent = t('回收站是空的。');
       body.append(empty);
     } else {
@@ -163,6 +172,7 @@ export async function openAttachmentManager(): Promise<void> {
         size.textContent = formatBytes(item.size);
         const restore = document.createElement('button');
         restore.type = 'button';
+        restore.className = 'backup-btn-primary';
         restore.textContent = t('恢复');
         writeButton(restore);
         restore.onclick = () =>
@@ -171,6 +181,7 @@ export async function openAttachmentManager(): Promise<void> {
           });
         const purge = document.createElement('button');
         purge.type = 'button';
+        purge.className = 'ui-btn-danger';
         purge.textContent = t('彻底删除');
         writeButton(purge);
         purge.onclick = () => {
@@ -222,11 +233,16 @@ export function renderTrash(helpers: TrashHelpers): void {
   hint(t('删除的卡片先放进垃圾桶，可以恢复或彻底删除。超过保留天数后自动永久删除；启动时与每 6 小时检查一次。'));
   field(t('垃圾桶保留天数'), 'trashRetentionDays', 'number', undefined, [...TRASH_RETENTION_RANGE, 1]);
   const trashGroup = section(t('当前垃圾桶'));
-  const trashRow = document.createElement('div');
-  trashRow.className = 'preference-optimize';
-  const trashNote = preferenceHint(t('正在统计…'));
+  const trashCard = document.createElement('div');
+  trashCard.className = 'trash-summary-card';
+  const trashNote = document.createElement('div');
+  trashNote.className = 'trash-summary-text';
+  trashNote.textContent = t('正在统计…');
+  const trashActions = document.createElement('div');
+  trashActions.className = 'trash-summary-actions';
   const openButton = document.createElement('button');
   openButton.type = 'button';
+  openButton.className = 'backup-btn-primary';
   openButton.textContent = t('打开垃圾桶');
   openButton.onclick = () => {
     document.querySelector<HTMLButtonElement>('#open-trash')?.click();
@@ -263,8 +279,9 @@ export function renderTrash(helpers: TrashHelpers): void {
         void refreshTrash();
       }
     })();
-  trashRow.append(openButton, cleanButton, trashNote);
-  trashGroup.append(trashRow);
+  trashActions.append(openButton, cleanButton);
+  trashCard.append(trashNote, trashActions);
+  trashGroup.append(trashCard);
   void refreshTrash();
   hint(
     t(

@@ -4,10 +4,7 @@ import { t } from './i18n';
 export type HoldBatchOperation = 'delete' | 'unhold' | 'hold' | 'enable' | 'move' | 'changeKind' | 'resetTodo';
 export type HoldSelectionKind = 'none' | 'normal' | 'hold' | 'mixed';
 
-export function classifyHoldSelection(
-  cardIds: readonly string[],
-  holdIds: ReadonlySet<string>,
-): HoldSelectionKind {
+export function classifyHoldSelection(cardIds: readonly string[], holdIds: ReadonlySet<string>): HoldSelectionKind {
   let hasHold = false;
   let hasNormal = false;
   for (const id of cardIds) {
@@ -26,7 +23,7 @@ export function assertHoldBatchAllowed(
   operation: HoldBatchOperation,
 ): HoldSelectionKind {
   const kind = classifyHoldSelection(cardIds, holdIds);
-  if (kind === 'mixed') {
+  if (kind === 'mixed' && operation !== 'unhold' && operation !== 'delete') {
     throw Error(t('所选卡片中包含处于留存判断的卡片，无法执行此操作。请分开选择。'));
   }
   if (kind === 'hold' && ['enable', 'move', 'changeKind', 'resetTodo'].includes(operation)) {

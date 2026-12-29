@@ -1,14 +1,10 @@
 import type { NodeKind } from './model';
-import { tagFromLabel } from './tags';
+import { callRustDomain } from './rust-core';
 
 /**
- * 搜索筛选板块：搜索框开头的过滤前缀怎么解析、怎么变成 SQL 条件。
- * 改前缀（加一个字母、换字母、改匹配方式）只改这个文件，四个搜索入口一起生效。
- *
+ * 搜索筛选板块：搜索框开头的过滤前缀解析与 LIKE 转义由共享 Rust 核心 kn-domain 统一实现。
  * 前缀（大小写通用）：`@Z` 主题、`@J` 检测、`@T` 提取、`@B 标签`。
- * 只认开头的连续前缀，例如 `@J 质量分数`；`@J质量分数` 也行，但 `@Jane` 不算（后面紧跟英文字母）。
  */
-const PREFIX_KINDS: Record<string, NodeKind> = { z: 'topic', j: 'cloze', t: 'material' };
 const RESERVED_TAGS = new Set(['hold', 'buried', 'leech', 'later']);
 
 export interface CardSearchQuery {
@@ -20,30 +16,11 @@ export interface CardSearchQuery {
 }
 
 export function parseCardSearch(query: string): CardSearchQuery {
-  let text = query.trim();
-  const kinds: NodeKind[] = [];
-  let tag: string | null = null;
-  for (;;) {
-    const match = /^@([zjbt])(?![a-z0-9])/i.exec(text);
-    if (!match) break;
-    const letter = match[1].toLowerCase();
-    text = text.slice(match[0].length).trim();
-    if (letter === 'b') {
-      // 英文界面的留存标签由两个单词组成。
-      const [first, ...rest] = text.replace(/^on\s+hold(?=\s|$)/iu, 'hold').split(/\s+/u);
-      const value = tagFromLabel(first);
-      tag = typeof value === 'string' ? value : first;
-      text = rest.join(' ');
-      continue;
-    }
-    const kind = PREFIX_KINDS[letter];
-    if (!kinds.includes(kind)) kinds.push(kind);
-  }
-  return { kinds: kinds.length ? kinds : null, tag, text };
+  return callRustDomain<CardSearchQuery>('parseCardSearch', { query });
 }
 
 export function escapeLikeText(value: string): string {
-  return value.replace(/[\\%_]/gu, '\\$&');
+  return callRustDomain<string>('escapeLikeText', { value });
 }
 
 export function tagPattern(tag: string | null): string | null {

@@ -18,7 +18,7 @@ export function collectSettings(
           ? element.type === 'text'
             ? element.value
             : Number(element.value)
-          : element.value;
+          : key === 'dayStartHour' || key === 'actualDayStartHour' ? Number(element.value) : element.value;
     if (deck) {
       if (!inherit) Object.assign(deck.effective, { [key]: value });
     } else Object.assign(settings, { [key]: value });

@@ -1,8 +1,10 @@
 /** 多资料库注册表、物理路径与命名库的生命周期。 */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { eraseNamedLibrary } from './library-erasure';
+import { markPendingLibrary, pendingLibraryId } from '../data/pending-library';
+import { callRustDomain } from '../core/rust-core';
 import { t } from '../core/i18n';
 import type { LibraryEntry, LibraryRegistry } from '../core/model';
 import {
@@ -13,7 +15,8 @@ import {
   libraryLabel,
   readDirectoryIdentity,
   requireLibraryName,
-  validLibraryName,
+  validDirectoryLeaf,
+  requireDirectoryLeaf,
   validSharedId,
 } from './library-identity';
 
@@ -61,7 +64,7 @@ export function readLibraryRegistry(stateDir: string, persistLegacy = true): Loc
     const name = typeof item.name === 'string' && item.name.trim() ? item.name : item.id;
     if (
       item.layout !== undefined &&
-      (item.layout !== 'named' || !item.path || !validLibraryName(name) || basename(item.path) !== name)
+      (item.layout !== 'named' || !item.path || !validDirectoryLeaf(name) || basename(item.path) !== name)
     )
       invalidRegistry();
     ids.add(item.id);
@@ -174,7 +177,7 @@ export function assertAvailable(dataDir: string, registry: LibraryRegistry, root
 }
 
 /** 所有可能写入或删除目标库的操作，在使用前复核身份和路径。 */
-export function checkedLibraryPaths(dataDir: string, registry: LocalRegistry, id: string) {
+export function checkedLibraryLocation(dataDir: string, registry: LocalRegistry, id: string) {
   const entry = findEntry(registry, id);
   const root = rootOf(dataDir, entry);
   const paths = resolveLibraryPaths(dataDir, entry);
@@ -195,11 +198,22 @@ export function checkedLibraryPaths(dataDir: string, registry: LocalRegistry, id
   return paths;
 }
 
+/** 需要访问数据库时，只有明确登记为首次建库的目录才能缺少主文件。 */
+export function checkedLibraryPaths(dataDir: string, registry: LocalRegistry, id: string) {
+  const paths = checkedLibraryLocation(dataDir, registry, id);
+  const entry = findEntry(registry, id);
+  if ((entry.path || id !== DEFAULT_LIBRARY_ID) && !existsSync(join(paths.libraryDir, 'library.sqlite'))) {
+    const firstOpen = entry.layout === 'named' && pendingLibraryId(paths.libraryDir) === entry.sharedId;
+    if (!firstOpen) throw Error(t('所选文件夹中找不到 Kasaneri 资料库（library.sqlite）。'));
+  }
+  return paths;
+}
+
 /** 首次引导选择的空目录本身就是库根目录，已存在的旧库不在这里改名。 */
 export function initializeNamedDefault(stateDir: string, dataDir: string) {
   const registry = readLibraryRegistry(stateDir);
   const entry = findEntry(registry, DEFAULT_LIBRARY_ID);
-  const name = requireLibraryName(basename(dataDir));
+  const name = requireDirectoryLeaf(dataDir);
   const sharedId = readDirectoryIdentity(dataDir) ?? randomUUID();
   assertAvailable(dataDir, registry, dataDir, entry.id);
   assertSeparateDirectories(dataDir, stateDir);
@@ -245,17 +259,60 @@ export function createLibraryEntry(
   invitedId?: string,
 ) {
   const { registry, created } = prepareLibraryDirectory(stateDir, dataDir, rawName, customParent, invitedId);
+  markPendingLibrary(join(rootOf(dataDir, created), 'library'), created.sharedId);
+  return { registry: saveEntry(stateDir, registry, created).registry, created };
+}
+
+export function dedupeLibraryLabel(
+  registry: Pick<LibraryRegistry, 'libraries'>,
+  rawLabel: string,
+  exceptId?: string,
+  parentDir?: string,
+  directory = false,
+): string {
+  const base = rawLabel.trim();
+  const names = registry.libraries
+    .filter(item => item.id !== exceptId)
+    .flatMap(item => [item.name, item.displayName ?? '']);
+  if (parentDir && existsSync(parentDir)) names.push(...readdirSync(parentDir));
+  return callRustDomain<string>('uniqueLibraryLabel', { desired: base, existing: names, directory });
+}
+
+/** 接受共享邀请时，若用户选择的是空文件夹则直接作为存放路径，非空文件夹则在其中按库名建子目录。重名自动追加 (数字) 后缀。 */
+export function createLibraryAtPath(
+  stateDir: string,
+  dataDir: string,
+  rawName: string,
+  targetPath: string,
+  invitedId?: string,
+) {
+  const baseLabel = requireLibraryName(rawName);
+  const current = readLibraryRegistry(stateDir);
+  const resolved = resolve(targetPath);
+  const useDirect = existsSync(resolved) && statSync(resolved).isDirectory() && readdirSync(resolved).length === 0;
+  const label = dedupeLibraryLabel(current, baseLabel, undefined, useDirect ? undefined : resolved);
+  if (!useDirect) return createLibraryEntry(stateDir, dataDir, label, resolved, invitedId);
+  const { registry, created } = prepareLibraryDirectory(
+    stateDir,
+    dataDir,
+    { root: resolved, existingEmpty: true },
+    undefined,
+    invitedId,
+  );
+  if (label !== created.name) created.displayName = label;
+  markPendingLibrary(join(rootOf(dataDir, created), 'library'), created.sharedId);
   return { registry: saveEntry(stateDir, registry, created).registry, created };
 }
 
 export function prepareLibraryDirectory(
   stateDir: string,
   dataDir: string,
-  rawName: string,
+  target: string | { root: string; existingEmpty: boolean },
   customParent?: string,
   invitedId?: string,
 ) {
-  const name = requireLibraryName(rawName);
+  const selected = typeof target === 'object' ? target : undefined;
+  const name = typeof target === 'string' ? requireLibraryName(target) : requireDirectoryLeaf(target.root);
   if (customParent !== undefined && !isAbsolute(customParent)) throw Error(t('请输入完整的资料库文件夹路径。'));
   const registry = readLibraryRegistry(stateDir);
   if (
@@ -263,19 +320,25 @@ export function prepareLibraryDirectory(
     (!validSharedId(invitedId) || registry.libraries.some(entry => entry.sharedId === invitedId))
   )
     throw Error(t('资料库身份不一致，请检查原目录和副本。'));
-  const parent = resolve(customParent ?? managedLibraryParent(dataDir, registry));
-  const root = uniqueName(registry, name, parent);
+  const parent = selected ? dirname(selected.root) : resolve(customParent ?? managedLibraryParent(dataDir, registry));
+  const root = selected ? selected.root : uniqueName(registry, name, parent);
   assertOutsideLibraries(
     root,
     registry.libraries.some(item => item.id === DEFAULT_LIBRARY_ID && !item.path) ? dataDir : undefined,
   );
   assertAvailable(dataDir, registry, root);
   assertSeparateDirectories(root, stateDir);
-  const created: LibraryEntry = { ...newEntry(name, root, invitedId), layout: 'named', managed: !customParent };
+  const created: LibraryEntry = {
+    ...newEntry(name, root, invitedId),
+    layout: 'named',
+    managed: !selected && !customParent,
+  };
   // 明确接受新邀请并新建库时，沿用接受邀请的同步选择。
   if (invitedId && registry.detachedSyncOff?.includes(invitedId)) created.syncEnabled = true;
   mkdirSync(parent, { recursive: true });
-  mkdirSync(root);
+  if (selected?.existingEmpty) {
+    if (readdirSync(root).length) throw Error(t('资料库名称或目录已存在。'));
+  } else mkdirSync(root);
   mkdirSync(join(root, 'library'));
   bindDirectory(root, created.sharedId);
   return { registry, created };
@@ -312,13 +375,14 @@ export function registerLibraryAtPath(
   const prior = registry.libraries.find(item => item.sharedId === sharedId);
   if (prior && (prior.layout !== 'named' || existsSync(rootOf(dataDir, prior)) || prior.id === registry.activeId))
     throw Error(t('资料库身份不一致，请检查原目录和副本。'));
-  const name = requireLibraryName(basename(full));
-  if (registry.libraries.some(item => item.id !== prior?.id && item.name.toLowerCase() === name.toLowerCase()))
-    throw Error(t('资料库名称或目录已存在。'));
+  const name = requireDirectoryLeaf(full);
   assertAvailable(dataDir, registry, full, prior?.id);
   if (nested) assertAvailable(dataDir, registry, join(full, 'library'), prior?.id);
   assertSeparateDirectories(full, stateDir);
-  const entry: LibraryEntry = prior ? { ...prior, path: full, name, managed: false } : newEntry(name, full, sharedId);
+  const deduped = dedupeLibraryLabel(registry, name, prior?.id);
+  const entry: LibraryEntry = prior
+    ? { ...prior, path: full, name, ...(deduped !== name ? { displayName: deduped } : {}), managed: false }
+    : { ...newEntry(name, full, sharedId), ...(deduped !== name ? { displayName: deduped } : {}) };
   if (sharedId) {
     if (!nested) throw Error(t('库目录不存在，请重新打开正确的资料库。'));
     entry.layout = 'named';
@@ -414,4 +478,13 @@ export function isLibrarySyncEnabled(registry: LibraryRegistry, id = registry.ac
 export function setLibrarySyncEnabled(stateDir: string, id: string, enabled: boolean) {
   const registry = readLibraryRegistry(stateDir);
   return saveEntry(stateDir, registry, { ...findEntry(registry, id), syncEnabled: Boolean(enabled) });
+}
+
+export function setLibrarySyncGroup(stateDir: string, id: string, rawGroup: string) {
+  const registry = readLibraryRegistry(stateDir);
+  const entry = { ...findEntry(registry, id) };
+  const group = rawGroup.trim().slice(0, 80);
+  if (group) entry.syncGroup = group;
+  else delete entry.syncGroup;
+  return saveEntry(stateDir, registry, entry);
 }

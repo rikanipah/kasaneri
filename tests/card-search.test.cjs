@@ -226,7 +226,7 @@ test('浏览搜索：长短普通排除词同时作用于正文和标签，树�
 test('浏览搜索：正常评分后的未来卡不算搁置，搁置查询与状态按钮一致', async () => {
   const db = new Repository(library());
   try {
-    const now = new Date(2026, 11, 12, 12).getTime();
+    const now = Date.UTC(2026, 11, 12, 12);
     const study = await StudyService.create(db, () => now);
     const catalog = new CardCatalog(db, () => now);
     const parentId = db.create({ kind: 'folder', title: '搁置验证' }).node.id;
@@ -275,4 +275,313 @@ test('单词检索保留字面符号、标题优先、分词和前缀限制', t=
   assert.deepEqual(ids('@T %_ab'), [exact,head,infix,body]);
   assert.deepEqual(ids('%_ab xyz'), [head,body]);
   assert.deepEqual(ids('@J %_ab'), []);
+});
+
+test('03-03 检索双路径（短词 LIKE 与 ≥3 字 FTS）与朴素对照语义一致、保留索引计划且移卡后分页准确', t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = library();
+  const db = new Repository(dir);
+  t.after(() => {
+    db.close();
+    fs.rmSync(path.dirname(dir), { recursive: true, force: true, maxRetries: 3 });
+  });
+  const f1 = db.create({ kind: 'folder', title: '一区' }).node.id;
+  const f2 = db.create({ kind: 'folder', title: '二区' }).node.id;
+  const fixtures = [
+    { title: '100% 浓度', content: '计算 a_b 与 x\\y 的比值', answer: 'say "hi" here', tags: ['公式_1', '折扣100%'] },
+    { title: '1000 浓度', content: '计算 axb 与 x/y 的比值', answer: 'say hi here', tags: ['公式X1', '折扣1000'] },
+    { title: '热力学', content: '饱和蒸气压和凝结过程', answer: '日本語の飽和蒸気圧', tags: ['物理化学', '短标'] },
+    { title: '引号测试', content: '包含"双引号"与prop:ivl>=abc"def片段', answer: '无', tags: ['quote"tag'] },
+    { title: '符号边界', content: 'foo%bar 和 foo_bar 和 foo\\bar', answer: '---', tags: ['a%b', 'a_b'] },
+    { title: 'ASCII大小写', content: 'AlphaBeta Gamma', answer: 'DeltaEpsilon', tags: ['TagCase'] },
+    { title: '排除对照', content: '咖啡与茶', answer: '拿铁咖啡', tags: ['饮品'] },
+    { title: '跨列边界', content: '前缀AB', answer: 'CD后缀', tags: ['XY'] },
+    { title: '表情测试', content: '火箭🚀发射🚀基地', answer: '🚀A🚀', tags: ['🚀tag'] },
+  ];
+  const cards = fixtures.map((f, i) => {
+    const node = db.create({
+      kind: 'cloze',
+      parentId: i % 2 === 0 ? f1 : f2,
+      title: f.title,
+      content: f.content,
+      answer: f.answer,
+    }).node;
+    for (const tg of f.tags) tag(db, node.id, tg);
+    return { ...node, tags: f.tags };
+  });
+  const catalog = new CardCatalog(db);
+  const ci = s => s.replace(/[A-Z]/g, c => c.toLowerCase());
+  const match = (card, term) =>
+    [card.title, card.content, card.answer, card.id, ...card.tags].some(s => ci(s).includes(ci(term)));
+
+  const cases = [
+    ['凝结', [['凝结', false]]],
+    ['饱和蒸', [['饱和蒸', false]]],
+    ['饱和蒸气压', [['饱和蒸气压', false]]],
+    ['100%', [['100%', false]]],
+    ['0%', [['0%', false]]],
+    ['a_b', [['a_b', false]]],
+    ['_b', [['_b', false]]],
+    ['x\\y', [['x\\y', false]]],
+    ['\\y', [['\\y', false]]],
+    ['foo%bar', [['foo%bar', false]]],
+    ['foo_bar', [['foo_bar', false]]],
+    ['foo\\bar', [['foo\\bar', false]]],
+    ['alphabeta', [['alphabeta', false]]],
+    ['物理化学', [['物理化学', false]]],
+    ['短标', [['短标', false]]],
+    ['-咖啡', [['咖啡', true]]],
+    ['-饱和蒸', [['饱和蒸', true]]],
+    ['咖啡 -拿铁', [['咖啡', false], ['拿铁', true]]],
+    ['火箭🚀', [['火箭🚀', false]]],
+    ['🚀发', [['🚀发', false]]],
+    ['🚀A🚀', [['🚀A🚀', false]]],
+    ['ABCD', [['ABCD', false]]],
+    ['tagcase', [['tagcase', false]]],
+    ['折扣100%', [['折扣100%', false]]],
+    ['公式_1', [['公式_1', false]]],
+    ['"100% 浓度"', [['100% 浓度', false]]],
+    ['"a_b 与"', [['a_b 与', false]]],
+    ['prop:ivl>=abc"def', [['prop:ivl>=abc"def', false]]],
+  ];
+
+  for (const [query, spec] of cases) {
+    const expected = cards
+      .filter(card => spec.every(([term, neg]) => (neg ? !match(card, term) : match(card, term))))
+      .map(card => card.id)
+      .sort();
+    const listIds = catalog.list({ query, limit: 100 }).items.map(r => r.id).sort();
+    const treeIds = catalog.tree({ query }).flatMap(b => b.items.map(r => r.id)).sort();
+    assert.deepEqual(listIds, expected, `list mismatch for ${query}`);
+    assert.deepEqual(treeIds, expected, `tree mismatch for ${query}`);
+  }
+
+  // 否定组 + OR：长短词混合与列表/树一致
+  const mixedList = catalog.list({ query: '物理化学 -凝结 OR 浓度 -1000', limit: 100 }).items.map(r => r.id).sort();
+  const mixedTree = catalog.tree({ query: '物理化学 -凝结 OR 浓度 -1000' }).flatMap(b => b.items.map(r => r.id)).sort();
+  assert.deepEqual(mixedList, [cards[0].id]);
+  assert.deepEqual(mixedTree, [cards[0].id]);
+
+  // 移动卡片后按游标分页：结果与单页全量顺序完全一致
+  db.move(cards[0].id, f2, null, false);
+  const p1 = catalog.list({ folderId: f2, query: '浓度', sort: 'created', direction: 'asc', limit: 1 });
+  const p2 = catalog.list({
+    folderId: f2,
+    query: '浓度',
+    sort: 'created',
+    direction: 'asc',
+    limit: 1,
+    cursor: p1.nextCursor,
+    countTotal: false,
+  });
+  const full = catalog.list({ folderId: f2, query: '浓度', sort: 'created', direction: 'asc', limit: 50 });
+  assert.deepEqual([...p1.items, ...p2.items].map(r => r.id), full.items.map(r => r.id));
+
+  // 查询计划守卫：≥3 字必须命中 FTS 虚拟表索引与 INTEGER PRIMARY KEY，禁止退化为全表 LIKE
+  const planLong = db
+    .query(
+      "EXPLAIN QUERY PLAN SELECT n.id FROM nodes n WHERE n.deleted_at IS NULL AND n.kind!='folder' AND n.rowid IN(SELECT rowid FROM nodes_substrings WHERE nodes_substrings MATCH '\"饱和蒸\"' UNION SELECT tn.rowid FROM node_tags t JOIN nodes tn ON tn.id=t.node_id WHERE t.tag LIKE '%饱和蒸%' ESCAPE '\\')",
+    )
+    .all()
+    .map(r => r.detail)
+    .join('\n');
+  assert.match(planLong, /nodes_substrings VIRTUAL TABLE/);
+  assert.match(planLong, /INTEGER PRIMARY KEY/);
+});
+
+test('prop:due 用相对天数比较待办与复习，排除留存和暂停检测卡', async t => {
+  const {openLibraryV48}=require('../dist/storage-test.cjs');
+  const now=Date.UTC(2026,6,15,10);
+  const {repository:db}=await openLibraryV48(library());
+  t.after(()=>db.close());
+  const study=await StudyService.create(db,()=>now);
+  const catalog=new CardCatalog(db,()=>now,()=>study.config().settings);
+  const parentId=db.ensureDefaultFolder();
+  const make=(kind,title)=>{
+    const {node}=db.create({kind,parentId,title});
+    study.register(node.id);
+    return node.id;
+  };
+  const todo=make('topic','todo'), review=make('cloze','review'), held=make('topic','held');
+  make('cloze','not enrolled');
+  study.setEnabled(review,true);
+  study.setHold(held,true);
+  db.query('UPDATE reading_state SET due_at=? WHERE node_id=?').run(now-86400000,todo);
+  db.query('UPDATE review_cards SET due_at=? WHERE node_id=?').run(now+5*86400000,review);
+  const find=query=>catalog.list({scope:'all',query}).items.map(c=>c.id).sort();
+  assert.deepEqual(find('prop:due<=4'),[todo]);
+  assert.deepEqual(find('prop:due<=5'),[todo,review].sort());
+  assert.deepEqual(find('@J prop:due>=5'),[review]);
+});
+
+function utcTime(year, month, day, hour = 0, minute = 0) {
+  return Date.UTC(year, month - 1, day, hour, minute);
+}
+
+function sortedIds(ids) {
+  return [...ids].sort();
+}
+
+function useTimeZone(t, zone) {
+  const previous = process.env.TZ;
+  process.env.TZ = zone;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  });
+}
+
+async function dueFixture(nowRef) {
+  const { openLibraryV48 } = require('../dist/storage-test.cjs');
+  const { repository: db } = await openLibraryV48(library());
+  const study = await StudyService.create(db, () => nowRef.now);
+  const catalog = new CardCatalog(db, () => nowRef.now);
+  const parentId = db.ensureDefaultFolder();
+  const add = (kind, title) => {
+    const { node } = db.create({ kind, parentId, title });
+    study.register(node.id);
+    if (kind === 'cloze') study.setEnabled(node.id, true);
+    return node.id;
+  };
+  const setDue = (kind, id, dueAt) => {
+    const table = kind === 'cloze' ? 'review_cards' : 'reading_state';
+    db.query(`UPDATE ${table} SET due_at=? WHERE node_id=?`).run(dueAt, id);
+  };
+  const find = query => catalog.list({ scope: 'all', query, limit: 1000 }).items.map(row => row.id).sort();
+  return { db, study, catalog, add, setDue, find };
+}
+
+test('prop:due 同一学习日相隔超过 12 小时仍为 0', async t => {
+  useTimeZone(t, 'Asia/Shanghai');
+  const nowRef = { now: utcTime(2026, 5, 15, 4, 5) };
+  const { db, add, setDue, find } = await dueFixture(nowRef);
+  t.after(() => db.close());
+  const dueAt = utcTime(2026, 5, 16, 3, 55);
+  const todo = add('topic', '待办同学习日');
+  const review = add('cloze', '复习同学习日');
+  setDue('topic', todo, dueAt);
+  setDue('cloze', review, dueAt);
+  const both = sortedIds([todo, review]);
+  assert.equal(dueAt - nowRef.now, (23 * 60 + 50) * 60 * 1000);
+  assert.deepEqual(find('prop:due=0'), both);
+  assert.deepEqual(find('prop:due<=0'), both);
+  assert.deepEqual(find('prop:due>=0'), both);
+  assert.deepEqual(find('prop:due=1'), []);
+  assert.deepEqual(find('prop:due>0'), []);
+});
+
+test('prop:due 在 04:00 日切点前后一分钟按学习日归属', async t => {
+  useTimeZone(t, 'Asia/Shanghai');
+  const nowRef = { now: utcTime(2026, 5, 15, 3, 59) };
+  const { db, add, setDue, find } = await dueFixture(nowRef);
+  t.after(() => db.close());
+  const todoAtCut = add('topic', '切点待办');
+  const reviewAtCut = add('cloze', '切点复习');
+  const todoBefore = add('topic', '切前待办');
+  const reviewBefore = add('cloze', '切前复习');
+  setDue('topic', todoAtCut, utcTime(2026, 5, 15, 4, 0));
+  setDue('cloze', reviewAtCut, utcTime(2026, 5, 15, 4, 0));
+  setDue('topic', todoBefore, utcTime(2026, 5, 15, 3, 59));
+  setDue('cloze', reviewBefore, utcTime(2026, 5, 15, 3, 59));
+  const atCut = sortedIds([todoAtCut, reviewAtCut]);
+  const beforeCut = sortedIds([todoBefore, reviewBefore]);
+  // 03:59 查询：当天 04:00 到期属于下一学习日，命中 1 不命中 0
+  assert.deepEqual(find('prop:due=1'), atCut);
+  assert.ok(!find('prop:due=0').includes(todoAtCut));
+  assert.ok(!find('prop:due=0').includes(reviewAtCut));
+  assert.deepEqual(find('prop:due=0'), beforeCut);
+  // 04:00 再查：当天 04:00 到期命中 0，当天 03:59 到期命中 -1
+  nowRef.now = utcTime(2026, 5, 15, 4, 0);
+  assert.deepEqual(find('prop:due=0'), atCut);
+  assert.deepEqual(find('prop:due=-1'), beforeCut);
+  assert.deepEqual(find('prop:due=1'), []);
+});
+
+test('prop:due 正负偏移与全部比较符按学习日差匹配', async t => {
+  useTimeZone(t, 'Asia/Shanghai');
+  const nowRef = { now: utcTime(2026, 5, 15, 10, 0) };
+  const { db, add, setDue, find } = await dueFixture(nowRef);
+  t.after(() => db.close());
+  const groups = new Map();
+  for (const offset of [-2, -1, 0, 1, 2]) {
+    const ids = [];
+    for (const kind of ['topic', 'cloze']) {
+      const id = add(kind, `偏移 ${offset} ${kind}`);
+      setDue(kind, id, utcTime(2026, 5, 15 + offset, 10, 0));
+      ids.push(id);
+    }
+    groups.set(offset, ids.sort());
+  }
+  const pick = (...offsets) => offsets.flatMap(offset => groups.get(offset)).sort();
+  assert.deepEqual(find('prop:due=-2'), pick(-2));
+  assert.deepEqual(find('prop:due=-1'), pick(-1));
+  assert.deepEqual(find('prop:due=0'), pick(0));
+  assert.deepEqual(find('prop:due=1'), pick(1));
+  assert.deepEqual(find('prop:due=2'), pick(2));
+  assert.deepEqual(find('prop:due!=0'), pick(-2, -1, 1, 2));
+  assert.deepEqual(find('prop:due<0'), pick(-2, -1));
+  assert.deepEqual(find('prop:due<=0'), pick(-2, -1, 0));
+  assert.deepEqual(find('prop:due>0'), pick(1, 2));
+  assert.deepEqual(find('prop:due>=0'), pick(0, 1, 2));
+  assert.deepEqual(find('prop:due<1'), pick(-2, -1, 0));
+  assert.deepEqual(find('prop:due<=1'), pick(-2, -1, 0, 1));
+  assert.deepEqual(find('prop:due>-1'), pick(0, 1, 2));
+  assert.deepEqual(find('prop:due>=1'), pick(1, 2));
+  assert.deepEqual(find('-prop:due=0'), pick(-2, -1, 1, 2));
+});
+
+test('prop:due 与 rated 按学习日切点，added 与 edited 按实际日切点', async t => {
+  useTimeZone(t, 'Asia/Shanghai');
+  const nowRef = { now: utcTime(2026, 5, 15, 3, 0) };
+  const { db, study, add, setDue, find } = await dueFixture(nowRef);
+  t.after(() => db.close());
+  const todoA = add('topic', '学习日当天');
+  const todoB = add('topic', '学习日次日');
+  setDue('topic', todoA, utcTime(2026, 5, 15, 5, 59));
+  setDue('topic', todoB, utcTime(2026, 5, 15, 6, 0));
+  db.setSetting('studySettings', { ...study.config().settings, dayStartHour: 6, actualDayStartHour: 2 });
+  assert.deepEqual(find('prop:due=0'), [todoA]);
+  assert.deepEqual(find('prop:due=1'), [todoB]);
+  const log = (id, at) =>
+    db
+      .query(
+        "INSERT INTO review_log(event_id,node_id,reviewed_at,rating,algorithm_version,before_state,after_state,details) VALUES(?,?,?,3,'ts-fsrs/6.0.0:FSRS-6','{}','{}','{}')",
+      )
+      .run(`log-${id}`, id, at);
+  log(todoA, utcTime(2026, 5, 14, 6, 0));
+  log(todoB, utcTime(2026, 5, 14, 5, 59));
+  assert.deepEqual(find('rated:1'), [todoA]);
+  const old = new Date(2026, 0, 1).toISOString();
+  db.query('UPDATE nodes SET created_at=?, updated_at=?').run(old, old);
+  const stampA = new Date(utcTime(2026, 5, 15, 1, 59)).toISOString();
+  const stampB = new Date(utcTime(2026, 5, 15, 2, 0)).toISOString();
+  db.query('UPDATE nodes SET created_at=?, updated_at=? WHERE id=?').run(stampA, stampA, todoA);
+  db.query('UPDATE nodes SET created_at=?, updated_at=? WHERE id=?').run(stampB, stampB, todoB);
+  assert.deepEqual(find('added:1'), [todoB]);
+  assert.deepEqual(find('edited:1'), [todoB]);
+});
+
+test('prop:due 跨夏令时 仍按 UTC 学习日计算', async t => {
+  useTimeZone(t, 'America/New_York');
+  const nowRef = { now: utcTime(2026, 3, 7, 4, 0) };
+  const { db, add, setDue, find } = await dueFixture(nowRef);
+  t.after(() => db.close());
+  const todo = add('topic', '春季待办');
+  const review = add('cloze', '春季复习');
+  const springDue = utcTime(2026, 3, 8, 4, 0);
+  assert.equal(springDue - nowRef.now, 24 * 3600000);
+  setDue('topic', todo, springDue);
+  setDue('cloze', review, springDue);
+  const both = sortedIds([todo, review]);
+  assert.deepEqual(find('prop:due=1'), both);
+  assert.deepEqual(find('prop:due=0'), []);
+  const fallNow = utcTime(2026, 10, 31, 4, 0);
+  const fallDue = utcTime(2026, 11, 1, 3, 59);
+  assert.equal(fallDue - fallNow, (23 * 60 + 59) * 60 * 1000);
+  nowRef.now = fallNow;
+  setDue('topic', todo, fallDue);
+  setDue('cloze', review, fallDue);
+  assert.deepEqual(find('prop:due=0'), both);
+  assert.deepEqual(find('prop:due=1'), []);
 });

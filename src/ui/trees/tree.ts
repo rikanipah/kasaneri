@@ -5,7 +5,13 @@ import { TreeSelection, updateTreeToggle, type TreeType } from './tree-controls'
 import type { TreeOrder } from './tree-sort';
 import { TreeDragController } from './tree-drag';
 import {
+  applyTreeLayout,
+  computeTreeScrollMetrics,
+  measureMaxRowWidth,
+  mergeRevealedBranchNode,
+  mountTreeHostDom,
   renderTreeRows,
+  scrollTreeRowIntoView,
   type DirectoryTreeOptions,
   type TreeActions,
   type TreeBranch as Branch,
@@ -22,7 +28,10 @@ export class DirectoryTree {
   private layer: HTMLDivElement;
   private readonly selection = new TreeSelection();
   private readonly drag: TreeDragController;
+  private readonly disposeDom: () => void;
   private pendingFrame = 0;
+  private revealFrame = 0;
+  private disposed = false;
   private rendered = new Map<string, { element: HTMLElement; signature: string }>();
   private countsMode: 'fsrs' | 'reading' | 'cards' | 'none' = 'fsrs';
   private counts: Record<string, FolderCounts & { total?: number }> = {};
@@ -30,8 +39,8 @@ export class DirectoryTree {
   private types: TreeType[] = [];
   private order: TreeOrder = 'name';
   private generation = 0;
+  private revealSequence = 0;
   private static readonly doubleClickDelay = 600;
-  private static readonly maxScrollPx = 16_000_000;
   private lastClick: { id: string; at: number } = { id: '', at: 0 };
   private lastToggle: { id: string; at: number } = { id: '', at: 0 };
   readonly rowHeight = 28;
@@ -42,29 +51,21 @@ export class DirectoryTree {
     private readonly expandButton: HTMLButtonElement,
     private readonly options: DirectoryTreeOptions = {},
   ) {
-    this.spacer = document.createElement('div');
-    this.spacer.className = 'tree-spacer';
-    this.layer = document.createElement('div');
-    this.layer.className = 'tree-layer';
-    host.append(this.spacer, this.layer);
-    host.addEventListener('scroll', () => this.scheduleRender());
-    host.addEventListener('click', event => {
-      if ((event.target as HTMLElement).closest('.tree-row')) return;
-      this.clearSelection();
+    const mounted = mountTreeHostDom(host, {
+      scheduleRender: () => this.scheduleRender(),
+      clearSelection: () => this.clearSelection(),
+      clickRow: (id, event) => {
+        const node = this.nodes.get(id);
+        if (node) this.rowClick(node, event);
+      },
+      contextEmpty: event => actions.context(null, event),
+      dragMove: event => this.drag.dragMove(event),
+      dragEnd: event => this.drag.dragEnd(event),
+      dragCancel: pointerId => this.drag.dragCancel(pointerId),
     });
-    const clickRow = (event: MouseEvent) => {
-      const target = event.target as HTMLElement;
-      if (target.closest('.tree-toggle')) return;
-      const row = target.closest('.tree-row') as HTMLElement | null;
-      const node = row?.dataset.id ? this.nodes.get(row.dataset.id) : undefined;
-      if (node) this.rowClick(node, event);
-    };
-    this.layer.addEventListener('click', clickRow);
-    host.oncontextmenu = event => {
-      if ((event.target as HTMLElement).closest('.tree-row')) return;
-      event.preventDefault();
-      actions.context(null, event);
-    };
+    this.spacer = mounted.spacer;
+    this.layer = mounted.layer;
+    this.disposeDom = mounted.dispose;
     const owner = this;
     this.drag = new TreeDragController({
       host: this.host,
@@ -78,18 +79,35 @@ export class DirectoryTree {
       options: this.options,
       selectedForMove: node => this.selectedForMove(node),
     });
-    document.addEventListener('pointermove', event => this.drag.dragMove(event));
-    document.addEventListener('pointerup', event => this.drag.dragEnd(event));
-    document.addEventListener('pointercancel', () => this.drag.dragCancel());
-    new ResizeObserver(() => this.scheduleRender()).observe(host);
+  }
+  cancelDrag(): void {
+    this.drag.dragCancel();
+  }
+  destroy(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.generation++;
+    this.revealSequence++;
+    this.drag.dragCancel();
+    this.disposeDom();
+    if (this.pendingFrame) {
+      cancelAnimationFrame(this.pendingFrame);
+      this.pendingFrame = 0;
+    }
+    if (this.revealFrame) {
+      cancelAnimationFrame(this.revealFrame);
+      this.revealFrame = 0;
+    }
+    this.rendered.clear();
   }
   private scheduleRender(): void {
-    if (!this.pendingFrame)
-      this.pendingFrame = requestAnimationFrame(() => {
-        this.pendingFrame = 0;
-        this.layout();
-        this.render();
-      });
+    if (this.disposed || this.pendingFrame) return;
+    this.pendingFrame = requestAnimationFrame(() => {
+      this.pendingFrame = 0;
+      if (this.disposed) return;
+      this.layout();
+      this.render();
+    });
   }
   private request<T = unknown>(action: ActionName, payload?: TreeRequestPayload): Promise<T> {
     return (this.options.request ?? window.reading.request)(action, payload) as Promise<T>;
@@ -109,10 +127,12 @@ export class DirectoryTree {
   }
   selectNode(id: string): void {
     if (this.options.allowCardNesting === false && !this.nodes.has(id)) return;
+    this.revealSequence++;
     if (this.selection.anchor !== id) this.selection.select(id);
     this.render();
   }
   clearSelection(): void {
+    this.revealSequence++;
     this.selection.select(null);
     this.lastClick = { id: '', at: 0 };
     this.render();
@@ -123,6 +143,7 @@ export class DirectoryTree {
     return this.flattened.flatMap(({ node }) => (node && this.selection.includes(node.id) ? [node] : []));
   }
   selectMany(ids: string[]): void {
+    this.revealSequence++;
     this.selection.selectMany(ids);
     this.render();
   }
@@ -159,18 +180,21 @@ export class DirectoryTree {
     await this.reset();
   }
   async reset(): Promise<void> {
+    if (this.disposed) return;
+    this.drag.dragCancel();
     this.generation++;
+    this.revealSequence++;
     const generation = this.generation;
     const open = [...this.expanded];
     this.cache.clear();
     this.nodes.clear();
     await this.load(null);
-    if (generation !== this.generation) return;
+    if (this.disposed || generation !== this.generation) return;
     if (open.length) {
       const batchSize = 16;
       for (let i = 0; i < open.length; i += batchSize) {
         await Promise.all(open.slice(i, i + batchSize).map(id => this.load(id)));
-        if (generation !== this.generation) return;
+        if (this.disposed || generation !== this.generation) return;
       }
       for (const id of open) {
         if (!this.nodes.has(id)) this.expanded.delete(id);
@@ -206,13 +230,15 @@ export class DirectoryTree {
   }
 
   private async loadAllBranches(maxNodes?: number): Promise<boolean> {
+    if (this.disposed) return false;
     const generation = this.generation;
     const branches = await this.request<DirectoryBranch[]>('directoryBranches', {
       types: this.types,
       ...(maxNodes ? { maxNodes } : {}),
     });
-    if (generation !== this.generation) return false;
+    if (this.disposed || generation !== this.generation) return false;
     this.generation++;
+    this.revealSequence++;
     const previousNodes = new Map(this.nodes);
     this.cache.clear();
     this.nodes.clear();
@@ -268,12 +294,14 @@ export class DirectoryTree {
   }
 
   private focusRow(node: TreeNode): void {
+    this.revealSequence++;
     this.selection.select(node.id);
     this.render();
     this.actions.select(node);
   }
 
   private async load(parentId: string | null, more = false): Promise<void> {
+    if (this.disposed) return;
     const key = this.key(parentId);
     const branch = this.cache.get(key) || { items: [], cursor: null, loaded: false, loading: false };
     if (branch.loading || (!more && branch.loaded)) return;
@@ -285,7 +313,7 @@ export class DirectoryTree {
       let cursor = more ? branch.cursor : null;
       do {
         const page: ChildrenPage = await this.request('children', { parentId, cursor, limit: 250, types: this.types });
-        if (generation !== this.generation) return;
+        if (this.disposed || generation !== this.generation) return;
         for (const node of page.items) merged.set(node.id, node);
         cursor = page.cursor;
       } while (cursor);
@@ -304,16 +332,18 @@ export class DirectoryTree {
   }
 
   async toggle(node: TreeNode): Promise<void> {
+    if (this.disposed) return;
     if (this.expanded.delete(node.id)) {
       this.flatten();
       return;
     }
+    const generation = this.generation;
     this.expanded.add(node.id);
     this.flatten();
     try {
       await this.load(node.id);
     } finally {
-      this.flatten();
+      if (!this.disposed && generation === this.generation) this.flatten();
     }
   }
 
@@ -325,6 +355,8 @@ export class DirectoryTree {
   }
 
   async refresh(parentIds: Array<string | null>, expandId?: string): Promise<void> {
+    if (this.disposed) return;
+    const generation = this.generation;
     if (expandId) this.expanded.add(expandId);
 
     const requested = new Set(parentIds);
@@ -336,20 +368,24 @@ export class DirectoryTree {
         branches.add(node.parentId);
     }
     for (const parentId of branches) {
+      if (this.disposed || generation !== this.generation) return;
       const cachedParent = typeof parentId === 'string' ? this.nodes.get(parentId) : undefined;
       if (parentId && cachedParent && !cachedParent.hasChildren) this.expanded.add(parentId);
       const branch = this.cache.get(this.key(parentId));
       if (!branch && parentId && !this.expanded.has(parentId)) continue;
       if (branch) branch.loaded = false;
       await this.load(parentId);
+      if (this.disposed || generation !== this.generation) return;
     }
     this.flatten();
   }
 
   async reveal(id: string): Promise<void> {
+    if (this.disposed) return;
     const generation = this.generation;
+    const revealSeq = ++this.revealSequence;
     const path = await this.request<TreeNode[]>('directoryPath', { id, types: this.types });
-    if (generation !== this.generation) return;
+    if (this.disposed || generation !== this.generation || revealSeq !== this.revealSequence) return;
     if (!path.length) {
       if (this.selection.anchor === id) this.clearSelection();
       return;
@@ -357,21 +393,9 @@ export class DirectoryTree {
     let parentId: string | null = null;
     for (const node of path) {
       await this.load(parentId);
-      if (generation !== this.generation) return;
+      if (this.disposed || generation !== this.generation || revealSeq !== this.revealSequence) return;
       const branch = this.cache.get(this.key(parentId))!;
-      const position = branch.items.findIndex(item => item.id === node.id);
-      if (position === -1) branch.items.push(node);
-      else {
-        const loaded = branch.items[position];
-        if (this.options.branchCreated) node.branchTime = loaded.branchTime;
-        if (loaded.createdTime !== undefined) {
-          node.createdTime = loaded.createdTime;
-          node.dueAt = loaded.dueAt;
-        }
-        branch.items[position] = node;
-      }
-      if (!this.options.preserveBranchOrder)
-        branch.items.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+      mergeRevealedBranchNode(branch, node, this.options);
       this.nodes.set(node.id, node);
       if (node.id !== id) this.expanded.add(node.id);
       parentId = node.id;
@@ -380,16 +404,13 @@ export class DirectoryTree {
     this.flatten();
     const at = this.flattened.findIndex(row => row.node?.id === id);
     if (at >= 0) {
-      const rowTop = at * this.rowHeight;
-      const centered = rowTop - this.host.clientHeight / 2 + this.rowHeight / 2;
-      const { scale, maxPhys } = this.scrollMetrics();
-      this.host.scrollTop = Math.max(0, Math.min(centered / scale, maxPhys));
-
-      const maxLeft = Math.max(0, this.host.scrollWidth - this.host.clientWidth);
-      this.host.scrollLeft = Math.max(0, Math.min(this.flattened[at].depth * 20, maxLeft));
+      scrollTreeRowIntoView(this.host, this.flattened, this.rowHeight, at);
       this.render();
-
-      requestAnimationFrame(() => this.render());
+      if (this.revealFrame) cancelAnimationFrame(this.revealFrame);
+      this.revealFrame = requestAnimationFrame(() => {
+        this.revealFrame = 0;
+        if (!this.disposed) this.render();
+      });
     }
   }
 
@@ -410,6 +431,7 @@ export class DirectoryTree {
   }
 
   private flatten(): void {
+    if (this.disposed) return;
     const pinned = this.options.pinnedRootId === undefined ? 'folder:unfiled' : this.options.pinnedRootId;
     const result = flattenBranches(
       id => this.cache.get(this.key(id)),
@@ -419,17 +441,7 @@ export class DirectoryTree {
     );
     this.flattened = result;
     updateTreeToggle(this.expandButton, (this.host.closest('details')?.open ?? true) && this.hasExpandedBranches());
-    this.maxRowWidth = 0;
-    for (const row of result) {
-      if (!row.node) continue;
-      let textWidth = 0;
-      for (const ch of row.node.title) textWidth += ch.charCodeAt(0) > 0x7f ? 14 : 8;
-      if (this.options.rowStatus)
-        for (const ch of this.options.rowStatus(row.node)) textWidth += ch.charCodeAt(0) > 0x7f ? 13 : 7;
-      const titleWidth = Math.min(3200, Math.max(120, textWidth + 24));
-      const countsWidth = row.node.kind === 'folder' ? 48 : 0;
-      this.maxRowWidth = Math.max(this.maxRowWidth, row.depth * 20 + titleWidth + 52 + countsWidth);
-    }
+    this.maxRowWidth = measureMaxRowWidth(result, this.options.rowStatus);
     const { physHeight } = this.scrollMetrics();
     this.spacer.style.height = physHeight + 'px';
     this.layout();
@@ -437,23 +449,15 @@ export class DirectoryTree {
   }
 
   private scrollMetrics() {
-    const rawHeight = this.flattened.length * this.rowHeight;
-    const physHeight = Math.min(rawHeight, DirectoryTree.maxScrollPx);
-    const clientHeight = this.host.clientHeight || 0;
-    const maxPhys = Math.max(0, physHeight - clientHeight);
-    const maxRaw = Math.max(0, rawHeight - clientHeight);
-    const scale = rawHeight > DirectoryTree.maxScrollPx && maxPhys > 0 ? maxRaw / maxPhys : 1;
-    return { rawHeight, physHeight, scale, maxPhys };
+    return computeTreeScrollMetrics(this.host, this.flattened.length, this.rowHeight);
   }
 
   private layout(): void {
-    const viewportWidth = Math.max(0, this.host.clientWidth - 16);
-    const width = Math.max(viewportWidth, this.maxRowWidth);
-    this.spacer.style.width = width + 'px';
-    this.layer.style.width = width + 'px';
+    applyTreeLayout(this.host, this.spacer, this.layer, this.maxRowWidth);
   }
 
   private render(): void {
+    if (this.disposed) return;
     renderTreeRows(this.renderHost());
   }
   private renderHost(): TreeRenderHost {

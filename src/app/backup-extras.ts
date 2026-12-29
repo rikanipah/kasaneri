@@ -1,7 +1,7 @@
 /** 只复制归属本库的回收站附件和冲突记录，不能随包带出同步连接或设备配置。 */
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, lstat, mkdir, opendir, readFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, opendir, readFile, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { t } from '../core/i18n';
 import type { LibraryEntry } from '../core/model';
@@ -45,7 +45,22 @@ async function transfer(from: string, to?: string) {
   }
 }
 
-async function transferTrash(source: string, target?: string) {
+// 只有本机存档的一次性解包目录可移用。其他来源和跨卷目标始终复制。
+async function stageTrashFile(from: string, to: string) {
+  const info = await lstat(from);
+  if (!info.isFile()) throw Error(t('附件路径无效。'));
+  if (info.nlink === 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+    }
+  }
+  await copyFile(from, to);
+}
+
+async function transferTrash(source: string, target?: string, consume = false) {
   if (!(await present(source, true))) return 0;
   const folder = join(source, 'assets');
   if (!(await present(folder, true))) return 0;
@@ -62,12 +77,15 @@ async function transferTrash(source: string, target?: string) {
       typeof name !== 'string' ||
       !name ||
       /[\\/:*?"<>|]|[. ]$/.test(name) ||
-      name === 'manifest.json' ||
-      name === 'pending.json'
+      name.toLowerCase() === 'manifest.json' ||
+      name.toLowerCase() === 'pending.json'
     )
       throw Error(t('附件回收站清单无效。'));
-    const path = join(folder, name);
-    await transfer(path, out && join(out, name));
+    const from = join(folder, name);
+    const to = out && join(out, name);
+    if (consume && to) await stageTrashFile(from, to);
+    else await transfer(from, to);
+    const path = consume && to ? to : from;
     if ((await lstat(path)).size !== item.size) throw Error(t('附件回收站清单无效。'));
     if (/^[a-f0-9]{64}$/i.test(item.id)) {
       const hash = createHash('sha256');
@@ -78,8 +96,12 @@ async function transferTrash(source: string, target?: string) {
   return entries.length + 1;
 }
 
-export async function transferBackupExtras(source: BackupLocations, target?: BackupLocations) {
-  let count = await transferTrash(source.trash, target?.trash);
+export async function transferBackupExtras(
+  source: BackupLocations,
+  target?: BackupLocations,
+  consumeUnpackedTrash = false,
+) {
+  let count = await transferTrash(source.trash, target?.trash, consumeUnpackedTrash);
   if (!(await present(source.conflicts, true))) return count;
   for (const sub of ['', 'resolved']) {
     const folder = join(source.conflicts, sub);

@@ -222,7 +222,6 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
     if (letterSpacing) style.setProperty('--reading-spacing', letterSpacing + 'px');
     else style.removeProperty('--reading-spacing');
     deps.applyEditorFontSize(fontSize);
-    document.documentElement.dataset.theme = 'dark';
     applyCustomCss(deps.getConfiguration().settings.customCss);
   }
 
@@ -407,14 +406,6 @@ export function createAppPanels(groupedDeps: AppPanelsDeps) {
       },
     },
     views: {
-      browser: {
-        get visible() {
-          return deps.browser().visible;
-        },
-        hasUnsavedEdit: (id, content, answer) => deps.browser().hasUnsavedEdit(id, content, answer),
-        reloadEdit: id => deps.browser().reloadEdit(id),
-        refresh: () => void deps.browser().refresh(),
-      },
       tree: { refresh: (ids, extra) => tree.refresh(ids, extra), reveal: id => tree.reveal(id) },
       relationsPanel: {
         openPicker: (id, kind, onPick, scope) => deps.relationsPanel.openPicker(id, kind, onPick, scope),
