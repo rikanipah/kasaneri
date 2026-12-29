@@ -1,3 +1,5 @@
 * -text
+*.rs linguist-language=Rust
+*.rs linguist-detectable=true
 core-rs/** linguist-vendored=false
 core-rs/** linguist-detectable=true
