@@ -1,1 +1,3 @@
 * -text
+core-rs/** linguist-vendored=false
+core-rs/** linguist-detectable=true
