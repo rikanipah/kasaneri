@@ -24,7 +24,7 @@ Kasaneri separates the learning workflow into **three independent window zones (
 - **Review Zone**: Built around the FSRS spaced-repetition algorithm, pushing prepared test cards for **both understanding and review**. Whenever a logical chain breaks down—or a test card still needs editing and fleshing out—you can return to the To-do zone to keep working through it until the logic clicks.
 - **System Zone**: An **intuitive space for organizing and querying knowledge**. It connects extract cards and related cards through the System tree and Relation tree into a browsable tree/graph structure for quick reference and overview.
 
-See [CODE.md](CODE.md) for the code structure and [PERFORMANCE.md](PERFORMANCE.md) for performance benchmarks and tests. This project uses the MIT license; the full text is in [LICENSE](../LICENSE) at the repository root.
+See [CODE.md](development/CODE.md) for the code structure and [PERFORMANCE.md](testing/PERFORMANCE.md) for performance benchmarks and tests. This project uses the MIT license; the full text is in [LICENSE](../LICENSE) at the repository root.
 
 ## Why I made this
 
@@ -96,7 +96,7 @@ To-do scheduling has been improved and currently uses a custom algorithm.
 | Action | Follow-up |
 | --- | --- |
 | **Read** | Finishes this reading pass and schedules the next push after a growing interval. |
-| **Later** | Schedules the next prompt based on card priority and consecutive Later ratings. |
+| **Later** | Defers by a fixed number of study days (default: 1) while preserving current interval and rep count. |
 | **Move to end** | Moves the card to the end of the current queue without consuming today's quota. |
 | **Done** | Marks the card completely finished and stops pushing it. |
 | **Return to review** | Sends a paused test card back into the FSRS review queue. |
