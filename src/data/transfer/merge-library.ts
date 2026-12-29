@@ -1,3 +1,4 @@
+/** 将外部库合入当前库，普通导入按批次隔离三区目录和参数。 */
 import { bindBatchParameters, nextBatchTitle } from './import-batch';
 import { hasTable, makeFreshId, mergeIds, mergeNodes } from './merge-source';
 import { existsSync } from 'node:fs';

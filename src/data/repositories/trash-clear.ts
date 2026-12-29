@@ -1,3 +1,4 @@
+/** 待办默认文件夹与附属「日记」「恢复」的清空、定位与批次记录辅助。 */
 import type { Material } from '../../core/model';
 import type { PromotedChildren } from './trash-promotion';
 import { isAttachedDefaultFolderTitle } from '../../core/default-containers';

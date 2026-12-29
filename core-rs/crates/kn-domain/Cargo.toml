@@ -1,0 +1,16 @@
+[package]
+name = "kn-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+kn-fsrs6 = { path = "../kn-fsrs6" }
+kn-kernel = { path = "../kn-kernel" }
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+
+[lints]
+workspace = true

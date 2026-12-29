@@ -1,0 +1,17 @@
+[package]
+name = "kn-facade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kn-domain = { path = "../kn-domain" }
+kn-fsrs6 = { path = "../kn-fsrs6" }
+kn-kernel = { path = "../kn-kernel" }
+kn-storage-v48 = { path = "../kn-storage-v48" }
+kn-sync = { path = "../kn-sync" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

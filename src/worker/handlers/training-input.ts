@@ -1,3 +1,4 @@
+/** 训练批处理请求解析：优化批次输入与中止控制校验。 */
 import type { OptimizationBatchInput, OptimizationDraftInput, TrainingControl } from '../../core/optimization-batch';
 import { invalidStudyRequest, studyRecord, type UnknownObject } from '../../data/contracts';
 

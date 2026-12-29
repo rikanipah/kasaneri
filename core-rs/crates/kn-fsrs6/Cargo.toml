@@ -1,0 +1,16 @@
+[package]
+name = "kn-fsrs6"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+csv = "1"
+fsrs = "7.0.0"
+kn-kernel = { path = "../kn-kernel" }
+serde.workspace = true
+
+[lints]
+workspace = true

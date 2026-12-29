@@ -1,3 +1,4 @@
+/** 三个区共用批次名。来源的全局参数只在映射后的来源根目录生效。 */
 import { t } from '../../core/i18n';
 import { normalizeReviewOverrides, normalizeSettings } from '../../core/settings';
 import type { Repository } from '../database';

@@ -1,3 +1,4 @@
+/** Worker 同步设置接收的整套快照入口，兼容旧逐键快照批次。 */
 import type { SettingsReceiveResult } from '../../core/model';
 import type { UnknownObject } from '../../data/contracts';
 

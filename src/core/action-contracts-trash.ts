@@ -1,3 +1,4 @@
+/** 回收站列表、单项与清空批次恢复的 IPC 契约。 */
 import type { NodeKind } from './model';
 
 export interface TrashActionContracts {

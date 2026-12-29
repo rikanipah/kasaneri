@@ -1,0 +1,19 @@
+[package]
+name = "kn-ffi-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kasaneri_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+kn-facade = { path = "../kn-facade" }
+kn-kernel = { path = "../kn-kernel" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

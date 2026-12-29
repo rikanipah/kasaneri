@@ -1,0 +1,22 @@
+[package]
+name = "kn-ffi-napi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kn-facade = { path = "../kn-facade" }
+kn-kernel = { path = "../kn-kernel" }
+napi = { version = "2", default-features = false, features = ["napi8", "serde-json"] }
+napi-derive = "2"
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+napi-build = "2"
+
+[lints]
+workspace = true

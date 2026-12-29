@@ -89,6 +89,7 @@ export async function writeBackupPackage(
   let published = false;
   check();
   await mkdir(stage);
+  let outcome: { ok: true; value: string } | { ok: false; error: unknown };
   try {
     const identity = await lstat(stage, { bigint: true });
     const owner = { dir, token: randomUUID(), pid: process.pid, ino: String(identity.ino), dev: String(identity.dev) };
@@ -97,83 +98,89 @@ export async function writeBackupPackage(
       await writeFile(record, JSON.stringify({ folder, token: owner.token }), { flag: 'wx' });
       recorded = true;
     }
-    return await serializeArchive(library, () =>
-      withBackupLock(library, async () => {
-        check();
-        const at = Date.now();
-        const exportedAt = new Date(at).toISOString();
-        const snapshot = await writeSnapshot(
-          library,
-          stage,
-          (db, history) => prepareBackupCopy(db, at, history),
-          check,
-        );
-        check();
-        const archiveHash = await transferVersions(
-          archiveRoot(library),
-          join(snapshot, 'archives'),
-          0,
-          undefined,
-          at,
-          archivePolicy(join(snapshot, 'library')),
-        );
-        check();
-        const retainedCount = await exportRetainedSnapshots(library, snapshot);
-        check();
-        const extraFiles = await transferBackupExtras(locations, packageLocations(snapshot));
-        const file = join(snapshot, 'manifest.json');
-        const snapshotManifest = JSON.parse(await readFile(file, 'utf8'));
-        const archive = join(stage, 'library.kn');
-        // 旧版资料库沿用原格式导出；v48 打包失败时禁止降级重试。
-        if (snapshotManifest.schemaVersion === 48) {
+    outcome = {
+      ok: true,
+      value: await serializeArchive(library, () =>
+        withBackupLock(library, async () => {
           check();
-          phase?.('pack');
-          rustSync.packKnBackup(snapshot, archive, name);
-          await rm(snapshot, { recursive: true });
-        } else {
-          const manifest = {
-            ...snapshotManifest,
-            format: 'library-backup',
-            libraryName: name,
-            exportedAt,
-            archiveHash,
-            retainedCount,
-            extraFiles,
-          };
-          await writeFile(file, JSON.stringify(manifest), 'utf8');
+          const at = Date.now();
+          const exportedAt = new Date(at).toISOString();
+          const snapshot = await writeSnapshot(
+            library,
+            stage,
+            (db, history) => prepareBackupCopy(db, at, history),
+            check,
+          );
           check();
-          phase?.('pack');
-          await packDirectoryToZipStream(snapshot, archive);
-          await rm(snapshot, { recursive: true });
-          const verify = join(stage, 'verify');
-          await mkdir(verify);
-          await unpackZipToDirectoryStream(archive, verify);
-          if ((await readFile(join(verify, 'manifest.json'), 'utf8')) !== JSON.stringify(manifest))
-            throw Error(t('资料库完整性校验失败。'));
-          await validateSnapshot(verify);
-          await transferVersions(join(verify, 'archives'), undefined, 0, archiveHash);
-          await importRetainedSnapshots({ rootDir: verify, retainedCount });
-          if ((await transferBackupExtras(packageLocations(verify))) !== extraFiles)
-            throw Error(t('资料库完整性校验失败。'));
-        }
-        const output = join(
-          folder,
-          name.replace(/[\\/:*?"<>|]/g, '_') + '-' + exportedAt.replace(/[:.]/g, '-') + '-' + id.slice(0, 8) + '.kn',
-        );
-        check();
-        phase?.('publish');
-        await rename(archive, output);
-        published = true;
-        return output;
-      }),
-    );
-  } finally {
-    try {
-      await rm(stage, { recursive: true, force: true, maxRetries: 3 });
-      if (recorded && record) await rm(record, { force: true });
-    } catch {
-      // 保留本机记录，下一次向同一目录备份时复核暂存目录归属。
-      if (!published && phase) throw Error(t('备份已停止，临时文件清理结果待核实。'));
-    }
+          const archiveHash = await transferVersions(
+            archiveRoot(library),
+            join(snapshot, 'archives'),
+            0,
+            undefined,
+            at,
+            archivePolicy(join(snapshot, 'library')),
+          );
+          check();
+          const retainedCount = await exportRetainedSnapshots(library, snapshot);
+          check();
+          const extraFiles = await transferBackupExtras(locations, packageLocations(snapshot));
+          const file = join(snapshot, 'manifest.json');
+          const snapshotManifest = JSON.parse(await readFile(file, 'utf8'));
+          const archive = join(stage, 'library.kn');
+          // 旧版资料库沿用原格式导出；v48 打包失败时禁止降级重试。
+          if (snapshotManifest.schemaVersion === 48) {
+            check();
+            phase?.('pack');
+            rustSync.packKnBackup(snapshot, archive, name);
+            await rm(snapshot, { recursive: true });
+          } else {
+            const manifest = {
+              ...snapshotManifest,
+              format: 'library-backup',
+              libraryName: name,
+              exportedAt,
+              archiveHash,
+              retainedCount,
+              extraFiles,
+            };
+            await writeFile(file, JSON.stringify(manifest), 'utf8');
+            check();
+            phase?.('pack');
+            await packDirectoryToZipStream(snapshot, archive);
+            await rm(snapshot, { recursive: true });
+            const verify = join(stage, 'verify');
+            await mkdir(verify);
+            await unpackZipToDirectoryStream(archive, verify);
+            if ((await readFile(join(verify, 'manifest.json'), 'utf8')) !== JSON.stringify(manifest))
+              throw Error(t('资料库完整性校验失败。'));
+            await validateSnapshot(verify);
+            await transferVersions(join(verify, 'archives'), undefined, 0, archiveHash);
+            await importRetainedSnapshots({ rootDir: verify, retainedCount });
+            if ((await transferBackupExtras(packageLocations(verify))) !== extraFiles)
+              throw Error(t('资料库完整性校验失败。'));
+          }
+          const output = join(
+            folder,
+            name.replace(/[\\/:*?"<>|]/g, '_') + '-' + exportedAt.replace(/[:.]/g, '-') + '-' + id.slice(0, 8) + '.kn',
+          );
+          check();
+          phase?.('publish');
+          await rename(archive, output);
+          published = true;
+          return output;
+        }),
+      ),
+    };
+  } catch (error) {
+    outcome = { ok: false, error };
   }
+  try {
+    await rm(stage, { recursive: true, force: true, maxRetries: 3 });
+    if (recorded && record) await rm(record, { force: true });
+  } catch {
+    // 保留本机记录，下一次向同一目录备份时复核暂存目录归属。
+    if (!published && phase) throw Error(t('备份已停止，临时文件清理结果待核实。'));
+  }
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
 }

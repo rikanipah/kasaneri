@@ -1,0 +1,20 @@
+[package]
+name = "kn-storage-v48"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kn-fsrs6 = { path = "../kn-fsrs6" }
+kn-domain = { path = "../kn-domain" }
+kn-kernel = { path = "../kn-kernel" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip", "preserve_order"] }
+uuid = { workspace = true, features = ["v7"] }
+
+sha2.workspace = true
+unicode-normalization.workspace = true
+
+[lints]
+workspace = true

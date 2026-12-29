@@ -1,0 +1,20 @@
+[package]
+name = "kn-sync"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hmac.workspace = true
+kn-kernel = { path = "../kn-kernel" }
+kn-storage-v48 = { path = "../kn-storage-v48" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+uuid.workspace = true
+zip.workspace = true
